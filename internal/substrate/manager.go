@@ -1,0 +1,163 @@
+package substrate
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// Manager orchestrates the lifecycle of all substrate services.
+// Up starts services in order (Dolt → ngircd → leafnode).
+// Down stops them in reverse order.
+type Manager struct {
+	cfg      Config
+	ngircd   *NGIRCd
+	leafnode *Leafnode
+	dolt     *DoltServer
+
+	mu      sync.RWMutex
+	running bool
+}
+
+// NewManager creates a Manager with all service structs initialized
+// but not started.
+func NewManager(cfg Config) *Manager {
+	return &Manager{
+		cfg:      cfg,
+		ngircd:   &NGIRCd{cfg: cfg},
+		leafnode: &Leafnode{cfg: cfg},
+		dolt:     &DoltServer{cfg: cfg},
+	}
+}
+
+// Up starts all substrate services in order: Dolt → ngircd → leafnode.
+// Each service is health-checked after starting. If any service fails,
+// already-started services are rolled back (stopped in reverse order).
+func (m *Manager) Up(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.running {
+		return fmt.Errorf("substrate already running")
+	}
+
+	if err := m.cfg.EnsureDataDirs(); err != nil {
+		return fmt.Errorf("substrate up: %w", err)
+	}
+
+	type service struct {
+		name  string
+		start func(context.Context) error
+		stop  func() error
+		check func(context.Context) error
+	}
+
+	services := []service{
+		{"dolt", m.dolt.Start, m.dolt.Stop, m.dolt.HealthCheck},
+		{"ngircd", m.ngircd.Start, m.ngircd.Stop, m.ngircd.HealthCheck},
+		{"leafnode", m.leafnode.Start, m.leafnode.Stop, m.leafnode.HealthCheck},
+	}
+
+	var started []service
+	for _, svc := range services {
+		if err := svc.start(ctx); err != nil {
+			for i := len(started) - 1; i >= 0; i-- {
+				started[i].stop() //nolint:errcheck
+			}
+			return fmt.Errorf("substrate up: %w", err)
+		}
+		started = append(started, svc)
+
+		if err := waitForHealthy(ctx, svc.name, svc.check, 10*time.Second); err != nil {
+			for i := len(started) - 1; i >= 0; i-- {
+				started[i].stop() //nolint:errcheck
+			}
+			return fmt.Errorf("substrate up: %w", err)
+		}
+	}
+
+	// Create the honeycomb database after Dolt is healthy.
+	if err := m.dolt.createDatabase(ctx); err != nil {
+		for i := len(started) - 1; i >= 0; i-- {
+			started[i].stop() //nolint:errcheck
+		}
+		return fmt.Errorf("substrate up: %w", err)
+	}
+
+	// Write PID file for honeycomb down.
+	pidPath := filepath.Join(m.cfg.DataDir, "honeycomb.pid")
+	pidContent := strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(pidPath, []byte(pidContent), 0600); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not write PID file: %v\n", err) //nolint:errcheck
+	}
+
+	m.running = true
+	return nil
+}
+
+// Down stops all substrate services in reverse order: leafnode → ngircd → Dolt.
+// Safe to call multiple times.
+func (m *Manager) Down() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.running {
+		return nil
+	}
+
+	var firstErr error
+
+	if err := m.leafnode.Stop(); err != nil && firstErr == nil {
+		firstErr = fmt.Errorf("leafnode stop: %w", err)
+	}
+	if err := m.ngircd.Stop(); err != nil && firstErr == nil {
+		firstErr = fmt.Errorf("ngircd stop: %w", err)
+	}
+	if err := m.dolt.Stop(); err != nil && firstErr == nil {
+		firstErr = fmt.Errorf("dolt stop: %w", err)
+	}
+
+	pidPath := filepath.Join(m.cfg.DataDir, "honeycomb.pid")
+	os.Remove(pidPath) //nolint:errcheck
+
+	m.running = false
+	return firstErr
+}
+
+// ServiceStatus represents the health state of a single service.
+type ServiceStatus struct {
+	Name    string
+	Healthy bool
+	Error   string
+}
+
+// Status checks the health of all substrate services without starting them.
+func (m *Manager) Status() []ServiceStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	ctx := context.Background()
+	statuses := make([]ServiceStatus, 0, 3)
+
+	for _, svc := range []struct {
+		name  string
+		check func(context.Context) error
+	}{
+		{"dolt", m.dolt.HealthCheck},
+		{"ngircd", m.ngircd.HealthCheck},
+		{"leafnode", m.leafnode.HealthCheck},
+	} {
+		status := ServiceStatus{Name: svc.name, Healthy: true}
+		if err := svc.check(ctx); err != nil {
+			status.Healthy = false
+			status.Error = err.Error()
+		}
+		statuses = append(statuses, status)
+	}
+
+	return statuses
+}

@@ -140,9 +140,7 @@ func (d *DoltServer) HealthCheck(ctx context.Context) error {
 }
 
 // createDatabase creates the honeycomb database if it doesn't exist.
-// Called by the Manager after Start; not yet wired up.
-//
-//nolint:unused
+// Called by the Manager after Dolt is healthy.
 func (d *DoltServer) createDatabase(ctx context.Context) error {
 	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/", d.cfg.DoltPort)
 	db, err := sql.Open("mysql", dsn)

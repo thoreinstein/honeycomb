@@ -1,0 +1,38 @@
+package substrate
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestNewManager(t *testing.T) {
+	cfg := Config{
+		DataDir:     "/tmp/test-honeycomb",
+		IRCPort:     6667,
+		NNTPPort:    1119,
+		DoltPort:    3307,
+		User:        "testuser",
+		Group:       "testgroup",
+		NGIRCdBin:   "/usr/bin/ngircd",
+		LeafnodeBin: "/usr/bin/leafnode",
+		DoltBin:     "/usr/bin/dolt",
+	}
+
+	mgr := NewManager(cfg)
+
+	assert.NotNil(t, mgr)
+	assert.False(t, mgr.running)
+	assert.NotNil(t, mgr.ngircd)
+	assert.NotNil(t, mgr.leafnode)
+	assert.NotNil(t, mgr.dolt)
+}
+
+func TestManager_DownWithoutUp(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir()}
+	mgr := NewManager(cfg)
+
+	// Down without Up should not error
+	err := mgr.Down()
+	assert.NoError(t, err)
+}
