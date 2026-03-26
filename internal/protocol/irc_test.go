@@ -121,6 +121,7 @@ func TestParseSignal_Errors(t *testing.T) {
 		{"missing run", "PRIVMSG #honeycomb :STAGE_STARTED ticket=b stage=c"},
 		{"missing ticket", "PRIVMSG #honeycomb :STAGE_STARTED run=a stage=c"},
 		{"missing stage", "PRIVMSG #honeycomb :STAGE_STARTED run=a ticket=b"},
+		{"unknown stage", "PRIVMSG #honeycomb :STAGE_STARTED run=a ticket=b stage=banana"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

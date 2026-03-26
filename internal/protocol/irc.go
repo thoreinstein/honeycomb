@@ -17,6 +17,15 @@ var validSignals = map[string]Signal{
 	string(SignalRouteDecision): SignalRouteDecision,
 }
 
+// validStages maps stage strings to their typed constant for validation.
+var validStages = map[string]Stage{
+	string(StageRefine):    StageRefine,
+	string(StageAnalyze):   StageAnalyze,
+	string(StageImplement): StageImplement,
+	string(StageReview):    StageReview,
+	string(StageCompound):  StageCompound,
+}
+
 // FormatSignal formats an IRCMessage into an IRC PRIVMSG line.
 // All values are sanitized to prevent protocol injection.
 func FormatSignal(msg IRCMessage) string {
@@ -61,7 +70,11 @@ func ParseSignal(raw string) (IRCMessage, error) {
 		case "ticket":
 			msg.TicketID = v
 		case "stage":
-			msg.Stage = Stage(v)
+			s, ok := validStages[v]
+			if !ok {
+				return IRCMessage{}, fmt.Errorf("parse signal: unknown stage %q", v)
+			}
+			msg.Stage = s
 		case "msgid":
 			msg.MessageID = v
 		}
