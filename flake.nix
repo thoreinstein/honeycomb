@@ -31,6 +31,7 @@
             go_1_26_1
             go-mockery
             golangci-lint
+            pre-commit
             nodejs
             uv
             python314
