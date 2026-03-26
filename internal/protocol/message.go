@@ -58,7 +58,7 @@ type IRCMessage struct {
 	Signal    Signal
 	RunID     string
 	TicketID  string
-	Stage     string
+	Stage     Stage
 	MessageID string // empty for STAGE_STARTED and STAGE_RETRY
 }
 
