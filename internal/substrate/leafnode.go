@@ -20,10 +20,11 @@ type Leafnode struct {
 	cfg      Config
 	listener net.Listener
 
-	mu    sync.Mutex
-	procs []*exec.Cmd // tracked child processes
-	done  chan struct{}
-	wg    sync.WaitGroup // tracks in-flight connection handlers
+	mu       sync.Mutex
+	procs    []*exec.Cmd // tracked child processes
+	done     chan struct{}
+	wg       sync.WaitGroup // tracks in-flight connection handlers
+	stopOnce sync.Once
 }
 
 func (l *Leafnode) spoolDir() string {
@@ -149,8 +150,10 @@ func (l *Leafnode) Stop() error {
 		return nil
 	}
 
-	close(l.done)
-	l.listener.Close() //nolint:errcheck
+	l.stopOnce.Do(func() {
+		close(l.done)
+		l.listener.Close() //nolint:errcheck
+	})
 
 	finished := make(chan struct{})
 	go func() {
