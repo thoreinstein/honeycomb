@@ -4,25 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/theappiary/honeycomb/internal/substrate"
 )
-
-// isHCProcess checks whether the given PID belongs to an hc process
-// by inspecting the process command via ps. Portable across *nix.
-func isHCProcess(pid int) bool {
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	if err != nil {
-		return false
-	}
-	cmd := strings.TrimSpace(string(out))
-	return strings.Contains(cmd, "hc") || strings.Contains(cmd, "honeycomb")
-}
 
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage: hc <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n")
@@ -54,11 +43,63 @@ func main() {
 	}
 }
 
+// lockPath returns the path to the flock file used to prove PID ownership.
+func lockPath(cfg substrate.Config) string {
+	return filepath.Join(cfg.DataDir, "honeycomb.lock")
+}
+
+// acquireLock takes an exclusive flock on honeycomb.lock and returns the
+// open file. The lock is held for the lifetime of the file descriptor —
+// closing it (or process exit) releases it automatically.
+func acquireLock(cfg substrate.Config) (*os.File, error) {
+	path := lockPath(cfg)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open lock file: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close() //nolint:errcheck
+		return nil, fmt.Errorf("substrate is already running (lock held)")
+	}
+	return f, nil
+}
+
+// isSubstrateRunning tries a non-blocking flock. If it succeeds, nothing
+// holds the lock (substrate is not running). If it fails with EWOULDBLOCK,
+// the substrate process is alive and holds the lock.
+func isSubstrateRunning(cfg substrate.Config) bool {
+	f, err := os.OpenFile(lockPath(cfg), os.O_RDWR, 0600)
+	if err != nil {
+		return false
+	}
+	defer f.Close() //nolint:errcheck
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		return true // lock is held — substrate is running
+	}
+	// We got the lock, so nobody held it. Release immediately.
+	syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	return false
+}
+
 func cmdUp() error {
 	cfg, err := substrate.DefaultConfig()
 	if err != nil {
 		return err
 	}
+
+	if err := cfg.EnsureDataDirs(); err != nil {
+		return err
+	}
+
+	// Acquire the lock before starting services. This proves ownership
+	// of the PID file to hc down. The lock is released when this process
+	// exits (including crashes and kill -9).
+	lockFile, err := acquireLock(cfg)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close() //nolint:errcheck
 
 	mgr := substrate.NewManager(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -91,7 +132,7 @@ func cmdDown() error {
 		return err
 	}
 
-	pidPath := cfg.DataDir + "/honeycomb.pid"
+	pidPath := filepath.Join(cfg.DataDir, "honeycomb.pid")
 	data, err := os.ReadFile(pidPath)
 	if err != nil {
 		return fmt.Errorf("read PID file %s: %w (is the substrate running?)", pidPath, err)
@@ -102,18 +143,15 @@ func cmdDown() error {
 		return fmt.Errorf("invalid PID in %s: %w", pidPath, err)
 	}
 
-	// Verify the PID belongs to an hc process before signaling. A stale
-	// PID file after a crash could point at an unrelated process.
-	proc, _ := os.FindProcess(pid)
-	if err := proc.Signal(syscall.Signal(0)); err != nil {
-		os.Remove(pidPath)
-		return fmt.Errorf("process %d is not running (removed stale PID file)", pid)
-	}
-	if !isHCProcess(pid) {
-		os.Remove(pidPath)
-		return fmt.Errorf("PID %d is not an hc process (removed stale PID file)", pid)
+	// The lock file proves the PID file owner is still alive. If we can
+	// acquire the lock, the substrate process has exited and the PID file
+	// is stale — clean it up instead of signaling a random process.
+	if !isSubstrateRunning(cfg) {
+		os.Remove(pidPath) //nolint:errcheck
+		return fmt.Errorf("substrate is not running (removed stale PID file)")
 	}
 
+	proc, _ := os.FindProcess(pid)
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		return fmt.Errorf("send SIGTERM to %d: %w", pid, err)
 	}
