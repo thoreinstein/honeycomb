@@ -95,7 +95,7 @@ func KnowledgeNewsgroup(repo string) string {
 
 // NewMessageID generates a unique NNTP Message-ID.
 func NewMessageID() string {
-	return fmt.Sprintf("<%s@%s>", uuid.New().String(), MessageIDDomain)
+	return fmt.Sprintf("<%s@%s>", uuid.NewString(), MessageIDDomain)
 }
 
 // sanitize strips CR and LF characters to prevent protocol injection.

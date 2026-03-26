@@ -69,8 +69,29 @@ func TestFormatSignal_AllTypes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := FormatSignal(tt.msg)
+			got, err := FormatSignal(tt.msg)
+			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestFormatSignal_RejectsInvalid(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  IRCMessage
+	}{
+		{"unknown signal", IRCMessage{Signal: "BOGUS", RunID: "r", TicketID: "t", Stage: StageRefine}},
+		{"unknown stage", IRCMessage{Signal: SignalStageStarted, RunID: "r", TicketID: "t", Stage: "banana"}},
+		{"empty run", IRCMessage{Signal: SignalStageStarted, RunID: "", TicketID: "t", Stage: StageRefine}},
+		{"empty ticket", IRCMessage{Signal: SignalStageStarted, RunID: "r", TicketID: "", Stage: StageRefine}},
+		{"STAGE_STARTED with msgid", IRCMessage{Signal: SignalStageStarted, RunID: "r", TicketID: "t", Stage: StageRefine, MessageID: "<x>"}},
+		{"STAGE_COMPLETE without msgid", IRCMessage{Signal: SignalStageComplete, RunID: "r", TicketID: "t", Stage: StageRefine}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := FormatSignal(tt.msg)
+			assert.Error(t, err)
 		})
 	}
 }
@@ -102,7 +123,8 @@ func TestParseSignal_RoundTrip(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := FormatSignal(tt.msg)
+			raw, err := FormatSignal(tt.msg)
+			require.NoError(t, err)
 			parsed, err := ParseSignal(raw)
 			require.NoError(t, err)
 			assert.Equal(t, tt.msg, parsed)
@@ -145,7 +167,8 @@ func TestFormatSignal_SanitizesValues(t *testing.T) {
 		TicketID: "hc-8vk",
 		Stage:    StageRefine,
 	}
-	got := FormatSignal(msg)
+	got, err := FormatSignal(msg)
+	require.NoError(t, err)
 	assert.NotContains(t, got, "\r")
 	assert.NotContains(t, got, "\n")
 	assert.Contains(t, got, "run=run-injected")
@@ -159,7 +182,7 @@ func TestFormatSignal_FitsIRCLimit(t *testing.T) {
 		Stage:     StageImplement,
 		MessageID: "<550e8400-e29b-41d4-a716-446655440000@honeycomb.local>",
 	}
-	got := FormatSignal(msg)
-	// IRC line limit is 512 bytes including trailing CRLF.
+	got, err := FormatSignal(msg)
+	require.NoError(t, err)
 	assert.LessOrEqual(t, len(got)+2, 512)
 }

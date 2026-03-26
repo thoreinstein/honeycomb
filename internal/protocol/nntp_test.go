@@ -227,13 +227,59 @@ func TestParseArticle_Errors(t *testing.T) {
 }
 
 func TestParseArticle_LenientHeaderWhitespace(t *testing.T) {
-	// RFC 2822 allows optional whitespace after the colon.
+	// RFC 2822 allows optional whitespace (spaces and tabs) after the colon.
 	input := "From:f\r\nNewsgroups:g\r\nSubject:s\r\nMessage-ID:<id>\r\nDate:d\r\nX-Honeycomb-Stage:refine\r\nX-Honeycomb-Run:r\r\nX-Honeycomb-Ticket:t\r\nX-Honeycomb-Status:complete\r\nX-Honeycomb-Repo:repo\r\n\r\nbody"
 	a, err := ParseArticle(input)
 	require.NoError(t, err)
 	assert.Equal(t, "f", a.From)
 	assert.Equal(t, StageRefine, a.Stage)
 	assert.Equal(t, StatusComplete, a.Status)
+}
+
+func TestParseArticle_TabAfterColon(t *testing.T) {
+	input := "From:\tf\r\nNewsgroups:\tg\r\nSubject:\ts\r\nMessage-ID:\t<id>\r\nDate:\td\r\nX-Honeycomb-Stage:\trefine\r\nX-Honeycomb-Run:\tr\r\nX-Honeycomb-Ticket:\tt\r\nX-Honeycomb-Status:\tcomplete\r\nX-Honeycomb-Repo:\trepo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+}
+
+func TestParseArticle_CaseInsensitiveHeaders(t *testing.T) {
+	input := "from: f\r\nnewsgroups: g\r\nsubject: s\r\nmessage-id: <id>\r\ndate: d\r\nx-honeycomb-stage: refine\r\nx-honeycomb-run: r\r\nx-honeycomb-ticket: t\r\nx-honeycomb-status: complete\r\nx-honeycomb-repo: repo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+	assert.Equal(t, "r", a.RunID)
+}
+
+func TestParseArticle_RejectsHeaderFolding(t *testing.T) {
+	input := "From: f\r\n continued\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
+	_, err := ParseArticle(input)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "folding")
+}
+
+func TestFormatArticle_RejectsUnknownStageStatus(t *testing.T) {
+	base := Article{
+		From: "f", Newsgroups: "g", Subject: "s", MessageID: "<id>", Date: "d",
+		Stage: StageRefine, RunID: "r", TicketID: "t", Status: StatusComplete, Repo: "repo",
+		Body: "body",
+	}
+	t.Run("unknown stage", func(t *testing.T) {
+		a := base
+		a.Stage = "banana"
+		_, err := FormatArticle(a)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "stage")
+	})
+	t.Run("unknown status", func(t *testing.T) {
+		a := base
+		a.Status = "banana"
+		_, err := FormatArticle(a)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "status")
+	})
 }
 
 func TestFormatArticle_CanonicalizesBodyToCRLF(t *testing.T) {

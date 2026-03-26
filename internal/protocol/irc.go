@@ -27,8 +27,31 @@ var validStages = map[string]Stage{
 }
 
 // FormatSignal formats an IRCMessage into an IRC PRIVMSG line.
-// All values are sanitized to prevent protocol injection.
-func FormatSignal(msg IRCMessage) string {
+// All values are sanitized to prevent protocol injection. Returns an error
+// if the message has an unknown signal/stage or violates msgid constraints.
+func FormatSignal(msg IRCMessage) (string, error) {
+	if _, ok := validSignals[string(msg.Signal)]; !ok {
+		return "", fmt.Errorf("format signal: unknown signal %q", msg.Signal)
+	}
+	if _, ok := validStages[string(msg.Stage)]; !ok {
+		return "", fmt.Errorf("format signal: unknown stage %q", msg.Stage)
+	}
+	if msg.RunID == "" || msg.TicketID == "" {
+		return "", fmt.Errorf("format signal: run and ticket are required")
+	}
+
+	// Enforce msgid constraints.
+	switch msg.Signal {
+	case SignalStageStarted, SignalStageRetry:
+		if msg.MessageID != "" {
+			return "", fmt.Errorf("format signal: msgid must be empty for %q", msg.Signal)
+		}
+	case SignalStageComplete, SignalStageFailed, SignalRouteDecision:
+		if msg.MessageID == "" {
+			return "", fmt.Errorf("format signal: msgid required for %q", msg.Signal)
+		}
+	}
+
 	parts := []string{
 		ircPrefix + string(msg.Signal),
 		"run=" + sanitize(msg.RunID),
@@ -38,7 +61,7 @@ func FormatSignal(msg IRCMessage) string {
 	if msg.MessageID != "" {
 		parts = append(parts, "msgid="+sanitize(msg.MessageID))
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(parts, " "), nil
 }
 
 // ParseSignal parses an IRC PRIVMSG line into an IRCMessage.
