@@ -13,7 +13,7 @@ import (
 )
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: honeycomb <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n")
+	fmt.Fprintf(os.Stderr, "Usage: hc <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n")
 }
 
 func main() {
@@ -25,12 +25,12 @@ func main() {
 	switch os.Args[1] {
 	case "up":
 		if err := cmdUp(); err != nil {
-			fmt.Fprintf(os.Stderr, "honeycomb up: %v\n", err)
+			fmt.Fprintf(os.Stderr, "hc up: %v\n", err)
 			os.Exit(1)
 		}
 	case "down":
 		if err := cmdDown(); err != nil {
-			fmt.Fprintf(os.Stderr, "honeycomb down: %v\n", err)
+			fmt.Fprintf(os.Stderr, "hc down: %v\n", err)
 			os.Exit(1)
 		}
 	case "status":
@@ -99,14 +99,14 @@ func cmdDown() error {
 		return fmt.Errorf("send SIGTERM to %d: %w", pid, err)
 	}
 
-	fmt.Printf("sent SIGTERM to honeycomb (PID %d)\n", pid)
+	fmt.Printf("sent SIGTERM to hc (PID %d)\n", pid)
 	return nil
 }
 
 func cmdStatus() {
 	cfg, err := substrate.DefaultConfig()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "honeycomb status: %v\n", err)
+		fmt.Fprintf(os.Stderr, "hc status: %v\n", err)
 		os.Exit(1)
 	}
 
