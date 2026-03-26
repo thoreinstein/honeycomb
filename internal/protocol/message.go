@@ -1,0 +1,106 @@
+package protocol
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// Signal represents an IRC control signal between stages and the engine.
+type Signal string
+
+const (
+	SignalStageStarted  Signal = "STAGE_STARTED"
+	SignalStageComplete Signal = "STAGE_COMPLETE"
+	SignalStageFailed   Signal = "STAGE_FAILED"
+	SignalStageRetry    Signal = "STAGE_RETRY"
+	SignalRouteDecision Signal = "ROUTE_DECISION"
+)
+
+// Stage represents a pipeline stage.
+type Stage string
+
+const (
+	StageRefine    Stage = "refine"
+	StageAnalyze   Stage = "analyze"
+	StageImplement Stage = "implement"
+	StageReview    Stage = "review"
+	StageCompound  Stage = "compound"
+)
+
+// Status represents the outcome of a stage execution.
+type Status string
+
+const (
+	StatusComplete Status = "complete"
+	StatusFailed   Status = "failed"
+)
+
+// NNTP custom header names.
+const (
+	HeaderStage  = "X-Honeycomb-Stage"
+	HeaderRun    = "X-Honeycomb-Run"
+	HeaderTicket = "X-Honeycomb-Ticket"
+	HeaderStatus = "X-Honeycomb-Status"
+	HeaderParent = "X-Honeycomb-Parent"
+	HeaderRepo   = "X-Honeycomb-Repo"
+)
+
+// MessageIDDomain is the domain used for locally-generated NNTP Message-IDs.
+const MessageIDDomain = "honeycomb.local"
+
+// IRCChannel is the default IRC channel for pipeline signals.
+const IRCChannel = "#honeycomb"
+
+// IRCMessage represents a parsed IRC control signal.
+type IRCMessage struct {
+	Signal    Signal
+	RunID     string
+	TicketID  string
+	Stage     Stage
+	MessageID string // empty for STAGE_STARTED and STAGE_RETRY
+}
+
+// Article represents a parsed NNTP article with honeycomb routing headers.
+type Article struct {
+	// Standard headers
+	From       string
+	Newsgroups string
+	Subject    string
+	MessageID  string
+	Date       string
+
+	// Custom headers
+	Stage    Stage
+	RunID    string
+	TicketID string
+	Status   Status
+	Parent   string // may be empty (first stage in a run)
+	Repo     string
+
+	// Body is the markdown content.
+	Body string
+}
+
+// Newsgroup returns the newsgroup name for a repo and pipeline stage.
+func Newsgroup(repo string, stage Stage) string {
+	return fmt.Sprintf("honeycomb.%s.pipeline.%s", repo, stage)
+}
+
+// KnowledgeNewsgroup returns the knowledge newsgroup name for a repo.
+func KnowledgeNewsgroup(repo string) string {
+	return fmt.Sprintf("honeycomb.%s.knowledge", repo)
+}
+
+// NewMessageID generates a unique NNTP Message-ID.
+func NewMessageID() string {
+	return fmt.Sprintf("<%s@%s>", uuid.NewString(), MessageIDDomain)
+}
+
+// sanitize strips CR and LF characters to prevent protocol injection.
+func sanitize(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}

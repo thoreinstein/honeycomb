@@ -1,0 +1,404 @@
+package protocol
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFormatArticle_Complete(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Parent:     "",
+		Repo:       "myapp",
+		Body:       "# Refined Spec\n\nThe feature should do X.",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+
+	// Verify header/body separation.
+	assert.Contains(t, raw, "\r\n\r\n")
+
+	// Verify standard headers.
+	assert.Contains(t, raw, "From: refine@honeycomb.local\r\n")
+	assert.Contains(t, raw, "Newsgroups: honeycomb.myapp.pipeline.refine\r\n")
+	assert.Contains(t, raw, "Subject: [run-a1b2] hc-8vk — refine complete\r\n")
+	assert.Contains(t, raw, "Message-ID: <abc@honeycomb.local>\r\n")
+	assert.Contains(t, raw, "Date: Wed, 26 Mar 2026 14:30:00 -0500\r\n")
+
+	// Verify custom headers.
+	assert.Contains(t, raw, "X-Honeycomb-Stage: refine\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Run: run-a1b2\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Ticket: hc-8vk\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Status: complete\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Repo: myapp\r\n")
+
+	// Parent header should be absent when empty.
+	assert.NotContains(t, raw, "X-Honeycomb-Parent")
+
+	// Verify body comes after blank line with CRLF-canonicalized content.
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	assert.Equal(t, "# Refined Spec\r\n\r\nThe feature should do X.", parts[1])
+}
+
+func TestFormatArticle_WithParent(t *testing.T) {
+	a := Article{
+		From:       "analyze@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.analyze",
+		Subject:    "[run-a1b2] hc-8vk — analyze complete",
+		MessageID:  "<def@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:35:00 -0500",
+		Stage:      StageAnalyze,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Parent:     "<abc@honeycomb.local>",
+		Repo:       "myapp",
+		Body:       "# Implementation Plan\n\n1. Do this\n2. Do that",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, raw, "X-Honeycomb-Parent: <abc@honeycomb.local>\r\n")
+}
+
+func TestFormatArticle_Failed(t *testing.T) {
+	a := Article{
+		From:       "implement@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.implement",
+		Subject:    "[run-a1b2] hc-8vk — implement failed",
+		MessageID:  "<ghi@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 15:00:00 -0500",
+		Stage:      StageImplement,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusFailed,
+		Parent:     "<def@honeycomb.local>",
+		Repo:       "myapp",
+		Body:       "## Partial Output\n\nStarted implementing...\n\n## Error\n\n**Type:** timeout\n**Message:** LLM timed out after 120s",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, raw, "X-Honeycomb-Status: failed\r\n")
+	assert.Contains(t, raw, "## Error")
+}
+
+func TestFormatArticle_RejectsEmptyRequiredFields(t *testing.T) {
+	base := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "body",
+	}
+	tests := []struct {
+		name  string
+		tweak func(a *Article)
+		field string
+	}{
+		{"empty From", func(a *Article) { a.From = "" }, "From"},
+		{"empty Newsgroups", func(a *Article) { a.Newsgroups = "" }, "Newsgroups"},
+		{"empty Subject", func(a *Article) { a.Subject = "" }, "Subject"},
+		{"empty MessageID", func(a *Article) { a.MessageID = "" }, "Message-ID"},
+		{"empty Date", func(a *Article) { a.Date = "" }, "Date"},
+		{"empty Stage", func(a *Article) { a.Stage = "" }, "X-Honeycomb-Stage"},
+		{"empty RunID", func(a *Article) { a.RunID = "" }, "X-Honeycomb-Run"},
+		{"empty TicketID", func(a *Article) { a.TicketID = "" }, "X-Honeycomb-Ticket"},
+		{"empty Status", func(a *Article) { a.Status = "" }, "X-Honeycomb-Status"},
+		{"empty Repo", func(a *Article) { a.Repo = "" }, "X-Honeycomb-Repo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := base
+			tt.tweak(&a)
+			_, err := FormatArticle(a)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.field)
+		})
+	}
+}
+
+func TestParseArticle_RoundTrip(t *testing.T) {
+	tests := []struct {
+		name    string
+		article Article
+	}{
+		{
+			name: "complete article without parent",
+			article: Article{
+				From:       "refine@honeycomb.local",
+				Newsgroups: "honeycomb.myapp.pipeline.refine",
+				Subject:    "[run-a1b2] hc-8vk — refine complete",
+				MessageID:  "<abc@honeycomb.local>",
+				Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+				Stage:      StageRefine,
+				RunID:      "run-a1b2",
+				TicketID:   "hc-8vk",
+				Status:     StatusComplete,
+				Repo:       "myapp",
+				Body:       "# Output\n\nSome content.",
+			},
+		},
+		{
+			name: "complete article with parent",
+			article: Article{
+				From:       "analyze@honeycomb.local",
+				Newsgroups: "honeycomb.myapp.pipeline.analyze",
+				Subject:    "[run-a1b2] hc-8vk — analyze complete",
+				MessageID:  "<def@honeycomb.local>",
+				Date:       "Wed, 26 Mar 2026 14:35:00 -0500",
+				Stage:      StageAnalyze,
+				RunID:      "run-a1b2",
+				TicketID:   "hc-8vk",
+				Status:     StatusComplete,
+				Parent:     "<abc@honeycomb.local>",
+				Repo:       "myapp",
+				Body:       "# Plan\n\n1. Step one\n2. Step two",
+			},
+		},
+		{
+			name: "failed article",
+			article: Article{
+				From:       "implement@honeycomb.local",
+				Newsgroups: "honeycomb.myapp.pipeline.implement",
+				Subject:    "[run-a1b2] hc-8vk — implement failed",
+				MessageID:  "<ghi@honeycomb.local>",
+				Date:       "Wed, 26 Mar 2026 15:00:00 -0500",
+				Stage:      StageImplement,
+				RunID:      "run-a1b2",
+				TicketID:   "hc-8vk",
+				Status:     StatusFailed,
+				Parent:     "<def@honeycomb.local>",
+				Repo:       "myapp",
+				Body:       "## Error\n\n**Type:** timeout",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := FormatArticle(tt.article)
+			require.NoError(t, err)
+			parsed, err := ParseArticle(raw)
+			require.NoError(t, err)
+			assert.Equal(t, tt.article, parsed)
+		})
+	}
+}
+
+func TestParseArticle_Errors(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"empty string", ""},
+		{"no blank line separator", "From: x\r\nSubject: y"},
+		{"missing From", "Newsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\n\r\nbody"},
+		{"missing Message-ID", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nDate: d\r\n\r\nbody"},
+		{"missing X-Honeycomb-Stage", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"missing X-Honeycomb-Status", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"unknown stage", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: banana\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"unknown status", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: banana\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"missing X-Honeycomb-Run", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"missing X-Honeycomb-Ticket", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"missing X-Honeycomb-Repo", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\n\r\nbody"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseArticle(tt.input)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestParseArticle_LenientHeaderWhitespace(t *testing.T) {
+	// RFC 2822 allows optional whitespace (spaces and tabs) after the colon.
+	input := "From:f\r\nNewsgroups:g\r\nSubject:s\r\nMessage-ID:<id>\r\nDate:d\r\nX-Honeycomb-Stage:refine\r\nX-Honeycomb-Run:r\r\nX-Honeycomb-Ticket:t\r\nX-Honeycomb-Status:complete\r\nX-Honeycomb-Repo:repo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+	assert.Equal(t, StatusComplete, a.Status)
+}
+
+func TestParseArticle_TabAfterColon(t *testing.T) {
+	input := "From:\tf\r\nNewsgroups:\tg\r\nSubject:\ts\r\nMessage-ID:\t<id>\r\nDate:\td\r\nX-Honeycomb-Stage:\trefine\r\nX-Honeycomb-Run:\tr\r\nX-Honeycomb-Ticket:\tt\r\nX-Honeycomb-Status:\tcomplete\r\nX-Honeycomb-Repo:\trepo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+}
+
+func TestParseArticle_CaseInsensitiveHeaders(t *testing.T) {
+	input := "from: f\r\nnewsgroups: g\r\nsubject: s\r\nmessage-id: <id>\r\ndate: d\r\nx-honeycomb-stage: refine\r\nx-honeycomb-run: r\r\nx-honeycomb-ticket: t\r\nx-honeycomb-status: complete\r\nx-honeycomb-repo: repo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+	assert.Equal(t, "r", a.RunID)
+}
+
+func TestParseArticle_TrailingWhitespace(t *testing.T) {
+	// Trailing whitespace on header values should be trimmed so lookups work.
+	input := "From: f  \r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine  \r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete  \r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+	assert.Equal(t, StatusComplete, a.Status)
+}
+
+func TestParseArticle_RejectsHeaderFolding(t *testing.T) {
+	input := "From: f\r\n continued\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
+	_, err := ParseArticle(input)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "folding")
+}
+
+func TestFormatArticle_RejectsUnknownStageStatus(t *testing.T) {
+	base := Article{
+		From: "f", Newsgroups: "g", Subject: "s", MessageID: "<id>", Date: "d",
+		Stage: StageRefine, RunID: "r", TicketID: "t", Status: StatusComplete, Repo: "repo",
+		Body: "body",
+	}
+	t.Run("unknown stage", func(t *testing.T) {
+		a := base
+		a.Stage = "banana"
+		_, err := FormatArticle(a)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "stage")
+	})
+	t.Run("unknown status", func(t *testing.T) {
+		a := base
+		a.Status = "banana"
+		_, err := FormatArticle(a)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "status")
+	})
+}
+
+func TestFormatArticle_CanonicalizesBodyToCRLF(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "line one\nline two\nline three",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	body := parts[1]
+
+	assert.Equal(t, "line one\r\nline two\r\nline three", body)
+	assert.NotContains(t, strings.ReplaceAll(body, "\r\n", ""), "\n")
+}
+
+func TestFormatArticle_BodyWithLoneCR(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "line one\rline two\rline three",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	assert.Equal(t, "line one\r\nline two\r\nline three", parts[1])
+}
+
+func TestFormatArticle_BodyAlreadyCRLF(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "line one\r\nline two",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	assert.Equal(t, "line one\r\nline two", parts[1])
+}
+
+func TestParseArticle_RejectsEmptyRequiredHeaders(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"empty X-Honeycomb-Run", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: \r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"empty X-Honeycomb-Ticket", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: \r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"whitespace-only X-Honeycomb-Run", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run:   \r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseArticle(tt.input)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "missing or empty")
+		})
+	}
+}
+
+func TestFormatArticle_SanitizesHeaders(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "injected\r\nEvil-Header: gotcha",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "safe body",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+	lines := strings.Split(raw, "\r\n")
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Evil-Header") {
+			t.Errorf("injection succeeded: found separate header line %q", line)
+		}
+	}
+}
