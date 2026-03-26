@@ -5,3 +5,6 @@
 .beads-credential-key
 .remember
 .claude
+
+# Go binary
+honeycomb
