@@ -101,6 +101,8 @@ Pipeline Agents               ← one agent per stage, invoked by the engine
 - **Routing: rules first, LLM fallback** — the Workflow Engine evaluates explicit routing rules; the Coordinator LLM only fires when no rule matches.
 - **Compound output is NNTP articles** — posted to `honeycomb.<repo>.knowledge` newsgroups. Federable via standard NNTP replication.
 - **Beads intake: watch + auto-start** — the Bot Broker watches for beads status transitions and feeds claimed work into the pipeline.
+- **Write then notify** — stages post NNTP article first, then send IRC signal referencing it by Message-ID. Guarantees payload exists before anyone acts on the notification.
+- **Signal direction** — stages emit STAGE_STARTED/COMPLETE/FAILED upstream to engine; engine emits STAGE_RETRY/ROUTE_DECISION downstream to stages.
 
 ### Newsgroup Conventions
 
@@ -115,6 +117,7 @@ Pipeline Agents               ← one agent per stage, invoked by the engine
 cmd/                         # Binary entry points
 internal/                    # Private packages
   substrate/                 # ngircd, leafnode, dolt management
+  protocol/                  # Inter-stage message contract (IRC signals + NNTP articles)
   broker/                    # Bot broker — process management
   engine/                    # Workflow engine — pipeline interpreter
   coordinator/               # Coordinator LLM — routing fallback
@@ -133,6 +136,9 @@ scripts/                     # Shell utilities (on PATH via flake.nix)
 - **Tests:** use `testify/assert` for assertions. Use table-driven tests where there are 3+ cases.
 - **Interfaces:** define on the consumer side, not the provider side.
 - **Message-IDs:** use `@honeycomb.local` domain for locally-generated NNTP articles.
+- **Protocol contract:** `internal/protocol/` is pure types + format/parse — no network I/O. Consumers import it; actual send/receive lives in higher-level packages.
+- **Ticket-agnostic:** use `ticket` (not `bead`) in protocol fields — the system is ticket-tracker-agnostic.
+- **Format functions return errors:** `FormatSignal` and `FormatArticle` return `(string, error)` — validate inputs at the boundary, don't emit malformed wire data.
 
 ## Known Traps
 
