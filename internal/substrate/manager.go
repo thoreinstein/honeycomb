@@ -81,7 +81,9 @@ func (m *Manager) Up(ctx context.Context) error {
 	}
 
 	// Create the honeycomb database after Dolt is healthy.
-	if err := m.dolt.createDatabase(ctx); err != nil {
+	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer dbCancel()
+	if err := m.dolt.createDatabase(dbCtx); err != nil {
 		for i := len(started) - 1; i >= 0; i-- {
 			started[i].stop() //nolint:errcheck
 		}

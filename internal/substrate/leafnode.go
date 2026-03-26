@@ -82,17 +82,28 @@ func (l *Leafnode) Start(ctx context.Context) error {
 	l.mu.Unlock()
 
 	// Accept loop goroutine — owned by Leafnode.Start, stopped by Leafnode.Stop.
-	go l.acceptLoop(confPath)
+	// Capture listener and done by value so a concurrent Stop/Start cycle
+	// doesn't cause the old goroutine to read the new struct fields.
+	go l.acceptLoop(l.listener, l.done, confPath)
+
+	// Wire context cancellation to Stop, matching ngircd/dolt behavior.
+	go func() {
+		select {
+		case <-ctx.Done():
+			l.Stop() //nolint:errcheck
+		case <-l.done:
+		}
+	}()
 
 	return nil
 }
 
-func (l *Leafnode) acceptLoop(confPath string) {
+func (l *Leafnode) acceptLoop(ln net.Listener, done <-chan struct{}, confPath string) {
 	for {
-		conn, err := l.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			select {
-			case <-l.done:
+			case <-done:
 				return // listener closed by Stop
 			default:
 				fmt.Fprintf(os.Stderr, "leafnode accept: %v\n", err)
@@ -146,6 +157,18 @@ func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 			fmt.Fprintf(os.Stderr, "leafnode process: %v\n", err)
 		}
 	}
+
+	// Remove from tracked procs now that the process has exited.
+	// Prevents unbounded growth and avoids killing recycled PIDs in Stop.
+	l.mu.Lock()
+	for i, c := range l.procs {
+		if c == cmd {
+			l.procs[i] = l.procs[len(l.procs)-1]
+			l.procs = l.procs[:len(l.procs)-1]
+			break
+		}
+	}
+	l.mu.Unlock()
 }
 
 // Stop closes the TCP listener and waits for in-flight leafnode

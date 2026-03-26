@@ -100,6 +100,9 @@ func envPort(key string, dst *int) error {
 	if err != nil {
 		return fmt.Errorf("%s: invalid port %q: %w", key, v, err)
 	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("%s: port %d out of range (1-65535)", key, port)
+	}
 	*dst = port
 	return nil
 }

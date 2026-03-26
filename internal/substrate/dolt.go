@@ -54,8 +54,8 @@ func (d *DoltServer) needsInit() bool {
 	return os.IsNotExist(err)
 }
 
-func (d *DoltServer) initRepo() error {
-	cmd := exec.Command(d.cfg.DoltBin, "init")
+func (d *DoltServer) initRepo(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, d.cfg.DoltBin, "init")
 	cmd.Dir = d.dataDir()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -73,7 +73,7 @@ func (d *DoltServer) Start(ctx context.Context) error {
 	}
 
 	if d.needsInit() {
-		if err := d.initRepo(); err != nil {
+		if err := d.initRepo(ctx); err != nil {
 			return fmt.Errorf("dolt start: %w", err)
 		}
 	}
@@ -107,6 +107,11 @@ func (d *DoltServer) Stop() error {
 	if d.cmd == nil || d.cmd.Process == nil {
 		return nil
 	}
+
+	defer func() {
+		d.cmd = nil
+		d.done = nil
+	}()
 
 	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {

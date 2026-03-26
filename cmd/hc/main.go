@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -74,8 +75,13 @@ func isSubstrateRunning(cfg substrate.Config) bool {
 	}
 	defer f.Close() //nolint:errcheck
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if err != nil {
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 		return true // lock is held — substrate is running
+	}
+	if err != nil {
+		// Unexpected flock error — treat as not running to be safe.
+		fmt.Fprintf(os.Stderr, "warning: flock check failed: %v\n", err)
+		return false
 	}
 	// We got the lock, so nobody held it. Release immediately.
 	syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
@@ -141,6 +147,9 @@ func cmdDown() error {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil {
 		return fmt.Errorf("invalid PID in %s: %w", pidPath, err)
+	}
+	if pid <= 0 {
+		return fmt.Errorf("invalid PID %d in %s: must be positive", pid, pidPath)
 	}
 
 	// The lock file proves the PID file owner is still alive. If we can

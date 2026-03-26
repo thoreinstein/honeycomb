@@ -110,6 +110,11 @@ func (n *NGIRCd) Stop() error {
 		return nil
 	}
 
+	defer func() {
+		n.cmd = nil
+		n.done = nil
+	}()
+
 	if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
 			<-n.done
