@@ -90,11 +90,15 @@ func (m *Manager) Up(ctx context.Context) error {
 		return fmt.Errorf("substrate up: %w", err)
 	}
 
-	// Write PID file for honeycomb down.
+	// Write PID file for honeycomb down. Failure is a startup error —
+	// services must not run without external manageability.
 	pidPath := filepath.Join(m.cfg.DataDir, "honeycomb.pid")
 	pidContent := strconv.Itoa(os.Getpid())
 	if err := os.WriteFile(pidPath, []byte(pidContent), 0600); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not write PID file: %v\n", err) //nolint:errcheck
+		for i := len(started) - 1; i >= 0; i-- {
+			started[i].stop() //nolint:errcheck
+		}
+		return fmt.Errorf("substrate up: write PID file: %w", err)
 	}
 
 	m.running = true
@@ -137,30 +141,38 @@ type ServiceStatus struct {
 	Error   string
 }
 
-// Status checks the health of all substrate services without starting them.
+// Status checks the health of all substrate services in parallel.
 func (m *Manager) Status() []ServiceStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	statuses := make([]ServiceStatus, 0, 3)
 
-	for _, svc := range []struct {
+	services := []struct {
 		name  string
 		check func(context.Context) error
 	}{
 		{"dolt", m.dolt.HealthCheck},
 		{"ngircd", m.ngircd.HealthCheck},
 		{"leafnode", m.leafnode.HealthCheck},
-	} {
-		status := ServiceStatus{Name: svc.name, Healthy: true}
-		if err := svc.check(ctx); err != nil {
-			status.Healthy = false
-			status.Error = err.Error()
-		}
-		statuses = append(statuses, status)
 	}
+
+	statuses := make([]ServiceStatus, len(services))
+	var wg sync.WaitGroup
+	for i, svc := range services {
+		wg.Add(1)
+		go func(i int, name string, check func(context.Context) error) {
+			defer wg.Done()
+			s := ServiceStatus{Name: name, Healthy: true}
+			if err := check(ctx); err != nil {
+				s.Healthy = false
+				s.Error = err.Error()
+			}
+			statuses[i] = s
+		}(i, svc.name, svc.check)
+	}
+	wg.Wait()
 
 	return statuses
 }

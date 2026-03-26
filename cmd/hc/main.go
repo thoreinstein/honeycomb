@@ -155,7 +155,11 @@ func cmdDown() error {
 	pidPath := filepath.Join(cfg.DataDir, "honeycomb.pid")
 	data, err := os.ReadFile(pidPath)
 	if err != nil {
-		return fmt.Errorf("read PID file %s: %w (is the substrate running?)", pidPath, err)
+		if os.IsNotExist(err) {
+			fmt.Println("substrate is not running")
+			return nil
+		}
+		return fmt.Errorf("read PID file %s: %w", pidPath, err)
 	}
 
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
@@ -178,7 +182,8 @@ func cmdDown() error {
 	// practical safety.
 	if !isSubstrateRunning(cfg) {
 		os.Remove(pidPath) //nolint:errcheck
-		return fmt.Errorf("substrate is not running (removed stale PID file)")
+		fmt.Println("substrate is not running (cleaned stale PID file)")
+		return nil
 	}
 
 	proc, _ := os.FindProcess(pid)
