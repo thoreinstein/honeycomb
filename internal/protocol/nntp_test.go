@@ -1,0 +1,199 @@
+package protocol
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFormatArticle_Complete(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Parent:     "",
+		Repo:       "myapp",
+		Body:       "# Refined Spec\n\nThe feature should do X.",
+	}
+	raw := FormatArticle(a)
+
+	// Verify header/body separation.
+	assert.Contains(t, raw, "\r\n\r\n")
+
+	// Verify standard headers.
+	assert.Contains(t, raw, "From: refine@honeycomb.local\r\n")
+	assert.Contains(t, raw, "Newsgroups: honeycomb.myapp.pipeline.refine\r\n")
+	assert.Contains(t, raw, "Subject: [run-a1b2] hc-8vk — refine complete\r\n")
+	assert.Contains(t, raw, "Message-ID: <abc@honeycomb.local>\r\n")
+	assert.Contains(t, raw, "Date: Wed, 26 Mar 2026 14:30:00 -0500\r\n")
+
+	// Verify custom headers.
+	assert.Contains(t, raw, "X-Honeycomb-Stage: refine\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Run: run-a1b2\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Ticket: hc-8vk\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Status: complete\r\n")
+	assert.Contains(t, raw, "X-Honeycomb-Repo: myapp\r\n")
+
+	// Parent header should be absent when empty.
+	assert.NotContains(t, raw, "X-Honeycomb-Parent")
+
+	// Verify body comes after blank line.
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	assert.Equal(t, "# Refined Spec\n\nThe feature should do X.", parts[1])
+}
+
+func TestFormatArticle_WithParent(t *testing.T) {
+	a := Article{
+		From:       "analyze@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.analyze",
+		Subject:    "[run-a1b2] hc-8vk — analyze complete",
+		MessageID:  "<def@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:35:00 -0500",
+		Stage:      StageAnalyze,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Parent:     "<abc@honeycomb.local>",
+		Repo:       "myapp",
+		Body:       "# Implementation Plan\n\n1. Do this\n2. Do that",
+	}
+	raw := FormatArticle(a)
+	assert.Contains(t, raw, "X-Honeycomb-Parent: <abc@honeycomb.local>\r\n")
+}
+
+func TestFormatArticle_Failed(t *testing.T) {
+	a := Article{
+		From:       "implement@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.implement",
+		Subject:    "[run-a1b2] hc-8vk — implement failed",
+		MessageID:  "<ghi@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 15:00:00 -0500",
+		Stage:      StageImplement,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusFailed,
+		Parent:     "<def@honeycomb.local>",
+		Repo:       "myapp",
+		Body:       "## Partial Output\n\nStarted implementing...\n\n## Error\n\n**Type:** timeout\n**Message:** LLM timed out after 120s",
+	}
+	raw := FormatArticle(a)
+	assert.Contains(t, raw, "X-Honeycomb-Status: failed\r\n")
+	assert.Contains(t, raw, "## Error")
+}
+
+func TestParseArticle_RoundTrip(t *testing.T) {
+	tests := []struct {
+		name    string
+		article Article
+	}{
+		{
+			name: "complete article without parent",
+			article: Article{
+				From:       "refine@honeycomb.local",
+				Newsgroups: "honeycomb.myapp.pipeline.refine",
+				Subject:    "[run-a1b2] hc-8vk — refine complete",
+				MessageID:  "<abc@honeycomb.local>",
+				Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+				Stage:      StageRefine,
+				RunID:      "run-a1b2",
+				TicketID:   "hc-8vk",
+				Status:     StatusComplete,
+				Repo:       "myapp",
+				Body:       "# Output\n\nSome content.",
+			},
+		},
+		{
+			name: "complete article with parent",
+			article: Article{
+				From:       "analyze@honeycomb.local",
+				Newsgroups: "honeycomb.myapp.pipeline.analyze",
+				Subject:    "[run-a1b2] hc-8vk — analyze complete",
+				MessageID:  "<def@honeycomb.local>",
+				Date:       "Wed, 26 Mar 2026 14:35:00 -0500",
+				Stage:      StageAnalyze,
+				RunID:      "run-a1b2",
+				TicketID:   "hc-8vk",
+				Status:     StatusComplete,
+				Parent:     "<abc@honeycomb.local>",
+				Repo:       "myapp",
+				Body:       "# Plan\n\n1. Step one\n2. Step two",
+			},
+		},
+		{
+			name: "failed article",
+			article: Article{
+				From:       "implement@honeycomb.local",
+				Newsgroups: "honeycomb.myapp.pipeline.implement",
+				Subject:    "[run-a1b2] hc-8vk — implement failed",
+				MessageID:  "<ghi@honeycomb.local>",
+				Date:       "Wed, 26 Mar 2026 15:00:00 -0500",
+				Stage:      StageImplement,
+				RunID:      "run-a1b2",
+				TicketID:   "hc-8vk",
+				Status:     StatusFailed,
+				Parent:     "<def@honeycomb.local>",
+				Repo:       "myapp",
+				Body:       "## Error\n\n**Type:** timeout",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := FormatArticle(tt.article)
+			parsed, err := ParseArticle(raw)
+			require.NoError(t, err)
+			assert.Equal(t, tt.article, parsed)
+		})
+	}
+}
+
+func TestParseArticle_Errors(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"empty string", ""},
+		{"no blank line separator", "From: x\r\nSubject: y"},
+		{"missing From", "Newsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\n\r\nbody"},
+		{"missing Message-ID", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nDate: d\r\n\r\nbody"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseArticle(tt.input)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestFormatArticle_SanitizesHeaders(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "injected\r\nEvil-Header: gotcha",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "safe body",
+	}
+	raw := FormatArticle(a)
+	// The injected header should not appear as a separate header line.
+	lines := strings.Split(raw, "\r\n")
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Evil-Header") {
+			t.Errorf("injection succeeded: found separate header line %q", line)
+		}
+	}
+}
