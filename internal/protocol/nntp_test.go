@@ -23,7 +23,8 @@ func TestFormatArticle_Complete(t *testing.T) {
 		Repo:       "myapp",
 		Body:       "# Refined Spec\n\nThe feature should do X.",
 	}
-	raw := FormatArticle(a)
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
 
 	// Verify header/body separation.
 	assert.Contains(t, raw, "\r\n\r\n")
@@ -66,7 +67,8 @@ func TestFormatArticle_WithParent(t *testing.T) {
 		Repo:       "myapp",
 		Body:       "# Implementation Plan\n\n1. Do this\n2. Do that",
 	}
-	raw := FormatArticle(a)
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
 	assert.Contains(t, raw, "X-Honeycomb-Parent: <abc@honeycomb.local>\r\n")
 }
 
@@ -85,9 +87,51 @@ func TestFormatArticle_Failed(t *testing.T) {
 		Repo:       "myapp",
 		Body:       "## Partial Output\n\nStarted implementing...\n\n## Error\n\n**Type:** timeout\n**Message:** LLM timed out after 120s",
 	}
-	raw := FormatArticle(a)
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
 	assert.Contains(t, raw, "X-Honeycomb-Status: failed\r\n")
 	assert.Contains(t, raw, "## Error")
+}
+
+func TestFormatArticle_RejectsEmptyRequiredFields(t *testing.T) {
+	base := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "body",
+	}
+	tests := []struct {
+		name  string
+		tweak func(a *Article)
+		field string
+	}{
+		{"empty From", func(a *Article) { a.From = "" }, "From"},
+		{"empty Newsgroups", func(a *Article) { a.Newsgroups = "" }, "Newsgroups"},
+		{"empty Subject", func(a *Article) { a.Subject = "" }, "Subject"},
+		{"empty MessageID", func(a *Article) { a.MessageID = "" }, "Message-ID"},
+		{"empty Date", func(a *Article) { a.Date = "" }, "Date"},
+		{"empty Stage", func(a *Article) { a.Stage = "" }, "X-Honeycomb-Stage"},
+		{"empty RunID", func(a *Article) { a.RunID = "" }, "X-Honeycomb-Run"},
+		{"empty TicketID", func(a *Article) { a.TicketID = "" }, "X-Honeycomb-Ticket"},
+		{"empty Status", func(a *Article) { a.Status = "" }, "X-Honeycomb-Status"},
+		{"empty Repo", func(a *Article) { a.Repo = "" }, "X-Honeycomb-Repo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := base
+			tt.tweak(&a)
+			_, err := FormatArticle(a)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.field)
+		})
+	}
 }
 
 func TestParseArticle_RoundTrip(t *testing.T) {
@@ -148,7 +192,8 @@ func TestParseArticle_RoundTrip(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := FormatArticle(tt.article)
+			raw, err := FormatArticle(tt.article)
+			require.NoError(t, err)
 			parsed, err := ParseArticle(raw)
 			require.NoError(t, err)
 			assert.Equal(t, tt.article, parsed)
@@ -181,6 +226,16 @@ func TestParseArticle_Errors(t *testing.T) {
 	}
 }
 
+func TestParseArticle_LenientHeaderWhitespace(t *testing.T) {
+	// RFC 2822 allows optional whitespace after the colon.
+	input := "From:f\r\nNewsgroups:g\r\nSubject:s\r\nMessage-ID:<id>\r\nDate:d\r\nX-Honeycomb-Stage:refine\r\nX-Honeycomb-Run:r\r\nX-Honeycomb-Ticket:t\r\nX-Honeycomb-Status:complete\r\nX-Honeycomb-Repo:repo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+	assert.Equal(t, StatusComplete, a.Status)
+}
+
 func TestFormatArticle_CanonicalizesBodyToCRLF(t *testing.T) {
 	a := Article{
 		From:       "refine@honeycomb.local",
@@ -195,14 +250,13 @@ func TestFormatArticle_CanonicalizesBodyToCRLF(t *testing.T) {
 		Repo:       "myapp",
 		Body:       "line one\nline two\nline three",
 	}
-	raw := FormatArticle(a)
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
 
-	// Extract body after header/body separator.
 	parts := strings.SplitN(raw, "\r\n\r\n", 2)
 	require.Len(t, parts, 2)
 	body := parts[1]
 
-	// Body should use CRLF, not bare LF.
 	assert.Equal(t, "line one\r\nline two\r\nline three", body)
 	assert.NotContains(t, strings.ReplaceAll(body, "\r\n", ""), "\n")
 }
@@ -221,11 +275,11 @@ func TestFormatArticle_BodyWithLoneCR(t *testing.T) {
 		Repo:       "myapp",
 		Body:       "line one\rline two\rline three",
 	}
-	raw := FormatArticle(a)
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
 
 	parts := strings.SplitN(raw, "\r\n\r\n", 2)
 	require.Len(t, parts, 2)
-	// Lone CR should be normalized to CRLF.
 	assert.Equal(t, "line one\r\nline two\r\nline three", parts[1])
 }
 
@@ -243,11 +297,11 @@ func TestFormatArticle_BodyAlreadyCRLF(t *testing.T) {
 		Repo:       "myapp",
 		Body:       "line one\r\nline two",
 	}
-	raw := FormatArticle(a)
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
 
 	parts := strings.SplitN(raw, "\r\n\r\n", 2)
 	require.Len(t, parts, 2)
-	// Should not double-convert CRLF to CR-CRLF.
 	assert.Equal(t, "line one\r\nline two", parts[1])
 }
 
@@ -283,8 +337,8 @@ func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 		Repo:       "myapp",
 		Body:       "safe body",
 	}
-	raw := FormatArticle(a)
-	// The injected header should not appear as a separate header line.
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
 	lines := strings.Split(raw, "\r\n")
 	for _, line := range lines {
 		if strings.HasPrefix(line, "Evil-Header") {

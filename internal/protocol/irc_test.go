@@ -122,6 +122,13 @@ func TestParseSignal_Errors(t *testing.T) {
 		{"missing ticket", "PRIVMSG #honeycomb :STAGE_STARTED run=a stage=c"},
 		{"missing stage", "PRIVMSG #honeycomb :STAGE_STARTED run=a ticket=b"},
 		{"unknown stage", "PRIVMSG #honeycomb :STAGE_STARTED run=a ticket=b stage=banana"},
+		{"input contains CR/LF", "PRIVMSG #honeycomb :STAGE_STARTED run=a\r\n ticket=b stage=refine"},
+		{"STAGE_COMPLETE missing msgid", "PRIVMSG #honeycomb :STAGE_COMPLETE run=a ticket=b stage=refine"},
+		{"STAGE_COMPLETE empty msgid", "PRIVMSG #honeycomb :STAGE_COMPLETE run=a ticket=b stage=refine msgid="},
+		{"STAGE_FAILED missing msgid", "PRIVMSG #honeycomb :STAGE_FAILED run=a ticket=b stage=refine"},
+		{"ROUTE_DECISION missing msgid", "PRIVMSG #honeycomb :ROUTE_DECISION run=a ticket=b stage=refine"},
+		{"STAGE_STARTED with msgid", "PRIVMSG #honeycomb :STAGE_STARTED run=a ticket=b stage=refine msgid=<x@honeycomb.local>"},
+		{"STAGE_RETRY with msgid", "PRIVMSG #honeycomb :STAGE_RETRY run=a ticket=b stage=refine msgid=<x@honeycomb.local>"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

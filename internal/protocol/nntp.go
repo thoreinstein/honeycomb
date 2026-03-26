@@ -13,8 +13,29 @@ var validStatuses = map[string]Status{
 
 // FormatArticle formats an Article into an RFC 2822-compliant NNTP article.
 // Header values are sanitized to prevent injection. The body is canonicalized
-// from LF to CRLF line endings for wire compliance.
-func FormatArticle(a Article) string {
+// from LF to CRLF line endings for wire compliance. Returns an error if
+// required fields are empty.
+func FormatArticle(a Article) (string, error) {
+	// Validate required fields before emitting.
+	for _, check := range []struct {
+		name, value string
+	}{
+		{"From", a.From},
+		{"Newsgroups", a.Newsgroups},
+		{"Subject", a.Subject},
+		{"Message-ID", a.MessageID},
+		{"Date", a.Date},
+		{HeaderStage, string(a.Stage)},
+		{HeaderRun, a.RunID},
+		{HeaderTicket, a.TicketID},
+		{HeaderStatus, string(a.Status)},
+		{HeaderRepo, a.Repo},
+	} {
+		if strings.TrimSpace(check.value) == "" {
+			return "", fmt.Errorf("format article: missing required field %q", check.name)
+		}
+	}
+
 	var b strings.Builder
 
 	// Standard headers.
@@ -45,7 +66,7 @@ func FormatArticle(a Article) string {
 	body = strings.ReplaceAll(body, "\n", "\r\n")
 	b.WriteString(body)
 
-	return b.String()
+	return b.String(), nil
 }
 
 // writeHeader writes a single sanitized header line.
@@ -71,11 +92,11 @@ func ParseArticle(raw string) (Article, error) {
 		if line == "" {
 			continue
 		}
-		name, value, ok := strings.Cut(line, ": ")
+		name, value, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
-		headers[name] = value
+		headers[name] = strings.TrimLeft(value, " ")
 	}
 
 	// Validate required standard headers (present and non-empty).

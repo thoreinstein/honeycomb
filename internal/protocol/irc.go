@@ -42,7 +42,11 @@ func FormatSignal(msg IRCMessage) string {
 }
 
 // ParseSignal parses an IRC PRIVMSG line into an IRCMessage.
+// The input must be a single line with no CR/LF characters.
 func ParseSignal(raw string) (IRCMessage, error) {
+	if strings.ContainsAny(raw, "\r\n") {
+		return IRCMessage{}, fmt.Errorf("parse signal: input contains CR/LF")
+	}
 	if !strings.HasPrefix(raw, ircPrefix) {
 		return IRCMessage{}, fmt.Errorf("parse signal: missing prefix %q", ircPrefix)
 	}
@@ -88,6 +92,18 @@ func ParseSignal(raw string) (IRCMessage, error) {
 	}
 	if msg.Stage == "" {
 		return IRCMessage{}, fmt.Errorf("parse signal: missing required field 'stage'")
+	}
+
+	// Enforce msgid requirements per signal type.
+	switch msg.Signal {
+	case SignalStageStarted, SignalStageRetry:
+		if msg.MessageID != "" {
+			return IRCMessage{}, fmt.Errorf("parse signal: field 'msgid' must be empty for signal %q", msg.Signal)
+		}
+	case SignalStageComplete, SignalStageFailed, SignalRouteDecision:
+		if msg.MessageID == "" {
+			return IRCMessage{}, fmt.Errorf("parse signal: missing required field 'msgid' for signal %q", msg.Signal)
+		}
 	}
 
 	return msg, nil
