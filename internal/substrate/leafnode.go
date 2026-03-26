@@ -20,8 +20,9 @@ type Leafnode struct {
 	cfg      Config
 	listener net.Listener
 
-	mu       sync.Mutex
-	procs    []*exec.Cmd // tracked child processes
+	mu       sync.Mutex     // guards procs and stopping flag
+	procs    []*exec.Cmd    // tracked child processes
+	stopping bool           // set by Stop before wg.Wait
 	done     chan struct{}
 	wg       sync.WaitGroup // tracks in-flight connection handlers
 	stopOnce sync.Once
@@ -79,6 +80,7 @@ func (l *Leafnode) Start(ctx context.Context) error {
 	l.stopOnce = sync.Once{}
 	l.mu.Lock()
 	l.procs = nil
+	l.stopping = false
 	l.mu.Unlock()
 
 	// Accept loop goroutine — owned by Leafnode.Start, stopped by Leafnode.Stop.
@@ -87,11 +89,13 @@ func (l *Leafnode) Start(ctx context.Context) error {
 	go l.acceptLoop(l.listener, l.done, confPath)
 
 	// Wire context cancellation to Stop, matching ngircd/dolt behavior.
+	// Capture done locally to avoid racing with Stop/Start field replacement.
+	done := l.done
 	go func() {
 		select {
 		case <-ctx.Done():
 			l.Stop() //nolint:errcheck
-		case <-l.done:
+		case <-done:
 		}
 	}()
 
@@ -111,16 +115,17 @@ func (l *Leafnode) acceptLoop(ln net.Listener, done <-chan struct{}, confPath st
 			}
 		}
 
-		// Check done before wg.Add to prevent Add concurrent with Wait
-		// (which panics). If Stop has started, refuse the connection.
-		select {
-		case <-done:
+		// Hold mu while checking stopping + wg.Add to prevent Add
+		// concurrent with wg.Wait (which panics).
+		l.mu.Lock()
+		if l.stopping {
+			l.mu.Unlock()
 			conn.Close() //nolint:errcheck
 			return
-		default:
 		}
-
 		l.wg.Add(1)
+		l.mu.Unlock()
+
 		go l.handleConnection(conn, confPath)
 	}
 }
@@ -188,6 +193,12 @@ func (l *Leafnode) Stop() error {
 	}
 
 	l.stopOnce.Do(func() {
+		// Set stopping under lock before closing listener so acceptLoop
+		// won't call wg.Add after we start wg.Wait.
+		l.mu.Lock()
+		l.stopping = true
+		l.mu.Unlock()
+
 		close(l.done)
 		l.listener.Close() //nolint:errcheck
 	})

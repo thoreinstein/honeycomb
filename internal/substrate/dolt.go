@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,9 +17,10 @@ import (
 
 // DoltServer manages the lifecycle of a Dolt SQL server process.
 type DoltServer struct {
-	cfg  Config
-	cmd  *exec.Cmd
-	done chan struct{} // closed when process exits
+	cfg      Config
+	cmd      *exec.Cmd
+	done     chan struct{} // closed when process exits
+	stopOnce sync.Once
 }
 
 func (d *DoltServer) generateConfig() (string, error) {
@@ -94,11 +96,16 @@ func (d *DoltServer) Start(ctx context.Context) error {
 		return fmt.Errorf("dolt start: %w", err)
 	}
 
-	// Goroutine owned by DoltServer.Start, collected by DoltServer.Stop.
+	// Reset stop guard for clean lifecycle (supports Up/Down/Up cycles).
 	d.done = make(chan struct{})
+	d.stopOnce = sync.Once{}
+
+	// Capture locally so goroutines don't race with Stop.
+	done := d.done
+
 	go func() {
 		d.cmd.Wait() //nolint:errcheck // exit status not needed; done signals completion
-		close(d.done)
+		close(done)
 	}()
 
 	// Wire context cancellation to graceful Stop.
@@ -106,7 +113,7 @@ func (d *DoltServer) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			d.Stop() //nolint:errcheck
-		case <-d.done:
+		case <-done:
 		}
 	}()
 
@@ -114,35 +121,37 @@ func (d *DoltServer) Start(ctx context.Context) error {
 }
 
 // Stop sends SIGTERM to the Dolt server and waits up to 5 seconds
-// before SIGKILL. Safe to call multiple times.
+// before SIGKILL. Concurrency-safe and idempotent.
 func (d *DoltServer) Stop() error {
 	if d.cmd == nil || d.cmd.Process == nil {
 		return nil
 	}
 
-	defer func() {
-		d.cmd = nil
-		d.done = nil
-	}()
+	var stopErr error
+	d.stopOnce.Do(func() {
+		cmd := d.cmd
+		done := d.done
 
-	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
-			<-d.done
-			return nil
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+				<-done
+				return
+			}
+			stopErr = fmt.Errorf("dolt signal: %w", err)
+			return
 		}
-		return fmt.Errorf("dolt signal: %w", err)
-	}
 
-	select {
-	case <-d.done:
-		return nil
-	case <-time.After(5 * time.Second):
-		if err := d.cmd.Process.Kill(); err != nil {
-			return fmt.Errorf("dolt kill: %w", err)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			if err := cmd.Process.Kill(); err != nil {
+				stopErr = fmt.Errorf("dolt kill: %w", err)
+				return
+			}
+			<-done
 		}
-		<-d.done
-		return nil
-	}
+	})
+	return stopErr
 }
 
 // HealthCheck connects to the Dolt SQL server and runs SELECT 1.

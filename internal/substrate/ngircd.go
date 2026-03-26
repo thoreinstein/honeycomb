@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"text/template"
 	"time"
@@ -37,9 +38,10 @@ var ngircdConfigTmpl = template.Must(template.New("ngircd.conf").Parse(`
 
 // NGIRCd manages the lifecycle of an ngircd IRC server process.
 type NGIRCd struct {
-	cfg  Config
-	cmd  *exec.Cmd
-	done chan struct{} // closed when process exits
+	cfg      Config
+	cmd      *exec.Cmd
+	done     chan struct{} // closed when process exits
+	stopOnce sync.Once
 }
 
 type ngircdTemplateData struct {
@@ -96,11 +98,16 @@ func (n *NGIRCd) Start(ctx context.Context) error {
 		return fmt.Errorf("ngircd start: %w", err)
 	}
 
-	// Goroutine owned by NGIRCd.Start, collected by NGIRCd.Stop.
+	// Reset stop guard for clean lifecycle (supports Up/Down/Up cycles).
 	n.done = make(chan struct{})
+	n.stopOnce = sync.Once{}
+
+	// Capture locally so goroutines don't race with Stop nilifying fields.
+	done := n.done
+
 	go func() {
 		n.cmd.Wait() //nolint:errcheck // exit status not needed; done signals completion
-		close(n.done)
+		close(done)
 	}()
 
 	// Wire context cancellation to graceful Stop.
@@ -108,7 +115,7 @@ func (n *NGIRCd) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			n.Stop() //nolint:errcheck
-		case <-n.done:
+		case <-done:
 		}
 	}()
 
@@ -116,35 +123,37 @@ func (n *NGIRCd) Start(ctx context.Context) error {
 }
 
 // Stop sends SIGTERM to ngircd and waits up to 5 seconds before SIGKILL.
-// Safe to call multiple times.
+// Concurrency-safe and idempotent.
 func (n *NGIRCd) Stop() error {
 	if n.cmd == nil || n.cmd.Process == nil {
 		return nil
 	}
 
-	defer func() {
-		n.cmd = nil
-		n.done = nil
-	}()
+	var stopErr error
+	n.stopOnce.Do(func() {
+		cmd := n.cmd
+		done := n.done
 
-	if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
-			<-n.done
-			return nil
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+				<-done
+				return
+			}
+			stopErr = fmt.Errorf("ngircd signal: %w", err)
+			return
 		}
-		return fmt.Errorf("ngircd signal: %w", err)
-	}
 
-	select {
-	case <-n.done:
-		return nil
-	case <-time.After(5 * time.Second):
-		if err := n.cmd.Process.Kill(); err != nil {
-			return fmt.Errorf("ngircd kill: %w", err)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			if err := cmd.Process.Kill(); err != nil {
+				stopErr = fmt.Errorf("ngircd kill: %w", err)
+				return
+			}
+			<-done
 		}
-		<-n.done
-		return nil
-	}
+	})
+	return stopErr
 }
 
 // HealthCheck connects to the IRC port and verifies ngircd is accepting
