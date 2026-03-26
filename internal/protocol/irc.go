@@ -36,8 +36,22 @@ func FormatSignal(msg IRCMessage) (string, error) {
 	if _, ok := validStages[string(msg.Stage)]; !ok {
 		return "", fmt.Errorf("format signal: unknown stage %q", msg.Stage)
 	}
-	if msg.RunID == "" || msg.TicketID == "" {
-		return "", fmt.Errorf("format signal: run and ticket are required")
+	// Reject empty or whitespace-containing values — whitespace would split
+	// the field into multiple tokens and break round-trip parsing.
+	for _, check := range []struct{ name, value string }{
+		{"run", msg.RunID},
+		{"ticket", msg.TicketID},
+		{"msgid", msg.MessageID},
+	} {
+		if check.name == "msgid" && check.value == "" {
+			continue // msgid emptiness is validated by signal type below
+		}
+		if strings.TrimSpace(check.value) == "" {
+			return "", fmt.Errorf("format signal: %s is required", check.name)
+		}
+		if strings.ContainsAny(check.value, " \t") {
+			return "", fmt.Errorf("format signal: %s must not contain whitespace", check.name)
+		}
 	}
 
 	// Enforce msgid constraints.

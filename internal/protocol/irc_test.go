@@ -87,6 +87,9 @@ func TestFormatSignal_RejectsInvalid(t *testing.T) {
 		{"empty ticket", IRCMessage{Signal: SignalStageStarted, RunID: "r", TicketID: "", Stage: StageRefine}},
 		{"STAGE_STARTED with msgid", IRCMessage{Signal: SignalStageStarted, RunID: "r", TicketID: "t", Stage: StageRefine, MessageID: "<x>"}},
 		{"STAGE_COMPLETE without msgid", IRCMessage{Signal: SignalStageComplete, RunID: "r", TicketID: "t", Stage: StageRefine}},
+		{"run with space", IRCMessage{Signal: SignalStageStarted, RunID: "run a1b2", TicketID: "t", Stage: StageRefine}},
+		{"ticket with tab", IRCMessage{Signal: SignalStageStarted, RunID: "r", TicketID: "hc\t8vk", Stage: StageRefine}},
+		{"msgid with space", IRCMessage{Signal: SignalStageComplete, RunID: "r", TicketID: "t", Stage: StageRefine, MessageID: "<abc @honeycomb.local>"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

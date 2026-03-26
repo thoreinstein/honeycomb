@@ -116,58 +116,65 @@ func ParseArticle(raw string) (Article, error) {
 			continue
 		}
 		// Canonicalize header name for case-insensitive lookup (RFC 2822/5322).
-		headers[canonicalHeaderName(name)] = strings.TrimLeft(value, " \t")
+		headers[canonicalHeaderName(name)] = strings.TrimSpace(value)
 	}
 
-	// Lowercase keys for all lookups (headers stored with canonicalHeaderName).
-	lFrom := canonicalHeaderName("From")
-	lNewsgroups := canonicalHeaderName("Newsgroups")
-	lSubject := canonicalHeaderName("Subject")
-	lMessageID := canonicalHeaderName("Message-ID")
-	lDate := canonicalHeaderName("Date")
-	lStage := canonicalHeaderName(HeaderStage)
-	lRun := canonicalHeaderName(HeaderRun)
-	lTicket := canonicalHeaderName(HeaderTicket)
-	lStatus := canonicalHeaderName(HeaderStatus)
-	lParent := canonicalHeaderName(HeaderParent)
-	lRepo := canonicalHeaderName(HeaderRepo)
+	// requiredHeader pairs display name (for errors) with canonical lookup key.
+	type requiredHeader struct {
+		display, key string
+	}
 
 	// Validate required standard headers (present and non-empty).
-	for _, required := range []string{lFrom, lNewsgroups, lSubject, lMessageID, lDate} {
-		if v, ok := headers[required]; !ok || strings.TrimSpace(v) == "" {
-			return Article{}, fmt.Errorf("parse article: missing or empty required header %q", required)
+	for _, rh := range []requiredHeader{
+		{"From", canonicalHeaderName("From")},
+		{"Newsgroups", canonicalHeaderName("Newsgroups")},
+		{"Subject", canonicalHeaderName("Subject")},
+		{"Message-ID", canonicalHeaderName("Message-ID")},
+		{"Date", canonicalHeaderName("Date")},
+	} {
+		if v, ok := headers[rh.key]; !ok || strings.TrimSpace(v) == "" {
+			return Article{}, fmt.Errorf("parse article: missing or empty required header %q", rh.display)
 		}
 	}
 
 	// Validate required custom headers (present and non-empty).
-	for _, required := range []string{lStage, lRun, lTicket, lStatus, lRepo} {
-		if v, ok := headers[required]; !ok || strings.TrimSpace(v) == "" {
-			return Article{}, fmt.Errorf("parse article: missing or empty required header %q", required)
+	for _, rh := range []requiredHeader{
+		{HeaderStage, canonicalHeaderName(HeaderStage)},
+		{HeaderRun, canonicalHeaderName(HeaderRun)},
+		{HeaderTicket, canonicalHeaderName(HeaderTicket)},
+		{HeaderStatus, canonicalHeaderName(HeaderStatus)},
+		{HeaderRepo, canonicalHeaderName(HeaderRepo)},
+	} {
+		if v, ok := headers[rh.key]; !ok || strings.TrimSpace(v) == "" {
+			return Article{}, fmt.Errorf("parse article: missing or empty required header %q", rh.display)
 		}
 	}
 
+	// Shorthand for canonical lookups.
+	h := func(name string) string { return headers[canonicalHeaderName(name)] }
+
 	// Validate Stage value.
-	if _, ok := validStages[headers[lStage]]; !ok {
-		return Article{}, fmt.Errorf("parse article: unknown stage %q", headers[lStage])
+	if _, ok := validStages[h(HeaderStage)]; !ok {
+		return Article{}, fmt.Errorf("parse article: unknown stage %q", h(HeaderStage))
 	}
 
 	// Validate Status value.
-	if _, ok := validStatuses[headers[lStatus]]; !ok {
-		return Article{}, fmt.Errorf("parse article: unknown status %q", headers[lStatus])
+	if _, ok := validStatuses[h(HeaderStatus)]; !ok {
+		return Article{}, fmt.Errorf("parse article: unknown status %q", h(HeaderStatus))
 	}
 
 	return Article{
-		From:       headers[lFrom],
-		Newsgroups: headers[lNewsgroups],
-		Subject:    headers[lSubject],
-		MessageID:  headers[lMessageID],
-		Date:       headers[lDate],
-		Stage:      validStages[headers[lStage]],
-		RunID:      headers[lRun],
-		TicketID:   headers[lTicket],
-		Status:     validStatuses[headers[lStatus]],
-		Parent:     headers[lParent],
-		Repo:       headers[lRepo],
+		From:       h("From"),
+		Newsgroups: h("Newsgroups"),
+		Subject:    h("Subject"),
+		MessageID:  h("Message-ID"),
+		Date:       h("Date"),
+		Stage:      validStages[h(HeaderStage)],
+		RunID:      h(HeaderRun),
+		TicketID:   h(HeaderTicket),
+		Status:     validStatuses[h(HeaderStatus)],
+		Parent:     h(HeaderParent),
+		Repo:       h(HeaderRepo),
 		// Reverse CRLF canonicalization so callers get clean LF markdown.
 		Body: strings.ReplaceAll(body, "\r\n", "\n"),
 	}, nil

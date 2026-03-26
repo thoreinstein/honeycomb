@@ -253,6 +253,16 @@ func TestParseArticle_CaseInsensitiveHeaders(t *testing.T) {
 	assert.Equal(t, "r", a.RunID)
 }
 
+func TestParseArticle_TrailingWhitespace(t *testing.T) {
+	// Trailing whitespace on header values should be trimmed so lookups work.
+	input := "From: f  \r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine  \r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete  \r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
+	a, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, "f", a.From)
+	assert.Equal(t, StageRefine, a.Stage)
+	assert.Equal(t, StatusComplete, a.Status)
+}
+
 func TestParseArticle_RejectsHeaderFolding(t *testing.T) {
 	input := "From: f\r\n continued\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
 	_, err := ParseArticle(input)
