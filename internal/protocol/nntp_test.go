@@ -45,10 +45,10 @@ func TestFormatArticle_Complete(t *testing.T) {
 	// Parent header should be absent when empty.
 	assert.NotContains(t, raw, "X-Honeycomb-Parent")
 
-	// Verify body comes after blank line.
+	// Verify body comes after blank line with CRLF-canonicalized content.
 	parts := strings.SplitN(raw, "\r\n\r\n", 2)
 	require.Len(t, parts, 2)
-	assert.Equal(t, "# Refined Spec\n\nThe feature should do X.", parts[1])
+	assert.Equal(t, "# Refined Spec\r\n\r\nThe feature should do X.", parts[1])
 }
 
 func TestFormatArticle_WithParent(t *testing.T) {
@@ -177,6 +177,72 @@ func TestParseArticle_Errors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := ParseArticle(tt.input)
 			assert.Error(t, err)
+		})
+	}
+}
+
+func TestFormatArticle_CanonicalizesBodyToCRLF(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "line one\nline two\nline three",
+	}
+	raw := FormatArticle(a)
+
+	// Extract body after header/body separator.
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	body := parts[1]
+
+	// Body should use CRLF, not bare LF.
+	assert.Equal(t, "line one\r\nline two\r\nline three", body)
+	assert.NotContains(t, strings.ReplaceAll(body, "\r\n", ""), "\n")
+}
+
+func TestFormatArticle_BodyAlreadyCRLF(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "line one\r\nline two",
+	}
+	raw := FormatArticle(a)
+
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	// Should not double-convert CRLF to CR-CRLF.
+	assert.Equal(t, "line one\r\nline two", parts[1])
+}
+
+func TestParseArticle_RejectsEmptyRequiredHeaders(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"empty X-Honeycomb-Run", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: \r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"empty X-Honeycomb-Ticket", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: \r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+		{"whitespace-only X-Honeycomb-Run", "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: refine\r\nX-Honeycomb-Run:   \r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: complete\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseArticle(tt.input)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "missing or empty")
 		})
 	}
 }

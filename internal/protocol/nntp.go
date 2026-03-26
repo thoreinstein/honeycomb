@@ -12,8 +12,8 @@ var validStatuses = map[string]Status{
 }
 
 // FormatArticle formats an Article into an RFC 2822-compliant NNTP article.
-// Header values are sanitized to prevent injection. The body is not sanitized
-// (it's markdown content that may legitimately contain newlines).
+// Header values are sanitized to prevent injection. The body is canonicalized
+// from LF to CRLF line endings for wire compliance.
 func FormatArticle(a Article) string {
 	var b strings.Builder
 
@@ -36,7 +36,12 @@ func FormatArticle(a Article) string {
 
 	// Blank line separates headers from body.
 	b.WriteString("\r\n")
-	b.WriteString(a.Body)
+
+	// Canonicalize body to CRLF for wire compliance.
+	// First normalize any existing CRLF to LF, then convert all LF to CRLF.
+	body := strings.ReplaceAll(a.Body, "\r\n", "\n")
+	body = strings.ReplaceAll(body, "\n", "\r\n")
+	b.WriteString(body)
 
 	return b.String()
 }
@@ -71,17 +76,17 @@ func ParseArticle(raw string) (Article, error) {
 		headers[name] = value
 	}
 
-	// Validate required standard headers.
+	// Validate required standard headers (present and non-empty).
 	for _, required := range []string{"From", "Newsgroups", "Subject", "Message-ID", "Date"} {
-		if _, ok := headers[required]; !ok {
-			return Article{}, fmt.Errorf("parse article: missing required header %q", required)
+		if v, ok := headers[required]; !ok || strings.TrimSpace(v) == "" {
+			return Article{}, fmt.Errorf("parse article: missing or empty required header %q", required)
 		}
 	}
 
-	// Validate required custom headers.
+	// Validate required custom headers (present and non-empty).
 	for _, required := range []string{HeaderStage, HeaderRun, HeaderTicket, HeaderStatus, HeaderRepo} {
-		if _, ok := headers[required]; !ok {
-			return Article{}, fmt.Errorf("parse article: missing required header %q", required)
+		if v, ok := headers[required]; !ok || strings.TrimSpace(v) == "" {
+			return Article{}, fmt.Errorf("parse article: missing or empty required header %q", required)
 		}
 	}
 
@@ -107,6 +112,7 @@ func ParseArticle(raw string) (Article, error) {
 		Status:     validStatuses[headers[HeaderStatus]],
 		Parent:     headers[HeaderParent],
 		Repo:       headers[HeaderRepo],
-		Body:       body,
+		// Reverse CRLF canonicalization so callers get clean LF markdown.
+		Body: strings.ReplaceAll(body, "\r\n", "\n"),
 	}, nil
 }
