@@ -140,7 +140,8 @@ func (m *Manager) Status() []ServiceStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	statuses := make([]ServiceStatus, 0, 3)
 
 	for _, svc := range []struct {
