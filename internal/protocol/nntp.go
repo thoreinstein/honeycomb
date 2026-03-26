@@ -38,8 +38,10 @@ func FormatArticle(a Article) string {
 	b.WriteString("\r\n")
 
 	// Canonicalize body to CRLF for wire compliance.
-	// First normalize any existing CRLF to LF, then convert all LF to CRLF.
+	// Normalize all line endings (CRLF, lone CR, lone LF) to LF first,
+	// then convert all LF to CRLF.
 	body := strings.ReplaceAll(a.Body, "\r\n", "\n")
+	body = strings.ReplaceAll(body, "\r", "\n")
 	body = strings.ReplaceAll(body, "\n", "\r\n")
 	b.WriteString(body)
 

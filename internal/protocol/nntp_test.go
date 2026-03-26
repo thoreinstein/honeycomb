@@ -207,6 +207,28 @@ func TestFormatArticle_CanonicalizesBodyToCRLF(t *testing.T) {
 	assert.NotContains(t, strings.ReplaceAll(body, "\r\n", ""), "\n")
 }
 
+func TestFormatArticle_BodyWithLoneCR(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "line one\rline two\rline three",
+	}
+	raw := FormatArticle(a)
+
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	require.Len(t, parts, 2)
+	// Lone CR should be normalized to CRLF.
+	assert.Equal(t, "line one\r\nline two\r\nline three", parts[1])
+}
+
 func TestFormatArticle_BodyAlreadyCRLF(t *testing.T) {
 	a := Article{
 		From:       "refine@honeycomb.local",
