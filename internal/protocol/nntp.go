@@ -58,7 +58,7 @@ func FormatArticle(a Article) (string, error) {
 	writeHeader(&b, HeaderRun, a.RunID)
 	writeHeader(&b, HeaderTicket, a.TicketID)
 	writeHeader(&b, HeaderStatus, string(a.Status))
-	if a.Parent != "" {
+	if strings.TrimSpace(a.Parent) != "" {
 		writeHeader(&b, HeaderParent, a.Parent)
 	}
 	writeHeader(&b, HeaderRepo, a.Repo)

@@ -75,7 +75,12 @@ func FormatSignal(msg IRCMessage) (string, error) {
 	if msg.MessageID != "" {
 		parts = append(parts, "msgid="+sanitize(msg.MessageID))
 	}
-	return strings.Join(parts, " "), nil
+	line := strings.Join(parts, " ")
+	// IRC line limit is 512 bytes including trailing CRLF.
+	if len(line)+2 > 512 {
+		return "", fmt.Errorf("format signal: formatted line exceeds 512-byte IRC limit (%d bytes)", len(line)+2)
+	}
+	return line, nil
 }
 
 // ParseSignal parses an IRC PRIVMSG line into an IRCMessage.
