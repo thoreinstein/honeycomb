@@ -72,6 +72,13 @@ func ParseArticle(raw string) (Article, error) {
 		}
 	}
 
+	// Validate required custom headers.
+	for _, required := range []string{HeaderStage, HeaderStatus} {
+		if _, ok := headers[required]; !ok {
+			return Article{}, fmt.Errorf("parse article: missing required header %q", required)
+		}
+	}
+
 	return Article{
 		From:       headers["From"],
 		Newsgroups: headers["Newsgroups"],
