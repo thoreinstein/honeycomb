@@ -107,23 +107,34 @@ func cmdUp() error {
 	}
 	defer lockFile.Close() //nolint:errcheck
 
-	mgr := substrate.NewManager(cfg)
+	// Wire signal handling before starting services so Ctrl-C during
+	// startup cancels cleanly instead of being ignored.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	go func() {
+		select {
+		case sig := <-sigCh:
+			fmt.Fprintf(os.Stderr, "\nreceived %s, shutting down...\n", sig)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	mgr := substrate.NewManager(cfg)
 	if err := mgr.Up(ctx); err != nil {
 		return err
 	}
 
 	fmt.Println("substrate up — Ctrl-C to stop")
 
-	// Block on signal. Goroutine owned by main, exits on signal.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigCh
-	fmt.Fprintf(os.Stderr, "\nreceived %s, shutting down...\n", sig)
+	// Block until context is canceled (via signal).
+	<-ctx.Done()
 
-	cancel()
 	if err := mgr.Down(); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}

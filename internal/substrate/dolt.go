@@ -135,14 +135,13 @@ func (d *DoltServer) Stop() error {
 
 // HealthCheck connects to the Dolt SQL server and runs SELECT 1.
 func (d *DoltServer) HealthCheck(ctx context.Context) error {
-	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/", d.cfg.DoltPort)
+	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/?timeout=5s&readTimeout=5s&writeTimeout=5s", d.cfg.DoltPort)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return fmt.Errorf("dolt health: open: %w", err)
 	}
 	defer db.Close() //nolint:errcheck
 
-	db.SetConnMaxLifetime(2 * time.Second)
 	if err := db.PingContext(ctx); err != nil {
 		return fmt.Errorf("dolt health: ping: %w", err)
 	}
@@ -152,7 +151,7 @@ func (d *DoltServer) HealthCheck(ctx context.Context) error {
 // createDatabase creates the honeycomb database if it doesn't exist.
 // Called by the Manager after Dolt is healthy.
 func (d *DoltServer) createDatabase(ctx context.Context) error {
-	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/", d.cfg.DoltPort)
+	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/?timeout=5s&readTimeout=5s&writeTimeout=5s", d.cfg.DoltPort)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return fmt.Errorf("dolt create database: open: %w", err)

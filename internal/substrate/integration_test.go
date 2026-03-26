@@ -2,20 +2,12 @@ package substrate
 
 import (
 	"context"
-	"os/exec"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func skipIfNoBinary(t *testing.T, name string) {
-	t.Helper()
-	if _, err := exec.LookPath(name); err != nil {
-		t.Skipf("%s not found on PATH — skipping integration test", name)
-	}
-}
 
 func integrationConfig(t *testing.T) Config {
 	t.Helper()
@@ -37,9 +29,10 @@ func TestIntegration_NGIRCd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	skipIfNoBinary(t, "ngircd")
-
 	cfg := integrationConfig(t)
+	if cfg.NGIRCdBin == "" {
+		t.Skip("ngircd binary not found — skipping")
+	}
 	require.NoError(t, cfg.EnsureDataDirs())
 
 	n := &NGIRCd{cfg: cfg}
@@ -62,9 +55,10 @@ func TestIntegration_Leafnode(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	skipIfNoBinary(t, "leafnode")
-
 	cfg := integrationConfig(t)
+	if cfg.LeafnodeBin == "" {
+		t.Skip("leafnode binary not found — skipping")
+	}
 	require.NoError(t, cfg.EnsureDataDirs())
 
 	l := &Leafnode{cfg: cfg}
@@ -87,9 +81,10 @@ func TestIntegration_DoltServer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	skipIfNoBinary(t, "dolt")
-
 	cfg := integrationConfig(t)
+	if cfg.DoltBin == "" {
+		t.Skip("dolt binary not found — skipping")
+	}
 	require.NoError(t, cfg.EnsureDataDirs())
 
 	d := &DoltServer{cfg: cfg}
@@ -116,11 +111,10 @@ func TestIntegration_ManagerUpDown(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	skipIfNoBinary(t, "ngircd")
-	skipIfNoBinary(t, "leafnode")
-	skipIfNoBinary(t, "dolt")
-
 	cfg := integrationConfig(t)
+	if cfg.NGIRCdBin == "" || cfg.LeafnodeBin == "" || cfg.DoltBin == "" {
+		t.Skip("one or more substrate binaries not found — skipping")
+	}
 	mgr := NewManager(cfg)
 	ctx := context.Background()
 
@@ -149,11 +143,10 @@ func TestIntegration_ManagerUpDownUpDown(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	skipIfNoBinary(t, "ngircd")
-	skipIfNoBinary(t, "leafnode")
-	skipIfNoBinary(t, "dolt")
-
 	cfg := integrationConfig(t)
+	if cfg.NGIRCdBin == "" || cfg.LeafnodeBin == "" || cfg.DoltBin == "" {
+		t.Skip("one or more substrate binaries not found — skipping")
+	}
 	mgr := NewManager(cfg)
 	ctx := context.Background()
 

@@ -20,6 +20,8 @@ jobs:
         with:
           python-version: "3.x"
 
-      - uses: pre-commit/action@v3.0.1
-        env:
-          NIX_BUILD_SHELL: bash
+      - name: Install pre-commit
+        run: pip install pre-commit
+
+      - name: Run pre-commit
+        run: nix develop --command pre-commit run --show-diff-on-failure --color=always --all-files
