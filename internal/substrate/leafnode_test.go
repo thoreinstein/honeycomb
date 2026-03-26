@@ -19,10 +19,12 @@ func TestLeafnode_GenerateConfig(t *testing.T) {
 			cfg: Config{
 				DataDir:  "/tmp/test-honeycomb",
 				NNTPPort: 1119,
+				User:     "testuser",
 			},
 			contains: []string{
 				"hostname = honeycomb.local",
 				"expire = 365",
+				"run_as_user = testuser",
 			},
 		},
 	}

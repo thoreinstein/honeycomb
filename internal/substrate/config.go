@@ -68,10 +68,17 @@ func DefaultConfig() (Config, error) {
 
 // EnsureDataDirs creates the data directory tree if it doesn't exist.
 func (c Config) EnsureDataDirs() error {
+	spool := filepath.Join(c.DataDir, "leafnode", "spool")
 	dirs := []string{
 		c.DataDir,
 		filepath.Join(c.DataDir, "leafnode"),
-		filepath.Join(c.DataDir, "leafnode", "spool"),
+		spool,
+		// Leafnode expects these subdirectories in the spool.
+		filepath.Join(spool, "failed.postings"),
+		filepath.Join(spool, "interesting.groups"),
+		filepath.Join(spool, "leaf.node"),
+		filepath.Join(spool, "out.going"),
+		filepath.Join(spool, "message.id"),
 		filepath.Join(c.DataDir, "dolt", "data"),
 	}
 	for _, d := range dirs {

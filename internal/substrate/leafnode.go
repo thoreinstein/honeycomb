@@ -26,16 +26,19 @@ type Leafnode struct {
 	wg    sync.WaitGroup // tracks in-flight connection handlers
 }
 
-func (l *Leafnode) generateConfig() (string, error) {
-	spoolDir := filepath.Join(l.cfg.DataDir, "leafnode", "spool")
+func (l *Leafnode) spoolDir() string {
+	return filepath.Join(l.cfg.DataDir, "leafnode", "spool")
+}
 
+func (l *Leafnode) generateConfig() (string, error) {
+	// Note: spooldir is set via -d flag, not in the config file.
+	// run_as_user avoids chown permission errors in non-root environments.
 	content := fmt.Sprintf(`## Honeycomb leafnode configuration — generated, do not edit
 
 hostname = honeycomb.local
 expire = 365
-spooldir = %s
-`, spoolDir)
-
+run_as_user = %s
+`, l.cfg.User)
 	return content, nil
 }
 
@@ -98,27 +101,35 @@ func (l *Leafnode) acceptLoop(confPath string) {
 
 func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 	defer l.wg.Done()
-	defer conn.Close() //nolint:errcheck
 
 	tcpConn, ok := conn.(*net.TCPConn)
 	if !ok {
+		conn.Close() //nolint:errcheck
 		fmt.Fprintf(os.Stderr, "leafnode: expected TCP connection, got %T\n", conn)
 		return
 	}
 
 	// Get the underlying file descriptor from the TCP connection.
-	// This is the POSIX fd-passing trick that makes getpeername() work.
+	// File() dups the fd, so close the original immediately to avoid
+	// double-ownership. This matches the proven séance daemon pattern.
 	file, err := tcpConn.File()
+	conn.Close() //nolint:errcheck
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "leafnode: get fd: %v\n", err)
 		return
 	}
 	defer file.Close() //nolint:errcheck
 
-	cmd := exec.Command(l.cfg.LeafnodeBin, "-F", confPath)
+	// -e = log to stderr (not syslog)
+	// -d = spool directory (must be a flag, not a config option)
+	// -F = alternative config file
+	cmd := exec.Command(l.cfg.LeafnodeBin, "-e", "-d", l.spoolDir(), "-F", confPath)
 	cmd.Stdin = file
 	cmd.Stdout = file
 	cmd.Stderr = os.Stderr
+	// LEAFNODE_CONF_DIR prevents leafnode 2.x from defaulting to its
+	// read-only nix store path for config lookups.
+	cmd.Env = append(os.Environ(), "LEAFNODE_CONF_DIR="+filepath.Dir(confPath))
 
 	l.mu.Lock()
 	l.procs = append(l.procs, cmd)
