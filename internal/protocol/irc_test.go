@@ -1,0 +1,157 @@
+package protocol
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFormatSignal_AllTypes(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  IRCMessage
+		want string
+	}{
+		{
+			name: "STAGE_STARTED (no msgid)",
+			msg: IRCMessage{
+				Signal:   SignalStageStarted,
+				RunID:    "run-a1b2",
+				TicketID: "hc-8vk",
+				Stage:    StageRefine,
+			},
+			want: "PRIVMSG #honeycomb :STAGE_STARTED run=run-a1b2 ticket=hc-8vk stage=refine",
+		},
+		{
+			name: "STAGE_COMPLETE (with msgid)",
+			msg: IRCMessage{
+				Signal:    SignalStageComplete,
+				RunID:     "run-a1b2",
+				TicketID:  "hc-8vk",
+				Stage:     StageRefine,
+				MessageID: "<abc@honeycomb.local>",
+			},
+			want: "PRIVMSG #honeycomb :STAGE_COMPLETE run=run-a1b2 ticket=hc-8vk stage=refine msgid=<abc@honeycomb.local>",
+		},
+		{
+			name: "STAGE_FAILED (with msgid)",
+			msg: IRCMessage{
+				Signal:    SignalStageFailed,
+				RunID:     "run-x9z",
+				TicketID:  "hc-123",
+				Stage:     StageImplement,
+				MessageID: "<def@honeycomb.local>",
+			},
+			want: "PRIVMSG #honeycomb :STAGE_FAILED run=run-x9z ticket=hc-123 stage=implement msgid=<def@honeycomb.local>",
+		},
+		{
+			name: "STAGE_RETRY (no msgid)",
+			msg: IRCMessage{
+				Signal:   SignalStageRetry,
+				RunID:    "run-a1b2",
+				TicketID: "hc-8vk",
+				Stage:    StageReview,
+			},
+			want: "PRIVMSG #honeycomb :STAGE_RETRY run=run-a1b2 ticket=hc-8vk stage=review",
+		},
+		{
+			name: "ROUTE_DECISION (with msgid)",
+			msg: IRCMessage{
+				Signal:    SignalRouteDecision,
+				RunID:     "run-a1b2",
+				TicketID:  "hc-8vk",
+				Stage:     StageAnalyze,
+				MessageID: "<ghi@honeycomb.local>",
+			},
+			want: "PRIVMSG #honeycomb :ROUTE_DECISION run=run-a1b2 ticket=hc-8vk stage=analyze msgid=<ghi@honeycomb.local>",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FormatSignal(tt.msg)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestParseSignal_RoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  IRCMessage
+	}{
+		{
+			name: "STAGE_STARTED round-trip",
+			msg: IRCMessage{
+				Signal:   SignalStageStarted,
+				RunID:    "run-a1b2",
+				TicketID: "hc-8vk",
+				Stage:    StageRefine,
+			},
+		},
+		{
+			name: "STAGE_COMPLETE round-trip",
+			msg: IRCMessage{
+				Signal:    SignalStageComplete,
+				RunID:     "run-a1b2",
+				TicketID:  "hc-8vk",
+				Stage:     StageRefine,
+				MessageID: "<abc@honeycomb.local>",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := FormatSignal(tt.msg)
+			parsed, err := ParseSignal(raw)
+			require.NoError(t, err)
+			assert.Equal(t, tt.msg, parsed)
+		})
+	}
+}
+
+func TestParseSignal_Errors(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"empty string", ""},
+		{"no prefix", "STAGE_COMPLETE run=a ticket=b stage=c"},
+		{"unknown signal", "PRIVMSG #honeycomb :UNKNOWN run=a ticket=b stage=c"},
+		{"missing run", "PRIVMSG #honeycomb :STAGE_STARTED ticket=b stage=c"},
+		{"missing ticket", "PRIVMSG #honeycomb :STAGE_STARTED run=a stage=c"},
+		{"missing stage", "PRIVMSG #honeycomb :STAGE_STARTED run=a ticket=b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseSignal(tt.input)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestFormatSignal_SanitizesValues(t *testing.T) {
+	msg := IRCMessage{
+		Signal:   SignalStageStarted,
+		RunID:    "run\r\n-injected",
+		TicketID: "hc-8vk",
+		Stage:    StageRefine,
+	}
+	got := FormatSignal(msg)
+	assert.NotContains(t, got, "\r")
+	assert.NotContains(t, got, "\n")
+	assert.Contains(t, got, "run=run-injected")
+}
+
+func TestFormatSignal_FitsIRCLimit(t *testing.T) {
+	msg := IRCMessage{
+		Signal:    SignalStageComplete,
+		RunID:     "run-a1b2c3d4e5f6",
+		TicketID:  "hc-8vk",
+		Stage:     StageImplement,
+		MessageID: "<550e8400-e29b-41d4-a716-446655440000@honeycomb.local>",
+	}
+	got := FormatSignal(msg)
+	// IRC line limit is 512 bytes including trailing CRLF.
+	assert.LessOrEqual(t, len(got)+2, 512)
+}

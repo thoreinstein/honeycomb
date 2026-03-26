@@ -1,0 +1,81 @@
+package protocol
+
+import (
+	"fmt"
+	"strings"
+)
+
+// ircPrefix is the fixed prefix for all pipeline signals.
+const ircPrefix = "PRIVMSG " + IRCChannel + " :"
+
+// validSignals maps signal strings to their typed constant for validation.
+var validSignals = map[string]Signal{
+	string(SignalStageStarted):  SignalStageStarted,
+	string(SignalStageComplete): SignalStageComplete,
+	string(SignalStageFailed):   SignalStageFailed,
+	string(SignalStageRetry):    SignalStageRetry,
+	string(SignalRouteDecision): SignalRouteDecision,
+}
+
+// FormatSignal formats an IRCMessage into an IRC PRIVMSG line.
+// All values are sanitized to prevent protocol injection.
+func FormatSignal(msg IRCMessage) string {
+	parts := []string{
+		ircPrefix + string(msg.Signal),
+		"run=" + sanitize(msg.RunID),
+		"ticket=" + sanitize(msg.TicketID),
+		"stage=" + sanitize(string(msg.Stage)),
+	}
+	if msg.MessageID != "" {
+		parts = append(parts, "msgid="+sanitize(msg.MessageID))
+	}
+	return strings.Join(parts, " ")
+}
+
+// ParseSignal parses an IRC PRIVMSG line into an IRCMessage.
+func ParseSignal(raw string) (IRCMessage, error) {
+	if !strings.HasPrefix(raw, ircPrefix) {
+		return IRCMessage{}, fmt.Errorf("parse signal: missing prefix %q", ircPrefix)
+	}
+
+	body := strings.TrimPrefix(raw, ircPrefix)
+	fields := strings.Fields(body)
+	if len(fields) < 1 {
+		return IRCMessage{}, fmt.Errorf("parse signal: empty body")
+	}
+
+	sig, ok := validSignals[fields[0]]
+	if !ok {
+		return IRCMessage{}, fmt.Errorf("parse signal: unknown signal %q", fields[0])
+	}
+
+	msg := IRCMessage{Signal: sig}
+	for _, field := range fields[1:] {
+		k, v, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "run":
+			msg.RunID = v
+		case "ticket":
+			msg.TicketID = v
+		case "stage":
+			msg.Stage = Stage(v)
+		case "msgid":
+			msg.MessageID = v
+		}
+	}
+
+	if msg.RunID == "" {
+		return IRCMessage{}, fmt.Errorf("parse signal: missing required field 'run'")
+	}
+	if msg.TicketID == "" {
+		return IRCMessage{}, fmt.Errorf("parse signal: missing required field 'ticket'")
+	}
+	if msg.Stage == "" {
+		return IRCMessage{}, fmt.Errorf("parse signal: missing required field 'stage'")
+	}
+
+	return msg, nil
+}
