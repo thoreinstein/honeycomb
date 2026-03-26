@@ -20,9 +20,9 @@ type Leafnode struct {
 	cfg      Config
 	listener net.Listener
 
-	mu       sync.Mutex     // guards procs and stopping flag
-	procs    []*exec.Cmd    // tracked child processes
-	stopping bool           // set by Stop before wg.Wait
+	mu       sync.Mutex  // guards procs and stopping flag
+	procs    []*exec.Cmd // tracked child processes
+	stopping bool        // set by Stop before wg.Wait
 	done     chan struct{}
 	wg       sync.WaitGroup // tracks in-flight connection handlers
 	stopOnce sync.Once
