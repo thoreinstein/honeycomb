@@ -1,0 +1,159 @@
+package substrate
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+)
+
+// DoltServer manages the lifecycle of a Dolt SQL server process.
+type DoltServer struct {
+	cfg  Config
+	cmd  *exec.Cmd
+	done chan error // receives the result of cmd.Wait
+}
+
+func (d *DoltServer) generateConfig() (string, error) {
+	content := fmt.Sprintf(`log_level: info
+listener:
+    host: 127.0.0.1
+    port: %d
+    max_connections: 100
+`, d.cfg.DoltPort)
+
+	return content, nil
+}
+
+func (d *DoltServer) writeConfig() (string, error) {
+	content, err := d.generateConfig()
+	if err != nil {
+		return "", err
+	}
+	configDir := filepath.Join(d.cfg.DataDir, "dolt")
+	path := filepath.Join(configDir, "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		return "", fmt.Errorf("write dolt config: %w", err)
+	}
+	return path, nil
+}
+
+func (d *DoltServer) dataDir() string {
+	return filepath.Join(d.cfg.DataDir, "dolt", "data")
+}
+
+func (d *DoltServer) needsInit() bool {
+	_, err := os.Stat(filepath.Join(d.dataDir(), ".dolt"))
+	return os.IsNotExist(err)
+}
+
+func (d *DoltServer) initRepo() error {
+	cmd := exec.Command(d.cfg.DoltBin, "init")
+	cmd.Dir = d.dataDir()
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("dolt init: %w", err)
+	}
+	return nil
+}
+
+// Start initializes the Dolt data directory if needed, writes the config,
+// and launches dolt sql-server.
+func (d *DoltServer) Start(ctx context.Context) error {
+	if d.cfg.DoltBin == "" {
+		return fmt.Errorf("dolt start: binary not found (set HONEYCOMB_DOLT_BIN or add dolt to PATH)")
+	}
+
+	if d.needsInit() {
+		if err := d.initRepo(); err != nil {
+			return fmt.Errorf("dolt start: %w", err)
+		}
+	}
+
+	confPath, err := d.writeConfig()
+	if err != nil {
+		return fmt.Errorf("dolt start: %w", err)
+	}
+
+	d.cmd = exec.CommandContext(ctx, d.cfg.DoltBin, "sql-server", "--config", confPath)
+	d.cmd.Dir = d.dataDir()
+	d.cmd.Stdout = os.Stdout
+	d.cmd.Stderr = os.Stderr
+
+	if err := d.cmd.Start(); err != nil {
+		return fmt.Errorf("dolt start: %w", err)
+	}
+
+	// Goroutine owned by DoltServer.Start, collected by DoltServer.Stop.
+	d.done = make(chan error, 1)
+	go func() {
+		d.done <- d.cmd.Wait()
+	}()
+
+	return nil
+}
+
+// Stop sends SIGTERM to the Dolt server and waits up to 5 seconds
+// before SIGKILL. Safe to call multiple times.
+func (d *DoltServer) Stop() error {
+	if d.cmd == nil || d.cmd.Process == nil {
+		return nil
+	}
+
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		return nil
+	}
+
+	select {
+	case <-d.done:
+		return nil
+	case <-time.After(5 * time.Second):
+		if err := d.cmd.Process.Kill(); err != nil {
+			return fmt.Errorf("dolt kill: %w", err)
+		}
+		<-d.done
+		return nil
+	}
+}
+
+// HealthCheck connects to the Dolt SQL server and runs SELECT 1.
+func (d *DoltServer) HealthCheck(ctx context.Context) error {
+	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/", d.cfg.DoltPort)
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("dolt health: open: %w", err)
+	}
+	defer db.Close() //nolint:errcheck
+
+	db.SetConnMaxLifetime(2 * time.Second)
+	if err := db.PingContext(ctx); err != nil {
+		return fmt.Errorf("dolt health: ping: %w", err)
+	}
+	return nil
+}
+
+// createDatabase creates the honeycomb database if it doesn't exist.
+// Called by the Manager after Start; not yet wired up.
+//
+//nolint:unused
+func (d *DoltServer) createDatabase(ctx context.Context) error {
+	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/", d.cfg.DoltPort)
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("dolt create database: open: %w", err)
+	}
+	defer db.Close() //nolint:errcheck
+
+	_, err = db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS honeycomb")
+	if err != nil {
+		return fmt.Errorf("dolt create database: %w", err)
+	}
+	return nil
+}
