@@ -146,6 +146,13 @@ func cmdDown() error {
 	// The lock file proves the PID file owner is still alive. If we can
 	// acquire the lock, the substrate process has exited and the PID file
 	// is stale — clean it up instead of signaling a random process.
+	//
+	// Known limitation: there is a narrow TOCTOU race between the lock
+	// check and the signal. If the substrate exits and the PID is recycled
+	// in that microsecond window, we could signal the wrong process. The
+	// only way to fully close this is pidfd_send_signal (Linux 5.1+),
+	// which isn't portable. The flock narrows the window enough for
+	// practical safety.
 	if !isSubstrateRunning(cfg) {
 		os.Remove(pidPath) //nolint:errcheck
 		return fmt.Errorf("substrate is not running (removed stale PID file)")

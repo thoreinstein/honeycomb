@@ -144,3 +144,35 @@ func TestIntegration_ManagerUpDown(t *testing.T) {
 		assert.False(t, s.Healthy, "%s should be stopped", s.Name)
 	}
 }
+
+func TestIntegration_ManagerUpDownUpDown(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	skipIfNoBinary(t, "ngircd")
+	skipIfNoBinary(t, "leafnode")
+	skipIfNoBinary(t, "dolt")
+
+	cfg := integrationConfig(t)
+	mgr := NewManager(cfg)
+	ctx := context.Background()
+
+	// First cycle
+	require.NoError(t, mgr.Up(ctx))
+	for _, s := range mgr.Status() {
+		require.True(t, s.Healthy, "cycle 1: %s should be healthy: %s", s.Name, s.Error)
+	}
+	require.NoError(t, mgr.Down())
+
+	// Second cycle — verifies leafnode stopOnce reset and port re-bind.
+	require.NoError(t, mgr.Up(ctx))
+	for _, s := range mgr.Status() {
+		assert.True(t, s.Healthy, "cycle 2: %s should be healthy: %s", s.Name, s.Error)
+	}
+	require.NoError(t, mgr.Down())
+
+	// Everything should be stopped.
+	for _, s := range mgr.Status() {
+		assert.False(t, s.Healthy, "%s should be stopped after cycle 2", s.Name)
+	}
+}
