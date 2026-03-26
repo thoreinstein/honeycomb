@@ -5,6 +5,12 @@ import (
 	"strings"
 )
 
+// validStatuses maps status strings to their typed constant for validation.
+var validStatuses = map[string]Status{
+	string(StatusComplete): StatusComplete,
+	string(StatusFailed):   StatusFailed,
+}
+
 // FormatArticle formats an Article into an RFC 2822-compliant NNTP article.
 // Header values are sanitized to prevent injection. The body is not sanitized
 // (it's markdown content that may legitimately contain newlines).
@@ -73,10 +79,20 @@ func ParseArticle(raw string) (Article, error) {
 	}
 
 	// Validate required custom headers.
-	for _, required := range []string{HeaderStage, HeaderStatus} {
+	for _, required := range []string{HeaderStage, HeaderRun, HeaderTicket, HeaderStatus, HeaderRepo} {
 		if _, ok := headers[required]; !ok {
 			return Article{}, fmt.Errorf("parse article: missing required header %q", required)
 		}
+	}
+
+	// Validate Stage value.
+	if _, ok := validStages[headers[HeaderStage]]; !ok {
+		return Article{}, fmt.Errorf("parse article: unknown stage %q", headers[HeaderStage])
+	}
+
+	// Validate Status value.
+	if _, ok := validStatuses[headers[HeaderStatus]]; !ok {
+		return Article{}, fmt.Errorf("parse article: unknown status %q", headers[HeaderStatus])
 	}
 
 	return Article{
@@ -85,10 +101,10 @@ func ParseArticle(raw string) (Article, error) {
 		Subject:    headers["Subject"],
 		MessageID:  headers["Message-ID"],
 		Date:       headers["Date"],
-		Stage:      Stage(headers[HeaderStage]),
+		Stage:      validStages[headers[HeaderStage]],
 		RunID:      headers[HeaderRun],
 		TicketID:   headers[HeaderTicket],
-		Status:     Status(headers[HeaderStatus]),
+		Status:     validStatuses[headers[HeaderStatus]],
 		Parent:     headers[HeaderParent],
 		Repo:       headers[HeaderRepo],
 		Body:       body,
