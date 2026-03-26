@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -11,6 +12,17 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/substrate"
 )
+
+// isHCProcess checks whether the given PID belongs to an hc process
+// by inspecting the process command via ps. Portable across *nix.
+func isHCProcess(pid int) bool {
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	if err != nil {
+		return false
+	}
+	cmd := strings.TrimSpace(string(out))
+	return strings.Contains(cmd, "hc") || strings.Contains(cmd, "honeycomb")
+}
 
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage: hc <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n")
@@ -90,8 +102,18 @@ func cmdDown() error {
 		return fmt.Errorf("invalid PID in %s: %w", pidPath, err)
 	}
 
-	// FindProcess always succeeds on Unix; Signal reports if the process is gone.
+	// Verify the PID belongs to an hc process before signaling. A stale
+	// PID file after a crash could point at an unrelated process.
 	proc, _ := os.FindProcess(pid)
+	if err := proc.Signal(syscall.Signal(0)); err != nil {
+		os.Remove(pidPath)
+		return fmt.Errorf("process %d is not running (removed stale PID file)", pid)
+	}
+	if !isHCProcess(pid) {
+		os.Remove(pidPath)
+		return fmt.Errorf("PID %d is not an hc process (removed stale PID file)", pid)
+	}
+
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		return fmt.Errorf("send SIGTERM to %d: %w", pid, err)
 	}

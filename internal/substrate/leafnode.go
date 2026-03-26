@@ -74,7 +74,12 @@ func (l *Leafnode) Start(ctx context.Context) error {
 		return fmt.Errorf("leafnode start: listen %s: %w", addr, err)
 	}
 
+	// Reset lifecycle state for a clean start (supports Up/Down/Up cycles).
 	l.done = make(chan struct{})
+	l.stopOnce = sync.Once{}
+	l.mu.Lock()
+	l.procs = nil
+	l.mu.Unlock()
 
 	// Accept loop goroutine — owned by Leafnode.Start, stopped by Leafnode.Stop.
 	go l.acceptLoop(confPath)
