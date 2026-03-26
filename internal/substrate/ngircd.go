@@ -3,6 +3,7 @@ package substrate
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -110,7 +111,11 @@ func (n *NGIRCd) Stop() error {
 	}
 
 	if err := n.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		return nil
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+			<-n.done
+			return nil
+		}
+		return fmt.Errorf("ngircd signal: %w", err)
 	}
 
 	select {

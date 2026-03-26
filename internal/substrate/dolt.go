@@ -3,6 +3,7 @@ package substrate
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -108,7 +109,11 @@ func (d *DoltServer) Stop() error {
 	}
 
 	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		return nil
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+			<-d.done
+			return nil
+		}
+		return fmt.Errorf("dolt signal: %w", err)
 	}
 
 	select {
