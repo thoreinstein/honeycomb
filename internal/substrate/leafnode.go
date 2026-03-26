@@ -111,6 +111,15 @@ func (l *Leafnode) acceptLoop(ln net.Listener, done <-chan struct{}, confPath st
 			}
 		}
 
+		// Check done before wg.Add to prevent Add concurrent with Wait
+		// (which panics). If Stop has started, refuse the connection.
+		select {
+		case <-done:
+			conn.Close() //nolint:errcheck
+			return
+		default:
+		}
+
 		l.wg.Add(1)
 		go l.handleConnection(conn, confPath)
 	}

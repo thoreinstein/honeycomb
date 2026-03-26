@@ -18,7 +18,7 @@ import (
 type DoltServer struct {
 	cfg  Config
 	cmd  *exec.Cmd
-	done chan error // receives the result of cmd.Wait
+	done chan struct{} // closed when process exits
 }
 
 func (d *DoltServer) generateConfig() (string, error) {
@@ -83,7 +83,9 @@ func (d *DoltServer) Start(ctx context.Context) error {
 		return fmt.Errorf("dolt start: %w", err)
 	}
 
-	d.cmd = exec.CommandContext(ctx, d.cfg.DoltBin, "sql-server", "--config", confPath)
+	// Plain exec.Command (not CommandContext) so context cancellation
+	// doesn't SIGKILL the process — we want graceful SIGTERM via Stop().
+	d.cmd = exec.Command(d.cfg.DoltBin, "sql-server", "--config", confPath)
 	d.cmd.Dir = d.dataDir()
 	d.cmd.Stdout = os.Stdout
 	d.cmd.Stderr = os.Stderr
@@ -93,9 +95,19 @@ func (d *DoltServer) Start(ctx context.Context) error {
 	}
 
 	// Goroutine owned by DoltServer.Start, collected by DoltServer.Stop.
-	d.done = make(chan error, 1)
+	d.done = make(chan struct{})
 	go func() {
-		d.done <- d.cmd.Wait()
+		d.cmd.Wait() //nolint:errcheck // exit status not needed; done signals completion
+		close(d.done)
+	}()
+
+	// Wire context cancellation to graceful Stop.
+	go func() {
+		select {
+		case <-ctx.Done():
+			d.Stop() //nolint:errcheck
+		case <-d.done:
+		}
 	}()
 
 	return nil

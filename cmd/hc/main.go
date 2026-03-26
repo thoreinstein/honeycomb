@@ -60,7 +60,10 @@ func acquireLock(cfg substrate.Config) (*os.File, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close() //nolint:errcheck
-		return nil, fmt.Errorf("substrate is already running (lock held)")
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("substrate is already running (lock held)")
+		}
+		return nil, fmt.Errorf("flock lock file: %w", err)
 	}
 	return f, nil
 }

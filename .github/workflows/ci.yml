@@ -28,5 +28,5 @@ jobs:
       - name: Unit tests
         run: nix develop --command go test -short -count=1 ./...
 
-      - name: Integration tests
+      - name: Integration tests (skip if substrate binaries unavailable)
         run: nix develop --command go test -v -count=1 -timeout 120s ./...

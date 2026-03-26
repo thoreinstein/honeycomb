@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"text/template"
 	"time"
@@ -38,7 +39,7 @@ var ngircdConfigTmpl = template.Must(template.New("ngircd.conf").Parse(`
 type NGIRCd struct {
 	cfg  Config
 	cmd  *exec.Cmd
-	done chan error // receives the result of cmd.Wait
+	done chan struct{} // closed when process exits
 }
 
 type ngircdTemplateData struct {
@@ -85,8 +86,9 @@ func (n *NGIRCd) Start(ctx context.Context) error {
 		return fmt.Errorf("ngircd start: %w", err)
 	}
 
-	// -n = foreground (no daemonization)
-	n.cmd = exec.CommandContext(ctx, n.cfg.NGIRCdBin, "-n", "-f", confPath)
+	// Plain exec.Command (not CommandContext) so context cancellation
+	// doesn't SIGKILL the process — we want graceful SIGTERM via Stop().
+	n.cmd = exec.Command(n.cfg.NGIRCdBin, "-n", "-f", confPath)
 	n.cmd.Stdout = os.Stdout
 	n.cmd.Stderr = os.Stderr
 
@@ -95,9 +97,19 @@ func (n *NGIRCd) Start(ctx context.Context) error {
 	}
 
 	// Goroutine owned by NGIRCd.Start, collected by NGIRCd.Stop.
-	n.done = make(chan error, 1)
+	n.done = make(chan struct{})
 	go func() {
-		n.done <- n.cmd.Wait()
+		n.cmd.Wait() //nolint:errcheck // exit status not needed; done signals completion
+		close(n.done)
+	}()
+
+	// Wire context cancellation to graceful Stop.
+	go func() {
+		select {
+		case <-ctx.Done():
+			n.Stop() //nolint:errcheck
+		case <-n.done:
+		}
 	}()
 
 	return nil
@@ -135,7 +147,9 @@ func (n *NGIRCd) Stop() error {
 	}
 }
 
-// HealthCheck connects to the IRC port and verifies ngircd responds to PING.
+// HealthCheck connects to the IRC port and verifies ngircd is accepting
+// connections and responding. Sends PING and checks for any IRC response
+// (banner or PONG).
 func (n *NGIRCd) HealthCheck(ctx context.Context) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", n.cfg.IRCPort)
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
@@ -156,9 +170,16 @@ func (n *NGIRCd) HealthCheck(ctx context.Context) error {
 	}
 
 	buf := make([]byte, 512)
-	_, err = conn.Read(buf)
+	n2, err := conn.Read(buf)
 	if err != nil {
 		return fmt.Errorf("ngircd health: read response: %w", err)
+	}
+
+	// ngircd sends a banner (NOTICE) on connect, then PONG in response
+	// to our PING. Any IRC-like response proves the server is alive.
+	resp := string(buf[:n2])
+	if !strings.Contains(resp, "PONG") && !strings.Contains(resp, "NOTICE") && !strings.Contains(resp, "honeycomb") {
+		return fmt.Errorf("ngircd health: unexpected response: %s", resp)
 	}
 
 	return nil
