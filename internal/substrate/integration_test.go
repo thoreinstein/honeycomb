@@ -1,0 +1,146 @@
+package substrate
+
+import (
+	"context"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func skipIfNoBinary(t *testing.T, name string) {
+	t.Helper()
+	if _, err := exec.LookPath(name); err != nil {
+		t.Skipf("%s not found on PATH — skipping integration test", name)
+	}
+}
+
+func integrationConfig(t *testing.T) Config {
+	t.Helper()
+	cfg, err := DefaultConfig()
+	require.NoError(t, err)
+
+	// Use temp dir to avoid polluting ~/.honeycomb during tests.
+	cfg.DataDir = t.TempDir()
+
+	// Use non-standard ports to avoid conflicts with a running substrate.
+	cfg.IRCPort = 16667
+	cfg.NNTPPort = 11119
+	cfg.DoltPort = 13307
+
+	return cfg
+}
+
+func TestIntegration_NGIRCd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	skipIfNoBinary(t, "ngircd")
+
+	cfg := integrationConfig(t)
+	require.NoError(t, cfg.EnsureDataDirs())
+
+	n := &NGIRCd{cfg: cfg}
+	ctx := context.Background()
+
+	// Start
+	err := n.Start(ctx)
+	require.NoError(t, err)
+
+	// Health check with retries
+	err = waitForHealthy(ctx, "ngircd", n.HealthCheck, 10*time.Second)
+	assert.NoError(t, err)
+
+	// Stop
+	err = n.Stop()
+	assert.NoError(t, err)
+}
+
+func TestIntegration_Leafnode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	skipIfNoBinary(t, "leafnode")
+
+	cfg := integrationConfig(t)
+	require.NoError(t, cfg.EnsureDataDirs())
+
+	l := &Leafnode{cfg: cfg}
+	ctx := context.Background()
+
+	// Start
+	err := l.Start(ctx)
+	require.NoError(t, err)
+
+	// Health check with retries
+	err = waitForHealthy(ctx, "leafnode", l.HealthCheck, 10*time.Second)
+	assert.NoError(t, err)
+
+	// Stop
+	err = l.Stop()
+	assert.NoError(t, err)
+}
+
+func TestIntegration_DoltServer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	skipIfNoBinary(t, "dolt")
+
+	cfg := integrationConfig(t)
+	require.NoError(t, cfg.EnsureDataDirs())
+
+	d := &DoltServer{cfg: cfg}
+	ctx := context.Background()
+
+	// Start
+	err := d.Start(ctx)
+	require.NoError(t, err)
+
+	// Health check with retries
+	err = waitForHealthy(ctx, "dolt", d.HealthCheck, 15*time.Second)
+	assert.NoError(t, err)
+
+	// Create database
+	err = d.createDatabase(ctx)
+	assert.NoError(t, err)
+
+	// Stop
+	err = d.Stop()
+	assert.NoError(t, err)
+}
+
+func TestIntegration_ManagerUpDown(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	skipIfNoBinary(t, "ngircd")
+	skipIfNoBinary(t, "leafnode")
+	skipIfNoBinary(t, "dolt")
+
+	cfg := integrationConfig(t)
+	mgr := NewManager(cfg)
+	ctx := context.Background()
+
+	// Up
+	err := mgr.Up(ctx)
+	require.NoError(t, err)
+
+	// All services should be healthy
+	statuses := mgr.Status()
+	for _, s := range statuses {
+		assert.True(t, s.Healthy, "%s should be healthy: %s", s.Name, s.Error)
+	}
+
+	// Down
+	err = mgr.Down()
+	assert.NoError(t, err)
+
+	// Services should no longer be healthy
+	statuses = mgr.Status()
+	for _, s := range statuses {
+		assert.False(t, s.Healthy, "%s should be stopped", s.Name)
+	}
+}
