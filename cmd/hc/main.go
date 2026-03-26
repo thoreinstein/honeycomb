@@ -90,11 +90,8 @@ func cmdDown() error {
 		return fmt.Errorf("invalid PID in %s: %w", pidPath, err)
 	}
 
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("find process %d: %w", pid, err)
-	}
-
+	// FindProcess always succeeds on Unix; Signal reports if the process is gone.
+	proc, _ := os.FindProcess(pid)
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		return fmt.Errorf("send SIGTERM to %d: %w", pid, err)
 	}
