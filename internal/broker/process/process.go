@@ -56,7 +56,11 @@ func (m *Manager) Events() <-chan Event {
 // Start spawns a named subprocess. Returns error if the name is already
 // in use or the process fails to start. The subprocess inherits the
 // broker's stdout/stderr.
-func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...string) error {
+//
+// The context is not wired to the child's lifetime — use Stop() for
+// graceful shutdown. This matches the substrate pattern: CommandContext
+// would SIGKILL children when a request-scoped context expires.
+func (m *Manager) Start(_ context.Context, name string, cmd string, args ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -64,7 +68,9 @@ func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...st
 		return fmt.Errorf("process %q already running", name)
 	}
 
-	c := exec.CommandContext(ctx, cmd, args...)
+	// Plain exec.Command (not CommandContext) so the caller's context
+	// doesn't kill long-lived children. Stop() handles graceful shutdown.
+	c := exec.Command(cmd, args...)
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 
@@ -83,7 +89,6 @@ func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...st
 	// Owned by Start, cleaned up when process exits.
 	go func() {
 		err := c.Wait()
-		close(mp.done)
 
 		exitCode := 0
 		if err != nil {
@@ -95,9 +100,14 @@ func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...st
 			}
 		}
 
+		// Remove from map BEFORE closing done so Stop callers see
+		// consistent state — Running()/Status() won't report a stopped
+		// process, and re-Start with the same name won't fail.
 		m.mu.Lock()
 		delete(m.procs, name)
 		m.mu.Unlock()
+
+		close(mp.done)
 
 		m.events <- Event{
 			Name:     name,
