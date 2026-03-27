@@ -52,6 +52,14 @@ func TestList(t *testing.T) {
 			},
 		},
 		{
+			name:   "in-progress label maps to StatusInProgress",
+			status: StatusOpen,
+			output: `[{"number":3,"title":"WIP","body":"","state":"OPEN","assignees":[],"labels":[{"name":"in-progress"}]}]`,
+			want: []Issue{
+				{ID: "3", Status: StatusInProgress, Title: "WIP", Description: "", Assignee: ""},
+			},
+		},
+		{
 			name:   "empty list",
 			status: StatusOpen,
 			output: `[]`,
@@ -100,7 +108,7 @@ func TestList_PassesCorrectArgs(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, *calls, 1)
-	assert.Equal(t, []string{"gh", "issue", "list", "--repo", "theappiary/honeycomb", "--state", "open", "--json", "number,title,body,state,assignees", "--limit", "100"}, (*calls)[0])
+	assert.Equal(t, []string{"gh", "issue", "list", "--repo", "theappiary/honeycomb", "--state", "open", "--json", "number,title,body,state,assignees,labels", "--limit", "100"}, (*calls)[0])
 }
 
 func TestGet(t *testing.T) {
@@ -116,6 +124,12 @@ func TestGet(t *testing.T) {
 			number: "42",
 			output: `{"number":42,"title":"Fix bug","body":"Details here","state":"OPEN","assignees":[{"login":"bob"}]}`,
 			want:   Issue{ID: "42", Status: StatusOpen, Title: "Fix bug", Description: "Details here", Assignee: "bob"},
+		},
+		{
+			name:   "in-progress issue",
+			number: "15",
+			output: `{"number":15,"title":"WIP feat","body":"Working","state":"OPEN","assignees":[],"labels":[{"name":"in-progress"}]}`,
+			want:   Issue{ID: "15", Status: StatusInProgress, Title: "WIP feat", Description: "Working", Assignee: ""},
 		},
 		{
 			name:   "closed issue no assignee",
@@ -166,7 +180,7 @@ func TestGet_PassesCorrectArgs(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, *calls, 1)
-	assert.Equal(t, []string{"gh", "issue", "view", "42", "--repo", "theappiary/honeycomb", "--json", "number,title,body,state,assignees"}, (*calls)[0])
+	assert.Equal(t, []string{"gh", "issue", "view", "42", "--repo", "theappiary/honeycomb", "--json", "number,title,body,state,assignees,labels"}, (*calls)[0])
 }
 
 func TestAssign(t *testing.T) {

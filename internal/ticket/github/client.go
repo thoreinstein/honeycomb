@@ -55,10 +55,24 @@ type ghIssue struct {
 	Body      string       `json:"body"`
 	State     string       `json:"state"`
 	Assignees []ghAssignee `json:"assignees"`
+	Labels    []ghLabel    `json:"labels"`
 }
 
 type ghAssignee struct {
 	Login string `json:"login"`
+}
+
+type ghLabel struct {
+	Name string `json:"name"`
+}
+
+func (g ghIssue) hasLabel(name string) bool {
+	for _, l := range g.Labels {
+		if l.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (g ghIssue) toIssue() Issue {
@@ -66,6 +80,10 @@ func (g ghIssue) toIssue() Issue {
 	switch g.State {
 	case "CLOSED":
 		status = StatusClosed
+	default:
+		if g.hasLabel("in-progress") {
+			status = StatusInProgress
+		}
 	}
 
 	var assignee string
@@ -96,7 +114,7 @@ func statusToGHState(s Status) string {
 func (c *Client) Get(ctx context.Context, number string) (Issue, error) {
 	out, err := c.runner(ctx, "gh", "issue", "view", number,
 		"--repo", c.repo,
-		"--json", "number,title,body,state,assignees",
+		"--json", "number,title,body,state,assignees,labels",
 	)
 	if err != nil {
 		return Issue{}, fmt.Errorf("github get issue %s: %w", number, err)
@@ -150,7 +168,7 @@ func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
 	out, err := c.runner(ctx, "gh", "issue", "list",
 		"--repo", c.repo,
 		"--state", statusToGHState(status),
-		"--json", "number,title,body,state,assignees",
+		"--json", "number,title,body,state,assignees,labels",
 		"--limit", "100",
 	)
 	if err != nil {
