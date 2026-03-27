@@ -101,8 +101,7 @@ func TestStop(t *testing.T) {
 func TestStop_UnknownProcess(t *testing.T) {
 	mgr := NewManager()
 	err := mgr.Stop("nonexistent")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "not found")
+	assert.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestStopAll(t *testing.T) {
@@ -143,8 +142,7 @@ func TestStatus_Running(t *testing.T) {
 func TestStatus_UnknownProcess(t *testing.T) {
 	mgr := NewManager()
 	_, err := mgr.Status("nonexistent")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "not found")
+	assert.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestStopAll_ToleratesAlreadyExited(t *testing.T) {

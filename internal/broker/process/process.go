@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -16,7 +15,7 @@ import (
 type Event struct {
 	Name     string // process name
 	ExitCode int    // exit code, -1 if killed by signal
-	Err      error  // non-nil if wait failed
+	Err      error  // non-nil if process exited non-zero (*exec.ExitError) or wait failed
 }
 
 // ProcessStatus describes the state of a managed process.
@@ -31,6 +30,9 @@ type managedProcess struct {
 	cmd  *exec.Cmd
 	done chan struct{}
 }
+
+// ErrNotFound is returned when a process name is not in the manager.
+var ErrNotFound = errors.New("process not found")
 
 // Manager spawns and tracks named subprocesses, reporting exits on a channel.
 type Manager struct {
@@ -49,7 +51,8 @@ func NewManager() *Manager {
 
 // Events returns the read-only channel of process exit events.
 // The caller MUST consume this channel — exit goroutines block on send.
-// If the channel fills (buffer 16), process cleanup stalls.
+// If the channel fills (buffer 16), exit goroutines will block and leak,
+// but the process has already been removed from the manager and marked done.
 func (m *Manager) Events() <-chan Event {
 	return m.events
 }
@@ -86,16 +89,22 @@ func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...st
 	}
 	m.procs[name] = mp
 
-	// Wire context cancellation to graceful Stop, matching substrate behavior.
-	// Capture done locally to avoid racing with field replacement.
+	// Wire context cancellation to graceful SIGTERM, matching substrate behavior.
+	// Check pointer identity before signaling to avoid killing a later process
+	// that reuses the same name after this one exits.
 	done := mp.done
-	go func() {
+	go func(mp *managedProcess) {
 		select {
 		case <-ctx.Done():
-			m.Stop(name) //nolint:errcheck
+			m.mu.RLock()
+			current := m.procs[name]
+			m.mu.RUnlock()
+			if current == mp && mp.cmd.Process != nil {
+				mp.cmd.Process.Signal(syscall.SIGTERM) //nolint:errcheck
+			}
 		case <-done:
 		}
-	}()
+	}(mp)
 
 	// Goroutine waits for process exit and sends event.
 	// Owned by Start, cleaned up when process exits.
@@ -139,7 +148,7 @@ func (m *Manager) Stop(name string) error {
 	m.mu.RUnlock()
 
 	if !exists {
-		return fmt.Errorf("process %q not found", name)
+		return fmt.Errorf("process %q: %w", name, ErrNotFound)
 	}
 
 	if mp.cmd.Process == nil {
@@ -185,7 +194,7 @@ func (m *Manager) StopAll() error {
 	for _, name := range names {
 		if err := m.Stop(name); err != nil && firstErr == nil {
 			// Process may have exited between snapshot and Stop call.
-			if strings.Contains(err.Error(), "not found") {
+			if errors.Is(err, ErrNotFound) {
 				continue
 			}
 			firstErr = err
@@ -201,7 +210,7 @@ func (m *Manager) Status(name string) (ProcessStatus, error) {
 
 	mp, exists := m.procs[name]
 	if !exists {
-		return ProcessStatus{}, fmt.Errorf("process %q not found", name)
+		return ProcessStatus{}, fmt.Errorf("process %q: %w", name, ErrNotFound)
 	}
 
 	pid := 0
