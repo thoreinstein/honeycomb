@@ -34,3 +34,9 @@ repos:
         language: system
         types: [go]
         pass_filenames: false
+      - id: mockery
+        name: mockery
+        entry: mockery
+        language: system
+        types: [go]
+        pass_filenames: false
