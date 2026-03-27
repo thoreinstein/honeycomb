@@ -72,19 +72,90 @@ func TestDefaultConfig_UserGroup(t *testing.T) {
 }
 
 func TestEnsureDataDirs(t *testing.T) {
-	tmpDir := t.TempDir()
-	cfg := Config{DataDir: tmpDir}
+	dir := t.TempDir()
+	cfg := Config{DataDir: dir}
 
 	err := cfg.EnsureDataDirs()
 	require.NoError(t, err)
 
-	for _, sub := range []string{
-		"leafnode",
-		filepath.Join("leafnode", "spool"),
-		filepath.Join("dolt", "data"),
-	} {
-		info, err := os.Stat(filepath.Join(tmpDir, sub))
-		require.NoError(t, err, "expected directory %s to exist", sub)
-		assert.True(t, info.IsDir())
+	expectedDirs := []string{
+		dir,
+		filepath.Join(dir, "leafnode"),
+		filepath.Join(dir, "leafnode", "spool"),
+		filepath.Join(dir, "leafnode", "spool", "failed.postings"),
+		filepath.Join(dir, "leafnode", "spool", "interesting.groups"),
+		filepath.Join(dir, "leafnode", "spool", "leaf.node"),
+		filepath.Join(dir, "leafnode", "spool", "out.going"),
+		filepath.Join(dir, "leafnode", "spool", "message.id"),
+		filepath.Join(dir, "dolt", "data"),
 	}
+	for _, d := range expectedDirs {
+		assert.DirExists(t, d, "expected dir %s", d)
+	}
+}
+
+func TestEnsureDataDirs_Idempotent(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{DataDir: dir}
+
+	require.NoError(t, cfg.EnsureDataDirs())
+	require.NoError(t, cfg.EnsureDataDirs()) // second call should not error
+}
+
+func TestEnvPort(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    int
+		wantErr string
+	}{
+		{name: "unset", value: "", want: 9999},
+		{name: "valid", value: "8080", want: 8080},
+		{name: "not a number", value: "abc", wantErr: "invalid port"},
+		{name: "zero", value: "0", wantErr: "out of range"},
+		{name: "negative", value: "-1", wantErr: "out of range"},
+		{name: "too high", value: "65536", wantErr: "out of range"},
+		{name: "max valid", value: "65535", want: 65535},
+		{name: "min valid", value: "1", want: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key := "TEST_ENVPORT_" + tt.name
+			if tt.value != "" {
+				t.Setenv(key, tt.value)
+			}
+
+			dst := 9999
+			err := envPort(key, &dst)
+
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, dst)
+			}
+		})
+	}
+}
+
+func TestResolveBin(t *testing.T) {
+	t.Run("env var override", func(t *testing.T) {
+		t.Setenv("TEST_BIN_PATH", "/custom/path/bin")
+		got := resolveBin("nonexistent-binary", "TEST_BIN_PATH")
+		assert.Equal(t, "/custom/path/bin", got)
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		t.Setenv("TEST_BIN_EMPTY", "")
+		got := resolveBin("definitely-not-a-real-binary-xyz", "TEST_BIN_EMPTY")
+		assert.Empty(t, got)
+	})
+
+	t.Run("found on PATH", func(t *testing.T) {
+		// "go" should always be on PATH in this environment
+		got := resolveBin("go", "TEST_BIN_GO_UNUSED")
+		assert.NotEmpty(t, got)
+	})
 }
