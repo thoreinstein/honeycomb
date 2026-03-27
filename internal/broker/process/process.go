@@ -1,0 +1,195 @@
+package process
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Event reports a process exit to the broker.
+type Event struct {
+	Name     string // process name
+	ExitCode int    // exit code, -1 if killed by signal
+	Err      error  // non-nil if wait failed
+}
+
+// ProcessStatus describes the state of a managed process.
+type ProcessStatus struct {
+	Name    string
+	Running bool
+	PID     int
+}
+
+type managedProcess struct {
+	name string
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+// Manager spawns and tracks named subprocesses, reporting exits on a channel.
+type Manager struct {
+	mu     sync.RWMutex
+	procs  map[string]*managedProcess
+	events chan Event
+}
+
+// NewManager creates a process manager with a buffered events channel.
+func NewManager() *Manager {
+	return &Manager{
+		procs:  make(map[string]*managedProcess),
+		events: make(chan Event, 16),
+	}
+}
+
+// Events returns the read-only channel of process exit events.
+func (m *Manager) Events() <-chan Event {
+	return m.events
+}
+
+// Start spawns a named subprocess. Returns error if the name is already
+// in use or the process fails to start. The subprocess inherits the
+// broker's stdout/stderr.
+func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.procs[name]; exists {
+		return fmt.Errorf("process %q already running", name)
+	}
+
+	c := exec.CommandContext(ctx, cmd, args...)
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+
+	if err := c.Start(); err != nil {
+		return fmt.Errorf("start process %q: %w", name, err)
+	}
+
+	mp := &managedProcess{
+		name: name,
+		cmd:  c,
+		done: make(chan struct{}),
+	}
+	m.procs[name] = mp
+
+	// Goroutine waits for process exit and sends event.
+	// Owned by Start, cleaned up when process exits.
+	go func() {
+		err := c.Wait()
+		close(mp.done)
+
+		exitCode := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				exitCode = -1
+			}
+		}
+
+		m.mu.Lock()
+		delete(m.procs, name)
+		m.mu.Unlock()
+
+		m.events <- Event{
+			Name:     name,
+			ExitCode: exitCode,
+			Err:      err,
+		}
+	}()
+
+	return nil
+}
+
+// Stop sends SIGTERM to the named process and waits up to 5 seconds
+// before SIGKILL. Returns error if process not found.
+func (m *Manager) Stop(name string) error {
+	m.mu.RLock()
+	mp, exists := m.procs[name]
+	m.mu.RUnlock()
+
+	if !exists {
+		return fmt.Errorf("process %q not found", name)
+	}
+
+	if mp.cmd.Process == nil {
+		return nil
+	}
+
+	if err := mp.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+			<-mp.done
+			return nil
+		}
+		return fmt.Errorf("signal process %q: %w", name, err)
+	}
+
+	select {
+	case <-mp.done:
+	case <-time.After(5 * time.Second):
+		if err := mp.cmd.Process.Kill(); err != nil {
+			return fmt.Errorf("kill process %q: %w", name, err)
+		}
+		<-mp.done
+	}
+
+	return nil
+}
+
+// StopAll stops all running processes. Returns the first error encountered.
+func (m *Manager) StopAll() error {
+	m.mu.RLock()
+	names := make([]string, 0, len(m.procs))
+	for name := range m.procs {
+		names = append(names, name)
+	}
+	m.mu.RUnlock()
+
+	var firstErr error
+	for _, name := range names {
+		if err := m.Stop(name); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// Status returns the status of a named process.
+func (m *Manager) Status(name string) (ProcessStatus, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	mp, exists := m.procs[name]
+	if !exists {
+		return ProcessStatus{}, fmt.Errorf("process %q not found", name)
+	}
+
+	pid := 0
+	if mp.cmd.Process != nil {
+		pid = mp.cmd.Process.Pid
+	}
+
+	return ProcessStatus{
+		Name:    name,
+		Running: true,
+		PID:     pid,
+	}, nil
+}
+
+// Running returns the names of all currently running processes.
+func (m *Manager) Running() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	names := make([]string, 0, len(m.procs))
+	for name := range m.procs {
+		names = append(names, name)
+	}
+	return names
+}
