@@ -145,10 +145,16 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 
 		if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
 			t.Transition(task.EventStageFailed) //nolint:errcheck
-			continue
+		} else {
+			b.procs[name] = t.ID
 		}
+	}
 
-		b.procs[name] = t.ID
+	// Prune any tasks that reached a terminal state during dispatch.
+	for id, t := range b.tasks {
+		if t.State == task.StateCompleted || t.State == task.StateFailed {
+			delete(b.tasks, id)
+		}
 	}
 }
 
@@ -185,19 +191,17 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		name := processName(t.ID, t.Stage)
 		cmd, args := b.stageCmd(t.Stage, t.ID)
 
-		if err := t.Transition(task.EventStageStarted); err != nil {
-			return
+		if err := t.Transition(task.EventStageStarted); err == nil {
+			if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+			} else {
+				b.procs[name] = t.ID
+			}
 		}
-
-		if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
-			t.Transition(task.EventStageFailed) //nolint:errcheck
-			return
-		}
-
-		b.procs[name] = t.ID
 	}
 
 	// Prune terminal tasks from the active map to prevent unbounded growth.
+	// This runs unconditionally so no early-return path can skip cleanup.
 	if t.State == task.StateCompleted || t.State == task.StateFailed {
 		delete(b.tasks, taskID)
 	}
