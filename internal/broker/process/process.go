@@ -89,9 +89,9 @@ func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...st
 	}
 	m.procs[name] = mp
 
-	// Wire context cancellation to graceful SIGTERM, matching substrate behavior.
-	// Check pointer identity before signaling to avoid killing a later process
-	// that reuses the same name after this one exits.
+	// Wire context cancellation to graceful SIGTERM + SIGKILL, matching
+	// the substrate pattern. Check pointer identity before signaling to
+	// avoid killing a later process that reuses the same name.
 	done := mp.done
 	go func(mp *managedProcess) {
 		select {
@@ -99,8 +99,21 @@ func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...st
 			m.mu.RLock()
 			current := m.procs[name]
 			m.mu.RUnlock()
-			if current == mp && mp.cmd.Process != nil {
-				mp.cmd.Process.Signal(syscall.SIGTERM) //nolint:errcheck
+			if current != mp || mp.cmd.Process == nil {
+				return
+			}
+			mp.cmd.Process.Signal(syscall.SIGTERM) //nolint:errcheck
+
+			// Wait for graceful exit or escalate to SIGKILL.
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				m.mu.RLock()
+				current = m.procs[name]
+				m.mu.RUnlock()
+				if current == mp && mp.cmd.Process != nil {
+					mp.cmd.Process.Kill() //nolint:errcheck
+				}
 			}
 		case <-done:
 		}
