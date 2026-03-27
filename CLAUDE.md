@@ -48,6 +48,7 @@ go build ./...
 go test ./...
 go test -race ./...          # race detector for concurrency
 go test -v ./internal/...    # verbose
+go test -tags integration ./internal/substrate/... -timeout 120s  # substrate lifecycle (needs nix develop)
 
 # Lint
 golangci-lint run ./...
@@ -118,6 +119,7 @@ cmd/                         # Binary entry points
 internal/                    # Private packages
   substrate/                 # ngircd, leafnode, dolt management
   protocol/                  # Inter-stage message contract (IRC signals + NNTP articles)
+  testutil/                  # Test helpers (RequireSubstrate, etc.)
   broker/                    # Bot broker — process management
   engine/                    # Workflow engine — pipeline interpreter
   coordinator/               # Coordinator LLM — routing fallback
@@ -134,6 +136,8 @@ scripts/                     # Shell utilities (on PATH via flake.nix)
 - **Concurrency:** document goroutine ownership. Use `sync.RWMutex` for shutdown boundaries (see Appiary patterns).
 - **NNTP/IRC:** sanitize all protocol parameters — strip CR/LF before transmission to prevent injection.
 - **Tests:** use `testify/assert` for assertions. Use table-driven tests where there are 3+ cases.
+- **Integration tests:** use `//go:build integration` tag. Use per-service skip helpers from `internal/testutil` (`RequireDolt`, `RequireNGIRCd`, `RequireLeafnode`, `RequireSubstrate`).
+- **Mocks:** mockery v3 config in `.mockery.yml`. Add new interfaces to `packages` map; mocks regenerate via pre-commit hook.
 - **Interfaces:** define on the consumer side, not the provider side.
 - **Message-IDs:** use `@honeycomb.local` domain for locally-generated NNTP articles.
 - **Protocol contract:** `internal/protocol/` is pure types + format/parse — no network I/O. Consumers import it; actual send/receive lives in higher-level packages.
@@ -145,6 +149,7 @@ scripts/                     # Shell utilities (on PATH via flake.nix)
 - **ngIRCd on macOS:** silently fails to write PID file if it can't drop to `nobody`. Set `ServerUID` and `ServerGID` in `ngircd.conf` to your local user/group.
 - **leafnode getpeername:** requires real TCP sockets, not pipes. Use a Go daemon wrapper (see Appiary's `cmd/leafnode-daemon` pattern).
 - **`GROUPS` in Bash:** reserved read-only variable. Don't use it in scripts.
+- **mockery v3 empty config:** exits non-zero with "no packages specified" when `packages: {}` is empty. Pre-commit hook handles this; don't add dummy packages to work around it.
 
 ## Documentation
 
