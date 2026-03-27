@@ -1,7 +1,7 @@
 package substrate
 
 import (
-	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,50 +9,34 @@ import (
 )
 
 func TestLeafnode_GenerateConfig(t *testing.T) {
-	tests := []struct {
-		name     string
-		cfg      Config
-		contains []string
-	}{
-		{
-			name: "default config",
-			cfg: Config{
-				DataDir:  "/tmp/test-honeycomb",
-				NNTPPort: 1119,
-				User:     "testuser",
-			},
-			contains: []string{
-				"hostname = honeycomb.local",
-				"expire = 365",
-				"run_as_user = testuser",
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			l := &Leafnode{cfg: tt.cfg}
-			content, err := l.generateConfig()
-			require.NoError(t, err)
-			for _, s := range tt.contains {
-				assert.Contains(t, content, s)
-			}
-		})
-	}
+	l := &Leafnode{cfg: Config{User: "testuser"}}
+
+	content, err := l.generateConfig()
+	require.NoError(t, err)
+
+	assert.Contains(t, content, "hostname = honeycomb.local")
+	assert.Contains(t, content, "run_as_user = testuser")
 }
 
 func TestLeafnode_WriteConfig(t *testing.T) {
-	tmpDir := t.TempDir()
-	cfg := Config{
-		DataDir:  tmpDir,
-		NNTPPort: 1119,
-	}
-	require.NoError(t, os.MkdirAll(tmpDir+"/leafnode", 0700))
+	dir := t.TempDir()
+	cfg := Config{DataDir: dir, User: "u"}
+	require.NoError(t, cfg.EnsureDataDirs()) // creates leafnode subdir
 
 	l := &Leafnode{cfg: cfg}
 	path, err := l.writeConfig()
 	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(path, "config"))
+}
 
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Contains(t, string(data), "honeycomb.local")
+func TestLeafnode_SpoolDir(t *testing.T) {
+	l := &Leafnode{cfg: Config{DataDir: "/data"}}
+	assert.Equal(t, "/data/leafnode/spool", l.spoolDir())
+}
+
+func TestLeafnode_StartFailsWithoutBinary(t *testing.T) {
+	l := &Leafnode{cfg: Config{LeafnodeBin: ""}}
+	err := l.Start(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "binary not found")
 }

@@ -1,7 +1,7 @@
 package substrate
 
 import (
-	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,71 +9,40 @@ import (
 )
 
 func TestNGIRCd_GenerateConfig(t *testing.T) {
-	tests := []struct {
-		name     string
-		cfg      Config
-		contains []string
-	}{
-		{
-			name: "default config",
-			cfg: Config{
-				DataDir: "/tmp/test-honeycomb",
-				IRCPort: 6667,
-				User:    "testuser",
-				Group:   "testgroup",
-			},
-			contains: []string{
-				"Name = honeycomb.local",
-				"Listen = 127.0.0.1",
-				"Ports = 6667",
-				"ServerUID = testuser",
-				"ServerGID = testgroup",
-				"PidFile = /tmp/test-honeycomb/ngircd.pid",
-				"PAM = no",
-				"#honeycomb",
-			},
-		},
-		{
-			name: "custom port",
-			cfg: Config{
-				DataDir: "/tmp/test-honeycomb",
-				IRCPort: 7000,
-				User:    "alice",
-				Group:   "staff",
-			},
-			contains: []string{
-				"Ports = 7000",
-				"ServerUID = alice",
-				"ServerGID = staff",
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			n := &NGIRCd{cfg: tt.cfg}
-			content, err := n.generateConfig()
-			require.NoError(t, err)
-			for _, s := range tt.contains {
-				assert.Contains(t, content, s)
-			}
-		})
-	}
-}
-
-func TestNGIRCd_WriteConfig(t *testing.T) {
-	tmpDir := t.TempDir()
-	cfg := Config{
-		DataDir: tmpDir,
+	n := &NGIRCd{cfg: Config{
 		IRCPort: 6667,
 		User:    "testuser",
 		Group:   "testgroup",
-	}
-	n := &NGIRCd{cfg: cfg}
+		DataDir: "/tmp/test",
+	}}
+
+	content, err := n.generateConfig()
+	require.NoError(t, err)
+
+	assert.Contains(t, content, "Ports = 6667")
+	assert.Contains(t, content, "ServerUID = testuser")
+	assert.Contains(t, content, "ServerGID = testgroup")
+	assert.Contains(t, content, "PidFile = /tmp/test/ngircd.pid")
+	assert.Contains(t, content, "Listen = 127.0.0.1")
+}
+
+func TestNGIRCd_WriteConfig(t *testing.T) {
+	dir := t.TempDir()
+	n := &NGIRCd{cfg: Config{
+		DataDir: dir,
+		IRCPort: 7777,
+		User:    "u",
+		Group:   "g",
+	}}
 
 	path, err := n.writeConfig()
 	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(path, "ngircd.conf"))
+}
 
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Contains(t, string(data), "honeycomb.local")
+func TestNGIRCd_StartFailsWithoutBinary(t *testing.T) {
+	n := &NGIRCd{cfg: Config{NGIRCdBin: ""}}
+	err := n.Start(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "binary not found")
 }

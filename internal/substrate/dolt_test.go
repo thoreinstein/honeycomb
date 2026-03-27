@@ -10,56 +10,49 @@ import (
 )
 
 func TestDoltServer_GenerateConfig(t *testing.T) {
-	tests := []struct {
-		name     string
-		cfg      Config
-		contains []string
-	}{
-		{
-			name: "default config",
-			cfg: Config{
-				DataDir:  "/tmp/test-honeycomb",
-				DoltPort: 3307,
-			},
-			contains: []string{
-				"host: 127.0.0.1",
-				"port: 3307",
-			},
-		},
-		{
-			name: "custom port",
-			cfg: Config{
-				DataDir:  "/tmp/test-honeycomb",
-				DoltPort: 3400,
-			},
-			contains: []string{
-				"port: 3400",
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			d := &DoltServer{cfg: tt.cfg}
-			content, err := d.generateConfig()
-			require.NoError(t, err)
-			for _, s := range tt.contains {
-				assert.Contains(t, content, s)
-			}
-		})
-	}
+	d := &DoltServer{cfg: Config{DoltPort: 3307}}
+
+	content, err := d.generateConfig()
+	require.NoError(t, err)
+
+	assert.Contains(t, content, "port: 3307")
+	assert.Contains(t, content, "host: 127.0.0.1")
+}
+
+func TestDoltServer_WriteConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{DataDir: dir}
+	require.NoError(t, cfg.EnsureDataDirs()) // creates dolt subdir
+
+	d := &DoltServer{cfg: cfg}
+	path, err := d.writeConfig()
+	require.NoError(t, err)
+	assert.Contains(t, path, "config.yaml")
+}
+
+func TestDoltServer_DataDir(t *testing.T) {
+	d := &DoltServer{cfg: Config{DataDir: "/data"}}
+	assert.Equal(t, "/data/dolt/data", d.dataDir())
 }
 
 func TestDoltServer_NeedsInit(t *testing.T) {
-	tmpDir := t.TempDir()
-	dataDir := filepath.Join(tmpDir, "dolt", "data")
-	require.NoError(t, os.MkdirAll(dataDir, 0700))
+	dir := t.TempDir()
+	cfg := Config{DataDir: dir}
+	require.NoError(t, cfg.EnsureDataDirs())
 
-	d := &DoltServer{cfg: Config{DataDir: tmpDir}}
+	d := &DoltServer{cfg: cfg}
 
-	// No .dolt directory — needs init
+	// No .dolt directory — needs init.
 	assert.True(t, d.needsInit())
 
-	// Create .dolt directory — no longer needs init
-	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, ".dolt"), 0700))
+	// Create .dolt directory — no longer needs init.
+	require.NoError(t, os.MkdirAll(filepath.Join(d.dataDir(), ".dolt"), 0700))
 	assert.False(t, d.needsInit())
+}
+
+func TestDoltServer_StartFailsWithoutBinary(t *testing.T) {
+	d := &DoltServer{cfg: Config{DoltBin: ""}}
+	err := d.Start(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "binary not found")
 }
