@@ -19,7 +19,7 @@ func findRepoConfig(startDir string) string {
 			return candidate
 		}
 		if !os.IsNotExist(err) {
-			return "" // permission error or other — stop walking
+			return candidate // stop walking; let mergeFromTOML surface the real error
 		}
 
 		parent := filepath.Dir(dir)

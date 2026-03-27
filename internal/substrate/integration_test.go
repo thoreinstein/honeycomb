@@ -18,9 +18,11 @@ func testConfig(t *testing.T) *config.Config {
 
 	// Use isolated home/workdir/env so local developer config
 	// doesn't affect test results.
+	noEnv := func(string) string { return "" }
 	cfg, err := config.Resolve(
 		config.WithHomeDir(t.TempDir()),
 		config.WithWorkDir(t.TempDir()),
+		config.WithEnvFunc(noEnv),
 	)
 	require.NoError(t, err)
 
