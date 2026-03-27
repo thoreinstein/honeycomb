@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -57,10 +58,10 @@ func (m *Manager) Events() <-chan Event {
 // in use or the process fails to start. The subprocess inherits the
 // broker's stdout/stderr.
 //
-// The context is not wired to the child's lifetime — use Stop() for
-// graceful shutdown. This matches the substrate pattern: CommandContext
-// would SIGKILL children when a request-scoped context expires.
-func (m *Manager) Start(_ context.Context, name string, cmd string, args ...string) error {
+// Context cancellation triggers a graceful Stop (SIGTERM), matching the
+// substrate pattern. The child is NOT started via CommandContext (which
+// would SIGKILL on cancel) — instead a goroutine watches ctx.Done().
+func (m *Manager) Start(ctx context.Context, name string, cmd string, args ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -84,6 +85,17 @@ func (m *Manager) Start(_ context.Context, name string, cmd string, args ...stri
 		done: make(chan struct{}),
 	}
 	m.procs[name] = mp
+
+	// Wire context cancellation to graceful Stop, matching substrate behavior.
+	// Capture done locally to avoid racing with field replacement.
+	done := mp.done
+	go func() {
+		select {
+		case <-ctx.Done():
+			m.Stop(name) //nolint:errcheck
+		case <-done:
+		}
+	}()
 
 	// Goroutine waits for process exit and sends event.
 	// Owned by Start, cleaned up when process exits.
@@ -158,7 +170,9 @@ func (m *Manager) Stop(name string) error {
 	return nil
 }
 
-// StopAll stops all running processes. Returns the first error encountered.
+// StopAll stops all running processes. Returns the first real error
+// encountered. Processes that exit on their own during shutdown are
+// treated as success (not-found is not an error during StopAll).
 func (m *Manager) StopAll() error {
 	m.mu.RLock()
 	names := make([]string, 0, len(m.procs))
@@ -170,6 +184,10 @@ func (m *Manager) StopAll() error {
 	var firstErr error
 	for _, name := range names {
 		if err := m.Stop(name); err != nil && firstErr == nil {
+			// Process may have exited between snapshot and Stop call.
+			if strings.Contains(err.Error(), "not found") {
+				continue
+			}
 			firstErr = err
 		}
 	}
