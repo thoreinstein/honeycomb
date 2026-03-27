@@ -123,7 +123,7 @@ internal/                    # Private packages
   protocol/                  # Inter-stage message contract (IRC signals + NNTP articles)
   testutil/                  # Test helpers (RequireSubstrate, etc.)
   ticket/github/             # GitHub Issues adapter (wraps gh CLI)
-  broker/                    # Bot broker — process management
+  broker/                    # Bot broker — event loop, task dispatch, state transitions
     task/                    # Task state machine (6-state lifecycle)
     process/                 # Subprocess manager (named processes, exit events channel)
   engine/                    # Workflow engine — pipeline interpreter
