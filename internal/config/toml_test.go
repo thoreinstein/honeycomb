@@ -95,6 +95,24 @@ func TestMergeFromTOML_EmptyFile(t *testing.T) {
 	assert.Equal(t, 6667, cfg.IRCPort, "empty file should not change anything")
 }
 
+func TestResolve_InvalidPortInTOML(t *testing.T) {
+	home := t.TempDir()
+	configDir := filepath.Join(home, ".config", "honeycomb")
+	require.NoError(t, os.MkdirAll(configDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(`
+[substrate]
+irc_port = 99999
+`), 0600))
+
+	_, err := Resolve(
+		WithHomeDir(home),
+		WithWorkDir(t.TempDir()),
+		WithEnvFunc(noEnv),
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "out of range")
+}
+
 func TestResolve_UserConfigOverridesDefaults(t *testing.T) {
 	home := t.TempDir()
 	configDir := filepath.Join(home, ".config", "honeycomb")

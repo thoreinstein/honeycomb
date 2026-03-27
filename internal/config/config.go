@@ -143,7 +143,25 @@ func Resolve(opts ...Option) (*Config, error) {
 		cfg.DoltBin = resolveBin("dolt", "HONEYCOMB_DOLT_BIN", o.envFunc)
 	}
 
+	// Validate ports after all layers have merged.
+	if err := validatePort("irc_port", cfg.IRCPort); err != nil {
+		return nil, err
+	}
+	if err := validatePort("nntp_port", cfg.NNTPPort); err != nil {
+		return nil, err
+	}
+	if err := validatePort("dolt_port", cfg.DoltPort); err != nil {
+		return nil, err
+	}
+
 	return cfg, nil
+}
+
+func validatePort(name string, port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("%s: port %d out of range (1-65535)", name, port)
+	}
+	return nil
 }
 
 func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
