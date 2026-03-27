@@ -27,9 +27,10 @@ type Broker struct {
 	mu       sync.RWMutex
 	procMgr  *process.Manager
 	tasks    map[string]*task.Task // keyed by task ID
-	procs    map[string]string     // process name → task ID
-	stages   []protocol.Stage
-	stageCmd StageCommand
+	procs      map[string]string     // process name → task ID
+	stages     []protocol.Stage
+	stageCmd   StageCommand
+	submitCh   chan struct{} // signals Run to dispatch newly queued tasks
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -40,6 +41,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		procs:    make(map[string]string),
 		stages:   stages,
 		stageCmd: DefaultStageCommand,
+		submitCh: make(chan struct{}, 1),
 	}
 }
 
@@ -59,6 +61,13 @@ func (b *Broker) Submit(ticketID string) (string, error) {
 	b.mu.Lock()
 	b.tasks[taskID] = t
 	b.mu.Unlock()
+
+	// Signal Run to dispatch the new task. Non-blocking so Submit
+	// never stalls if Run isn't listening yet.
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
+	}
 
 	return taskID, nil
 }
@@ -84,6 +93,8 @@ func (b *Broker) Run(ctx context.Context) error {
 		select {
 		case event := <-b.procMgr.Events():
 			b.handleProcessExit(ctx, event)
+		case <-b.submitCh:
+			b.dispatchQueued(ctx)
 		case <-ctx.Done():
 			return b.procMgr.StopAll()
 		}

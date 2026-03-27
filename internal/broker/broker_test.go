@@ -142,8 +142,8 @@ func TestRun_MultipleTasks(t *testing.T) {
 		if len(tasks) != 2 {
 			return false
 		}
-		for _, t := range tasks {
-			if t.State != task.StateCompleted {
+		for _, tk := range tasks {
+			if tk.State != task.StateCompleted {
 				return false
 			}
 		}
