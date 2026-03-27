@@ -34,12 +34,16 @@ type Broker struct {
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
+// Panics if stages is empty — a pipeline must have at least one stage.
 func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
+	if len(stages) == 0 {
+		panic("broker: stages cannot be empty")
+	}
 	return &Broker{
 		procMgr:  procMgr,
 		tasks:    make(map[string]*task.Task),
 		procs:    make(map[string]string),
-		stages:   stages,
+		stages:   append([]protocol.Stage(nil), stages...),
 		stageCmd: DefaultStageCommand,
 		submitCh: make(chan struct{}, 1),
 	}
@@ -72,15 +76,31 @@ func (b *Broker) Submit(ticketID string) (string, error) {
 	return taskID, nil
 }
 
-// Tasks returns a snapshot (copies) of all active tasks.
+// TaskStatus is a read-only snapshot of a task's current state.
+// Contains no shared slices — safe for concurrent access.
+type TaskStatus struct {
+	ID         string
+	TicketID   string
+	State      task.State
+	Stage      protocol.Stage
+	RetryCount int
+}
+
+// Tasks returns a snapshot of all active tasks.
 // Safe to read from any goroutine without additional locking.
-func (b *Broker) Tasks() []task.Task {
+func (b *Broker) Tasks() []TaskStatus {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	result := make([]task.Task, 0, len(b.tasks))
+	result := make([]TaskStatus, 0, len(b.tasks))
 	for _, t := range b.tasks {
-		result = append(result, *t)
+		result = append(result, TaskStatus{
+			ID:         t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+		})
 	}
 	return result
 }
