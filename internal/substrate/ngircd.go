@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"text/template"
 	"time"
+
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 var ngircdConfigTmpl = template.Must(template.New("ngircd.conf").Parse(`
@@ -38,7 +40,7 @@ var ngircdConfigTmpl = template.Must(template.New("ngircd.conf").Parse(`
 
 // NGIRCd manages the lifecycle of an ngircd IRC server process.
 type NGIRCd struct {
-	cfg      Config
+	cfg      *config.Config
 	cmd      *exec.Cmd
 	done     chan struct{} // closed when process exits
 	stopOnce sync.Once

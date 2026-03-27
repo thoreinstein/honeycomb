@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 // Leafnode manages a TCP listener that spawns per-connection leafnode
@@ -17,7 +19,7 @@ import (
 // getpeername() on its stdin — which fails with pipes but works with
 // real TCP sockets. This is standard POSIX and portable across *nix.
 type Leafnode struct {
-	cfg      Config
+	cfg      *config.Config
 	listener net.Listener
 
 	mu       sync.Mutex  // guards procs and stopping flag

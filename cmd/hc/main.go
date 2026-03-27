@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/substrate"
 )
 
@@ -45,14 +46,14 @@ func main() {
 }
 
 // lockPath returns the path to the flock file used to prove PID ownership.
-func lockPath(cfg substrate.Config) string {
+func lockPath(cfg *config.Config) string {
 	return filepath.Join(cfg.DataDir, "honeycomb.lock")
 }
 
 // acquireLock takes an exclusive flock on honeycomb.lock and returns the
 // open file. The lock is held for the lifetime of the file descriptor —
 // closing it (or process exit) releases it automatically.
-func acquireLock(cfg substrate.Config) (*os.File, error) {
+func acquireLock(cfg *config.Config) (*os.File, error) {
 	path := lockPath(cfg)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -71,7 +72,7 @@ func acquireLock(cfg substrate.Config) (*os.File, error) {
 // isSubstrateRunning tries a non-blocking flock. If it succeeds, nothing
 // holds the lock (substrate is not running). If it fails with EWOULDBLOCK,
 // the substrate process is alive and holds the lock.
-func isSubstrateRunning(cfg substrate.Config) bool {
+func isSubstrateRunning(cfg *config.Config) bool {
 	f, err := os.OpenFile(lockPath(cfg), os.O_RDWR, 0600)
 	if err != nil {
 		return false
@@ -92,7 +93,7 @@ func isSubstrateRunning(cfg substrate.Config) bool {
 }
 
 func cmdUp() error {
-	cfg, err := substrate.DefaultConfig()
+	cfg, err := config.Resolve()
 	if err != nil {
 		return err
 	}
@@ -147,7 +148,7 @@ func cmdUp() error {
 }
 
 func cmdDown() error {
-	cfg, err := substrate.DefaultConfig()
+	cfg, err := config.Resolve()
 	if err != nil {
 		return err
 	}
@@ -196,7 +197,7 @@ func cmdDown() error {
 }
 
 func cmdStatus() {
-	cfg, err := substrate.DefaultConfig()
+	cfg, err := config.Resolve()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hc status: %v\n", err)
 		os.Exit(1)

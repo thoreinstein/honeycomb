@@ -6,10 +6,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 func TestNGIRCd_GenerateConfig(t *testing.T) {
-	n := &NGIRCd{cfg: Config{
+	n := &NGIRCd{cfg: &config.Config{
 		IRCPort: 6667,
 		User:    "testuser",
 		Group:   "testgroup",
@@ -28,7 +29,7 @@ func TestNGIRCd_GenerateConfig(t *testing.T) {
 
 func TestNGIRCd_WriteConfig(t *testing.T) {
 	dir := t.TempDir()
-	n := &NGIRCd{cfg: Config{
+	n := &NGIRCd{cfg: &config.Config{
 		DataDir: dir,
 		IRCPort: 7777,
 		User:    "u",
@@ -41,7 +42,7 @@ func TestNGIRCd_WriteConfig(t *testing.T) {
 }
 
 func TestNGIRCd_StartFailsWithoutBinary(t *testing.T) {
-	n := &NGIRCd{cfg: Config{NGIRCdBin: ""}}
+	n := &NGIRCd{cfg: &config.Config{NGIRCdBin: ""}}
 	err := n.Start(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "binary not found")

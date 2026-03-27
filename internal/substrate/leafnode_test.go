@@ -6,10 +6,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 func TestLeafnode_GenerateConfig(t *testing.T) {
-	l := &Leafnode{cfg: Config{User: "testuser"}}
+	l := &Leafnode{cfg: &config.Config{User: "testuser"}}
 
 	content, err := l.generateConfig()
 	require.NoError(t, err)
@@ -20,7 +21,7 @@ func TestLeafnode_GenerateConfig(t *testing.T) {
 
 func TestLeafnode_WriteConfig(t *testing.T) {
 	dir := t.TempDir()
-	cfg := Config{DataDir: dir, User: "u"}
+	cfg := &config.Config{DataDir: dir, User: "u"}
 	require.NoError(t, cfg.EnsureDataDirs()) // creates leafnode subdir
 
 	l := &Leafnode{cfg: cfg}
@@ -30,12 +31,12 @@ func TestLeafnode_WriteConfig(t *testing.T) {
 }
 
 func TestLeafnode_SpoolDir(t *testing.T) {
-	l := &Leafnode{cfg: Config{DataDir: "/data"}}
+	l := &Leafnode{cfg: &config.Config{DataDir: "/data"}}
 	assert.Equal(t, "/data/leafnode/spool", l.spoolDir())
 }
 
 func TestLeafnode_StartFailsWithoutBinary(t *testing.T) {
-	l := &Leafnode{cfg: Config{LeafnodeBin: ""}}
+	l := &Leafnode{cfg: &config.Config{LeafnodeBin: ""}}
 	err := l.Start(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "binary not found")

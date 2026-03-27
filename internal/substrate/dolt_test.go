@@ -7,10 +7,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 func TestDoltServer_GenerateConfig(t *testing.T) {
-	d := &DoltServer{cfg: Config{DoltPort: 3307}}
+	d := &DoltServer{cfg: &config.Config{DoltPort: 3307}}
 
 	content, err := d.generateConfig()
 	require.NoError(t, err)
@@ -21,7 +22,7 @@ func TestDoltServer_GenerateConfig(t *testing.T) {
 
 func TestDoltServer_WriteConfig(t *testing.T) {
 	dir := t.TempDir()
-	cfg := Config{DataDir: dir}
+	cfg := &config.Config{DataDir: dir}
 	require.NoError(t, cfg.EnsureDataDirs()) // creates dolt subdir
 
 	d := &DoltServer{cfg: cfg}
@@ -31,13 +32,13 @@ func TestDoltServer_WriteConfig(t *testing.T) {
 }
 
 func TestDoltServer_DataDir(t *testing.T) {
-	d := &DoltServer{cfg: Config{DataDir: "/data"}}
+	d := &DoltServer{cfg: &config.Config{DataDir: "/data"}}
 	assert.Equal(t, "/data/dolt/data", d.dataDir())
 }
 
 func TestDoltServer_NeedsInit(t *testing.T) {
 	dir := t.TempDir()
-	cfg := Config{DataDir: dir}
+	cfg := &config.Config{DataDir: dir}
 	require.NoError(t, cfg.EnsureDataDirs())
 
 	d := &DoltServer{cfg: cfg}
@@ -51,7 +52,7 @@ func TestDoltServer_NeedsInit(t *testing.T) {
 }
 
 func TestDoltServer_StartFailsWithoutBinary(t *testing.T) {
-	d := &DoltServer{cfg: Config{DoltBin: ""}}
+	d := &DoltServer{cfg: &config.Config{DoltBin: ""}}
 	err := d.Start(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "binary not found")

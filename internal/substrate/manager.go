@@ -8,13 +8,15 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 // Manager orchestrates the lifecycle of all substrate services.
 // Up starts services in order (Dolt → ngircd → leafnode).
 // Down stops them in reverse order.
 type Manager struct {
-	cfg      Config
+	cfg      *config.Config
 	ngircd   *NGIRCd
 	leafnode *Leafnode
 	dolt     *DoltServer
@@ -25,7 +27,7 @@ type Manager struct {
 
 // NewManager creates a Manager with all service structs initialized
 // but not started.
-func NewManager(cfg Config) *Manager {
+func NewManager(cfg *config.Config) *Manager {
 	return &Manager{
 		cfg:      cfg,
 		ngircd:   &NGIRCd{cfg: cfg},

@@ -4,10 +4,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 func TestNewManager(t *testing.T) {
-	cfg := Config{
+	cfg := &config.Config{
 		DataDir:     "/tmp/test-honeycomb",
 		IRCPort:     6667,
 		NNTPPort:    1119,
@@ -29,10 +30,9 @@ func TestNewManager(t *testing.T) {
 }
 
 func TestManager_DownWithoutUp(t *testing.T) {
-	cfg := Config{DataDir: t.TempDir()}
+	cfg := &config.Config{DataDir: t.TempDir()}
 	mgr := NewManager(cfg)
 
-	// Down without Up should not error
 	err := mgr.Down()
 	assert.NoError(t, err)
 }

@@ -8,12 +8,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/theappiary/honeycomb/internal/substrate"
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
-func testConfig(t *testing.T) substrate.Config {
+func testConfig(t *testing.T) *config.Config {
 	t.Helper()
-	return substrate.Config{DataDir: t.TempDir()}
+	return &config.Config{DataDir: t.TempDir()}
 }
 
 func TestIsSubstrateRunning_NoLockFile(t *testing.T) {
