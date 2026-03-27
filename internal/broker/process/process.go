@@ -192,9 +192,9 @@ func (m *Manager) Stop(name string) error {
 	return nil
 }
 
-// StopAll stops all running processes. Returns the first real error
-// encountered. Processes that exit on their own during shutdown are
-// treated as success (not-found is not an error during StopAll).
+// StopAll stops all running processes in parallel so shutdown latency
+// is bounded by the slowest process, not the sum. Returns the first
+// real error. Processes that exit on their own are treated as success.
 func (m *Manager) StopAll() error {
 	m.mu.RLock()
 	names := make([]string, 0, len(m.procs))
@@ -203,16 +203,30 @@ func (m *Manager) StopAll() error {
 	}
 	m.mu.RUnlock()
 
-	var firstErr error
+	var (
+		firstErr error
+		errMu    sync.Mutex
+		wg       sync.WaitGroup
+	)
+
 	for _, name := range names {
-		if err := m.Stop(name); err != nil && firstErr == nil {
-			// Process may have exited between snapshot and Stop call.
-			if errors.Is(err, ErrNotFound) {
-				continue
+		wg.Add(1)
+		go func(n string) {
+			defer wg.Done()
+			if err := m.Stop(n); err != nil {
+				if errors.Is(err, ErrNotFound) {
+					return
+				}
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
 			}
-			firstErr = err
-		}
+		}(name)
 	}
+
+	wg.Wait()
 	return firstErr
 }
 
