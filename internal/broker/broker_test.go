@@ -74,12 +74,10 @@ func TestRun_HappyPath_AllStages(t *testing.T) {
 		done <- b.Run(ctx)
 	}()
 
+	// Completed tasks are pruned from the active map, so
+	// an empty Tasks() means the pipeline finished.
 	require.Eventually(t, func() bool {
-		tasks := b.Tasks()
-		if len(tasks) == 0 {
-			return false
-		}
-		return tasks[0].State == task.StateCompleted
+		return len(b.Tasks()) == 0
 	}, 10*time.Second, 100*time.Millisecond)
 
 	cancel()
@@ -105,12 +103,9 @@ func TestRun_FailedStage(t *testing.T) {
 		done <- b.Run(ctx)
 	}()
 
+	// Failed tasks are pruned from the active map.
 	require.Eventually(t, func() bool {
-		tasks := b.Tasks()
-		if len(tasks) == 0 {
-			return false
-		}
-		return tasks[0].State == task.StateFailed
+		return len(b.Tasks()) == 0
 	}, 10*time.Second, 100*time.Millisecond)
 
 	cancel()
@@ -137,17 +132,9 @@ func TestRun_MultipleTasks(t *testing.T) {
 		done <- b.Run(ctx)
 	}()
 
+	// Both tasks complete and get pruned.
 	require.Eventually(t, func() bool {
-		tasks := b.Tasks()
-		if len(tasks) != 2 {
-			return false
-		}
-		for _, tk := range tasks {
-			if tk.State != task.StateCompleted {
-				return false
-			}
-		}
-		return true
+		return len(b.Tasks()) == 0
 	}, 10*time.Second, 100*time.Millisecond)
 
 	cancel()

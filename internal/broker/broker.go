@@ -86,7 +86,7 @@ type TaskStatus struct {
 	RetryCount int
 }
 
-// Tasks returns a snapshot of all active tasks.
+// Tasks returns a snapshot of all in-flight tasks (not yet completed or failed).
 // Safe to read from any goroutine without additional locking.
 func (b *Broker) Tasks() []TaskStatus {
 	b.mu.RLock()
@@ -195,5 +195,10 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		}
 
 		b.procs[name] = t.ID
+	}
+
+	// Prune terminal tasks from the active map to prevent unbounded growth.
+	if t.State == task.StateCompleted || t.State == task.StateFailed {
+		delete(b.tasks, taskID)
 	}
 }
