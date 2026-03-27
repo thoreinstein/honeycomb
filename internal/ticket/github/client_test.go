@@ -101,14 +101,27 @@ func TestList(t *testing.T) {
 }
 
 func TestList_PassesCorrectArgs(t *testing.T) {
-	runner, calls := captureRunner("[]")
-	c := NewClient("theappiary/honeycomb", WithRunner(runner))
+	t.Run("open", func(t *testing.T) {
+		runner, calls := captureRunner("[]")
+		c := NewClient("theappiary/honeycomb", WithRunner(runner))
 
-	_, err := c.List(t.Context(), StatusOpen)
-	require.NoError(t, err)
+		_, err := c.List(t.Context(), StatusOpen)
+		require.NoError(t, err)
 
-	require.Len(t, *calls, 1)
-	assert.Equal(t, []string{"gh", "issue", "list", "--repo", "theappiary/honeycomb", "--state", "open", "--json", "number,title,body,state,assignees,labels", "--limit", "100"}, (*calls)[0])
+		require.Len(t, *calls, 1)
+		assert.Equal(t, []string{"gh", "issue", "list", "--repo", "theappiary/honeycomb", "--state", "open", "--json", "number,title,body,state,assignees,labels", "--limit", "100"}, (*calls)[0])
+	})
+
+	t.Run("in_progress adds label filter", func(t *testing.T) {
+		runner, calls := captureRunner("[]")
+		c := NewClient("theappiary/honeycomb", WithRunner(runner))
+
+		_, err := c.List(t.Context(), StatusInProgress)
+		require.NoError(t, err)
+
+		require.Len(t, *calls, 1)
+		assert.Equal(t, []string{"gh", "issue", "list", "--repo", "theappiary/honeycomb", "--state", "open", "--json", "number,title,body,state,assignees,labels", "--limit", "100", "--label", "in-progress"}, (*calls)[0])
+	})
 }
 
 func TestGet(t *testing.T) {
@@ -204,40 +217,40 @@ func TestAssign(t *testing.T) {
 }
 
 func TestSetStatus(t *testing.T) {
-	tests := []struct {
-		name     string
-		status   Status
-		wantArgs []string
-	}{
-		{
-			name:     "close",
-			status:   StatusClosed,
-			wantArgs: []string{"gh", "issue", "close", "10", "--repo", "owner/repo"},
-		},
-		{
-			name:     "reopen",
-			status:   StatusOpen,
-			wantArgs: []string{"gh", "issue", "reopen", "10", "--repo", "owner/repo"},
-		},
-		{
-			name:     "in progress adds label",
-			status:   StatusInProgress,
-			wantArgs: []string{"gh", "issue", "edit", "10", "--repo", "owner/repo", "--add-label", "in-progress"},
-		},
-	}
+	t.Run("close", func(t *testing.T) {
+		runner, calls := captureRunner("")
+		c := NewClient("owner/repo", WithRunner(runner))
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runner, calls := captureRunner("")
-			c := NewClient("owner/repo", WithRunner(runner))
+		err := c.SetStatus(t.Context(), "10", StatusClosed)
+		require.NoError(t, err)
 
-			err := c.SetStatus(t.Context(), "10", tt.status)
-			require.NoError(t, err)
+		require.Len(t, *calls, 1)
+		assert.Equal(t, []string{"gh", "issue", "close", "10", "--repo", "owner/repo"}, (*calls)[0])
+	})
 
-			require.Len(t, *calls, 1)
-			assert.Equal(t, tt.wantArgs, (*calls)[0])
-		})
-	}
+	t.Run("reopen clears in-progress label", func(t *testing.T) {
+		runner, calls := captureRunner("")
+		c := NewClient("owner/repo", WithRunner(runner))
+
+		err := c.SetStatus(t.Context(), "10", StatusOpen)
+		require.NoError(t, err)
+
+		require.Len(t, *calls, 2)
+		assert.Equal(t, []string{"gh", "issue", "reopen", "10", "--repo", "owner/repo"}, (*calls)[0])
+		assert.Equal(t, []string{"gh", "issue", "edit", "10", "--repo", "owner/repo", "--remove-label", "in-progress"}, (*calls)[1])
+	})
+
+	t.Run("in progress reopens then labels", func(t *testing.T) {
+		runner, calls := captureRunner("")
+		c := NewClient("owner/repo", WithRunner(runner))
+
+		err := c.SetStatus(t.Context(), "10", StatusInProgress)
+		require.NoError(t, err)
+
+		require.Len(t, *calls, 2)
+		assert.Equal(t, []string{"gh", "issue", "reopen", "10", "--repo", "owner/repo"}, (*calls)[0])
+		assert.Equal(t, []string{"gh", "issue", "edit", "10", "--repo", "owner/repo", "--add-label", "in-progress"}, (*calls)[1])
+	})
 }
 
 func TestSetStatus_Error(t *testing.T) {

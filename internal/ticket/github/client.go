@@ -101,10 +101,14 @@ func (g ghIssue) toIssue() Issue {
 }
 
 // statusToGHState maps our Status to the gh CLI --state flag value.
+// Only StatusOpen and StatusClosed have direct GitHub state equivalents.
+// StatusInProgress is handled separately via label filtering in List.
 func statusToGHState(s Status) string {
 	switch s {
 	case StatusClosed:
 		return "closed"
+	case StatusOpen, StatusInProgress:
+		return "open"
 	default:
 		return "open"
 	}
@@ -140,37 +144,53 @@ func (c *Client) Assign(ctx context.Context, number string, user string) error {
 	return nil
 }
 
-// SetStatus updates the issue state. StatusClosed closes, StatusOpen reopens,
-// StatusInProgress adds an "in-progress" label (GitHub has no native
-// in-progress state).
+// SetStatus updates the issue state. StatusClosed closes the issue.
+// StatusOpen reopens and removes the "in-progress" label. StatusInProgress
+// reopens (if needed) and adds the "in-progress" label. GitHub has no
+// native in-progress state, so it's convention-based via labels.
 func (c *Client) SetStatus(ctx context.Context, number string, status Status) error {
-	var args []string
 	switch status {
 	case StatusClosed:
-		args = []string{"issue", "close", number, "--repo", c.repo}
+		if _, err := c.runner(ctx, "gh", "issue", "close", number, "--repo", c.repo); err != nil {
+			return fmt.Errorf("github set status %s on issue %s: %w", status, number, err)
+		}
 	case StatusOpen:
-		args = []string{"issue", "reopen", number, "--repo", c.repo}
+		if _, err := c.runner(ctx, "gh", "issue", "reopen", number, "--repo", c.repo); err != nil {
+			return fmt.Errorf("github set status %s on issue %s: %w", status, number, err)
+		}
+		// Clear the in-progress label so toIssue() maps back to StatusOpen.
+		if _, err := c.runner(ctx, "gh", "issue", "edit", number, "--repo", c.repo, "--remove-label", "in-progress"); err != nil {
+			return fmt.Errorf("github set status %s on issue %s: %w", status, number, err)
+		}
 	case StatusInProgress:
-		args = []string{"issue", "edit", number, "--repo", c.repo, "--add-label", "in-progress"}
+		// Ensure the issue is open before labeling.
+		if _, err := c.runner(ctx, "gh", "issue", "reopen", number, "--repo", c.repo); err != nil {
+			return fmt.Errorf("github set status %s on issue %s: %w", status, number, err)
+		}
+		if _, err := c.runner(ctx, "gh", "issue", "edit", number, "--repo", c.repo, "--add-label", "in-progress"); err != nil {
+			return fmt.Errorf("github set status %s on issue %s: %w", status, number, err)
+		}
 	default:
 		return fmt.Errorf("github set status: unknown status %q", status)
-	}
-
-	_, err := c.runner(ctx, "gh", args...)
-	if err != nil {
-		return fmt.Errorf("github set status %s on issue %s: %w", status, number, err)
 	}
 	return nil
 }
 
-// List returns issues matching the given status.
+// List returns issues matching the given status. For StatusInProgress,
+// filters by the "in-progress" label since GitHub has no native
+// in-progress state.
 func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
-	out, err := c.runner(ctx, "gh", "issue", "list",
+	args := []string{"issue", "list",
 		"--repo", c.repo,
 		"--state", statusToGHState(status),
 		"--json", "number,title,body,state,assignees,labels",
 		"--limit", "100",
-	)
+	}
+	if status == StatusInProgress {
+		args = append(args, "--label", "in-progress")
+	}
+
+	out, err := c.runner(ctx, "gh", args...)
 	if err != nil {
 		return nil, fmt.Errorf("github list issues: %w", err)
 	}

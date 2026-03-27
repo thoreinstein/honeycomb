@@ -20,7 +20,8 @@ type Issue struct {
 	Assignee    string // GitHub login of first assignee, or empty
 }
 
-// CommandRunner executes an external command and returns its combined stdout.
-// The default implementation uses exec.CommandContext. Override in tests
-// to avoid real gh CLI calls.
+// CommandRunner executes an external command and returns its stdout.
+// Stderr is available via the returned error, if any. The default
+// implementation uses exec.CommandContext. Override in tests to avoid
+// real gh CLI calls.
 type CommandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
