@@ -102,7 +102,7 @@ Pipeline Agents               ← one agent per stage, invoked by the engine
 - **Configurable pipeline** — stages, routing rules, and agent prompts are defined in `.honeycomb/pipeline.toml`, not hardcoded.
 - **Routing: rules first, LLM fallback** — the Workflow Engine evaluates explicit routing rules; the Coordinator LLM only fires when no rule matches.
 - **Compound output is NNTP articles** — posted to `honeycomb.<repo>.knowledge` newsgroups. Federable via standard NNTP replication.
-- **Beads intake: watch + auto-start** — the Bot Broker watches for beads status transitions and feeds claimed work into the pipeline.
+- **Ticket intake: pluggable adapters** — the Bot Broker watches for ticket status transitions via a configurable adapter (GitHub Issues, beads, etc.) and feeds claimed work into the pipeline.
 - **Write then notify** — stages post NNTP article first, then send IRC signal referencing it by Message-ID. Guarantees payload exists before anyone acts on the notification.
 - **Signal direction** — stages emit STAGE_STARTED/COMPLETE/FAILED upstream to engine; engine emits STAGE_RETRY/ROUTE_DECISION downstream to stages.
 
@@ -119,6 +119,7 @@ Pipeline Agents               ← one agent per stage, invoked by the engine
 cmd/                         # Binary entry points
 internal/                    # Private packages
   substrate/                 # ngircd, leafnode, dolt management
+  config/                    # Cascading config resolution (TOML)
   protocol/                  # Inter-stage message contract (IRC signals + NNTP articles)
   testutil/                  # Test helpers (RequireSubstrate, etc.)
   ticket/github/             # GitHub Issues adapter (wraps gh CLI)
@@ -146,6 +147,7 @@ scripts/                     # Shell utilities (on PATH via flake.nix)
 - **Ticket-agnostic:** use `ticket` (not `bead`) in protocol fields — the system is ticket-tracker-agnostic.
 - **Format functions return errors:** `FormatSignal` and `FormatArticle` return `(string, error)` — validate inputs at the boundary, don't emit malformed wire data.
 - **CLI wrappers:** use a `CommandRunner` function type for testability. Default uses `exec.CommandContext`; tests inject stubs. See `internal/ticket/github/` for the pattern.
+- **Config cascade:** `internal/config/` resolves settings in order: Go defaults → `~/.config/honeycomb/config.toml` → walk parents for `.honeycomb/config.toml` → `HONEYCOMB_*` env vars. TOML uses `[substrate]` section with snake_case keys. All files optional.
 - **Git workflow:** always use a feature branch + PR for new work. Never commit directly to main.
 
 ## Known Traps
