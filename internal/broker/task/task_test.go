@@ -1,0 +1,237 @@
+package task
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+var defaultStages = []protocol.Stage{
+	protocol.StageRefine,
+	protocol.StageAnalyze,
+	protocol.StageImplement,
+	protocol.StageReview,
+	protocol.StageCompound,
+}
+
+func TestNewTask(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	assert.Equal(t, "run-1", task.ID)
+	assert.Equal(t, "ticket-42", task.TicketID)
+	assert.Equal(t, StateQueued, task.State)
+	assert.Equal(t, protocol.StageRefine, task.Stage)
+	assert.Equal(t, 0, task.RetryCount)
+	assert.Empty(t, task.History)
+	assert.False(t, task.CreatedAt.IsZero())
+}
+
+func TestTransition_QueuedToRunning(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	err := task.Transition(EventStageStarted)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateRunning, task.State)
+	assert.Len(t, task.History, 1)
+	assert.Equal(t, StateQueued, task.History[0].From)
+	assert.Equal(t, StateRunning, task.History[0].To)
+	assert.Equal(t, EventStageStarted, task.History[0].Event)
+}
+
+func TestTransition_RunningToGated(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+
+	err := task.Transition(EventStageComplete)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateGated, task.State)
+}
+
+func TestTransition_RunningToFailed(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+
+	err := task.Transition(EventStageFailed)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateFailed, task.State)
+}
+
+func TestTransition_GateApproved_AdvancesStage(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageComplete))
+
+	err := task.Transition(EventGateApproved)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateQueued, task.State)
+	assert.Equal(t, protocol.StageAnalyze, task.Stage, "should advance to next stage")
+}
+
+func TestTransition_GateApproved_FinalStage_Completes(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	// Walk through all stages to Compound
+	for range defaultStages[:len(defaultStages)-1] {
+		require.NoError(t, task.Transition(EventStageStarted))
+		require.NoError(t, task.Transition(EventStageComplete))
+		require.NoError(t, task.Transition(EventGateApproved))
+	}
+
+	// Now at Compound (final stage), QUEUED
+	assert.Equal(t, protocol.StageCompound, task.Stage)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageComplete))
+
+	err := task.Transition(EventGateApproved)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateCompleted, task.State)
+}
+
+func TestTransition_GateRejected(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageComplete))
+
+	err := task.Transition(EventGateRejected)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateFailed, task.State)
+}
+
+func TestTransition_FailedToRouting(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+
+	err := task.Transition(EventRouteDecision)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateRouting, task.State)
+}
+
+func TestTransition_RoutingToQueued_WithTargetStage(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventRouteDecision))
+
+	err := task.Transition(EventRouteDecision, WithTargetStage(protocol.StageImplement))
+	require.NoError(t, err)
+
+	assert.Equal(t, StateQueued, task.State)
+	assert.Equal(t, protocol.StageImplement, task.Stage)
+	assert.Equal(t, 1, task.RetryCount)
+}
+
+func TestTransition_RetryCountIncrements(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	// First failure cycle
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventRouteDecision))
+	require.NoError(t, task.Transition(EventRouteDecision, WithTargetStage(protocol.StageRefine)))
+	assert.Equal(t, 1, task.RetryCount)
+
+	// Second failure cycle
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventRouteDecision))
+	require.NoError(t, task.Transition(EventRouteDecision, WithTargetStage(protocol.StageRefine)))
+	assert.Equal(t, 2, task.RetryCount)
+}
+
+func TestTransition_RouteToInvalidStage(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventRouteDecision))
+
+	err := task.Transition(EventRouteDecision, WithTargetStage("nonexistent"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid target stage")
+	assert.Equal(t, StateRouting, task.State, "state should not change on invalid target")
+}
+
+func TestTransition_StageRetry_FromFailed(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+
+	err := task.Transition(EventStageRetry)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateQueued, task.State)
+	assert.Equal(t, protocol.StageRefine, task.Stage, "stage should not change on retry")
+	assert.Equal(t, 1, task.RetryCount)
+}
+
+func TestTransition_StageRetry_IncrementsRetryCount(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	// First retry
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventStageRetry))
+	assert.Equal(t, 1, task.RetryCount)
+
+	// Second retry
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventStageRetry))
+	assert.Equal(t, 2, task.RetryCount)
+}
+
+func TestTransition_InvalidFromCompleted(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", []protocol.Stage{protocol.StageCompound})
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageComplete))
+	require.NoError(t, task.Transition(EventGateApproved))
+	assert.Equal(t, StateCompleted, task.State)
+
+	err := task.Transition(EventStageStarted)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid transition")
+}
+
+func TestTransition_InvalidEvent(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	err := task.Transition(EventStageComplete)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid transition")
+	assert.Equal(t, StateQueued, task.State, "state should not change on invalid transition")
+}
+
+func TestTransition_HistoryRecordsAll(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageComplete))
+	require.NoError(t, task.Transition(EventGateApproved))
+
+	assert.Len(t, task.History, 3)
+	assert.Equal(t, EventStageStarted, task.History[0].Event)
+	assert.Equal(t, EventStageComplete, task.History[1].Event)
+	assert.Equal(t, EventGateApproved, task.History[2].Event)
+}
+
+func TestTransition_HappyPath_FullPipeline(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	for i, stage := range defaultStages {
+		assert.Equal(t, stage, task.Stage, "stage %d", i)
+		require.NoError(t, task.Transition(EventStageStarted))
+		require.NoError(t, task.Transition(EventStageComplete))
+		require.NoError(t, task.Transition(EventGateApproved))
+	}
+
+	assert.Equal(t, StateCompleted, task.State)
+	assert.Len(t, task.History, 15) // 3 transitions x 5 stages
+}
