@@ -9,16 +9,23 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/testutil"
 )
 
-func testConfig(t *testing.T) Config {
+func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 
-	cfg, err := DefaultConfig()
+	// Use isolated home/workdir/env so local developer config
+	// doesn't affect test results.
+	noEnv := func(string) string { return "" }
+	cfg, err := config.Resolve(
+		config.WithHomeDir(t.TempDir()),
+		config.WithWorkDir(t.TempDir()),
+		config.WithEnvFunc(noEnv),
+	)
 	require.NoError(t, err)
 
-	// Use temp dir and unique ports to avoid collisions.
 	cfg.DataDir = t.TempDir()
 	cfg.IRCPort = 16667
 	cfg.NNTPPort = 11119

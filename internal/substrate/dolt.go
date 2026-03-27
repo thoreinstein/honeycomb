@@ -13,11 +13,13 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
 // DoltServer manages the lifecycle of a Dolt SQL server process.
 type DoltServer struct {
-	cfg      Config
+	cfg      *config.Config
 	cmd      *exec.Cmd
 	done     chan struct{} // closed when process exits
 	stopOnce sync.Once
