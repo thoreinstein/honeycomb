@@ -109,7 +109,8 @@ func TestRun_FailedStage(t *testing.T) {
 	}, 10*time.Second, 100*time.Millisecond)
 
 	cancel()
-	<-done
+	err = <-done
+	assert.NoError(t, err)
 }
 
 func TestRun_MultipleTasks(t *testing.T) {
