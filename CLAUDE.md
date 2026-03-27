@@ -124,6 +124,7 @@ internal/                    # Private packages
   testutil/                  # Test helpers (RequireSubstrate, etc.)
   ticket/github/             # GitHub Issues adapter (wraps gh CLI)
   broker/                    # Bot broker — process management
+    task/                    # Task state machine (6-state lifecycle)
   engine/                    # Workflow engine — pipeline interpreter
   coordinator/               # Coordinator LLM — routing fallback
   agents/                    # Pipeline stage agents
