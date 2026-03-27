@@ -16,7 +16,12 @@ import (
 func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 
-	cfg, err := config.Resolve()
+	// Use isolated home/workdir/env so local developer config
+	// doesn't affect test results.
+	cfg, err := config.Resolve(
+		config.WithHomeDir(t.TempDir()),
+		config.WithWorkDir(t.TempDir()),
+	)
 	require.NoError(t, err)
 
 	cfg.DataDir = t.TempDir()
