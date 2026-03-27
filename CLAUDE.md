@@ -9,7 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Agents communicate through a local substrate of three services:
 - **ngircd (IRC)** — real-time agent coordination
 - **leafnode (NNTP)** — persistent message store for pipeline handoffs and compound knowledge
-- **Dolt SQL server** — central issue/task database (beads) with cross-repo visibility
+- **Dolt SQL server** — pipeline state, run history, and structured data (not ticket tracking — that's pluggable)
 
 The pipeline is configurable via `.honeycomb/pipeline.toml`. The default pipeline is:
 ```
@@ -49,6 +49,7 @@ go test ./...
 go test -race ./...          # race detector for concurrency
 go test -v ./internal/...    # verbose
 go test -tags integration ./internal/substrate/... -timeout 120s  # substrate lifecycle (needs nix develop)
+go test -tags integration ./internal/ticket/github/... -timeout 30s  # GitHub Issues (needs gh auth)
 
 # Lint
 golangci-lint run ./...
@@ -120,6 +121,7 @@ internal/                    # Private packages
   substrate/                 # ngircd, leafnode, dolt management
   protocol/                  # Inter-stage message contract (IRC signals + NNTP articles)
   testutil/                  # Test helpers (RequireSubstrate, etc.)
+  ticket/github/             # GitHub Issues adapter (wraps gh CLI)
   broker/                    # Bot broker — process management
   engine/                    # Workflow engine — pipeline interpreter
   coordinator/               # Coordinator LLM — routing fallback
@@ -143,6 +145,8 @@ scripts/                     # Shell utilities (on PATH via flake.nix)
 - **Protocol contract:** `internal/protocol/` is pure types + format/parse — no network I/O. Consumers import it; actual send/receive lives in higher-level packages.
 - **Ticket-agnostic:** use `ticket` (not `bead`) in protocol fields — the system is ticket-tracker-agnostic.
 - **Format functions return errors:** `FormatSignal` and `FormatArticle` return `(string, error)` — validate inputs at the boundary, don't emit malformed wire data.
+- **CLI wrappers:** use a `CommandRunner` function type for testability. Default uses `exec.CommandContext`; tests inject stubs. See `internal/ticket/github/` for the pattern.
+- **Git workflow:** always use a feature branch + PR for new work. Never commit directly to main.
 
 ## Known Traps
 
