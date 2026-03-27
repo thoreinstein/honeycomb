@@ -47,6 +47,8 @@ func NewManager() *Manager {
 }
 
 // Events returns the read-only channel of process exit events.
+// The caller MUST consume this channel — exit goroutines block on send.
+// If the channel fills (buffer 16), process cleanup stalls.
 func (m *Manager) Events() <-chan Event {
 	return m.events
 }
@@ -134,6 +136,10 @@ func (m *Manager) Stop(name string) error {
 	case <-mp.done:
 	case <-time.After(5 * time.Second):
 		if err := mp.cmd.Process.Kill(); err != nil {
+			if errors.Is(err, os.ErrProcessDone) {
+				<-mp.done
+				return nil
+			}
 			return fmt.Errorf("kill process %q: %w", name, err)
 		}
 		<-mp.done
