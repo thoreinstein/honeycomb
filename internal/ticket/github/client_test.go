@@ -168,3 +168,67 @@ func TestGet_PassesCorrectArgs(t *testing.T) {
 	require.Len(t, *calls, 1)
 	assert.Equal(t, []string{"gh", "issue", "view", "42", "--repo", "theappiary/honeycomb", "--json", "number,title,body,state,assignees"}, (*calls)[0])
 }
+
+func TestAssign(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		runner, calls := captureRunner("")
+		c := NewClient("owner/repo", WithRunner(runner))
+
+		err := c.Assign(t.Context(), "5", "alice")
+		require.NoError(t, err)
+
+		require.Len(t, *calls, 1)
+		assert.Equal(t, []string{"gh", "issue", "edit", "5", "--repo", "owner/repo", "--add-assignee", "alice"}, (*calls)[0])
+	})
+
+	t.Run("gh error", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(errorRunner("permission denied")))
+		err := c.Assign(t.Context(), "5", "alice")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "permission denied")
+	})
+}
+
+func TestSetStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   Status
+		wantArgs []string
+	}{
+		{
+			name:     "close",
+			status:   StatusClosed,
+			wantArgs: []string{"gh", "issue", "close", "10", "--repo", "owner/repo"},
+		},
+		{
+			name:     "reopen",
+			status:   StatusOpen,
+			wantArgs: []string{"gh", "issue", "reopen", "10", "--repo", "owner/repo"},
+		},
+		{
+			name:     "in progress adds label",
+			status:   StatusInProgress,
+			wantArgs: []string{"gh", "issue", "edit", "10", "--repo", "owner/repo", "--add-label", "in-progress"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner, calls := captureRunner("")
+			c := NewClient("owner/repo", WithRunner(runner))
+
+			err := c.SetStatus(t.Context(), "10", tt.status)
+			require.NoError(t, err)
+
+			require.Len(t, *calls, 1)
+			assert.Equal(t, tt.wantArgs, (*calls)[0])
+		})
+	}
+}
+
+func TestSetStatus_Error(t *testing.T) {
+	c := NewClient("owner/repo", WithRunner(errorRunner("not found")))
+	err := c.SetStatus(t.Context(), "10", StatusClosed)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found")
+}

@@ -110,6 +110,41 @@ func (c *Client) Get(ctx context.Context, number string) (Issue, error) {
 	return raw.toIssue(), nil
 }
 
+// Assign adds a user as an assignee on the issue.
+func (c *Client) Assign(ctx context.Context, number string, user string) error {
+	_, err := c.runner(ctx, "gh", "issue", "edit", number,
+		"--repo", c.repo,
+		"--add-assignee", user,
+	)
+	if err != nil {
+		return fmt.Errorf("github assign issue %s: %w", number, err)
+	}
+	return nil
+}
+
+// SetStatus updates the issue state. StatusClosed closes, StatusOpen reopens,
+// StatusInProgress adds an "in-progress" label (GitHub has no native
+// in-progress state).
+func (c *Client) SetStatus(ctx context.Context, number string, status Status) error {
+	var args []string
+	switch status {
+	case StatusClosed:
+		args = []string{"issue", "close", number, "--repo", c.repo}
+	case StatusOpen:
+		args = []string{"issue", "reopen", number, "--repo", c.repo}
+	case StatusInProgress:
+		args = []string{"issue", "edit", number, "--repo", c.repo, "--add-label", "in-progress"}
+	default:
+		return fmt.Errorf("github set status: unknown status %q", status)
+	}
+
+	_, err := c.runner(ctx, "gh", args...)
+	if err != nil {
+		return fmt.Errorf("github set status %s on issue %s: %w", status, number, err)
+	}
+	return nil
+}
+
 // List returns issues matching the given status.
 func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
 	out, err := c.runner(ctx, "gh", "issue", "list",
