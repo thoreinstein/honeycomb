@@ -27,10 +27,10 @@ type Broker struct {
 	mu       sync.RWMutex
 	procMgr  *process.Manager
 	tasks    map[string]*task.Task // keyed by task ID
-	procs      map[string]string     // process name → task ID
-	stages     []protocol.Stage
-	stageCmd   StageCommand
-	submitCh   chan struct{} // signals Run to dispatch newly queued tasks
+	procs    map[string]string     // process name → task ID
+	stages   []protocol.Stage
+	stageCmd StageCommand
+	submitCh chan struct{} // signals Run to dispatch newly queued tasks
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
