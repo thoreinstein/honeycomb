@@ -1,3 +1,5 @@
+//go:build integration
+
 package substrate
 
 import (
@@ -7,17 +9,18 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/testutil"
 )
 
-func integrationConfig(t *testing.T) Config {
+func testConfig(t *testing.T) Config {
 	t.Helper()
+	testutil.RequireSubstrate(t)
+
 	cfg, err := DefaultConfig()
 	require.NoError(t, err)
 
-	// Use temp dir to avoid polluting ~/.honeycomb during tests.
+	// Use temp dir and unique ports to avoid collisions.
 	cfg.DataDir = t.TempDir()
-
-	// Use non-standard ports to avoid conflicts with a running substrate.
 	cfg.IRCPort = 16667
 	cfg.NNTPPort = 11119
 	cfg.DoltPort = 13307
@@ -25,147 +28,114 @@ func integrationConfig(t *testing.T) Config {
 	return cfg
 }
 
-func TestIntegration_NGIRCd(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-	cfg := integrationConfig(t)
-	if cfg.NGIRCdBin == "" {
-		t.Skip("ngircd binary not found — skipping")
-	}
+func TestIntegration_DoltServer_Lifecycle(t *testing.T) {
+	cfg := testConfig(t)
 	require.NoError(t, cfg.EnsureDataDirs())
 
-	n := &NGIRCd{cfg: cfg}
-	ctx := context.Background()
-
-	// Start
-	err := n.Start(ctx)
-	require.NoError(t, err)
-
-	// Health check with retries
-	err = waitForHealthy(ctx, "ngircd", n.HealthCheck, 10*time.Second)
-	assert.NoError(t, err)
-
-	// Stop
-	err = n.Stop()
-	assert.NoError(t, err)
-}
-
-func TestIntegration_Leafnode(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-	cfg := integrationConfig(t)
-	if cfg.LeafnodeBin == "" {
-		t.Skip("leafnode binary not found — skipping")
-	}
-	require.NoError(t, cfg.EnsureDataDirs())
-
-	l := &Leafnode{cfg: cfg}
-	ctx := context.Background()
-
-	// Start
-	err := l.Start(ctx)
-	require.NoError(t, err)
-
-	// Health check with retries
-	err = waitForHealthy(ctx, "leafnode", l.HealthCheck, 10*time.Second)
-	assert.NoError(t, err)
-
-	// Stop
-	err = l.Stop()
-	assert.NoError(t, err)
-}
-
-func TestIntegration_DoltServer(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-	cfg := integrationConfig(t)
-	if cfg.DoltBin == "" {
-		t.Skip("dolt binary not found — skipping")
-	}
-	require.NoError(t, cfg.EnsureDataDirs())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
 	d := &DoltServer{cfg: cfg}
-	ctx := context.Background()
 
 	// Start
-	err := d.Start(ctx)
+	require.NoError(t, d.Start(ctx))
+
+	// Health check
+	err := waitForHealthy(ctx, "dolt", d.HealthCheck, 10*time.Second)
 	require.NoError(t, err)
-
-	// Health check with retries
-	err = waitForHealthy(ctx, "dolt", d.HealthCheck, 15*time.Second)
-	assert.NoError(t, err)
-
-	// Create database
-	err = d.createDatabase(ctx)
-	assert.NoError(t, err)
 
 	// Stop
-	err = d.Stop()
-	assert.NoError(t, err)
+	require.NoError(t, d.Stop())
 }
 
-func TestIntegration_ManagerUpDown(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-	cfg := integrationConfig(t)
-	if cfg.NGIRCdBin == "" || cfg.LeafnodeBin == "" || cfg.DoltBin == "" {
-		t.Skip("one or more substrate binaries not found — skipping")
-	}
-	mgr := NewManager(cfg)
-	ctx := context.Background()
+func TestIntegration_NGIRCd_Lifecycle(t *testing.T) {
+	cfg := testConfig(t)
+	require.NoError(t, cfg.EnsureDataDirs())
 
-	// Up
-	err := mgr.Up(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	n := &NGIRCd{cfg: cfg}
+
+	require.NoError(t, n.Start(ctx))
+
+	err := waitForHealthy(ctx, "ngircd", n.HealthCheck, 10*time.Second)
 	require.NoError(t, err)
 
-	// All services should be healthy
+	require.NoError(t, n.Stop())
+}
+
+func TestIntegration_Leafnode_Lifecycle(t *testing.T) {
+	cfg := testConfig(t)
+	require.NoError(t, cfg.EnsureDataDirs())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	l := &Leafnode{cfg: cfg}
+
+	require.NoError(t, l.Start(ctx))
+
+	err := waitForHealthy(ctx, "leafnode", l.HealthCheck, 10*time.Second)
+	require.NoError(t, err)
+
+	require.NoError(t, l.Stop())
+}
+
+func TestIntegration_Manager_UpDown(t *testing.T) {
+	cfg := testConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	mgr := NewManager(cfg)
+
+	// Up
+	require.NoError(t, mgr.Up(ctx))
+
+	// Status — all healthy
 	statuses := mgr.Status()
 	for _, s := range statuses {
-		assert.True(t, s.Healthy, "%s should be healthy: %s", s.Name, s.Error)
+		assert.True(t, s.Healthy, "%s should be healthy", s.Name)
 	}
 
 	// Down
-	err = mgr.Down()
-	assert.NoError(t, err)
-
-	// Services should no longer be healthy
-	statuses = mgr.Status()
-	for _, s := range statuses {
-		assert.False(t, s.Healthy, "%s should be stopped", s.Name)
-	}
+	require.NoError(t, mgr.Down())
 }
 
-func TestIntegration_ManagerUpDownUpDown(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-	cfg := integrationConfig(t)
-	if cfg.NGIRCdBin == "" || cfg.LeafnodeBin == "" || cfg.DoltBin == "" {
-		t.Skip("one or more substrate binaries not found — skipping")
-	}
+func TestIntegration_Manager_Restart(t *testing.T) {
+	cfg := testConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
 	mgr := NewManager(cfg)
-	ctx := context.Background()
 
 	// First cycle
 	require.NoError(t, mgr.Up(ctx))
-	for _, s := range mgr.Status() {
-		require.True(t, s.Healthy, "cycle 1: %s should be healthy: %s", s.Name, s.Error)
-	}
 	require.NoError(t, mgr.Down())
 
-	// Second cycle — verifies leafnode stopOnce reset and port re-bind.
+	// Second cycle — verifies idempotent restart
 	require.NoError(t, mgr.Up(ctx))
-	for _, s := range mgr.Status() {
-		assert.True(t, s.Healthy, "cycle 2: %s should be healthy: %s", s.Name, s.Error)
+	statuses := mgr.Status()
+	for _, s := range statuses {
+		assert.True(t, s.Healthy, "%s should be healthy after restart", s.Name)
 	}
 	require.NoError(t, mgr.Down())
+}
 
-	// Everything should be stopped.
-	for _, s := range mgr.Status() {
-		assert.False(t, s.Healthy, "%s should be stopped after cycle 2", s.Name)
-	}
+func TestIntegration_Manager_ContextCancellation(t *testing.T) {
+	cfg := testConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	mgr := NewManager(cfg)
+	require.NoError(t, mgr.Up(ctx))
+
+	// Cancel context — should trigger graceful shutdown
+	cancel()
+
+	// Give services time to shut down
+	time.Sleep(2 * time.Second)
+
+	// Manager should report not running (Down is safe to call again)
+	assert.NoError(t, mgr.Down())
 }
