@@ -102,3 +102,69 @@ func TestList_PassesCorrectArgs(t *testing.T) {
 	require.Len(t, *calls, 1)
 	assert.Equal(t, []string{"gh", "issue", "list", "--repo", "theappiary/honeycomb", "--state", "open", "--json", "number,title,body,state,assignees", "--limit", "100"}, (*calls)[0])
 }
+
+func TestGet(t *testing.T) {
+	tests := []struct {
+		name    string
+		output  string
+		number  string
+		want    Issue
+		wantErr string
+	}{
+		{
+			name:   "existing issue",
+			number: "42",
+			output: `{"number":42,"title":"Fix bug","body":"Details here","state":"OPEN","assignees":[{"login":"bob"}]}`,
+			want:   Issue{ID: "42", Status: StatusOpen, Title: "Fix bug", Description: "Details here", Assignee: "bob"},
+		},
+		{
+			name:   "closed issue no assignee",
+			number: "7",
+			output: `{"number":7,"title":"Old bug","body":"","state":"CLOSED","assignees":[]}`,
+			want:   Issue{ID: "7", Status: StatusClosed, Title: "Old bug", Description: "", Assignee: ""},
+		},
+		{
+			name:    "not found",
+			number:  "999",
+			wantErr: "gh failed",
+		},
+		{
+			name:    "malformed JSON",
+			number:  "1",
+			output:  `{broken`,
+			wantErr: "parse issue",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c *Client
+			if tt.wantErr == "gh failed" {
+				c = NewClient("owner/repo", WithRunner(errorRunner("gh failed")))
+			} else {
+				c = NewClient("owner/repo", WithRunner(stubRunner(tt.output)))
+			}
+
+			got, err := c.Get(t.Context(), tt.number)
+
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestGet_PassesCorrectArgs(t *testing.T) {
+	runner, calls := captureRunner(`{"number":1,"title":"T","body":"","state":"OPEN","assignees":[]}`)
+	c := NewClient("theappiary/honeycomb", WithRunner(runner))
+
+	_, err := c.Get(t.Context(), "42")
+	require.NoError(t, err)
+
+	require.Len(t, *calls, 1)
+	assert.Equal(t, []string{"gh", "issue", "view", "42", "--repo", "theappiary/honeycomb", "--json", "number,title,body,state,assignees"}, (*calls)[0])
+}

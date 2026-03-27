@@ -92,6 +92,24 @@ func statusToGHState(s Status) string {
 	}
 }
 
+// Get returns a single issue by number.
+func (c *Client) Get(ctx context.Context, number string) (Issue, error) {
+	out, err := c.runner(ctx, "gh", "issue", "view", number,
+		"--repo", c.repo,
+		"--json", "number,title,body,state,assignees",
+	)
+	if err != nil {
+		return Issue{}, fmt.Errorf("github get issue %s: %w", number, err)
+	}
+
+	var raw ghIssue
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return Issue{}, fmt.Errorf("github get issue %s: parse issue: %w", number, err)
+	}
+
+	return raw.toIssue(), nil
+}
+
 // List returns issues matching the given status.
 func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
 	out, err := c.runner(ctx, "gh", "issue", "list",
