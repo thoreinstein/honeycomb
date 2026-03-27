@@ -41,7 +41,7 @@ func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, er
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("%s: %s", err, exitErr.Stderr)
+			return nil, fmt.Errorf("%w: %s", err, exitErr.Stderr)
 		}
 		return nil, err
 	}
@@ -177,9 +177,15 @@ func (c *Client) SetStatus(ctx context.Context, number string, status Status) er
 }
 
 // List returns issues matching the given status. For StatusInProgress,
-// filters by the "in-progress" label since GitHub has no native
-// in-progress state.
+// filters by the "in-progress" label. For StatusOpen, excludes issues
+// with the "in-progress" label so each status is a disjoint set.
 func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
+	switch status {
+	case StatusOpen, StatusClosed, StatusInProgress:
+	default:
+		return nil, fmt.Errorf("github list issues: unknown status %q", status)
+	}
+
 	args := []string{"issue", "list",
 		"--repo", c.repo,
 		"--state", statusToGHState(status),
@@ -200,9 +206,15 @@ func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
 		return nil, fmt.Errorf("github list issues: parse issues: %w", err)
 	}
 
-	issues := make([]Issue, len(raw))
-	for i, r := range raw {
-		issues[i] = r.toIssue()
+	// Filter results to match only the requested status. This ensures
+	// List(StatusOpen) excludes in-progress issues (which GitHub returns
+	// as open since in-progress is label-based, not a native state).
+	issues := make([]Issue, 0, len(raw))
+	for _, r := range raw {
+		issue := r.toIssue()
+		if issue.Status == status {
+			issues = append(issues, issue)
+		}
 	}
 	return issues, nil
 }

@@ -52,8 +52,16 @@ func TestList(t *testing.T) {
 			},
 		},
 		{
-			name:   "in-progress label maps to StatusInProgress",
+			name:   "open list excludes in-progress issues",
 			status: StatusOpen,
+			output: `[{"number":1,"title":"Plain open","body":"","state":"OPEN","assignees":[]},{"number":2,"title":"WIP","body":"","state":"OPEN","assignees":[],"labels":[{"name":"in-progress"}]}]`,
+			want: []Issue{
+				{ID: "1", Status: StatusOpen, Title: "Plain open", Description: "", Assignee: ""},
+			},
+		},
+		{
+			name:   "in-progress list returns labeled issues",
+			status: StatusInProgress,
 			output: `[{"number":3,"title":"WIP","body":"","state":"OPEN","assignees":[],"labels":[{"name":"in-progress"}]}]`,
 			want: []Issue{
 				{ID: "3", Status: StatusInProgress, Title: "WIP", Description: "", Assignee: ""},
