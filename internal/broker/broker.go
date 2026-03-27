@@ -1,0 +1,208 @@
+package broker
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/google/uuid"
+	"github.com/theappiary/honeycomb/internal/broker/process"
+	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+// StageCommand returns the command and args to run for a given stage and task.
+// The default returns ["echo", "<stage>-<taskID>"] for testing.
+type StageCommand func(stage protocol.Stage, taskID string) (string, []string)
+
+// DefaultStageCommand returns a placeholder echo command.
+func DefaultStageCommand(stage protocol.Stage, taskID string) (string, []string) {
+	return "echo", []string{string(stage) + "-" + taskID}
+}
+
+// Broker is the core event loop that wires the task state machine to the
+// process manager. It reacts to process exits and drives tasks through
+// their pipeline stages.
+type Broker struct {
+	mu       sync.RWMutex
+	procMgr  *process.Manager
+	tasks    map[string]*task.Task // keyed by task ID
+	procs    map[string]string     // process name → task ID
+	stages   []protocol.Stage
+	stageCmd StageCommand
+	submitCh chan struct{} // signals Run to dispatch newly queued tasks
+}
+
+// NewBroker creates a broker with the given process manager and pipeline stages.
+// Panics if stages is empty — a pipeline must have at least one stage.
+func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
+	if len(stages) == 0 {
+		panic("broker: stages cannot be empty")
+	}
+	return &Broker{
+		procMgr:  procMgr,
+		tasks:    make(map[string]*task.Task),
+		procs:    make(map[string]string),
+		stages:   append([]protocol.Stage(nil), stages...),
+		stageCmd: DefaultStageCommand,
+		submitCh: make(chan struct{}, 1),
+	}
+}
+
+// WithStageCommand sets a custom stage command function (for testing).
+func (b *Broker) WithStageCommand(fn StageCommand) *Broker {
+	b.stageCmd = fn
+	return b
+}
+
+// Submit creates a new task for the given ticket and puts it in QUEUED state.
+// Returns the generated task ID.
+func (b *Broker) Submit(ticketID string) (string, error) {
+	taskID := fmt.Sprintf("run-%s", uuid.New().String()[:8])
+
+	t := task.NewTask(taskID, ticketID, b.stages)
+
+	b.mu.Lock()
+	b.tasks[taskID] = t
+	b.mu.Unlock()
+
+	// Signal Run to dispatch the new task. Non-blocking so Submit
+	// never stalls if Run isn't listening yet.
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
+	}
+
+	return taskID, nil
+}
+
+// TaskStatus is a read-only snapshot of a task's current state.
+// Contains no shared slices — safe for concurrent access.
+type TaskStatus struct {
+	ID         string
+	TicketID   string
+	State      task.State
+	Stage      protocol.Stage
+	RetryCount int
+}
+
+// Tasks returns a snapshot of all in-flight tasks (not yet completed or failed).
+// Safe to read from any goroutine without additional locking.
+func (b *Broker) Tasks() []TaskStatus {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	result := make([]TaskStatus, 0, len(b.tasks))
+	for _, t := range b.tasks {
+		result = append(result, TaskStatus{
+			ID:         t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+		})
+	}
+	return result
+}
+
+// Run is the main event loop. Blocks until ctx is cancelled.
+func (b *Broker) Run(ctx context.Context) error {
+	b.dispatchQueued(ctx)
+
+	for {
+		select {
+		case event := <-b.procMgr.Events():
+			b.handleProcessExit(ctx, event)
+		case <-b.submitCh:
+			b.dispatchQueued(ctx)
+		case <-ctx.Done():
+			return b.procMgr.StopAll()
+		}
+	}
+}
+
+// processName returns a unique name for a stage process.
+func processName(taskID string, stage protocol.Stage) string {
+	return fmt.Sprintf("%s-%s", string(stage), taskID)
+}
+
+// dispatchQueued starts processes for all tasks in QUEUED state.
+func (b *Broker) dispatchQueued(ctx context.Context) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for _, t := range b.tasks {
+		if t.State != task.StateQueued {
+			continue
+		}
+
+		name := processName(t.ID, t.Stage)
+		cmd, args := b.stageCmd(t.Stage, t.ID)
+
+		if err := t.Transition(task.EventStageStarted); err != nil {
+			continue
+		}
+
+		if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+		} else {
+			b.procs[name] = t.ID
+		}
+	}
+
+	// Prune any tasks that reached a terminal state during dispatch.
+	for id, t := range b.tasks {
+		if t.State == task.StateCompleted || t.State == task.StateFailed {
+			delete(b.tasks, id)
+		}
+	}
+}
+
+// handleProcessExit processes a single exit event from the process manager.
+func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	taskID, ok := b.procs[event.Name]
+	if !ok {
+		return // orphan process, ignore
+	}
+	delete(b.procs, event.Name)
+
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return
+	}
+
+	// Transition based on exit code.
+	if event.ExitCode == 0 {
+		t.Transition(task.EventStageComplete) //nolint:errcheck
+	} else {
+		t.Transition(task.EventStageFailed) //nolint:errcheck
+	}
+
+	// Auto-approve gating (real gate review is future work).
+	if t.State == task.StateGated {
+		t.Transition(task.EventGateApproved) //nolint:errcheck
+	}
+
+	// If task is now QUEUED at next stage, dispatch it.
+	if t.State == task.StateQueued {
+		name := processName(t.ID, t.Stage)
+		cmd, args := b.stageCmd(t.Stage, t.ID)
+
+		if err := t.Transition(task.EventStageStarted); err == nil {
+			if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+			} else {
+				b.procs[name] = t.ID
+			}
+		}
+	}
+
+	// Prune terminal tasks from the active map to prevent unbounded growth.
+	// This runs unconditionally so no early-return path can skip cleanup.
+	if t.State == task.StateCompleted || t.State == task.StateFailed {
+		delete(b.tasks, taskID)
+	}
+}
