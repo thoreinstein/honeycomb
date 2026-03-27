@@ -21,7 +21,11 @@ type Task struct {
 }
 
 // NewTask creates a task in QUEUED state at the first stage.
+// Panics if stages is empty — a pipeline must have at least one stage.
 func NewTask(id, ticketID string, stages []protocol.Stage) *Task {
+	if len(stages) == 0 {
+		panic("task: stages cannot be empty")
+	}
 	now := time.Now()
 	return &Task{
 		ID:        id,
