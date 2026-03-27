@@ -26,13 +26,14 @@ func NewTask(id, ticketID string, stages []protocol.Stage) *Task {
 	if len(stages) == 0 {
 		panic("task: stages cannot be empty")
 	}
+	stagesCopy := append([]protocol.Stage(nil), stages...)
 	now := time.Now()
 	return &Task{
 		ID:        id,
 		TicketID:  ticketID,
 		State:     StateQueued,
-		Stage:     stages[0],
-		Stages:    stages,
+		Stage:     stagesCopy[0],
+		Stages:    stagesCopy,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -74,6 +75,13 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 		next = StateCompleted
 	}
 
+	// Validate preconditions before mutating state.
+	if t.State == StateRouting && next == StateQueued && tc.hasTarget {
+		if !t.hasStage(tc.targetStage) {
+			return fmt.Errorf("invalid target stage %q: not in pipeline %v", tc.targetStage, t.Stages)
+		}
+	}
+
 	now := time.Now()
 	t.History = append(t.History, Transition{
 		From:      t.State,
@@ -89,11 +97,6 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 		t.advanceStage()
 	case t.State == StateRouting && next == StateQueued:
 		if tc.hasTarget {
-			if !t.hasStage(tc.targetStage) {
-				// Roll back the history entry — transition is invalid.
-				t.History = t.History[:len(t.History)-1]
-				return fmt.Errorf("invalid target stage %q: not in pipeline %v", tc.targetStage, t.Stages)
-			}
 			t.Stage = tc.targetStage
 		}
 		t.RetryCount++
