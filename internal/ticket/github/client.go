@@ -1,0 +1,117 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strconv"
+)
+
+// Client interacts with GitHub Issues via the gh CLI.
+type Client struct {
+	repo   string
+	runner CommandRunner
+}
+
+// Option configures a Client.
+type Option func(*Client)
+
+// WithRunner sets a custom CommandRunner (for testing).
+func WithRunner(r CommandRunner) Option {
+	return func(c *Client) { c.runner = r }
+}
+
+// NewClient creates a Client for the given repo (owner/repo format).
+func NewClient(repo string, opts ...Option) *Client {
+	c := &Client{
+		repo:   repo,
+		runner: defaultRunner,
+	}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
+}
+
+func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("%s: %s", err, exitErr.Stderr)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// ghIssue is the JSON shape returned by gh issue list/view --json.
+type ghIssue struct {
+	Number    int          `json:"number"`
+	Title     string       `json:"title"`
+	Body      string       `json:"body"`
+	State     string       `json:"state"`
+	Assignees []ghAssignee `json:"assignees"`
+}
+
+type ghAssignee struct {
+	Login string `json:"login"`
+}
+
+func (g ghIssue) toIssue() Issue {
+	status := StatusOpen
+	switch g.State {
+	case "CLOSED":
+		status = StatusClosed
+	}
+
+	var assignee string
+	if len(g.Assignees) > 0 {
+		assignee = g.Assignees[0].Login
+	}
+
+	return Issue{
+		ID:          strconv.Itoa(g.Number),
+		Status:      status,
+		Title:       g.Title,
+		Description: g.Body,
+		Assignee:    assignee,
+	}
+}
+
+// statusToGHState maps our Status to the gh CLI --state flag value.
+func statusToGHState(s Status) string {
+	switch s {
+	case StatusClosed:
+		return "closed"
+	default:
+		return "open"
+	}
+}
+
+// List returns issues matching the given status.
+func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
+	out, err := c.runner(ctx, "gh", "issue", "list",
+		"--repo", c.repo,
+		"--state", statusToGHState(status),
+		"--json", "number,title,body,state,assignees",
+		"--limit", "100",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("github list issues: %w", err)
+	}
+
+	var raw []ghIssue
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, fmt.Errorf("github list issues: parse issues: %w", err)
+	}
+
+	issues := make([]Issue, len(raw))
+	for i, r := range raw {
+		issues[i] = r.toIssue()
+	}
+	return issues, nil
+}
