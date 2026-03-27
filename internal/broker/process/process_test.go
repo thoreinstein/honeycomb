@@ -1,6 +1,7 @@
 package process
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -144,6 +145,47 @@ func TestStatus_UnknownProcess(t *testing.T) {
 	_, err := mgr.Status("nonexistent")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
+}
+
+func TestStopAll_ToleratesAlreadyExited(t *testing.T) {
+	mgr := NewManager()
+
+	// Start a short-lived process that will exit on its own.
+	require.NoError(t, mgr.Start(t.Context(), "quick", "true"))
+
+	// Wait for it to exit.
+	select {
+	case <-mgr.Events():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for exit")
+	}
+
+	// Start a long-lived process.
+	require.NoError(t, mgr.Start(t.Context(), "sleeper", "sleep", "60"))
+
+	// StopAll should succeed even though "quick" already exited.
+	err := mgr.StopAll()
+	assert.NoError(t, err)
+}
+
+func TestStart_ContextCancellation_StopsProcess(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr := NewManager()
+
+	require.NoError(t, mgr.Start(ctx, "sleeper", "sleep", "60"))
+	assert.Len(t, mgr.Running(), 1)
+
+	// Cancel the context — should trigger graceful stop.
+	cancel()
+
+	select {
+	case event := <-mgr.Events():
+		assert.Equal(t, "sleeper", event.Name)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for context-cancelled exit event")
+	}
+
+	assert.Empty(t, mgr.Running())
 }
 
 func TestExitCode_Success(t *testing.T) {
