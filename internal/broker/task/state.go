@@ -28,6 +28,7 @@ const (
 	EventGateApproved  Event = "gate_approved"
 	EventGateRejected  Event = "gate_rejected"
 	EventRouteDecision Event = "route_decision"
+	EventStageRetry    Event = "stage_retry"
 )
 
 // transitionKey identifies a valid state+event pair.
@@ -45,6 +46,7 @@ var transitions = map[transitionKey]State{
 	{StateGated, EventGateApproved}:    StateQueued, // or StateCompleted on final stage
 	{StateGated, EventGateRejected}:    StateFailed,
 	{StateFailed, EventRouteDecision}:  StateRouting,
+	{StateFailed, EventStageRetry}:     StateQueued, // retry in place, no routing
 	{StateRouting, EventRouteDecision}: StateQueued,
 }
 

@@ -148,6 +148,47 @@ func TestTransition_RetryCountIncrements(t *testing.T) {
 	assert.Equal(t, 2, task.RetryCount)
 }
 
+func TestTransition_RouteToInvalidStage(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventRouteDecision))
+
+	err := task.Transition(EventRouteDecision, WithTargetStage("nonexistent"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid target stage")
+	assert.Equal(t, StateRouting, task.State, "state should not change on invalid target")
+}
+
+func TestTransition_StageRetry_FromFailed(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+
+	err := task.Transition(EventStageRetry)
+	require.NoError(t, err)
+
+	assert.Equal(t, StateQueued, task.State)
+	assert.Equal(t, protocol.StageRefine, task.Stage, "stage should not change on retry")
+	assert.Equal(t, 1, task.RetryCount)
+}
+
+func TestTransition_StageRetry_IncrementsRetryCount(t *testing.T) {
+	task := NewTask("run-1", "ticket-42", defaultStages)
+
+	// First retry
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventStageRetry))
+	assert.Equal(t, 1, task.RetryCount)
+
+	// Second retry
+	require.NoError(t, task.Transition(EventStageStarted))
+	require.NoError(t, task.Transition(EventStageFailed))
+	require.NoError(t, task.Transition(EventStageRetry))
+	assert.Equal(t, 2, task.RetryCount)
+}
+
 func TestTransition_InvalidFromCompleted(t *testing.T) {
 	task := NewTask("run-1", "ticket-42", []protocol.Stage{protocol.StageCompound})
 	require.NoError(t, task.Transition(EventStageStarted))

@@ -89,8 +89,16 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 		t.advanceStage()
 	case t.State == StateRouting && next == StateQueued:
 		if tc.hasTarget {
+			if !t.hasStage(tc.targetStage) {
+				// Roll back the history entry — transition is invalid.
+				t.History = t.History[:len(t.History)-1]
+				return fmt.Errorf("invalid target stage %q: not in pipeline %v", tc.targetStage, t.Stages)
+			}
 			t.Stage = tc.targetStage
 		}
+		t.RetryCount++
+	case event == EventStageRetry && next == StateQueued:
+		// Retry in place — same stage, increment count.
 		t.RetryCount++
 	}
 
@@ -102,6 +110,16 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 // isFinalStage returns true if the task is at the last stage in its pipeline.
 func (t *Task) isFinalStage() bool {
 	return t.Stage == t.Stages[len(t.Stages)-1]
+}
+
+// hasStage returns true if stage is in the task's pipeline.
+func (t *Task) hasStage(stage protocol.Stage) bool {
+	for _, s := range t.Stages {
+		if s == stage {
+			return true
+		}
+	}
+	return false
 }
 
 // advanceStage moves to the next stage in the pipeline.
