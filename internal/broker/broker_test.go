@@ -66,7 +66,7 @@ func TestRun_HappyPath_AllStages(t *testing.T) {
 	_, err := b.Submit("ticket-42")
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -95,7 +95,7 @@ func TestRun_FailedStage(t *testing.T) {
 	_, err := b.Submit("ticket-42")
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -125,7 +125,7 @@ func TestRun_MultipleTasks(t *testing.T) {
 	_, err = b.Submit("ticket-2")
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -152,7 +152,7 @@ func TestRun_ContextCancellation(t *testing.T) {
 	_, err := b.Submit("ticket-42")
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
 	err = b.Run(ctx)
