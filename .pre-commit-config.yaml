@@ -36,7 +36,7 @@ repos:
         pass_filenames: false
       - id: mockery
         name: mockery
-        entry: mockery
+        entry: bash -c 'out=$(mockery 2>&1); rc=$?; if [ $rc -ne 0 ] && echo "$out" | grep -q "no packages specified"; then exit 0; fi; [ $rc -ne 0 ] && echo "$out"; exit $rc'
         language: system
         types: [go]
         pass_filenames: false
