@@ -30,7 +30,7 @@ func markRunning(mgr *Manager) {
 func TestNewSupervisor(t *testing.T) {
 	cfg := testSupervisorConfig(t)
 	mgr := NewManager(cfg)
-	sup := NewSupervisor(mgr, cfg)
+	sup := NewSupervisor(mgr)
 
 	assert.NotNil(t, sup)
 	assert.NotNil(t, sup.Events())
@@ -41,7 +41,7 @@ func TestSupervisor_SkipsWhenNotRunning(t *testing.T) {
 	mgr := NewManager(cfg)
 	// Don't mark running — supervisor should skip.
 
-	sup := NewSupervisor(mgr, cfg,
+	sup := NewSupervisor(mgr,
 		WithInterval(100*time.Millisecond),
 	)
 
@@ -66,7 +66,7 @@ func TestSupervisor_DetectsCrashedServices(t *testing.T) {
 	mgr := NewManager(cfg)
 	markRunning(mgr) // Supervisor checks this flag.
 
-	sup := NewSupervisor(mgr, cfg,
+	sup := NewSupervisor(mgr,
 		WithInterval(100*time.Millisecond),
 		WithWindow(500*time.Millisecond),
 	)
@@ -98,7 +98,7 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 	mgr := NewManager(cfg)
 	markRunning(mgr)
 
-	sup := NewSupervisor(mgr, cfg,
+	sup := NewSupervisor(mgr,
 		WithInterval(200*time.Millisecond),
 		WithWindow(5*time.Second), // wide window so second crash trips
 	)
@@ -137,7 +137,7 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 func TestSupervisor_ContextCancellation(t *testing.T) {
 	cfg := testSupervisorConfig(t)
 	mgr := NewManager(cfg)
-	sup := NewSupervisor(mgr, cfg, WithInterval(100*time.Millisecond))
+	sup := NewSupervisor(mgr, WithInterval(100*time.Millisecond))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()

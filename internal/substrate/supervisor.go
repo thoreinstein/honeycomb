@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"github.com/theappiary/honeycomb/internal/config"
 )
 
 // EventType describes what happened to a supervised service.
@@ -28,7 +26,6 @@ type SupervisorEvent struct {
 // restarts, and a circuit breaker for crash loops.
 type Supervisor struct {
 	mgr        *Manager
-	cfg        *config.Config
 	interval   time.Duration
 	window     time.Duration
 	crashes    map[string]time.Time
@@ -51,10 +48,10 @@ func WithWindow(d time.Duration) SupervisorOption {
 }
 
 // NewSupervisor creates a Supervisor for the given Manager.
-func NewSupervisor(mgr *Manager, cfg *config.Config, opts ...SupervisorOption) *Supervisor {
+// Panics if interval or window options are <= 0.
+func NewSupervisor(mgr *Manager, opts ...SupervisorOption) *Supervisor {
 	s := &Supervisor{
 		mgr:        mgr,
-		cfg:        cfg,
 		interval:   10 * time.Second,
 		window:     30 * time.Second,
 		crashes:    make(map[string]time.Time),
@@ -65,12 +62,18 @@ func NewSupervisor(mgr *Manager, cfg *config.Config, opts ...SupervisorOption) *
 	for _, o := range opts {
 		o(s)
 	}
+	if s.interval <= 0 {
+		panic("supervisor: interval must be > 0")
+	}
+	if s.window <= 0 {
+		panic("supervisor: window must be > 0")
+	}
 	return s
 }
 
 // Events returns the read-only channel of supervisor events.
-// The caller MUST consume this channel to avoid blocking the
-// supervision loop.
+// The channel is buffered and sends are non-blocking; if the buffer
+// is full, events may be dropped. Consume to observe all events.
 func (s *Supervisor) Events() <-chan SupervisorEvent {
 	return s.events
 }
