@@ -105,11 +105,19 @@ func (b *Broker) Tasks() []TaskStatus {
 	return result
 }
 
-// Run is the main event loop. Blocks until ctx is cancelled.
+// Run is the main event loop. Blocks until all tasks reach terminal state
+// or ctx is cancelled. Returns nil when the task map empties.
 func (b *Broker) Run(ctx context.Context) error {
 	b.dispatchQueued(ctx)
 
 	for {
+		b.mu.RLock()
+		empty := len(b.tasks) == 0
+		b.mu.RUnlock()
+		if empty {
+			return nil
+		}
+
 		select {
 		case event := <-b.procMgr.Events():
 			b.handleProcessExit(ctx, event)

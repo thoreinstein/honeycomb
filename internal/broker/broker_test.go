@@ -69,20 +69,10 @@ func TestRun_HappyPath_AllStages(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	done := make(chan error, 1)
-	go func() {
-		done <- b.Run(ctx)
-	}()
-
-	// Completed tasks are pruned from the active map, so
-	// an empty Tasks() means the pipeline finished.
-	require.Eventually(t, func() bool {
-		return len(b.Tasks()) == 0
-	}, 10*time.Second, 100*time.Millisecond)
-
-	cancel()
-	err = <-done
+	// Run returns on its own when all tasks complete.
+	err = b.Run(ctx)
 	assert.NoError(t, err)
+	assert.Empty(t, b.Tasks())
 }
 
 func TestRun_FailedStage(t *testing.T) {
@@ -98,18 +88,8 @@ func TestRun_FailedStage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	done := make(chan error, 1)
-	go func() {
-		done <- b.Run(ctx)
-	}()
-
-	// Failed tasks are pruned from the active map.
-	require.Eventually(t, func() bool {
-		return len(b.Tasks()) == 0
-	}, 10*time.Second, 100*time.Millisecond)
-
-	cancel()
-	err = <-done
+	// Run returns when task fails (also terminal).
+	err = b.Run(ctx)
 	assert.NoError(t, err)
 }
 
@@ -128,18 +108,9 @@ func TestRun_MultipleTasks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	done := make(chan error, 1)
-	go func() {
-		done <- b.Run(ctx)
-	}()
-
-	// Both tasks complete and get pruned.
-	require.Eventually(t, func() bool {
-		return len(b.Tasks()) == 0
-	}, 10*time.Second, 100*time.Millisecond)
-
-	cancel()
-	<-done
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+	assert.Empty(t, b.Tasks())
 }
 
 func TestRun_ContextCancellation(t *testing.T) {
@@ -159,4 +130,16 @@ func TestRun_ContextCancellation(t *testing.T) {
 	assert.NoError(t, err)
 
 	assert.Empty(t, procMgr.Running())
+}
+
+func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	// No tasks submitted — Run should return immediately.
+	err := b.Run(ctx)
+	assert.NoError(t, err)
 }
