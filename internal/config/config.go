@@ -41,6 +41,16 @@ func (c *Config) EnsureDataDirs() error {
 			return fmt.Errorf("create dir %s: %w", d, err)
 		}
 	}
+
+	// Seed groupinfo so leafnode doesn't warn about missing/empty file.
+	// Leafnode mmap's this file, so it needs at least a newline.
+	groupinfo := filepath.Join(spool, "leaf.node", "groupinfo")
+	if _, err := os.Stat(groupinfo); os.IsNotExist(err) {
+		if err := os.WriteFile(groupinfo, []byte("\n"), 0600); err != nil {
+			return fmt.Errorf("create %s: %w", groupinfo, err)
+		}
+	}
+
 	return nil
 }
 
