@@ -278,8 +278,9 @@ func cmdRun(ticketID string) error {
 	defer func() {
 		if err := mgr.Down(); err != nil {
 			fmt.Fprintf(os.Stderr, "substrate down: %v\n", err)
+		} else {
+			fmt.Println("substrate down")
 		}
-		fmt.Println("substrate down")
 	}()
 	fmt.Println("substrate up")
 
@@ -307,7 +308,11 @@ func cmdRun(ticketID string) error {
 
 	// Run the event loop — returns when the task completes or fails.
 	if err := b.Run(ctx); err != nil {
-		return fmt.Errorf("pipeline: %w", err)
+		// Distinguish cancellation from pipeline failure.
+		if ctx.Err() != nil {
+			return fmt.Errorf("pipeline canceled: %w", ctx.Err())
+		}
+		return fmt.Errorf("pipeline failed: %w", err)
 	}
 
 	fmt.Printf("pipeline complete for %s\n", ticketID)

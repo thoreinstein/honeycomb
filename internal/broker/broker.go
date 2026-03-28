@@ -31,6 +31,7 @@ type Broker struct {
 	stages   []protocol.Stage
 	stageCmd StageCommand
 	submitCh chan struct{} // signals Run to dispatch newly queued tasks
+	failed   int           // count of tasks that reached FAILED state
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -106,15 +107,19 @@ func (b *Broker) Tasks() []TaskStatus {
 }
 
 // Run is the main event loop. Blocks until all tasks reach terminal state
-// or ctx is cancelled. Returns nil when the task map empties.
+// or ctx is cancelled. Returns an error if any task failed.
 func (b *Broker) Run(ctx context.Context) error {
 	b.dispatchQueued(ctx)
 
 	for {
 		b.mu.RLock()
 		empty := len(b.tasks) == 0
+		failed := b.failed
 		b.mu.RUnlock()
 		if empty {
+			if failed > 0 {
+				return fmt.Errorf("%d task(s) failed", failed)
+			}
 			return nil
 		}
 
@@ -160,6 +165,9 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 
 	// Prune any tasks that reached a terminal state during dispatch.
 	for id, t := range b.tasks {
+		if t.State == task.StateFailed {
+			b.failed++
+		}
 		if t.State == task.StateCompleted || t.State == task.StateFailed {
 			delete(b.tasks, id)
 		}
@@ -210,6 +218,9 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Prune terminal tasks from the active map to prevent unbounded growth.
 	// This runs unconditionally so no early-return path can skip cleanup.
+	if t.State == task.StateFailed {
+		b.failed++
+	}
 	if t.State == task.StateCompleted || t.State == task.StateFailed {
 		delete(b.tasks, taskID)
 	}

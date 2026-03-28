@@ -88,9 +88,10 @@ func TestRun_FailedStage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	// Run returns when task fails (also terminal).
+	// Run returns with error when task fails.
 	err = b.Run(ctx)
-	assert.NoError(t, err)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed")
 }
 
 func TestRun_MultipleTasks(t *testing.T) {
