@@ -11,12 +11,15 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 )
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: hc <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n")
+	fmt.Fprintf(os.Stderr, "Usage: hc <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n  run     Run a ticket through the pipeline\n")
 }
 
 func main() {
@@ -38,6 +41,15 @@ func main() {
 		}
 	case "status":
 		cmdStatus()
+	case "run":
+		if len(os.Args) < 3 {
+			fmt.Fprintf(os.Stderr, "Usage: hc run <ticket-id>\n")
+			os.Exit(1)
+		}
+		if err := cmdRun(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "hc run: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
 		usage()
@@ -221,4 +233,91 @@ func cmdStatus() {
 	if !allHealthy {
 		os.Exit(1)
 	}
+}
+
+func cmdRun(ticketID string) error {
+	cfg, err := config.Resolve()
+	if err != nil {
+		return err
+	}
+
+	if err := cfg.EnsureDataDirs(); err != nil {
+		return err
+	}
+
+	// Acquire the substrate lock — same as cmdUp. Prevents concurrent
+	// starts and lets hc down find and signal this process.
+	lockFile, err := acquireLock(cfg)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close() //nolint:errcheck
+
+	// Wire signal handling.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		select {
+		case sig := <-sigCh:
+			fmt.Fprintf(os.Stderr, "\nreceived %s, shutting down...\n", sig)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	// Start substrate.
+	mgr := substrate.NewManager(cfg)
+	if err := mgr.Up(ctx); err != nil {
+		return fmt.Errorf("substrate up: %w", err)
+	}
+	defer func() {
+		if err := mgr.Down(); err != nil {
+			fmt.Fprintf(os.Stderr, "substrate down: %v\n", err)
+		} else {
+			fmt.Println("substrate down")
+		}
+	}()
+	fmt.Println("substrate up")
+
+	// Create broker with stage command that prints status.
+	stages := []protocol.Stage{
+		protocol.StageRefine,
+		protocol.StageAnalyze,
+		protocol.StageImplement,
+		protocol.StageReview,
+		protocol.StageCompound,
+	}
+
+	procMgr := process.NewManager()
+	b := broker.NewBroker(procMgr, stages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			fmt.Printf("  [%-10s] RUNNING   %s\n", stage, taskID)
+			return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
+		})
+
+	taskID, err := b.Submit(ticketID)
+	if err != nil {
+		return fmt.Errorf("submit: %w", err)
+	}
+	fmt.Printf("pipeline started: %s (ticket: %s)\n", taskID, ticketID)
+
+	// Run the event loop — returns when the task completes or fails.
+	runErr := b.Run(ctx)
+
+	// Check cancellation first — Ctrl-C means the user aborted,
+	// not that the pipeline completed.
+	if ctx.Err() != nil {
+		return fmt.Errorf("pipeline canceled: %w", ctx.Err())
+	}
+	if runErr != nil {
+		return fmt.Errorf("pipeline failed: %w", runErr)
+	}
+
+	fmt.Printf("pipeline complete for %s\n", ticketID)
+	return nil
 }
