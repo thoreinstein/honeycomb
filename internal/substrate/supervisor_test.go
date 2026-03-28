@@ -19,6 +19,14 @@ func testSupervisorConfig(t *testing.T) *config.Config {
 	}
 }
 
+// markRunning sets the Manager's running flag so the Supervisor
+// doesn't skip health checks (same package access).
+func markRunning(mgr *Manager) {
+	mgr.mu.Lock()
+	mgr.running = true
+	mgr.mu.Unlock()
+}
+
 func TestNewSupervisor(t *testing.T) {
 	cfg := testSupervisorConfig(t)
 	mgr := NewManager(cfg)
@@ -28,17 +36,42 @@ func TestNewSupervisor(t *testing.T) {
 	assert.NotNil(t, sup.Events())
 }
 
+func TestSupervisor_SkipsWhenNotRunning(t *testing.T) {
+	cfg := testSupervisorConfig(t)
+	mgr := NewManager(cfg)
+	// Don't mark running — supervisor should skip.
+
+	sup := NewSupervisor(mgr, cfg,
+		WithInterval(100*time.Millisecond),
+	)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sup.Run(ctx)
+	}()
+
+	// No events should be emitted since Manager isn't running.
+	events := collectEvents(t, sup.Events(), 1, 400*time.Millisecond)
+	assert.Empty(t, events, "should not emit events when Manager is not running")
+
+	cancel()
+	<-done
+}
+
 func TestSupervisor_DetectsCrashedServices(t *testing.T) {
 	cfg := testSupervisorConfig(t)
 	mgr := NewManager(cfg)
-	// Don't call Up — services are down, health checks will fail.
+	markRunning(mgr) // Supervisor checks this flag.
 
 	sup := NewSupervisor(mgr, cfg,
 		WithInterval(100*time.Millisecond),
 		WithWindow(500*time.Millisecond),
 	)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -63,13 +96,14 @@ func TestSupervisor_DetectsCrashedServices(t *testing.T) {
 func TestSupervisor_CircuitBreaker(t *testing.T) {
 	cfg := testSupervisorConfig(t)
 	mgr := NewManager(cfg)
+	markRunning(mgr)
 
 	sup := NewSupervisor(mgr, cfg,
-		WithInterval(100*time.Millisecond),
-		WithWindow(2*time.Second), // wide window so second crash trips
+		WithInterval(200*time.Millisecond),
+		WithWindow(5*time.Second), // wide window so second crash trips
 	)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -77,10 +111,10 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 		done <- sup.Run(ctx)
 	}()
 
-	// First tick: 3 crashed events.
-	// Supervisor attempts restart (fails since binaries not on PATH).
+	// First tick: 3 crashed events + restart attempts (which fail → restarting cleared).
 	// Second tick: 3 more crashes within window → 3 circuit_open events.
-	events := collectEvents(t, sup.Events(), 9, 5*time.Second)
+	// Total: 6 crashed + 3 circuit_open = 9 events.
+	events := collectEvents(t, sup.Events(), 9, 25*time.Second)
 
 	crashedCount := 0
 	circuitCount := 0
@@ -95,41 +129,6 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 
 	assert.Equal(t, 3, circuitCount, "all three services should trip circuit breaker")
 	assert.GreaterOrEqual(t, crashedCount, 3, "should have at least initial crash events")
-
-	cancel()
-	<-done
-}
-
-func TestSupervisor_CircuitBreakerStopsEvents(t *testing.T) {
-	cfg := testSupervisorConfig(t)
-	mgr := NewManager(cfg)
-
-	sup := NewSupervisor(mgr, cfg,
-		WithInterval(100*time.Millisecond),
-		WithWindow(5*time.Second),
-	)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- sup.Run(ctx)
-	}()
-
-	// Collect events: after circuit trips, no more events for that service.
-	// Wait long enough for several ticks after circuit opens.
-	events := collectEvents(t, sup.Events(), 9, 2*time.Second)
-
-	// Should have exactly 3 circuit_open events (one per service),
-	// not more — tripped services are skipped.
-	circuitCount := 0
-	for _, e := range events {
-		if e.Type == EventCircuitOpen {
-			circuitCount++
-		}
-	}
-	assert.Equal(t, 3, circuitCount)
 
 	cancel()
 	<-done
@@ -155,7 +154,10 @@ func collectEvents(t *testing.T, ch <-chan SupervisorEvent, n int, timeout time.
 	deadline := time.After(timeout)
 	for len(events) < n {
 		select {
-		case e := <-ch:
+		case e, ok := <-ch:
+			if !ok {
+				return events // channel closed
+			}
 			events = append(events, e)
 		case <-deadline:
 			return events

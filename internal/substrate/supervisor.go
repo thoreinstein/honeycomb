@@ -27,13 +27,14 @@ type SupervisorEvent struct {
 // Supervisor wraps a Manager with periodic health checks, automatic
 // restarts, and a circuit breaker for crash loops.
 type Supervisor struct {
-	mgr      *Manager
-	cfg      *config.Config
-	interval time.Duration
-	window   time.Duration
-	crashes  map[string]time.Time
-	tripped  map[string]bool
-	events   chan SupervisorEvent
+	mgr        *Manager
+	cfg        *config.Config
+	interval   time.Duration
+	window     time.Duration
+	crashes    map[string]time.Time
+	tripped    map[string]bool
+	restarting map[string]bool // services currently being restarted
+	events     chan SupervisorEvent
 }
 
 // SupervisorOption configures a Supervisor.
@@ -52,13 +53,14 @@ func WithWindow(d time.Duration) SupervisorOption {
 // NewSupervisor creates a Supervisor for the given Manager.
 func NewSupervisor(mgr *Manager, cfg *config.Config, opts ...SupervisorOption) *Supervisor {
 	s := &Supervisor{
-		mgr:      mgr,
-		cfg:      cfg,
-		interval: 10 * time.Second,
-		window:   30 * time.Second,
-		crashes:  make(map[string]time.Time),
-		tripped:  make(map[string]bool),
-		events:   make(chan SupervisorEvent, 16),
+		mgr:        mgr,
+		cfg:        cfg,
+		interval:   10 * time.Second,
+		window:     30 * time.Second,
+		crashes:    make(map[string]time.Time),
+		tripped:    make(map[string]bool),
+		restarting: make(map[string]bool),
+		events:     make(chan SupervisorEvent, 16),
 	}
 	for _, o := range opts {
 		o(s)
@@ -90,16 +92,33 @@ func (s *Supervisor) Run(ctx context.Context) error {
 }
 
 // check runs health checks and handles unhealthy services.
+// Skips the tick entirely if the Manager is not running (intentional shutdown).
 func (s *Supervisor) check(ctx context.Context) {
+	// Don't supervise if the Manager was intentionally stopped.
+	s.mgr.mu.RLock()
+	running := s.mgr.running
+	s.mgr.mu.RUnlock()
+	if !running {
+		return
+	}
+
 	statuses := s.mgr.Status()
 
 	for _, st := range statuses {
 		if st.Healthy {
+			// If this service was restarting, it's now healthy — clear the flag.
+			delete(s.restarting, st.Name)
 			continue
 		}
 
 		if s.tripped[st.Name] {
 			continue // circuit is open, stop trying
+		}
+
+		// Skip services that are still restarting — don't count a slow
+		// startup as a second crash.
+		if s.restarting[st.Name] {
+			continue
 		}
 
 		s.emit(SupervisorEvent{
@@ -122,15 +141,18 @@ func (s *Supervisor) check(ctx context.Context) {
 		}
 
 		s.crashes[st.Name] = time.Now()
+		s.restarting[st.Name] = true
 		s.restart(ctx, st.Name)
 	}
 }
 
 // restart stops and starts a single service by name.
+// Clears the restarting flag on failure so the next tick can retry.
 func (s *Supervisor) restart(ctx context.Context, name string) {
 	type restartable interface {
 		Stop() error
 		Start(context.Context) error
+		HealthCheck(context.Context) error
 	}
 
 	var svc restartable
@@ -148,9 +170,19 @@ func (s *Supervisor) restart(ctx context.Context, name string) {
 	svc.Stop() //nolint:errcheck
 
 	if err := svc.Start(ctx); err != nil {
+		delete(s.restarting, name)
 		return // restart failed — next tick will detect it again
 	}
 
+	// Wait for the service to become healthy before declaring success.
+	// This prevents the next tick from seeing an unhealthy service
+	// mid-startup and tripping the circuit breaker.
+	if err := waitForHealthy(ctx, name, svc.HealthCheck, 10*time.Second); err != nil {
+		delete(s.restarting, name)
+		return // startup timed out — next tick will handle it
+	}
+
+	delete(s.restarting, name)
 	s.emit(SupervisorEvent{
 		Service: name,
 		Type:    EventServiceRestarted,
