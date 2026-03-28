@@ -109,6 +109,10 @@ func (b *Broker) Tasks() []TaskStatus {
 // Run is the main event loop. Blocks until all tasks reach terminal state
 // or ctx is cancelled. Returns an error if any task failed.
 func (b *Broker) Run(ctx context.Context) error {
+	b.mu.Lock()
+	b.failed = 0
+	b.mu.Unlock()
+
 	b.dispatchQueued(ctx)
 
 	for {

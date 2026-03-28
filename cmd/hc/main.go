@@ -307,12 +307,15 @@ func cmdRun(ticketID string) error {
 	fmt.Printf("pipeline started: %s (ticket: %s)\n", taskID, ticketID)
 
 	// Run the event loop — returns when the task completes or fails.
-	if err := b.Run(ctx); err != nil {
-		// Distinguish cancellation from pipeline failure.
-		if ctx.Err() != nil {
-			return fmt.Errorf("pipeline canceled: %w", ctx.Err())
-		}
-		return fmt.Errorf("pipeline failed: %w", err)
+	runErr := b.Run(ctx)
+
+	// Check cancellation first — Ctrl-C means the user aborted,
+	// not that the pipeline completed.
+	if ctx.Err() != nil {
+		return fmt.Errorf("pipeline canceled: %w", ctx.Err())
+	}
+	if runErr != nil {
+		return fmt.Errorf("pipeline failed: %w", runErr)
 	}
 
 	fmt.Printf("pipeline complete for %s\n", ticketID)
