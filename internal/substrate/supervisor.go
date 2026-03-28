@@ -77,6 +77,7 @@ func (s *Supervisor) Events() <-chan SupervisorEvent {
 func (s *Supervisor) Run(ctx context.Context) error {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
+	defer close(s.events)
 
 	for {
 		select {
