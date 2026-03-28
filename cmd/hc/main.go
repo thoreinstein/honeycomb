@@ -245,6 +245,14 @@ func cmdRun(ticketID string) error {
 		return err
 	}
 
+	// Acquire the substrate lock — same as cmdUp. Prevents concurrent
+	// starts and lets hc down find and signal this process.
+	lockFile, err := acquireLock(cfg)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close() //nolint:errcheck
+
 	// Wire signal handling.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
