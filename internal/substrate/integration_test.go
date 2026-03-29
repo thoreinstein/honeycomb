@@ -124,7 +124,7 @@ func TestIntegration_Manager_UpDown(t *testing.T) {
 	}
 
 	// Down
-	require.NoError(t, mgr.Down())
+	require.NoError(t, mgr.Down(ctx))
 
 	// After down, services should be unhealthy
 	statuses = mgr.Status()
@@ -144,7 +144,7 @@ func TestIntegration_Manager_Restart(t *testing.T) {
 
 	// First cycle
 	require.NoError(t, mgr.Up(ctx))
-	require.NoError(t, mgr.Down())
+	require.NoError(t, mgr.Down(ctx))
 
 	// After down, services should be unhealthy
 	statuses := mgr.Status()
@@ -158,7 +158,7 @@ func TestIntegration_Manager_Restart(t *testing.T) {
 	for _, s := range statuses {
 		assert.True(t, s.Healthy, "%s should be healthy after restart", s.Name)
 	}
-	require.NoError(t, mgr.Down())
+	require.NoError(t, mgr.Down(ctx))
 }
 
 func TestIntegration_Manager_ContextCancellation(t *testing.T) {
@@ -193,5 +193,5 @@ func TestIntegration_Manager_ContextCancellation(t *testing.T) {
 	_ = checkCtx // used for timeout framing
 
 	// Down should still be safe to call (idempotent cleanup)
-	assert.NoError(t, mgr.Down())
+	assert.NoError(t, mgr.Down(ctx))
 }

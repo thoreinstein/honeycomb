@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
+	hclog "github.com/theappiary/honeycomb/internal/log"
+
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/protocol"
@@ -30,6 +33,7 @@ type Broker struct {
 	procs    map[string]string     // process name → task ID
 	stages   []protocol.Stage
 	stageCmd StageCommand
+	store    RunStore
 	submitCh chan struct{} // signals Run to dispatch newly queued tasks
 	failed   int           // count of tasks that reached FAILED state
 }
@@ -46,6 +50,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		procs:    make(map[string]string),
 		stages:   append([]protocol.Stage(nil), stages...),
 		stageCmd: DefaultStageCommand,
+		store:    &NoopRunStore{},
 		submitCh: make(chan struct{}, 1),
 	}
 }
@@ -56,12 +61,35 @@ func (b *Broker) WithStageCommand(fn StageCommand) *Broker {
 	return b
 }
 
+// WithRunStore sets the RunStore used to persist pipeline run state.
+// Passing nil falls back to NoopRunStore.
+func (b *Broker) WithRunStore(store RunStore) *Broker {
+	if store == nil {
+		store = &NoopRunStore{}
+	}
+	b.store = store
+	return b
+}
+
 // Submit creates a new task for the given ticket and puts it in QUEUED state.
 // Returns the generated task ID.
-func (b *Broker) Submit(ticketID string) (string, error) {
+func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 	taskID := fmt.Sprintf("run-%s", uuid.New().String()[:8])
 
 	t := task.NewTask(taskID, ticketID, b.stages)
+
+	logger := hclog.FromContext(ctx)
+	logger.InfoContext(ctx, "task submitted", hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID)
+
+	now := time.Now()
+	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+		RunID:     taskID,
+		TicketID:  ticketID,
+		State:     t.State,
+		Stage:     t.Stage,
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
 
 	b.mu.Lock()
 	b.tasks[taskID] = t
@@ -148,6 +176,8 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	logger := hclog.FromContext(ctx)
+
 	for _, t := range b.tasks {
 		if t.State != task.StateQueued {
 			continue
@@ -161,18 +191,40 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		}
 
 		if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
+			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 		} else {
+			logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 			b.procs[name] = t.ID
 		}
+
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
 	}
 
 	// Prune any tasks that reached a terminal state during dispatch.
 	for id, t := range b.tasks {
 		if t.State == task.StateFailed {
+			logger.ErrorContext(ctx, "task failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 			b.failed++
 		}
 		if t.State == task.StateCompleted || t.State == task.StateFailed {
+			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+				RunID:      t.ID,
+				TicketID:   t.TicketID,
+				State:      t.State,
+				Stage:      t.Stage,
+				RetryCount: t.RetryCount,
+				CreatedAt:  t.CreatedAt,
+				UpdatedAt:  time.Now(),
+			})
 			delete(b.tasks, id)
 		}
 	}
@@ -182,6 +234,8 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	logger := hclog.FromContext(ctx)
 
 	taskID, ok := b.procs[event.Name]
 	if !ok {
@@ -197,13 +251,26 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// Transition based on exit code.
 	if event.ExitCode == 0 {
 		t.Transition(task.EventStageComplete) //nolint:errcheck
+		logger.InfoContext(ctx, "stage completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
 	} else {
 		t.Transition(task.EventStageFailed) //nolint:errcheck
+		logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
 	}
+
+	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+		RunID:      t.ID,
+		TicketID:   t.TicketID,
+		State:      t.State,
+		Stage:      t.Stage,
+		RetryCount: t.RetryCount,
+		CreatedAt:  t.CreatedAt,
+		UpdatedAt:  time.Now(),
+	})
 
 	// Auto-approve gating (real gate review is future work).
 	if t.State == task.StateGated {
 		t.Transition(task.EventGateApproved) //nolint:errcheck
+		logger.InfoContext(ctx, "gate approved", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 	}
 
 	// If task is now QUEUED at next stage, dispatch it.
@@ -213,19 +280,44 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
 			if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
+				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
 			} else {
+				logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 				b.procs[name] = t.ID
 			}
 		}
+
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
 	}
 
 	// Prune terminal tasks from the active map to prevent unbounded growth.
 	// This runs unconditionally so no early-return path can skip cleanup.
 	if t.State == task.StateFailed {
+		logger.ErrorContext(ctx, "task failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		b.failed++
 	}
+	if t.State == task.StateCompleted {
+		logger.InfoContext(ctx, "pipeline completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
+	}
 	if t.State == task.StateCompleted || t.State == task.StateFailed {
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
 		delete(b.tasks, taskID)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/theappiary/honeycomb/internal/config"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 )
 
 // Manager orchestrates the lifecycle of all substrate services.
@@ -64,9 +65,16 @@ func (m *Manager) Up(ctx context.Context) error {
 		{"leafnode", m.leafnode.Start, m.leafnode.Stop, m.leafnode.HealthCheck},
 	}
 
+	logger := hclog.FromContext(ctx)
+
 	var started []service
 	for _, svc := range services {
+		logger.InfoContext(ctx, "starting service", hclog.KeyService, svc.name)
 		if err := svc.start(ctx); err != nil {
+			logger.ErrorContext(ctx, "service failed to start",
+				hclog.KeyService, svc.name,
+				hclog.KeyError, err,
+			)
 			for i := len(started) - 1; i >= 0; i-- {
 				started[i].stop() //nolint:errcheck
 			}
@@ -75,17 +83,29 @@ func (m *Manager) Up(ctx context.Context) error {
 		started = append(started, svc)
 
 		if err := waitForHealthy(ctx, svc.name, svc.check, 10*time.Second); err != nil {
+			logger.ErrorContext(ctx, "service health check failed",
+				hclog.KeyService, svc.name,
+				hclog.KeyError, err,
+			)
 			for i := len(started) - 1; i >= 0; i-- {
 				started[i].stop() //nolint:errcheck
 			}
 			return fmt.Errorf("substrate up: %w", err)
 		}
+		logger.InfoContext(ctx, "service healthy", hclog.KeyService, svc.name)
 	}
 
 	// Create the honeycomb database after Dolt is healthy.
 	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer dbCancel()
 	if err := m.dolt.createDatabase(dbCtx); err != nil {
+		for i := len(started) - 1; i >= 0; i-- {
+			started[i].stop() //nolint:errcheck
+		}
+		return fmt.Errorf("substrate up: %w", err)
+	}
+
+	if err := m.dolt.createPipelineRunsTable(dbCtx); err != nil {
 		for i := len(started) - 1; i >= 0; i-- {
 			started[i].stop() //nolint:errcheck
 		}
@@ -109,7 +129,7 @@ func (m *Manager) Up(ctx context.Context) error {
 
 // Down stops all substrate services in reverse order: leafnode → ngircd → Dolt.
 // Safe to call multiple times.
-func (m *Manager) Down() error {
+func (m *Manager) Down(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -117,16 +137,25 @@ func (m *Manager) Down() error {
 		return nil
 	}
 
-	var firstErr error
+	logger := hclog.FromContext(ctx)
 
-	if err := m.leafnode.Stop(); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("leafnode stop: %w", err)
-	}
-	if err := m.ngircd.Stop(); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("ngircd stop: %w", err)
-	}
-	if err := m.dolt.Stop(); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("dolt stop: %w", err)
+	var firstErr error
+	for _, svc := range []struct {
+		name string
+		stop func() error
+	}{
+		{"leafnode", m.leafnode.Stop},
+		{"ngircd", m.ngircd.Stop},
+		{"dolt", m.dolt.Stop},
+	} {
+		logger.InfoContext(ctx, "stopping service", hclog.KeyService, svc.name)
+		if err := svc.stop(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("%s stop: %w", svc.name, err)
+			logger.ErrorContext(ctx, "service stop failed",
+				hclog.KeyService, svc.name,
+				hclog.KeyError, err,
+			)
+		}
 	}
 
 	pidPath := filepath.Join(m.cfg.DataDir, "honeycomb.pid")
@@ -177,4 +206,10 @@ func (m *Manager) Status() []ServiceStatus {
 	wg.Wait()
 
 	return statuses
+}
+
+// DoltDSN returns the DSN for connecting to the honeycomb database on the
+// local Dolt SQL server. Suitable for sql.Open("mysql", ...).
+func (m *Manager) DoltDSN() string {
+	return fmt.Sprintf("root@tcp(127.0.0.1:%d)/honeycomb?timeout=5s&readTimeout=5s&writeTimeout=5s&parseTime=true", m.cfg.DoltPort)
 }
