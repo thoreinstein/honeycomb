@@ -202,6 +202,15 @@ func (b *Broker) Run(ctx context.Context) error {
 	}
 }
 
+// stageEnv builds the HONEYCOMB_* environment variables for a stage process.
+func stageEnv(t *task.Task) []string {
+	return []string{
+		"HONEYCOMB_RUN_ID=" + t.ID,
+		"HONEYCOMB_TICKET_ID=" + t.TicketID,
+		"HONEYCOMB_STAGE=" + string(t.Stage),
+	}
+}
+
 // processName returns a unique name for a stage process.
 func processName(taskID string, stage protocol.Stage) string {
 	return fmt.Sprintf("%s-%s", string(stage), taskID)
@@ -226,7 +235,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
-		if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
+		if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
 			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 		} else {
@@ -347,7 +356,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, args := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
-			if err := b.procMgr.Start(ctx, name, cmd, args...); err != nil {
+			if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
 				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
 			} else {

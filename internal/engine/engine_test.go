@@ -182,6 +182,64 @@ func TestStageCommand_CustomCommand(t *testing.T) {
 	assert.Equal(t, []string{"all"}, args)
 }
 
+func TestStageCommand_RunnerWithPrompt(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner:     "claude",
+		RunnerArgs: []string{"-p"},
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {Prompt: ".honeycomb/prompts/refine.md"},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, args := cmd("refine", "run-abc")
+	assert.Equal(t, "claude", name)
+	assert.Equal(t, []string{"-p", ".honeycomb/prompts/refine.md"}, args)
+}
+
+func TestStageCommand_RunnerNoPrompt_FallsBackToEcho(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner: "claude",
+		Stages: map[protocol.Stage]StageConfig{
+			"lint": {},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, _ := cmd("lint", "run-abc")
+	assert.Equal(t, "echo", name)
+}
+
+func TestStageCommand_CommandOverridesRunner(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner: "claude",
+		Stages: map[protocol.Stage]StageConfig{
+			"lint": {Command: "golangci-lint", Args: []string{"run", "./..."}},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, args := cmd("lint", "run-abc")
+	assert.Equal(t, "golangci-lint", name)
+	assert.Equal(t, []string{"run", "./..."}, args)
+}
+
+func TestStageCommand_NoRunnerNoCommand_Echo(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {Prompt: ".honeycomb/prompts/refine.md"},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, _ := cmd("refine", "run-abc")
+	assert.Equal(t, "echo", name)
+}
+
 func TestMermaid_LinearPipeline(t *testing.T) {
 	e := New(testConfig(t))
 	pc, err := e.Resolve(t.TempDir()) // uses embedded default
@@ -234,7 +292,7 @@ func TestConvertPipeline_DefaultsApplied(t *testing.T) {
 		},
 	}
 
-	pc, err := convertPipeline(pt)
+	pc, err := convertPipeline(pt, t.TempDir())
 	require.NoError(t, err)
 
 	// Stage a: overrides
@@ -256,7 +314,7 @@ func TestConvertPipeline_MissingEntry(t *testing.T) {
 		},
 	}
 
-	_, err := convertPipeline(pt)
+	_, err := convertPipeline(pt, t.TempDir())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "entry")
 }
@@ -273,7 +331,7 @@ func TestConvertPipeline_RoutingRules(t *testing.T) {
 		},
 	}
 
-	pc, err := convertPipeline(pt)
+	pc, err := convertPipeline(pt, t.TempDir())
 	require.NoError(t, err)
 
 	a := pc.Stages[protocol.Stage("a")]
@@ -281,6 +339,43 @@ func TestConvertPipeline_RoutingRules(t *testing.T) {
 	assert.Equal(t, "needs-rework", a.Routing[0].Condition)
 	assert.Equal(t, protocol.Stage("a"), a.Routing[0].Target)
 	assert.Equal(t, "loop", a.Routing[0].Reason)
+}
+
+func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Name: "t", Entry: "a"},
+		Stages: map[string]stageTOML{
+			"a": {Prompt: ".honeycomb/prompts/refine.md"},
+			"b": {Prompt: "/absolute/path/prompt.md"},
+			"c": {}, // no prompt
+		},
+	}
+
+	pc, err := convertPipeline(pt, "/repo/root")
+	require.NoError(t, err)
+
+	// Relative prompt resolved against root.
+	assert.Equal(t, "/repo/root/.honeycomb/prompts/refine.md", pc.Stages["a"].Prompt)
+	// Absolute prompt unchanged.
+	assert.Equal(t, "/absolute/path/prompt.md", pc.Stages["b"].Prompt)
+	// Empty prompt stays empty.
+	assert.Empty(t, pc.Stages["c"].Prompt)
+}
+
+func TestStageCommand_RunnerWithResolvedPrompt(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner:     "claude",
+		RunnerArgs: []string{"-p"},
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {Prompt: "/repo/root/.honeycomb/prompts/refine.md"},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, args := cmd("refine", "run-abc")
+	assert.Equal(t, "claude", name)
+	assert.Equal(t, []string{"-p", "/repo/root/.honeycomb/prompts/refine.md"}, args)
 }
 
 func TestMermaid_StageLabels(t *testing.T) {
