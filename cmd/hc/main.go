@@ -23,8 +23,8 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/coordinator"
+	"github.com/theappiary/honeycomb/internal/engine"
 	hclog "github.com/theappiary/honeycomb/internal/log"
-	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 )
 
@@ -378,22 +378,29 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		store = broker.NewDoltStore(db)
 	}
 
-	// Create broker with stage command that prints status.
-	stages := []protocol.Stage{
-		protocol.StageRefine,
-		protocol.StageAnalyze,
-		protocol.StageImplement,
-		protocol.StageReview,
-		protocol.StageCompound,
+	// Resolve pipeline from .honeycomb/pipeline.toml or embedded default.
+	eng := engine.New(cfg)
+	workDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+	pc, err := eng.Resolve(workDir)
+	if err != nil {
+		return fmt.Errorf("resolve pipeline: %w", err)
 	}
 
+	hclog.FromContext(ctx).InfoContext(ctx, "pipeline loaded",
+		"name", pc.Name,
+		"stages", len(pc.Stages),
+		"entry", string(pc.Entry),
+	)
+
 	procMgr := process.NewManager()
-	b := broker.NewBroker(procMgr, stages).
+	b := broker.NewBroker(procMgr, pc.Order).
+		WithEntry(pc.Entry).
+		WithSuccessors(eng.Successors(pc)).
 		WithRunStore(store).
-		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
-			fmt.Printf("  [%-10s] RUNNING   %s\n", stage, taskID)
-			return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
-		})
+		WithStageCommand(eng.StageCommand(pc))
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {

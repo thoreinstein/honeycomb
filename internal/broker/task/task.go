@@ -14,6 +14,7 @@ type Task struct {
 	State      State
 	Stage      protocol.Stage
 	Stages     []protocol.Stage
+	Successors map[protocol.Stage]protocol.Stage // on_success DAG edges
 	RetryCount int
 	History    []Transition
 	CreatedAt  time.Time
@@ -21,21 +22,42 @@ type Task struct {
 }
 
 // NewTask creates a task in QUEUED state at the first stage.
-// Panics if stages is empty — a pipeline must have at least one stage.
-func NewTask(id, ticketID string, stages []protocol.Stage) *Task {
+// entry is the starting stage. stages is the full set of valid stages
+// (for hasStage validation). successors maps each stage to its on_success
+// target — if a stage has no entry in the map, it is terminal.
+// Panics if stages is empty.
+func NewTask(id, ticketID string, entry protocol.Stage, stages []protocol.Stage, successors map[protocol.Stage]protocol.Stage) *Task {
 	if len(stages) == 0 {
 		panic("task: stages cannot be empty")
 	}
+	found := false
+	for _, s := range stages {
+		if s == entry {
+			found = true
+			break
+		}
+	}
+	if !found {
+		panic(fmt.Sprintf("task: entry stage %q not in stages", entry))
+	}
 	stagesCopy := append([]protocol.Stage(nil), stages...)
+	var succs map[protocol.Stage]protocol.Stage
+	if successors != nil {
+		succs = make(map[protocol.Stage]protocol.Stage, len(successors))
+		for k, v := range successors {
+			succs[k] = v
+		}
+	}
 	now := time.Now()
 	return &Task{
-		ID:        id,
-		TicketID:  ticketID,
-		State:     StateQueued,
-		Stage:     stagesCopy[0],
-		Stages:    stagesCopy,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:         id,
+		TicketID:   ticketID,
+		State:      StateQueued,
+		Stage:      entry,
+		Stages:     stagesCopy,
+		Successors: succs,
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 }
 
@@ -110,8 +132,13 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 	return nil
 }
 
-// isFinalStage returns true if the task is at the last stage in its pipeline.
+// isFinalStage returns true if the current stage has no on_success successor.
+// Falls back to slice-based check when no Successors map is set (backward compat).
 func (t *Task) isFinalStage() bool {
+	if t.Successors != nil {
+		_, hasNext := t.Successors[t.Stage]
+		return !hasNext
+	}
 	return t.Stage == t.Stages[len(t.Stages)-1]
 }
 
@@ -125,8 +152,17 @@ func (t *Task) hasStage(stage protocol.Stage) bool {
 	return false
 }
 
-// advanceStage moves to the next stage in the pipeline.
+// advanceStage moves to the on_success successor of the current stage.
+// Falls back to slice-based advancement when no Successors map is set.
 func (t *Task) advanceStage() {
+	if t.Successors != nil {
+		if next, ok := t.Successors[t.Stage]; ok {
+			t.Stage = next
+			return
+		}
+		return // terminal stage, no successor
+	}
+	// Fallback: linear slice advancement.
 	for i, s := range t.Stages {
 		if s == t.Stage && i+1 < len(t.Stages) {
 			t.Stage = t.Stages[i+1]

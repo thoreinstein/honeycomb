@@ -17,7 +17,7 @@ var defaultStages = []protocol.Stage{
 }
 
 func TestNewTask(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 
 	assert.Equal(t, "run-1", task.ID)
 	assert.Equal(t, "ticket-42", task.TicketID)
@@ -29,7 +29,7 @@ func TestNewTask(t *testing.T) {
 }
 
 func TestTransition_QueuedToRunning(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 
 	err := task.Transition(EventStageStarted)
 	require.NoError(t, err)
@@ -42,7 +42,7 @@ func TestTransition_QueuedToRunning(t *testing.T) {
 }
 
 func TestTransition_RunningToGated(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 
 	err := task.Transition(EventStageComplete)
@@ -52,7 +52,7 @@ func TestTransition_RunningToGated(t *testing.T) {
 }
 
 func TestTransition_RunningToFailed(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 
 	err := task.Transition(EventStageFailed)
@@ -62,7 +62,7 @@ func TestTransition_RunningToFailed(t *testing.T) {
 }
 
 func TestTransition_GateApproved_AdvancesStage(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageComplete))
 
@@ -74,7 +74,7 @@ func TestTransition_GateApproved_AdvancesStage(t *testing.T) {
 }
 
 func TestTransition_GateApproved_FinalStage_Completes(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 
 	// Walk through all stages to Compound
 	for range defaultStages[:len(defaultStages)-1] {
@@ -95,7 +95,7 @@ func TestTransition_GateApproved_FinalStage_Completes(t *testing.T) {
 }
 
 func TestTransition_GateRejected(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageComplete))
 
@@ -106,7 +106,7 @@ func TestTransition_GateRejected(t *testing.T) {
 }
 
 func TestTransition_FailedToRouting(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageFailed))
 
@@ -117,7 +117,7 @@ func TestTransition_FailedToRouting(t *testing.T) {
 }
 
 func TestTransition_RoutingToQueued_WithTargetStage(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageFailed))
 	require.NoError(t, task.Transition(EventRouteDecision))
@@ -131,7 +131,7 @@ func TestTransition_RoutingToQueued_WithTargetStage(t *testing.T) {
 }
 
 func TestTransition_RetryCountIncrements(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 
 	// First failure cycle
 	require.NoError(t, task.Transition(EventStageStarted))
@@ -149,7 +149,7 @@ func TestTransition_RetryCountIncrements(t *testing.T) {
 }
 
 func TestTransition_RouteToInvalidStage(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageFailed))
 	require.NoError(t, task.Transition(EventRouteDecision))
@@ -161,7 +161,7 @@ func TestTransition_RouteToInvalidStage(t *testing.T) {
 }
 
 func TestTransition_StageRetry_FromFailed(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageFailed))
 
@@ -174,7 +174,7 @@ func TestTransition_StageRetry_FromFailed(t *testing.T) {
 }
 
 func TestTransition_StageRetry_IncrementsRetryCount(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 
 	// First retry
 	require.NoError(t, task.Transition(EventStageStarted))
@@ -190,7 +190,7 @@ func TestTransition_StageRetry_IncrementsRetryCount(t *testing.T) {
 }
 
 func TestTransition_InvalidFromCompleted(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", []protocol.Stage{protocol.StageCompound})
+	task := NewTask("run-1", "ticket-42", protocol.StageCompound, []protocol.Stage{protocol.StageCompound}, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageComplete))
 	require.NoError(t, task.Transition(EventGateApproved))
@@ -202,7 +202,7 @@ func TestTransition_InvalidFromCompleted(t *testing.T) {
 }
 
 func TestTransition_InvalidEvent(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 
 	err := task.Transition(EventStageComplete)
 	require.Error(t, err)
@@ -211,7 +211,7 @@ func TestTransition_InvalidEvent(t *testing.T) {
 }
 
 func TestTransition_HistoryRecordsAll(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageComplete))
 	require.NoError(t, task.Transition(EventGateApproved))
@@ -223,7 +223,7 @@ func TestTransition_HistoryRecordsAll(t *testing.T) {
 }
 
 func TestTransition_HappyPath_FullPipeline(t *testing.T) {
-	task := NewTask("run-1", "ticket-42", defaultStages)
+	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 
 	for i, stage := range defaultStages {
 		assert.Equal(t, stage, task.Stage, "stage %d", i)

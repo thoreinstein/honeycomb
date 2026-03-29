@@ -28,16 +28,18 @@ func DefaultStageCommand(stage protocol.Stage, taskID string) (string, []string)
 // process manager. It reacts to process exits and drives tasks through
 // their pipeline stages.
 type Broker struct {
-	mu       sync.RWMutex
-	procMgr  *process.Manager
-	tasks    map[string]*task.Task // keyed by task ID
-	procs    map[string]string     // process name → task ID
-	stages   []protocol.Stage
-	stageCmd StageCommand
-	store    RunStore
-	coord    coordinator.Coordinator // optional LLM routing on failure
-	submitCh chan struct{}           // signals Run to dispatch newly queued tasks
-	failed   int                     // count of tasks that reached FAILED state
+	mu         sync.RWMutex
+	procMgr    *process.Manager
+	tasks      map[string]*task.Task // keyed by task ID
+	procs      map[string]string     // process name → task ID
+	stages     []protocol.Stage
+	entry      protocol.Stage                    // starting stage
+	successors map[protocol.Stage]protocol.Stage // on_success DAG edges
+	stageCmd   StageCommand
+	store      RunStore
+	coord      coordinator.Coordinator // optional LLM routing on failure
+	submitCh   chan struct{}           // signals Run to dispatch newly queued tasks
+	failed     int                     // count of tasks that reached FAILED state
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -51,6 +53,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		tasks:    make(map[string]*task.Task),
 		procs:    make(map[string]string),
 		stages:   append([]protocol.Stage(nil), stages...),
+		entry:    stages[0],
 		stageCmd: DefaultStageCommand,
 		store:    &NoopRunStore{},
 		submitCh: make(chan struct{}, 1),
@@ -69,6 +72,31 @@ func (b *Broker) WithCoordinator(c coordinator.Coordinator) *Broker {
 	return b
 }
 
+// WithEntry sets the starting stage for new tasks.
+// Panics if entry is not in the broker's stages list.
+func (b *Broker) WithEntry(entry protocol.Stage) *Broker {
+	for _, s := range b.stages {
+		if s == entry {
+			b.entry = entry
+			return b
+		}
+	}
+	panic(fmt.Sprintf("broker: entry stage %q not in stages", entry))
+}
+
+// WithSuccessors sets the DAG edge map for stage advancement.
+// Each key maps to its on_success target. Stages not in the map are terminal.
+// The map is defensively copied.
+func (b *Broker) WithSuccessors(successors map[protocol.Stage]protocol.Stage) *Broker {
+	if successors != nil {
+		b.successors = make(map[protocol.Stage]protocol.Stage, len(successors))
+		for k, v := range successors {
+			b.successors[k] = v
+		}
+	}
+	return b
+}
+
 // WithRunStore sets the RunStore used to persist pipeline run state.
 // Passing nil falls back to NoopRunStore.
 func (b *Broker) WithRunStore(store RunStore) *Broker {
@@ -84,7 +112,7 @@ func (b *Broker) WithRunStore(store RunStore) *Broker {
 func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 	taskID := fmt.Sprintf("run-%s", uuid.New().String()[:8])
 
-	t := task.NewTask(taskID, ticketID, b.stages)
+	t := task.NewTask(taskID, ticketID, b.entry, b.stages, b.successors)
 
 	logger := hclog.FromContext(ctx)
 	logger.InfoContext(ctx, "task submitted", hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID)

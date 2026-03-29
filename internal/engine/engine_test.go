@@ -1,0 +1,301 @@
+package engine
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+func testConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Resolve(
+		config.WithHomeDir(t.TempDir()),
+		config.WithWorkDir(t.TempDir()),
+		config.WithEnvFunc(func(string) string { return "" }),
+	)
+	require.NoError(t, err)
+	return cfg
+}
+
+func writePipeline(t *testing.T, dir, content string) {
+	t.Helper()
+	hcDir := filepath.Join(dir, ".honeycomb")
+	require.NoError(t, os.MkdirAll(hcDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(hcDir, "pipeline.toml"), []byte(content), 0644))
+}
+
+func TestResolve_EmbeddedDefault(t *testing.T) {
+	e := New(testConfig(t))
+	// Use a temp dir with no pipeline.toml — should fall back to embedded default.
+	pc, err := e.Resolve(t.TempDir())
+	require.NoError(t, err)
+
+	assert.Equal(t, "default", pc.Name)
+	assert.Equal(t, protocol.Stage("refine"), pc.Entry)
+	assert.Len(t, pc.Stages, 5)
+	assert.Equal(t, []protocol.Stage{"refine", "analyze", "implement", "review", "compound"}, pc.Order)
+
+	// Verify defaults were applied.
+	for _, stage := range pc.Order {
+		sc := pc.Stages[stage]
+		assert.Equal(t, 30*time.Minute, sc.Timeout, "stage %s timeout", stage)
+		assert.Equal(t, 2, sc.MaxRetries, "stage %s max_retries", stage)
+	}
+
+	// Verify worktree flag.
+	assert.True(t, pc.Stages[protocol.Stage("implement")].Worktree)
+	assert.False(t, pc.Stages[protocol.Stage("refine")].Worktree)
+}
+
+func TestResolve_CustomFile(t *testing.T) {
+	dir := t.TempDir()
+	writePipeline(t, dir, `
+[pipeline]
+name = "custom"
+entry = "build"
+
+[stages.build]
+description = "Build it"
+command = "make"
+on_success = "test"
+
+[stages.test]
+description = "Test it"
+command = "go"
+args = ["test", "./..."]
+`)
+
+	e := New(testConfig(t))
+	pc, err := e.Resolve(dir)
+	require.NoError(t, err)
+
+	assert.Equal(t, "custom", pc.Name)
+	assert.Equal(t, protocol.Stage("build"), pc.Entry)
+	assert.Len(t, pc.Stages, 2)
+	assert.Equal(t, []protocol.Stage{"build", "test"}, pc.Order)
+}
+
+func TestResolve_FileWalk(t *testing.T) {
+	// Pipeline in parent dir, resolve from child.
+	parent := t.TempDir()
+	child := filepath.Join(parent, "sub", "deep")
+	require.NoError(t, os.MkdirAll(child, 0755))
+
+	writePipeline(t, parent, `
+[pipeline]
+name = "walked"
+entry = "only"
+
+[stages.only]
+description = "Only stage"
+`)
+
+	e := New(testConfig(t))
+	pc, err := e.Resolve(child)
+	require.NoError(t, err)
+
+	assert.Equal(t, "walked", pc.Name)
+	assert.Equal(t, protocol.Stage("only"), pc.Entry)
+}
+
+func TestResolve_InvalidPipeline(t *testing.T) {
+	dir := t.TempDir()
+	// Create a cycle: a -> b -> a
+	writePipeline(t, dir, `
+[pipeline]
+entry = "a"
+
+[stages.a]
+on_success = "b"
+
+[stages.b]
+on_success = "a"
+`)
+
+	e := New(testConfig(t))
+	_, err := e.Resolve(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cycle")
+}
+
+func TestFindPipelineFile_NotFound(t *testing.T) {
+	result := findPipelineFile(t.TempDir())
+	assert.Equal(t, "", result)
+}
+
+func TestFindPipelineFile_Found(t *testing.T) {
+	dir := t.TempDir()
+	writePipeline(t, dir, `[pipeline]`)
+
+	result := findPipelineFile(dir)
+	assert.Equal(t, filepath.Join(dir, ".honeycomb", "pipeline.toml"), result)
+}
+
+func TestFindPipelineFile_WalksParents(t *testing.T) {
+	parent := t.TempDir()
+	child := filepath.Join(parent, "a", "b", "c")
+	require.NoError(t, os.MkdirAll(child, 0755))
+
+	writePipeline(t, parent, `[pipeline]`)
+
+	result := findPipelineFile(child)
+	assert.Equal(t, filepath.Join(parent, ".honeycomb", "pipeline.toml"), result)
+}
+
+func TestStageCommand_Echo(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {Description: "Refine"},
+		},
+	}
+
+	fn := e.StageCommand(pc)
+	cmd, args := fn("refine", "task-123")
+	assert.Equal(t, "echo", cmd)
+	assert.Len(t, args, 1)
+	assert.Contains(t, args[0], "COMPLETED")
+	assert.Contains(t, args[0], "task-123")
+}
+
+func TestStageCommand_CustomCommand(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Stages: map[protocol.Stage]StageConfig{
+			"build": {
+				Command: "make",
+				Args:    []string{"all"},
+			},
+		},
+	}
+
+	fn := e.StageCommand(pc)
+	cmd, args := fn("build", "task-456")
+	assert.Equal(t, "make", cmd)
+	assert.Equal(t, []string{"all"}, args)
+}
+
+func TestMermaid_LinearPipeline(t *testing.T) {
+	e := New(testConfig(t))
+	pc, err := e.Resolve(t.TempDir()) // uses embedded default
+	require.NoError(t, err)
+
+	m := e.Mermaid(pc)
+	assert.Contains(t, m, "graph TD")
+	assert.Contains(t, m, "`refine` -->|success| `analyze`")
+	assert.Contains(t, m, "`analyze` -->|success| `implement`")
+	assert.Contains(t, m, "`implement` -->|success| `review`")
+	assert.Contains(t, m, "`review` -->|success| `compound`")
+}
+
+func TestMermaid_WithFailureEdges(t *testing.T) {
+	e := New(testConfig(t))
+
+	pc := &PipelineConfig{
+		Entry: "a",
+		Stages: map[protocol.Stage]StageConfig{
+			"a": {
+				Description: "Stage A",
+				OnSuccess:   []protocol.Stage{"b"},
+				OnFailure:   []protocol.Stage{"a"},
+			},
+			"b": {Description: "Stage B"},
+		},
+		Order: []protocol.Stage{"a", "b"},
+	}
+
+	m := e.Mermaid(pc)
+	assert.Contains(t, m, "`a` -->|success| `b`")
+	assert.Contains(t, m, "`a` -.->|failure| `a`")
+}
+
+func TestConvertPipeline_DefaultsApplied(t *testing.T) {
+	threeRetries := 3
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{
+			Timeout:    durationString(30 * time.Minute),
+			MaxRetries: 2,
+		},
+		Stages: map[string]stageTOML{
+			"a": {
+				OnSuccess:  stringOrStrings{"b"},
+				Timeout:    durationString(15 * time.Minute), // override
+				MaxRetries: &threeRetries,                    // override
+			},
+			"b": {}, // inherits defaults
+		},
+	}
+
+	pc, err := convertPipeline(pt)
+	require.NoError(t, err)
+
+	// Stage a: overrides
+	a := pc.Stages[protocol.Stage("a")]
+	assert.Equal(t, 15*time.Minute, a.Timeout)
+	assert.Equal(t, 3, a.MaxRetries)
+
+	// Stage b: inherits defaults
+	b := pc.Stages[protocol.Stage("b")]
+	assert.Equal(t, 30*time.Minute, b.Timeout)
+	assert.Equal(t, 2, b.MaxRetries)
+}
+
+func TestConvertPipeline_MissingEntry(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: ""},
+		Stages: map[string]stageTOML{
+			"a": {},
+		},
+	}
+
+	_, err := convertPipeline(pt)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "entry")
+}
+
+func TestConvertPipeline_RoutingRules(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Stages: map[string]stageTOML{
+			"a": {
+				Routing: []routingTOML{
+					{Condition: "needs-rework", Target: "a", Reason: "loop"},
+				},
+			},
+		},
+	}
+
+	pc, err := convertPipeline(pt)
+	require.NoError(t, err)
+
+	a := pc.Stages[protocol.Stage("a")]
+	require.Len(t, a.Routing, 1)
+	assert.Equal(t, "needs-rework", a.Routing[0].Condition)
+	assert.Equal(t, protocol.Stage("a"), a.Routing[0].Target)
+	assert.Equal(t, "loop", a.Routing[0].Reason)
+}
+
+func TestMermaid_StageLabels(t *testing.T) {
+	e := New(testConfig(t))
+
+	pc := &PipelineConfig{
+		Entry: "build",
+		Stages: map[protocol.Stage]StageConfig{
+			"build": {Description: "Build the project"},
+			"test":  {}, // no description, use stage name
+		},
+		Order: []protocol.Stage{"build", "test"},
+	}
+
+	m := e.Mermaid(pc)
+	assert.True(t, strings.Contains(m, "`build`[\"Build the project\"]"))
+	assert.True(t, strings.Contains(m, "`test`[\"test\"]"))
+}
