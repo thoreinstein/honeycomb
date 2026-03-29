@@ -2,56 +2,92 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/config"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 )
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: hc <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n  run     Run a ticket through the pipeline\n")
+	fmt.Fprintf(os.Stderr, "Usage: hc [--json] [-v] <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n  run     Run a ticket through the pipeline\n\nFlags:\n  --json     Output structured logs as JSON\n  -v         Verbose logging (debug level)\n")
+}
+
+func parseFlags(args []string) (jsonFlag bool, verbose bool, remaining []string) {
+	remaining = append(remaining, args[0]) // program name
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--json":
+			jsonFlag = true
+		case "-v", "--verbose":
+			verbose = true
+		default:
+			remaining = append(remaining, args[i:]...)
+			return
+		}
+	}
+	return
 }
 
 func main() {
-	if len(os.Args) < 2 {
+	jsonFlag, verbose, args := parseFlags(os.Args)
+	if len(args) < 2 {
 		usage()
 		os.Exit(1)
 	}
 
-	switch os.Args[1] {
+	level := slog.LevelInfo
+	if verbose {
+		level = slog.LevelDebug
+	}
+	logger := hclog.New(os.Stderr, hclog.Options{
+		JSON:  jsonFlag,
+		Level: level,
+	})
+	ctx := hclog.NewContext(context.Background(), logger)
+
+	switch args[1] {
 	case "up":
-		if err := cmdUp(); err != nil {
+		if err := cmdUp(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "hc up: %v\n", err)
 			os.Exit(1)
 		}
 	case "down":
-		if err := cmdDown(); err != nil {
+		if err := cmdDown(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "hc down: %v\n", err)
 			os.Exit(1)
 		}
 	case "status":
-		cmdStatus()
+		if err := cmdStatus(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "hc status: %v\n", err)
+			os.Exit(1)
+		}
 	case "run":
-		if len(os.Args) < 3 {
+		if len(args) < 3 {
 			fmt.Fprintf(os.Stderr, "Usage: hc run <ticket-id>\n")
 			os.Exit(1)
 		}
-		if err := cmdRun(os.Args[2]); err != nil {
+		if err := cmdRun(ctx, args[2]); err != nil {
 			fmt.Fprintf(os.Stderr, "hc run: %v\n", err)
 			os.Exit(1)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", args[1])
 		usage()
 		os.Exit(1)
 	}
@@ -104,7 +140,7 @@ func isSubstrateRunning(cfg *config.Config) bool {
 	return false
 }
 
-func cmdUp() error {
+func cmdUp(ctx context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -129,7 +165,7 @@ func cmdUp() error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	go func() {
@@ -159,7 +195,7 @@ func cmdUp() error {
 	return nil
 }
 
-func cmdDown() error {
+func cmdDown(ctx context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -208,16 +244,16 @@ func cmdDown() error {
 	return nil
 }
 
-func cmdStatus() {
+func cmdStatus(ctx context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "hc status: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	mgr := substrate.NewManager(cfg)
 	statuses := mgr.Status()
 
+	fmt.Println("Substrate:")
 	allHealthy := true
 	for _, s := range statuses {
 		icon := "✓"
@@ -230,12 +266,54 @@ func cmdStatus() {
 		fmt.Printf("  %s %-10s %s\n", icon, s.Name, detail)
 	}
 
-	if !allHealthy {
-		os.Exit(1)
+	// Pipeline state from Dolt.
+	fmt.Println("\nPipeline:")
+	dsn := mgr.DoltDSN()
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		fmt.Println("  (unable to connect to Dolt)")
+		if !allHealthy {
+			return fmt.Errorf("substrate unhealthy")
+		}
+		return nil
 	}
+	defer db.Close() //nolint:errcheck
+
+	if err := db.PingContext(ctx); err != nil {
+		fmt.Println("  (Dolt not available)")
+		if !allHealthy {
+			return fmt.Errorf("substrate unhealthy")
+		}
+		return nil
+	}
+
+	store := broker.NewDoltStore(db)
+	active, err := store.Active(ctx)
+	if err != nil {
+		fmt.Println("  (unable to query pipeline state)")
+		if !allHealthy {
+			return fmt.Errorf("substrate unhealthy")
+		}
+		return nil
+	}
+
+	if len(active) == 0 {
+		fmt.Println("  no active runs")
+	} else {
+		for _, r := range active {
+			ago := time.Since(r.UpdatedAt).Truncate(time.Second)
+			fmt.Printf("  %-12s %-12s %-12s %-10s (%d retries)  %s ago\n",
+				r.RunID, r.TicketID, r.Stage, r.State, r.RetryCount, ago)
+		}
+	}
+
+	if !allHealthy {
+		return fmt.Errorf("substrate unhealthy")
+	}
+	return nil
 }
 
-func cmdRun(ticketID string) error {
+func cmdRun(ctx context.Context, ticketID string) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -258,7 +336,7 @@ func cmdRun(ticketID string) error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	go func() {
@@ -284,6 +362,14 @@ func cmdRun(ticketID string) error {
 	}()
 	fmt.Println("substrate up")
 
+	// Connect to Dolt for pipeline state persistence.
+	var store broker.RunStore = &broker.NoopRunStore{}
+	db, err := sql.Open("mysql", mgr.DoltDSN())
+	if err == nil {
+		defer db.Close() //nolint:errcheck
+		store = broker.NewDoltStore(db)
+	}
+
 	// Create broker with stage command that prints status.
 	stages := []protocol.Stage{
 		protocol.StageRefine,
@@ -295,6 +381,7 @@ func cmdRun(ticketID string) error {
 
 	procMgr := process.NewManager()
 	b := broker.NewBroker(procMgr, stages).
+		WithRunStore(store).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			fmt.Printf("  [%-10s] RUNNING   %s\n", stage, taskID)
 			return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
