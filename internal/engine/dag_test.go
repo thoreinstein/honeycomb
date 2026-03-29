@@ -24,15 +24,16 @@ func TestValidateDAG_LinearValid(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestValidateDAG_BranchingValid(t *testing.T) {
+func TestValidateDAG_FanOutRejected(t *testing.T) {
 	stages := map[protocol.Stage]StageConfig{
-		"start":     {OnSuccess: []protocol.Stage{"left", "right"}},
-		"left":      {OnSuccess: []protocol.Stage{"merge"}},
-		"right":     {OnSuccess: []protocol.Stage{"merge"}},
-		"merge":     {},
+		"start": {OnSuccess: []protocol.Stage{"left", "right"}},
+		"left":  {OnSuccess: []protocol.Stage{"merge"}},
+		"right": {OnSuccess: []protocol.Stage{"merge"}},
+		"merge": {},
 	}
 	err := validateDAG("start", stages)
-	assert.NoError(t, err)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fan-out")
 }
 
 func TestValidateDAG_WithFailureEdges(t *testing.T) {
@@ -190,6 +191,18 @@ func TestTopoSort_Branching(t *testing.T) {
 	assert.Equal(t, protocol.Stage("start"), order[0])
 	assert.Equal(t, protocol.Stage("merge"), order[len(order)-1])
 	assert.Equal(t, []protocol.Stage{"start", "left", "right", "merge"}, order)
+}
+
+func TestTopoSort_IncludesFailureOnlyStages(t *testing.T) {
+	stages := map[protocol.Stage]StageConfig{
+		"build":   {OnSuccess: []protocol.Stage{"test"}},
+		"test":    {OnFailure: []protocol.Stage{"recover"}},
+		"recover": {}, // only reachable via on_failure
+	}
+	order, err := topoSort("build", stages)
+	require.NoError(t, err)
+	// build, test from happy path; recover appended as failure-only stage.
+	assert.Equal(t, []protocol.Stage{"build", "test", "recover"}, order)
 }
 
 func TestTopoSort_SingleStage(t *testing.T) {

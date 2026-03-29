@@ -120,6 +120,15 @@ func validateDAG(entry protocol.Stage, stages map[protocol.Stage]StageConfig) er
 		return err
 	}
 
+	// Reject fan-out: the broker's linear task model cannot handle multiple
+	// on_success targets. This will be lifted when the broker supports
+	// parallel stage dispatch.
+	for name, cfg := range stages {
+		if len(cfg.OnSuccess) > 1 {
+			return fmt.Errorf("stage %q has %d on_success targets: fan-out is not yet supported", name, len(cfg.OnSuccess))
+		}
+	}
+
 	// At least one terminal stage (no on_success edges).
 	hasTerminal := false
 	for _, cfg := range stages {
@@ -236,6 +245,20 @@ func topoSort(entry protocol.Stage, stages map[protocol.Stage]StageConfig) ([]pr
 	if len(order) != len(reachable) {
 		return nil, fmt.Errorf("cycle detected in on_success edges: topological sort incomplete")
 	}
+
+	// Append stages reachable only via on_failure/routing edges.
+	// These aren't in the happy-path order but must be in the broker's
+	// Stages slice so WithTargetStage validation accepts them.
+	var extra []protocol.Stage
+	for name := range stages {
+		if !reachable[name] {
+			extra = append(extra, name)
+		}
+	}
+	sort.Slice(extra, func(i, j int) bool {
+		return string(extra[i]) < string(extra[j])
+	})
+	order = append(order, extra...)
 
 	return order, nil
 }
