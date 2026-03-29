@@ -29,6 +29,9 @@ func usage() {
 }
 
 func parseFlags(args []string) (jsonFlag bool, verbose bool, remaining []string) {
+	if len(args) == 0 {
+		return
+	}
 	remaining = append(remaining, args[0]) // program name
 	for i := 1; i < len(args); i++ {
 		switch args[i] {

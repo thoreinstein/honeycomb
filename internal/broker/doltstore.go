@@ -65,5 +65,8 @@ ORDER BY updated_at DESC`
 		r.UpdatedAt = updatedAt
 		records = append(records, r)
 	}
-	return records, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("doltstore active: %w", err)
+	}
+	return records, nil
 }
