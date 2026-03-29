@@ -31,7 +31,7 @@ func New(cfg *config.Config) *Engine {
 // It looks for .honeycomb/pipeline.toml by walking parents from workDir,
 // falling back to the embedded default pipeline.
 func (e *Engine) Resolve(workDir string) (*PipelineConfig, error) {
-	data, err := loadPipelineData(workDir)
+	data, rootDir, err := loadPipelineData(workDir)
 	if err != nil {
 		return nil, fmt.Errorf("load pipeline: %w", err)
 	}
@@ -41,7 +41,7 @@ func (e *Engine) Resolve(workDir string) (*PipelineConfig, error) {
 		return nil, fmt.Errorf("parse pipeline: %w", err)
 	}
 
-	pc, err := convertPipeline(pt)
+	pc, err := convertPipeline(pt, rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("convert pipeline: %w", err)
 	}
@@ -60,22 +60,26 @@ func (e *Engine) Resolve(workDir string) (*PipelineConfig, error) {
 }
 
 // loadPipelineData finds a pipeline file on disk or falls back to the
-// embedded default.
-func loadPipelineData(workDir string) ([]byte, error) {
+// embedded default. Returns the data and the root directory (parent of
+// .honeycomb/) for resolving relative paths. For embedded defaults,
+// rootDir is workDir.
+func loadPipelineData(workDir string) ([]byte, string, error) {
 	path := findPipelineFile(workDir)
 	if path != "" {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", path, err)
+			return nil, "", fmt.Errorf("read %s: %w", path, err)
 		}
-		return data, nil
+		// Root is the parent of .honeycomb/ which is the grandparent of the file.
+		rootDir := filepath.Dir(filepath.Dir(path))
+		return data, rootDir, nil
 	}
 
 	data, err := defaultPipelineFS.ReadFile("defaults/pipeline.toml")
 	if err != nil {
-		return nil, fmt.Errorf("read embedded default pipeline: %w", err)
+		return nil, "", fmt.Errorf("read embedded default pipeline: %w", err)
 	}
-	return data, nil
+	return data, workDir, nil
 }
 
 // findPipelineFile walks from startDir upward, looking for
@@ -103,7 +107,7 @@ func findPipelineFile(startDir string) string {
 
 // convertPipeline transforms a pipelineTOML into a PipelineConfig,
 // applying defaults where stage-level values are not set.
-func convertPipeline(pt *pipelineTOML) (*PipelineConfig, error) {
+func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) {
 	if pt.Pipeline.Entry == "" {
 		return nil, fmt.Errorf("pipeline.entry is required")
 	}
@@ -147,9 +151,15 @@ func convertPipeline(pt *pipelineTOML) (*PipelineConfig, error) {
 			maxRetries = *st.MaxRetries
 		}
 
+		// Resolve relative prompt paths against the pipeline root directory.
+		prompt := st.Prompt
+		if prompt != "" && !filepath.IsAbs(prompt) {
+			prompt = filepath.Join(rootDir, prompt)
+		}
+
 		stages[protocol.Stage(name)] = StageConfig{
 			Description: st.Description,
-			Prompt:      st.Prompt,
+			Prompt:      prompt,
 			Command:     st.Command,
 			Args:        st.Args,
 			OnSuccess:   onSuccess,

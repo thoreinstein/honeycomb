@@ -292,7 +292,7 @@ func TestConvertPipeline_DefaultsApplied(t *testing.T) {
 		},
 	}
 
-	pc, err := convertPipeline(pt)
+	pc, err := convertPipeline(pt, t.TempDir())
 	require.NoError(t, err)
 
 	// Stage a: overrides
@@ -314,7 +314,7 @@ func TestConvertPipeline_MissingEntry(t *testing.T) {
 		},
 	}
 
-	_, err := convertPipeline(pt)
+	_, err := convertPipeline(pt, t.TempDir())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "entry")
 }
@@ -331,7 +331,7 @@ func TestConvertPipeline_RoutingRules(t *testing.T) {
 		},
 	}
 
-	pc, err := convertPipeline(pt)
+	pc, err := convertPipeline(pt, t.TempDir())
 	require.NoError(t, err)
 
 	a := pc.Stages[protocol.Stage("a")]
@@ -339,6 +339,43 @@ func TestConvertPipeline_RoutingRules(t *testing.T) {
 	assert.Equal(t, "needs-rework", a.Routing[0].Condition)
 	assert.Equal(t, protocol.Stage("a"), a.Routing[0].Target)
 	assert.Equal(t, "loop", a.Routing[0].Reason)
+}
+
+func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Name: "t", Entry: "a"},
+		Stages: map[string]stageTOML{
+			"a": {Prompt: ".honeycomb/prompts/refine.md"},
+			"b": {Prompt: "/absolute/path/prompt.md"},
+			"c": {}, // no prompt
+		},
+	}
+
+	pc, err := convertPipeline(pt, "/repo/root")
+	require.NoError(t, err)
+
+	// Relative prompt resolved against root.
+	assert.Equal(t, "/repo/root/.honeycomb/prompts/refine.md", pc.Stages["a"].Prompt)
+	// Absolute prompt unchanged.
+	assert.Equal(t, "/absolute/path/prompt.md", pc.Stages["b"].Prompt)
+	// Empty prompt stays empty.
+	assert.Empty(t, pc.Stages["c"].Prompt)
+}
+
+func TestStageCommand_RunnerWithResolvedPrompt(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner:     "claude",
+		RunnerArgs: []string{"-p"},
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {Prompt: "/repo/root/.honeycomb/prompts/refine.md"},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, args := cmd("refine", "run-abc")
+	assert.Equal(t, "claude", name)
+	assert.Equal(t, []string{"-p", "/repo/root/.honeycomb/prompts/refine.md"}, args)
 }
 
 func TestMermaid_StageLabels(t *testing.T) {
