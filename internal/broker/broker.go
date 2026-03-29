@@ -276,8 +276,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	})
 
 	// Coordinator routing: if a stage failed and a coordinator is configured,
-	// release the lock during the (potentially slow) LLM call so Submit,
-	// Tasks, and other process exits are not blocked.
+	// release the lock during the (potentially slow) LLM call so concurrent
+	// Submit and Tasks callers are not blocked on b.mu.
 	if t.State == task.StateFailed && b.coord != nil {
 		// Capture routing input while holding the lock.
 		req := coordinator.RoutingRequest{
@@ -292,9 +292,15 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		savedStage := t.Stage
 		savedRetryCount := t.RetryCount
 
-		b.mu.Unlock()
-		decision, routeErr := b.coord.Route(ctx, req)
-		b.mu.Lock()
+		// Wrap unlock/route/relock so a panic in Route() re-locks
+		// before unwinding — prevents double-unlock from the defer.
+		var decision coordinator.RoutingDecision
+		var routeErr error
+		func() {
+			b.mu.Unlock()
+			defer b.mu.Lock()
+			decision, routeErr = b.coord.Route(ctx, req)
+		}()
 
 		// Re-validate: task must still exist and be in the same state.
 		t, ok = b.tasks[savedTaskID]
