@@ -73,9 +73,15 @@ func (b *Broker) WithCoordinator(c coordinator.Coordinator) *Broker {
 }
 
 // WithEntry sets the starting stage for new tasks.
+// Panics if entry is not in the broker's stages list.
 func (b *Broker) WithEntry(entry protocol.Stage) *Broker {
-	b.entry = entry
-	return b
+	for _, s := range b.stages {
+		if s == entry {
+			b.entry = entry
+			return b
+		}
+	}
+	panic(fmt.Sprintf("broker: entry stage %q not in stages", entry))
 }
 
 // WithSuccessors sets the DAG edge map for stage advancement.

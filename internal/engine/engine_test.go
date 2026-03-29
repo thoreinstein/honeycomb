@@ -189,10 +189,10 @@ func TestMermaid_LinearPipeline(t *testing.T) {
 
 	m := e.Mermaid(pc)
 	assert.Contains(t, m, "graph TD")
-	assert.Contains(t, m, "refine -->|success| analyze")
-	assert.Contains(t, m, "analyze -->|success| implement")
-	assert.Contains(t, m, "implement -->|success| review")
-	assert.Contains(t, m, "review -->|success| compound")
+	assert.Contains(t, m, "`refine` -->|success| `analyze`")
+	assert.Contains(t, m, "`analyze` -->|success| `implement`")
+	assert.Contains(t, m, "`implement` -->|success| `review`")
+	assert.Contains(t, m, "`review` -->|success| `compound`")
 }
 
 func TestMermaid_WithFailureEdges(t *testing.T) {
@@ -212,8 +212,8 @@ func TestMermaid_WithFailureEdges(t *testing.T) {
 	}
 
 	m := e.Mermaid(pc)
-	assert.Contains(t, m, "a -->|success| b")
-	assert.Contains(t, m, "a -.->|failure| a")
+	assert.Contains(t, m, "`a` -->|success| `b`")
+	assert.Contains(t, m, "`a` -.->|failure| `a`")
 }
 
 func TestConvertPipeline_DefaultsApplied(t *testing.T) {
@@ -296,6 +296,6 @@ func TestMermaid_StageLabels(t *testing.T) {
 	}
 
 	m := e.Mermaid(pc)
-	assert.True(t, strings.Contains(m, `build["Build the project"]`))
-	assert.True(t, strings.Contains(m, `test["test"]`))
+	assert.True(t, strings.Contains(m, "`build`[\"Build the project\"]"))
+	assert.True(t, strings.Contains(m, "`test`[\"test\"]"))
 }

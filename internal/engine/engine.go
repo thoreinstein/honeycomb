@@ -205,16 +205,19 @@ func (e *Engine) Mermaid(pc *PipelineConfig) string {
 		if sc.Description != "" {
 			label = sc.Description
 		}
-		fmt.Fprintf(&b, "    %s[\"%s\"]\n", stage, label)
+		// Backtick-quoted IDs handle hyphens; escape quotes in labels.
+		safeLabel := strings.ReplaceAll(label, `"`, `#quot;`)
+		safeLabel = strings.ReplaceAll(safeLabel, "\n", " ")
+		fmt.Fprintf(&b, "    `%s`[\"%s\"]\n", stage, safeLabel)
 	}
 	b.WriteString("\n")
 	for _, stage := range pc.Order {
 		sc := pc.Stages[stage]
 		for _, target := range sc.OnSuccess {
-			fmt.Fprintf(&b, "    %s -->|success| %s\n", stage, target)
+			fmt.Fprintf(&b, "    `%s` -->|success| `%s`\n", stage, target)
 		}
 		for _, target := range sc.OnFailure {
-			fmt.Fprintf(&b, "    %s -.->|failure| %s\n", stage, target)
+			fmt.Fprintf(&b, "    `%s` -.->|failure| `%s`\n", stage, target)
 		}
 	}
 	return b.String()
