@@ -1,6 +1,7 @@
 package substrate
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -33,6 +34,6 @@ func TestManager_DownWithoutUp(t *testing.T) {
 	cfg := &config.Config{DataDir: t.TempDir()}
 	mgr := NewManager(cfg)
 
-	err := mgr.Down()
+	err := mgr.Down(context.Background())
 	assert.NoError(t, err)
 }
