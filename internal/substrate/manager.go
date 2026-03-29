@@ -73,7 +73,7 @@ func (m *Manager) Up(ctx context.Context) error {
 		if err := svc.start(ctx); err != nil {
 			logger.ErrorContext(ctx, "service failed to start",
 				hclog.KeyService, svc.name,
-				hclog.KeyError, err.Error(),
+				hclog.KeyError, err,
 			)
 			for i := len(started) - 1; i >= 0; i-- {
 				started[i].stop() //nolint:errcheck
@@ -85,7 +85,7 @@ func (m *Manager) Up(ctx context.Context) error {
 		if err := waitForHealthy(ctx, svc.name, svc.check, 10*time.Second); err != nil {
 			logger.ErrorContext(ctx, "service health check failed",
 				hclog.KeyService, svc.name,
-				hclog.KeyError, err.Error(),
+				hclog.KeyError, err,
 			)
 			for i := len(started) - 1; i >= 0; i-- {
 				started[i].stop() //nolint:errcheck
@@ -153,7 +153,7 @@ func (m *Manager) Down(ctx context.Context) error {
 			firstErr = fmt.Errorf("%s stop: %w", svc.name, err)
 			logger.ErrorContext(ctx, "service stop failed",
 				hclog.KeyService, svc.name,
-				hclog.KeyError, err.Error(),
+				hclog.KeyError, err,
 			)
 		}
 	}

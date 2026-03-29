@@ -113,7 +113,7 @@ func (l *Leafnode) acceptLoop(ln net.Listener, done <-chan struct{}, confPath st
 			case <-done:
 				return // listener closed by Stop
 			default:
-				slog.Error("leafnode accept error", "error", err.Error())
+				slog.Error("leafnode accept error", "error", err)
 				continue
 			}
 		}
@@ -149,7 +149,7 @@ func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 	file, err := tcpConn.File()
 	conn.Close() //nolint:errcheck
 	if err != nil {
-		slog.Error("leafnode: get fd failed", "error", err.Error())
+		slog.Error("leafnode: get fd failed", "error", err)
 		return
 	}
 	defer file.Close() //nolint:errcheck
@@ -171,7 +171,7 @@ func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 
 	if err := cmd.Run(); err != nil {
 		if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
-			slog.Warn("leafnode process exited", "error", err.Error())
+			slog.Warn("leafnode process exited", "error", err)
 		}
 	}
 

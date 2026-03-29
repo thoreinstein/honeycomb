@@ -259,6 +259,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		State:      t.State,
 		Stage:      t.Stage,
 		RetryCount: t.RetryCount,
+		CreatedAt:  t.CreatedAt,
 		UpdatedAt:  time.Now(),
 	})
 
@@ -289,6 +290,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			State:      t.State,
 			Stage:      t.Stage,
 			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
 			UpdatedAt:  time.Now(),
 		})
 	}
@@ -309,6 +311,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			State:      t.State,
 			Stage:      t.Stage,
 			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
 			UpdatedAt:  time.Now(),
 		})
 		delete(b.tasks, taskID)
