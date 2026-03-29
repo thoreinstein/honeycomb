@@ -11,6 +11,7 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
@@ -34,8 +35,9 @@ type Broker struct {
 	stages   []protocol.Stage
 	stageCmd StageCommand
 	store    RunStore
-	submitCh chan struct{} // signals Run to dispatch newly queued tasks
-	failed   int           // count of tasks that reached FAILED state
+	coord    coordinator.Coordinator // optional LLM routing on failure
+	submitCh chan struct{}           // signals Run to dispatch newly queued tasks
+	failed   int                     // count of tasks that reached FAILED state
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -58,6 +60,12 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 // WithStageCommand sets a custom stage command function (for testing).
 func (b *Broker) WithStageCommand(fn StageCommand) *Broker {
 	b.stageCmd = fn
+	return b
+}
+
+// WithCoordinator sets the coordinator used for LLM-driven failure routing.
+func (b *Broker) WithCoordinator(c coordinator.Coordinator) *Broker {
+	b.coord = c
 	return b
 }
 
@@ -267,6 +275,38 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		UpdatedAt:  time.Now(),
 	})
 
+	// Coordinator routing: if a stage failed and a coordinator is configured,
+	// transition to StateRouting (prevents pruning) then offload the LLM
+	// call to a goroutine so the event loop keeps draining process exits.
+	if t.State == task.StateFailed && b.coord != nil {
+		if err := t.Transition(task.EventRouteDecision); err != nil {
+			logger.ErrorContext(ctx, "transition to routing failed",
+				hclog.KeyRunID, t.ID, hclog.KeyError, err)
+		} else {
+			req := coordinator.RoutingRequest{
+				TaskID:      t.ID,
+				TicketID:    t.TicketID,
+				FailedStage: t.Stage,
+				ExitCode:    event.ExitCode,
+				Stages:      append([]protocol.Stage(nil), t.Stages...),
+				RetryCount:  t.RetryCount,
+			}
+			savedTaskID := taskID
+
+			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+				RunID:      t.ID,
+				TicketID:   t.TicketID,
+				State:      t.State,
+				Stage:      t.Stage,
+				RetryCount: t.RetryCount,
+				CreatedAt:  t.CreatedAt,
+				UpdatedAt:  time.Now(),
+			})
+
+			go b.routeAsync(ctx, req, savedTaskID)
+		}
+	}
+
 	// Auto-approve gating (real gate review is future work).
 	if t.State == task.StateGated {
 		t.Transition(task.EventGateApproved) //nolint:errcheck
@@ -319,5 +359,65 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			UpdatedAt:  time.Now(),
 		})
 		delete(b.tasks, taskID)
+	}
+}
+
+// routeAsync calls the coordinator outside the broker lock, then applies
+// the result under lock. Signals submitCh so the event loop dispatches
+// the re-queued task or prunes a failed one.
+func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest, taskID string) {
+	logger := hclog.FromContext(ctx)
+
+	decision, routeErr := b.coord.Route(ctx, req)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return // task was removed (e.g., context cancelled)
+	}
+	if t.State != task.StateRouting {
+		logger.WarnContext(ctx, "coordinator decision dropped: task no longer routing",
+			hclog.KeyRunID, taskID, hclog.KeyState, string(t.State))
+		return
+	}
+
+	if routeErr != nil {
+		logger.WarnContext(ctx, "coordinator routing failed",
+			hclog.KeyRunID, t.ID,
+			hclog.KeyTicketID, t.TicketID,
+			hclog.KeyError, routeErr,
+		)
+		t.Transition(task.EventStageFailed) //nolint:errcheck
+	} else if err := t.Transition(task.EventRouteDecision,
+		task.WithTargetStage(decision.TargetStage)); err != nil {
+		logger.ErrorContext(ctx, "routing to target stage failed",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, decision.TargetStage, hclog.KeyError, err)
+		t.Transition(task.EventStageFailed) //nolint:errcheck
+	} else {
+		logger.InfoContext(ctx, "coordinator routed task",
+			hclog.KeyRunID, t.ID,
+			hclog.KeyTicketID, t.TicketID,
+			"from_stage", string(req.FailedStage),
+			hclog.KeyStage, string(decision.TargetStage),
+			"reasoning", decision.Reasoning,
+		)
+	}
+
+	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+		RunID:      t.ID,
+		TicketID:   t.TicketID,
+		State:      t.State,
+		Stage:      t.Stage,
+		RetryCount: t.RetryCount,
+		CreatedAt:  t.CreatedAt,
+		UpdatedAt:  time.Now(),
+	})
+
+	// Signal the event loop to dispatch the re-queued task or prune failed.
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
 	}
 }

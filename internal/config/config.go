@@ -9,6 +9,15 @@ import (
 	"strconv"
 )
 
+// CoordinatorConfig holds settings for the coordinator LLM.
+type CoordinatorConfig struct {
+	Model            string
+	Endpoint         string
+	APIKey           string
+	TimeoutSeconds   int
+	SystemPromptPath string
+}
+
 // Config holds all settings for honeycomb services.
 type Config struct {
 	DataDir     string // Base directory for runtime data (~/.honeycomb)
@@ -20,6 +29,7 @@ type Config struct {
 	NGIRCdBin   string // Path to ngircd binary
 	LeafnodeBin string // Path to leafnode binary
 	DoltBin     string // Path to dolt binary
+	Coordinator CoordinatorConfig
 }
 
 // EnsureDataDirs creates the runtime data directory tree.
@@ -122,6 +132,7 @@ func Resolve(opts ...Option) (*Config, error) {
 		User:     u.Username,
 		Group:    grp.Name,
 	}
+	cfg.Coordinator.TimeoutSeconds = 30
 
 	// Layer 2: User config (~/.config/honeycomb/config.toml).
 	userConfigPath := filepath.Join(home, ".config", "honeycomb", "config.toml")
@@ -192,6 +203,9 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 	}
 	if v := getenv("HONEYCOMB_DOLT_BIN"); v != "" {
 		cfg.DoltBin = v
+	}
+	if v := getenv("HONEYCOMB_COORDINATOR_API_KEY"); v != "" {
+		cfg.Coordinator.APIKey = v
 	}
 	return nil
 }

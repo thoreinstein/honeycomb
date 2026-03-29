@@ -14,11 +14,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/firebase/genkit/go/genkit"
+	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/openai/openai-go/option"
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/coordinator"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
@@ -390,6 +394,30 @@ func cmdRun(ctx context.Context, ticketID string) error {
 			fmt.Printf("  [%-10s] RUNNING   %s\n", stage, taskID)
 			return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
 		})
+
+	// Initialize coordinator if configured.
+	if cfg.Coordinator.Model != "" {
+		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
+		if cfg.Coordinator.Endpoint != "" {
+			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
+		}
+
+		g := genkit.Init(ctx,
+			genkit.WithDefaultModel(cfg.Coordinator.Model),
+			genkit.WithPlugins(plugin),
+		)
+
+		timeoutSec := cfg.Coordinator.TimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = 30
+		}
+		timeout := time.Duration(timeoutSec) * time.Second
+		coord := coordinator.NewGenkitCoordinator(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.SystemPromptPath)
+		b = b.WithCoordinator(coord)
+
+		hclog.FromContext(ctx).InfoContext(ctx, "coordinator enabled",
+			"model", cfg.Coordinator.Model)
+	}
 
 	taskID, err := b.Submit(ctx, ticketID)
 	if err != nil {

@@ -160,6 +160,42 @@ irc_port = 9999
 	assert.Equal(t, 2222, cfg.NNTPPort, "user override preserved when repo doesn't set it")
 }
 
+func TestMergeFromTOML_Coordinator(t *testing.T) {
+	content := `
+[coordinator]
+model = "openai/gpt-4o-mini"
+endpoint = "http://localhost:11434/v1"
+timeout_seconds = 60
+system_prompt_path = "/custom/prompt.txt"
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	cfg := &Config{Coordinator: CoordinatorConfig{TimeoutSeconds: 30}}
+	require.NoError(t, mergeFromTOML(cfg, path))
+
+	assert.Equal(t, "openai/gpt-4o-mini", cfg.Coordinator.Model)
+	assert.Equal(t, "http://localhost:11434/v1", cfg.Coordinator.Endpoint)
+	assert.Equal(t, 60, cfg.Coordinator.TimeoutSeconds)
+	assert.Equal(t, "/custom/prompt.txt", cfg.Coordinator.SystemPromptPath)
+}
+
+func TestMergeFromTOML_CoordinatorPartial(t *testing.T) {
+	content := `
+[coordinator]
+model = "ollama/llama3"
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	cfg := &Config{Coordinator: CoordinatorConfig{TimeoutSeconds: 30}}
+	require.NoError(t, mergeFromTOML(cfg, path))
+
+	assert.Equal(t, "ollama/llama3", cfg.Coordinator.Model)
+	assert.Equal(t, 30, cfg.Coordinator.TimeoutSeconds)
+	assert.Empty(t, cfg.Coordinator.Endpoint)
+}
+
 func TestResolve_EnvOverridesEverything(t *testing.T) {
 	home := t.TempDir()
 	configDir := filepath.Join(home, ".config", "honeycomb")

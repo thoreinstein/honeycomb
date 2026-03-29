@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/coordinator"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
@@ -170,4 +172,80 @@ func TestRun_LogsTaskSubmission(t *testing.T) {
 	output := buf.String()
 	assert.Contains(t, output, "task submitted")
 	assert.Contains(t, output, "ticket-42")
+}
+
+type mockCoordinator struct {
+	decision coordinator.RoutingDecision
+	err      error
+	called   bool
+}
+
+func (m *mockCoordinator) Route(_ context.Context, _ coordinator.RoutingRequest) (coordinator.RoutingDecision, error) {
+	m.called = true
+	return m.decision, m.err
+}
+
+func TestRun_FailedStage_WithCoordinator_Routes(t *testing.T) {
+	callCount := 0
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithCoordinator(&mockCoordinator{
+			decision: coordinator.RoutingDecision{
+				TargetStage: protocol.StageRefine,
+				Reasoning:   "retry from scratch",
+			},
+		}).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			callCount++
+			if stage == protocol.StageRefine && callCount == 1 {
+				return "false", nil // fail first time
+			}
+			return "true", nil // succeed after routing
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+}
+
+func TestRun_FailedStage_WithCoordinator_Error_StaysFailed(t *testing.T) {
+	mock := &mockCoordinator{err: fmt.Errorf("llm unavailable")}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithCoordinator(mock).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "false", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.True(t, mock.called)
+}
+
+func TestRun_FailedStage_NilCoordinator_StaysFailed(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "false", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err)
 }
