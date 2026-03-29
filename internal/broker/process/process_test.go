@@ -218,7 +218,8 @@ func TestStart_WithEnv(t *testing.T) {
 	mgr := NewManager()
 
 	// Use sh -c to verify env vars are passed through to the child process.
-	err := mgr.Start(t.Context(), "env-test", []string{"TEST_VAR=hello"}, "sh", "-c", "echo $TEST_VAR")
+	// test exits non-zero when $TEST_VAR != "hello", so a broken env injection fails the test.
+	err := mgr.Start(t.Context(), "env-test", []string{"TEST_VAR=hello"}, "sh", "-c", `test "$TEST_VAR" = hello`)
 	require.NoError(t, err)
 
 	select {

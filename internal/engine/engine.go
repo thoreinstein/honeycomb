@@ -188,9 +188,11 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 //  3. Echo placeholder.
 func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 	return func(stage protocol.Stage, taskID string) (string, []string) {
+		echoArgs := []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
+
 		sc, ok := pc.Stages[stage]
 		if !ok {
-			return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
+			return "echo", echoArgs
 		}
 
 		// Priority 1: explicit command override.
@@ -205,7 +207,7 @@ func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 		}
 
 		// Fallback: echo placeholder.
-		return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
+		return "echo", echoArgs
 	}
 }
 
