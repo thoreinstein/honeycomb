@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 )
 
 func TestNew_DefaultTextHandler(t *testing.T) {

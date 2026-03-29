@@ -79,10 +79,10 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 
 	now := time.Now()
 	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-		RunID:    taskID,
-		TicketID: ticketID,
-		State:    t.State,
-		Stage:    t.Stage,
+		RunID:     taskID,
+		TicketID:  ticketID,
+		State:     t.State,
+		Stage:     t.Stage,
 		CreatedAt: now,
 		UpdatedAt: now,
 	})
@@ -195,12 +195,13 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		}
 
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:     t.ID,
-			TicketID:  t.TicketID,
-			State:     t.State,
-			Stage:     t.Stage,
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
 			RetryCount: t.RetryCount,
-			UpdatedAt: time.Now(),
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
 		})
 	}
 
@@ -217,6 +218,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 				State:      t.State,
 				Stage:      t.Stage,
 				RetryCount: t.RetryCount,
+				CreatedAt:  t.CreatedAt,
 				UpdatedAt:  time.Now(),
 			})
 			delete(b.tasks, id)

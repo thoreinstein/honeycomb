@@ -27,9 +27,18 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	retry_count = VALUES(retry_count), updated_at = VALUES(updated_at)`
 
+	createdAt := r.CreatedAt
+	updatedAt := r.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now()
+	}
+	if createdAt.IsZero() {
+		createdAt = updatedAt
+	}
+
 	_, err := s.db.ExecContext(ctx, query,
 		r.RunID, r.TicketID, string(r.State), string(r.Stage),
-		r.RetryCount, r.CreatedAt, r.UpdatedAt,
+		r.RetryCount, createdAt, updatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("doltstore upsert: %w", err)

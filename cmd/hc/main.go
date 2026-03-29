@@ -62,6 +62,7 @@ func main() {
 		JSON:  jsonFlag,
 		Level: level,
 	})
+	slog.SetDefault(logger)
 	ctx := hclog.NewContext(context.Background(), logger)
 
 	switch args[1] {
