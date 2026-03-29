@@ -397,13 +397,7 @@ func cmdRun(ctx context.Context, ticketID string) error {
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {
-		apiKey := cfg.Coordinator.APIKey
-		if apiKey == "" {
-			return fmt.Errorf("coordinator model %q configured but HONEYCOMB_COORDINATOR_API_KEY not set",
-				cfg.Coordinator.Model)
-		}
-
-		plugin := &oai.OpenAI{APIKey: apiKey}
+		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
 		if cfg.Coordinator.Endpoint != "" {
 			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
 		}

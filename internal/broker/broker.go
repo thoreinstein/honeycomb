@@ -276,17 +276,35 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	})
 
 	// Coordinator routing: if a stage failed and a coordinator is configured,
-	// ask it where to route the task.
+	// release the lock during the (potentially slow) LLM call so Submit,
+	// Tasks, and other process exits are not blocked.
 	if t.State == task.StateFailed && b.coord != nil {
-		decision, routeErr := b.coord.Route(ctx, coordinator.RoutingRequest{
+		// Capture routing input while holding the lock.
+		req := coordinator.RoutingRequest{
 			TaskID:      t.ID,
 			TicketID:    t.TicketID,
 			FailedStage: t.Stage,
 			ExitCode:    event.ExitCode,
-			Stages:      t.Stages,
+			Stages:      append([]protocol.Stage(nil), t.Stages...),
 			RetryCount:  t.RetryCount,
-		})
-		if routeErr != nil {
+		}
+		savedTaskID := taskID
+		savedStage := t.Stage
+		savedRetryCount := t.RetryCount
+
+		b.mu.Unlock()
+		decision, routeErr := b.coord.Route(ctx, req)
+		b.mu.Lock()
+
+		// Re-validate: task must still exist and be in the same state.
+		t, ok = b.tasks[savedTaskID]
+		if !ok || t.State != task.StateFailed || t.Stage != savedStage || t.RetryCount != savedRetryCount {
+			// Task was modified or removed while we were unlocked — drop the decision.
+			if ok {
+				logger.WarnContext(ctx, "coordinator decision dropped: task state changed",
+					hclog.KeyRunID, savedTaskID)
+			}
+		} else if routeErr != nil {
 			logger.WarnContext(ctx, "coordinator routing failed",
 				hclog.KeyRunID, t.ID,
 				hclog.KeyTicketID, t.TicketID,
@@ -304,7 +322,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				logger.InfoContext(ctx, "coordinator routed task",
 					hclog.KeyRunID, t.ID,
 					hclog.KeyTicketID, t.TicketID,
-					"from_stage", string(t.Stage),
+					"from_stage", string(savedStage),
 					hclog.KeyStage, string(decision.TargetStage),
 					"reasoning", decision.Reasoning,
 				)
