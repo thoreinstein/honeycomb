@@ -397,6 +397,8 @@ func cmdRun(ctx context.Context, ticketID string) error {
 
 	procMgr := process.NewManager()
 	b := broker.NewBroker(procMgr, pc.Order).
+		WithEntry(pc.Entry).
+		WithSuccessors(eng.Successors(pc)).
 		WithRunStore(store).
 		WithStageCommand(eng.StageCommand(pc))
 

@@ -182,6 +182,19 @@ func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 	}
 }
 
+// Successors builds the DAG edge map from a PipelineConfig.
+// Maps each stage to its single on_success target. Stages with no
+// on_success edge (terminal stages) are not in the map.
+func (e *Engine) Successors(pc *PipelineConfig) map[protocol.Stage]protocol.Stage {
+	succs := make(map[protocol.Stage]protocol.Stage)
+	for name, sc := range pc.Stages {
+		if len(sc.OnSuccess) == 1 {
+			succs[name] = sc.OnSuccess[0]
+		}
+	}
+	return succs
+}
+
 // Mermaid produces a Mermaid flowchart string from a PipelineConfig.
 func (e *Engine) Mermaid(pc *PipelineConfig) string {
 	var b strings.Builder
