@@ -1,0 +1,33 @@
+[pipeline]
+name = "default"
+description = "Standard development pipeline"
+entry = "refine"
+
+[defaults]
+timeout = "30m"
+max_retries = 2
+
+[stages.refine]
+description = "Rough idea into well-formed spec"
+prompt = ".honeycomb/prompts/refine.md"
+on_success = "analyze"
+
+[stages.analyze]
+description = "Deep analysis and task breakdown"
+prompt = ".honeycomb/prompts/analyze.md"
+on_success = "implement"
+
+[stages.implement]
+description = "Code implementation"
+prompt = ".honeycomb/prompts/implement.md"
+on_success = "review"
+worktree = true
+
+[stages.review]
+description = "Code review"
+prompt = ".honeycomb/prompts/review.md"
+on_success = "compound"
+
+[stages.compound]
+description = "Extract and compound knowledge"
+prompt = ".honeycomb/prompts/compound.md"

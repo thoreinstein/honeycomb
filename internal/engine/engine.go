@@ -1,0 +1,208 @@
+package engine
+
+import (
+	"embed"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+//go:embed defaults/pipeline.toml
+var defaultPipelineFS embed.FS
+
+// Engine ties together TOML parsing and DAG validation to produce a
+// fully resolved PipelineConfig.
+type Engine struct {
+	cfg *config.Config
+}
+
+// New creates an Engine with the given config.
+func New(cfg *config.Config) *Engine {
+	return &Engine{cfg: cfg}
+}
+
+// Resolve loads, parses, validates, and sorts a pipeline configuration.
+// It looks for .honeycomb/pipeline.toml by walking parents from workDir,
+// falling back to the embedded default pipeline.
+func (e *Engine) Resolve(workDir string) (*PipelineConfig, error) {
+	data, err := loadPipelineData(workDir)
+	if err != nil {
+		return nil, fmt.Errorf("load pipeline: %w", err)
+	}
+
+	pt, err := parsePipelineFile(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse pipeline: %w", err)
+	}
+
+	pc, err := convertPipeline(pt)
+	if err != nil {
+		return nil, fmt.Errorf("convert pipeline: %w", err)
+	}
+
+	if err := validateDAG(pc.Entry, pc.Stages); err != nil {
+		return nil, fmt.Errorf("validate pipeline: %w", err)
+	}
+
+	order, err := topoSort(pc.Entry, pc.Stages)
+	if err != nil {
+		return nil, fmt.Errorf("sort pipeline: %w", err)
+	}
+	pc.Order = order
+
+	return pc, nil
+}
+
+// loadPipelineData finds a pipeline file on disk or falls back to the
+// embedded default.
+func loadPipelineData(workDir string) ([]byte, error) {
+	path := findPipelineFile(workDir)
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+		return data, nil
+	}
+
+	data, err := defaultPipelineFS.ReadFile("defaults/pipeline.toml")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded default pipeline: %w", err)
+	}
+	return data, nil
+}
+
+// findPipelineFile walks from startDir upward, looking for
+// .honeycomb/pipeline.toml. Returns the path of the first match,
+// or empty string if none found.
+func findPipelineFile(startDir string) string {
+	dir := startDir
+	for {
+		candidate := filepath.Join(dir, ".honeycomb", "pipeline.toml")
+		_, err := os.Stat(candidate)
+		if err == nil {
+			return candidate
+		}
+		if !os.IsNotExist(err) {
+			return candidate // stop walking; let caller surface the real error
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "" // reached filesystem root
+		}
+		dir = parent
+	}
+}
+
+// convertPipeline transforms a pipelineTOML into a PipelineConfig,
+// applying defaults where stage-level values are not set.
+func convertPipeline(pt *pipelineTOML) (*PipelineConfig, error) {
+	if pt.Pipeline.Entry == "" {
+		return nil, fmt.Errorf("pipeline.entry is required")
+	}
+
+	defaultTimeout := time.Duration(pt.Defaults.Timeout)
+	defaultMaxRetries := pt.Defaults.MaxRetries
+
+	stages := make(map[protocol.Stage]StageConfig, len(pt.Stages))
+	for name, st := range pt.Stages {
+		// Convert on_success strings to protocol.Stage slice.
+		onSuccess := make([]protocol.Stage, len(st.OnSuccess))
+		for i, s := range st.OnSuccess {
+			onSuccess[i] = protocol.Stage(s)
+		}
+
+		// Convert on_failure strings to protocol.Stage slice.
+		onFailure := make([]protocol.Stage, len(st.OnFailure))
+		for i, s := range st.OnFailure {
+			onFailure[i] = protocol.Stage(s)
+		}
+
+		// Convert routing rules.
+		routing := make([]RoutingRule, len(st.Routing))
+		for i, r := range st.Routing {
+			routing[i] = RoutingRule{
+				Condition: r.Condition,
+				Target:    protocol.Stage(r.Target),
+				Reason:    r.Reason,
+			}
+		}
+
+		// Timeout: stage-level overrides default.
+		timeout := defaultTimeout
+		if time.Duration(st.Timeout) != 0 {
+			timeout = time.Duration(st.Timeout)
+		}
+
+		// MaxRetries: stage-level overrides default.
+		maxRetries := defaultMaxRetries
+		if st.MaxRetries != nil {
+			maxRetries = *st.MaxRetries
+		}
+
+		stages[protocol.Stage(name)] = StageConfig{
+			Description: st.Description,
+			Prompt:      st.Prompt,
+			Command:     st.Command,
+			Args:        st.Args,
+			OnSuccess:   onSuccess,
+			OnFailure:   onFailure,
+			Routing:     routing,
+			Worktree:    st.Worktree,
+			Timeout:     timeout,
+			MaxRetries:  maxRetries,
+		}
+	}
+
+	return &PipelineConfig{
+		Name:        pt.Pipeline.Name,
+		Description: pt.Pipeline.Description,
+		Entry:       protocol.Stage(pt.Pipeline.Entry),
+		Stages:      stages,
+	}, nil
+}
+
+// StageCommand returns a broker.StageCommand function that maps
+// pipeline stages to executable commands. If a stage has no command
+// configured, it returns a placeholder echo command.
+func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
+	return func(stage protocol.Stage, taskID string) (string, []string) {
+		sc, ok := pc.Stages[stage]
+		if ok && sc.Command != "" {
+			return sc.Command, sc.Args
+		}
+		return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
+	}
+}
+
+// Mermaid produces a Mermaid flowchart string from a PipelineConfig.
+func (e *Engine) Mermaid(pc *PipelineConfig) string {
+	var b strings.Builder
+	b.WriteString("graph TD\n")
+	for _, stage := range pc.Order {
+		sc := pc.Stages[stage]
+		label := string(stage)
+		if sc.Description != "" {
+			label = sc.Description
+		}
+		fmt.Fprintf(&b, "    %s[\"%s\"]\n", stage, label)
+	}
+	b.WriteString("\n")
+	for _, stage := range pc.Order {
+		sc := pc.Stages[stage]
+		for _, target := range sc.OnSuccess {
+			fmt.Fprintf(&b, "    %s -->|success| %s\n", stage, target)
+		}
+		for _, target := range sc.OnFailure {
+			fmt.Fprintf(&b, "    %s -.->|failure| %s\n", stage, target)
+		}
+	}
+	return b.String()
+}
