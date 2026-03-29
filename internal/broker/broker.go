@@ -11,6 +11,7 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
@@ -34,6 +35,7 @@ type Broker struct {
 	stages   []protocol.Stage
 	stageCmd StageCommand
 	store    RunStore
+	coord    coordinator.Coordinator // optional LLM routing on failure
 	submitCh chan struct{} // signals Run to dispatch newly queued tasks
 	failed   int           // count of tasks that reached FAILED state
 }
@@ -58,6 +60,12 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 // WithStageCommand sets a custom stage command function (for testing).
 func (b *Broker) WithStageCommand(fn StageCommand) *Broker {
 	b.stageCmd = fn
+	return b
+}
+
+// WithCoordinator sets the coordinator used for LLM-driven failure routing.
+func (b *Broker) WithCoordinator(c coordinator.Coordinator) *Broker {
+	b.coord = c
 	return b
 }
 
@@ -266,6 +274,52 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		CreatedAt:  t.CreatedAt,
 		UpdatedAt:  time.Now(),
 	})
+
+	// Coordinator routing: if a stage failed and a coordinator is configured,
+	// ask it where to route the task.
+	if t.State == task.StateFailed && b.coord != nil {
+		decision, routeErr := b.coord.Route(ctx, coordinator.RoutingRequest{
+			TaskID:      t.ID,
+			TicketID:    t.TicketID,
+			FailedStage: t.Stage,
+			ExitCode:    event.ExitCode,
+			Stages:      t.Stages,
+			RetryCount:  t.RetryCount,
+		})
+		if routeErr != nil {
+			logger.WarnContext(ctx, "coordinator routing failed",
+				hclog.KeyRunID, t.ID,
+				hclog.KeyTicketID, t.TicketID,
+				hclog.KeyError, routeErr,
+			)
+		} else {
+			if err := t.Transition(task.EventRouteDecision); err != nil {
+				logger.ErrorContext(ctx, "transition to routing failed",
+					hclog.KeyRunID, t.ID, hclog.KeyError, err)
+			} else if err := t.Transition(task.EventRouteDecision,
+				task.WithTargetStage(decision.TargetStage)); err != nil {
+				logger.ErrorContext(ctx, "routing to target stage failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, decision.TargetStage, hclog.KeyError, err)
+			} else {
+				logger.InfoContext(ctx, "coordinator routed task",
+					hclog.KeyRunID, t.ID,
+					hclog.KeyTicketID, t.TicketID,
+					"from_stage", string(t.Stage),
+					hclog.KeyStage, string(decision.TargetStage),
+					"reasoning", decision.Reasoning,
+				)
+				b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+					RunID:      t.ID,
+					TicketID:   t.TicketID,
+					State:      t.State,
+					Stage:      t.Stage,
+					RetryCount: t.RetryCount,
+					CreatedAt:  t.CreatedAt,
+					UpdatedAt:  time.Now(),
+				})
+			}
+		}
+	}
 
 	// Auto-approve gating (real gate review is future work).
 	if t.State == task.StateGated {
