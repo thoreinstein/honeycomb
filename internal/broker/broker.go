@@ -62,7 +62,11 @@ func (b *Broker) WithStageCommand(fn StageCommand) *Broker {
 }
 
 // WithRunStore sets the RunStore used to persist pipeline run state.
+// Passing nil falls back to NoopRunStore.
 func (b *Broker) WithRunStore(store RunStore) *Broker {
+	if store == nil {
+		store = &NoopRunStore{}
+	}
 	b.store = store
 	return b
 }
