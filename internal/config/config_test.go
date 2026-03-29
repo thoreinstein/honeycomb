@@ -116,3 +116,30 @@ func TestEnsureDataDirs_Idempotent(t *testing.T) {
 	require.NoError(t, cfg.EnsureDataDirs())
 	require.NoError(t, cfg.EnsureDataDirs())
 }
+
+func TestResolve_CoordinatorAPIKeyFromEnv(t *testing.T) {
+	cfg, err := Resolve(
+		WithHomeDir(t.TempDir()),
+		WithWorkDir(t.TempDir()),
+		WithEnvFunc(func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_API_KEY" {
+				return "test-secret-key"
+			}
+			return ""
+		}),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "test-secret-key", cfg.Coordinator.APIKey)
+}
+
+func TestResolve_CoordinatorDefaults(t *testing.T) {
+	cfg, err := Resolve(
+		WithHomeDir(t.TempDir()),
+		WithWorkDir(t.TempDir()),
+		WithEnvFunc(func(string) string { return "" }),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 30, cfg.Coordinator.TimeoutSeconds)
+	assert.Empty(t, cfg.Coordinator.Model)
+	assert.Empty(t, cfg.Coordinator.APIKey)
+}
