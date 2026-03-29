@@ -225,6 +225,25 @@ reason = "Back to drawing board"
 	assert.Equal(t, "refine", rules[2].Target)
 }
 
+func TestParsePipelineFile_RunnerDefaults(t *testing.T) {
+	data := []byte(`
+[pipeline]
+name = "t"
+entry = "a"
+
+[defaults]
+runner = "claude"
+runner_args = ["-p"]
+
+[stages.a]
+prompt = "prompt.md"
+`)
+	pt, err := parsePipelineFile(data)
+	require.NoError(t, err)
+	assert.Equal(t, "claude", pt.Defaults.Runner)
+	assert.Equal(t, []string{"-p"}, pt.Defaults.RunnerArgs)
+}
+
 func TestParsePipelineFile_InvalidTOML(t *testing.T) {
 	data := []byte(`this is not valid [[[ toml !!!`)
 	_, err := parsePipelineFile(data)

@@ -16,6 +16,8 @@ type PipelineConfig struct {
 	Entry       protocol.Stage
 	Stages      map[protocol.Stage]StageConfig
 	Order       []protocol.Stage // topological sort of on_success edges
+	Runner      string           // default runner binary for prompt stages
+	RunnerArgs  []string         // args inserted before prompt path
 }
 
 // StageConfig defines a single pipeline stage.

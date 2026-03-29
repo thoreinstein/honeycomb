@@ -166,6 +166,8 @@ func convertPipeline(pt *pipelineTOML) (*PipelineConfig, error) {
 		Description: pt.Pipeline.Description,
 		Entry:       protocol.Stage(pt.Pipeline.Entry),
 		Stages:      stages,
+		Runner:      pt.Defaults.Runner,
+		RunnerArgs:  append([]string(nil), pt.Defaults.RunnerArgs...),
 	}, nil
 }
 
