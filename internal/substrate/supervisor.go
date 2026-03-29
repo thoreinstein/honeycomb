@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	hclog "github.com/theappiary/honeycomb/internal/log"
 )
 
 // EventType describes what happened to a supervised service.
@@ -105,6 +107,8 @@ func (s *Supervisor) check(ctx context.Context) {
 		return
 	}
 
+	logger := hclog.FromContext(ctx)
+
 	statuses := s.mgr.Status()
 
 	for _, st := range statuses {
@@ -124,6 +128,11 @@ func (s *Supervisor) check(ctx context.Context) {
 			continue
 		}
 
+		logger.ErrorContext(ctx, "service crashed",
+			hclog.KeyService, st.Name,
+			hclog.KeyError, st.Error,
+		)
+
 		s.emit(SupervisorEvent{
 			Service: st.Name,
 			Type:    EventServiceCrashed,
@@ -134,6 +143,9 @@ func (s *Supervisor) check(ctx context.Context) {
 		if lastCrash, ok := s.crashes[st.Name]; ok {
 			if time.Since(lastCrash) < s.window {
 				s.tripped[st.Name] = true
+				logger.ErrorContext(ctx, "circuit breaker open",
+					hclog.KeyService, st.Name,
+				)
 				s.emit(SupervisorEvent{
 					Service: st.Name,
 					Type:    EventCircuitOpen,
@@ -145,6 +157,7 @@ func (s *Supervisor) check(ctx context.Context) {
 
 		s.crashes[st.Name] = time.Now()
 		s.restarting[st.Name] = true
+		logger.WarnContext(ctx, "restarting service", hclog.KeyService, st.Name)
 		s.restart(ctx, st.Name)
 	}
 }
@@ -190,6 +203,8 @@ func (s *Supervisor) restart(ctx context.Context, name string) {
 		Service: name,
 		Type:    EventServiceRestarted,
 	})
+	logger := hclog.FromContext(ctx)
+	logger.InfoContext(ctx, "service restarted", hclog.KeyService, name)
 }
 
 // emit sends an event without blocking. Drops if the channel is full

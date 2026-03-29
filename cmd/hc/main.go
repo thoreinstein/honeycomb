@@ -151,7 +151,7 @@ func cmdUp() error {
 	// Block until context is canceled (via signal).
 	<-ctx.Done()
 
-	if err := mgr.Down(); err != nil {
+	if err := mgr.Down(ctx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 
@@ -276,7 +276,7 @@ func cmdRun(ticketID string) error {
 		return fmt.Errorf("substrate up: %w", err)
 	}
 	defer func() {
-		if err := mgr.Down(); err != nil {
+		if err := mgr.Down(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "substrate down: %v\n", err)
 		} else {
 			fmt.Println("substrate down")

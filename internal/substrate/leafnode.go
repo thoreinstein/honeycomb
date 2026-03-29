@@ -3,6 +3,7 @@ package substrate
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -112,7 +113,7 @@ func (l *Leafnode) acceptLoop(ln net.Listener, done <-chan struct{}, confPath st
 			case <-done:
 				return // listener closed by Stop
 			default:
-				fmt.Fprintf(os.Stderr, "leafnode accept: %v\n", err)
+				slog.Error("leafnode accept error", "error", err.Error())
 				continue
 			}
 		}
@@ -138,7 +139,7 @@ func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 	tcpConn, ok := conn.(*net.TCPConn)
 	if !ok {
 		conn.Close() //nolint:errcheck
-		fmt.Fprintf(os.Stderr, "leafnode: expected TCP connection, got %T\n", conn)
+		slog.Error("leafnode: unexpected connection type", "type", fmt.Sprintf("%T", conn))
 		return
 	}
 
@@ -148,7 +149,7 @@ func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 	file, err := tcpConn.File()
 	conn.Close() //nolint:errcheck
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "leafnode: get fd: %v\n", err)
+		slog.Error("leafnode: get fd failed", "error", err.Error())
 		return
 	}
 	defer file.Close() //nolint:errcheck
@@ -170,7 +171,7 @@ func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 
 	if err := cmd.Run(); err != nil {
 		if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
-			fmt.Fprintf(os.Stderr, "leafnode process: %v\n", err)
+			slog.Warn("leafnode process exited", "error", err.Error())
 		}
 	}
 
