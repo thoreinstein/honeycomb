@@ -1,0 +1,289 @@
+package engine
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestParsePipelineFile_FullConfig(t *testing.T) {
+	data := []byte(`
+[pipeline]
+name = "default"
+description = "Full development pipeline"
+entry = "refine"
+
+[defaults]
+timeout = "30m"
+max_retries = 2
+
+[stages.refine]
+description = "Refine rough idea into spec"
+prompt = "You are a refinement agent."
+command = "claude"
+args = ["--model", "opus"]
+on_success = "analyze"
+on_failure = ["refine", "compound"]
+worktree = false
+timeout = "15m"
+max_retries = 3
+
+[[stages.refine.routing]]
+condition = "needs_more_info"
+target = "refine"
+reason = "Spec incomplete, loop back"
+
+[stages.analyze]
+description = "Analyze spec into plan"
+prompt = "You are an analysis agent."
+command = "claude"
+args = ["--model", "sonnet"]
+on_success = ["implement"]
+on_failure = "refine"
+worktree = false
+timeout = "20m"
+
+[stages.implement]
+description = "Implement the plan"
+prompt = "You are an implementation agent."
+command = "claude"
+args = ["--model", "opus"]
+on_success = "review"
+on_failure = "analyze"
+worktree = true
+`)
+
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	// Pipeline section
+	assert.Equal(t, "default", cfg.Pipeline.Name)
+	assert.Equal(t, "Full development pipeline", cfg.Pipeline.Description)
+	assert.Equal(t, "refine", cfg.Pipeline.Entry)
+
+	// Defaults section
+	assert.Equal(t, durationString(30*time.Minute), cfg.Defaults.Timeout)
+	assert.Equal(t, 2, cfg.Defaults.MaxRetries)
+
+	// Stages
+	require.Len(t, cfg.Stages, 3)
+
+	// refine stage
+	refine := cfg.Stages["refine"]
+	assert.Equal(t, "Refine rough idea into spec", refine.Description)
+	assert.Equal(t, "You are a refinement agent.", refine.Prompt)
+	assert.Equal(t, "claude", refine.Command)
+	assert.Equal(t, []string{"--model", "opus"}, refine.Args)
+	assert.Equal(t, stringOrStrings{"analyze"}, refine.OnSuccess)
+	assert.Equal(t, stringOrStrings{"refine", "compound"}, refine.OnFailure)
+	assert.False(t, refine.Worktree)
+	assert.Equal(t, durationString(15*time.Minute), refine.Timeout)
+	require.NotNil(t, refine.MaxRetries)
+	assert.Equal(t, 3, *refine.MaxRetries)
+
+	// analyze stage — max_retries not set
+	analyze := cfg.Stages["analyze"]
+	assert.Equal(t, stringOrStrings{"implement"}, analyze.OnSuccess)
+	assert.Equal(t, stringOrStrings{"refine"}, analyze.OnFailure)
+	assert.Nil(t, analyze.MaxRetries)
+	assert.Equal(t, durationString(20*time.Minute), analyze.Timeout)
+
+	// implement stage — worktree true
+	impl := cfg.Stages["implement"]
+	assert.True(t, impl.Worktree)
+	assert.Equal(t, stringOrStrings{"review"}, impl.OnSuccess)
+	assert.Equal(t, stringOrStrings{"analyze"}, impl.OnFailure)
+
+	// Routing rules on refine
+	require.Len(t, refine.Routing, 1)
+	assert.Equal(t, "needs_more_info", refine.Routing[0].Condition)
+	assert.Equal(t, "refine", refine.Routing[0].Target)
+	assert.Equal(t, "Spec incomplete, loop back", refine.Routing[0].Reason)
+}
+
+func TestParsePipelineFile_Minimal(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "build"
+
+[stages.build]
+command = "make"
+`)
+
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	assert.Equal(t, "build", cfg.Pipeline.Entry)
+	assert.Empty(t, cfg.Pipeline.Name)
+	assert.Empty(t, cfg.Pipeline.Description)
+
+	require.Len(t, cfg.Stages, 1)
+	build := cfg.Stages["build"]
+	assert.Equal(t, "make", build.Command)
+	assert.Nil(t, build.OnSuccess)
+	assert.Nil(t, build.OnFailure)
+	assert.Nil(t, build.MaxRetries)
+	assert.Equal(t, durationString(0), build.Timeout)
+}
+
+func TestParsePipelineFile_StringVsArray_OnSuccess(t *testing.T) {
+	// Single string form
+	dataSingle := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+on_success = "b"
+`)
+
+	cfg, err := parsePipelineFile(dataSingle)
+	require.NoError(t, err)
+	assert.Equal(t, stringOrStrings{"b"}, cfg.Stages["a"].OnSuccess)
+
+	// Array form
+	dataArray := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+on_success = ["b", "c"]
+`)
+
+	cfg, err = parsePipelineFile(dataArray)
+	require.NoError(t, err)
+	assert.Equal(t, stringOrStrings{"b", "c"}, cfg.Stages["a"].OnSuccess)
+}
+
+func TestParsePipelineFile_StringVsArray_OnFailure(t *testing.T) {
+	// Single string form
+	dataSingle := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+on_failure = "err"
+`)
+
+	cfg, err := parsePipelineFile(dataSingle)
+	require.NoError(t, err)
+	assert.Equal(t, stringOrStrings{"err"}, cfg.Stages["a"].OnFailure)
+
+	// Array form
+	dataArray := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+on_failure = ["err1", "err2"]
+`)
+
+	cfg, err = parsePipelineFile(dataArray)
+	require.NoError(t, err)
+	assert.Equal(t, stringOrStrings{"err1", "err2"}, cfg.Stages["a"].OnFailure)
+}
+
+func TestParsePipelineFile_RoutingRules(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "review"
+
+[stages.review]
+command = "review-agent"
+
+[[stages.review.routing]]
+condition = "approved"
+target = "compound"
+reason = "Review passed"
+
+[[stages.review.routing]]
+condition = "changes_requested"
+target = "implement"
+reason = "Needs rework"
+
+[[stages.review.routing]]
+condition = "rejected"
+target = "refine"
+reason = "Back to drawing board"
+`)
+
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	rules := cfg.Stages["review"].Routing
+	require.Len(t, rules, 3)
+
+	assert.Equal(t, "approved", rules[0].Condition)
+	assert.Equal(t, "compound", rules[0].Target)
+	assert.Equal(t, "Review passed", rules[0].Reason)
+
+	assert.Equal(t, "changes_requested", rules[1].Condition)
+	assert.Equal(t, "implement", rules[1].Target)
+
+	assert.Equal(t, "rejected", rules[2].Condition)
+	assert.Equal(t, "refine", rules[2].Target)
+}
+
+func TestParsePipelineFile_InvalidTOML(t *testing.T) {
+	data := []byte(`this is not valid [[[ toml !!!`)
+	_, err := parsePipelineFile(data)
+	assert.Error(t, err)
+}
+
+func TestDecodeStringOrStrings(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   interface{}
+		want    stringOrStrings
+		wantErr bool
+	}{
+		{
+			name:  "nil returns nil slice",
+			input: nil,
+			want:  nil,
+		},
+		{
+			name:  "single string",
+			input: "foo",
+			want:  stringOrStrings{"foo"},
+		},
+		{
+			name:  "empty string",
+			input: "",
+			want:  stringOrStrings{""},
+		},
+		{
+			name:  "array of strings",
+			input: []interface{}{"a", "b", "c"},
+			want:  stringOrStrings{"a", "b", "c"},
+		},
+		{
+			name:  "empty array",
+			input: []interface{}{},
+			want:  stringOrStrings{},
+		},
+		{
+			name:    "integer errors",
+			input:   42,
+			wantErr: true,
+		},
+		{
+			name:    "array with non-string element",
+			input:   []interface{}{"a", 42},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := decodeStringOrStrings(tt.input)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
