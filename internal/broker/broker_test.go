@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/broker/task"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
@@ -32,7 +34,7 @@ func TestSubmit(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages)
 
-	taskID, err := b.Submit("ticket-42")
+	taskID, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
 
 	assert.NotEmpty(t, taskID)
@@ -47,9 +49,9 @@ func TestSubmit_MultipleTasks(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages)
 
-	id1, err := b.Submit("ticket-1")
+	id1, err := b.Submit(context.Background(), "ticket-1")
 	require.NoError(t, err)
-	id2, err := b.Submit("ticket-2")
+	id2, err := b.Submit(context.Background(), "ticket-2")
 	require.NoError(t, err)
 
 	assert.NotEqual(t, id1, id2)
@@ -63,7 +65,7 @@ func TestRun_HappyPath_AllStages(t *testing.T) {
 			return "true", nil
 		})
 
-	_, err := b.Submit("ticket-42")
+	_, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -82,7 +84,7 @@ func TestRun_FailedStage(t *testing.T) {
 			return "false", nil
 		})
 
-	_, err := b.Submit("ticket-42")
+	_, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -101,9 +103,9 @@ func TestRun_MultipleTasks(t *testing.T) {
 			return "true", nil
 		})
 
-	_, err := b.Submit("ticket-1")
+	_, err := b.Submit(context.Background(), "ticket-1")
 	require.NoError(t, err)
-	_, err = b.Submit("ticket-2")
+	_, err = b.Submit(context.Background(), "ticket-2")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -121,7 +123,7 @@ func TestRun_ContextCancellation(t *testing.T) {
 			return "sleep", []string{"60"}
 		})
 
-	_, err := b.Submit("ticket-42")
+	_, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -143,4 +145,29 @@ func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
 	// No tasks submitted — Run should return immediately.
 	err := b.Run(ctx)
 	assert.NoError(t, err)
+}
+
+func TestRun_LogsTaskSubmission(t *testing.T) {
+	var buf bytes.Buffer
+	logger := hclog.New(&buf, hclog.Options{})
+	ctx := hclog.NewContext(context.Background(), logger)
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	_, err := b.Submit(ctx, "ticket-42")
+	require.NoError(t, err)
+
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	err = b.Run(runCtx)
+	assert.NoError(t, err)
+
+	output := buf.String()
+	assert.Contains(t, output, "task submitted")
+	assert.Contains(t, output, "ticket-42")
 }

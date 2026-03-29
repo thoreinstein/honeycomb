@@ -300,7 +300,7 @@ func cmdRun(ticketID string) error {
 			return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
 		})
 
-	taskID, err := b.Submit(ticketID)
+	taskID, err := b.Submit(ctx, ticketID)
 	if err != nil {
 		return fmt.Errorf("submit: %w", err)
 	}
