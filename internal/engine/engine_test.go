@@ -182,6 +182,64 @@ func TestStageCommand_CustomCommand(t *testing.T) {
 	assert.Equal(t, []string{"all"}, args)
 }
 
+func TestStageCommand_RunnerWithPrompt(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner:     "claude",
+		RunnerArgs: []string{"-p"},
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {Prompt: ".honeycomb/prompts/refine.md"},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, args := cmd("refine", "run-abc")
+	assert.Equal(t, "claude", name)
+	assert.Equal(t, []string{"-p", ".honeycomb/prompts/refine.md"}, args)
+}
+
+func TestStageCommand_RunnerNoPrompt_FallsBackToEcho(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner: "claude",
+		Stages: map[protocol.Stage]StageConfig{
+			"lint": {},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, _ := cmd("lint", "run-abc")
+	assert.Equal(t, "echo", name)
+}
+
+func TestStageCommand_CommandOverridesRunner(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Runner: "claude",
+		Stages: map[protocol.Stage]StageConfig{
+			"lint": {Command: "golangci-lint", Args: []string{"run", "./..."}},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, args := cmd("lint", "run-abc")
+	assert.Equal(t, "golangci-lint", name)
+	assert.Equal(t, []string{"run", "./..."}, args)
+}
+
+func TestStageCommand_NoRunnerNoCommand_Echo(t *testing.T) {
+	e := New(testConfig(t))
+	pc := &PipelineConfig{
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {Prompt: ".honeycomb/prompts/refine.md"},
+		},
+	}
+
+	cmd := e.StageCommand(pc)
+	name, _ := cmd("refine", "run-abc")
+	assert.Equal(t, "echo", name)
+}
+
 func TestMermaid_LinearPipeline(t *testing.T) {
 	e := New(testConfig(t))
 	pc, err := e.Resolve(t.TempDir()) // uses embedded default

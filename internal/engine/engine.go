@@ -172,14 +172,29 @@ func convertPipeline(pt *pipelineTOML) (*PipelineConfig, error) {
 }
 
 // StageCommand returns a broker.StageCommand function that maps
-// pipeline stages to executable commands. If a stage has no command
-// configured, it returns a placeholder echo command.
+// pipeline stages to executable commands. Dispatch priority:
+//  1. Explicit command override (sc.Command != "").
+//  2. Runner + prompt path (pc.Runner != "" && sc.Prompt != "").
+//  3. Echo placeholder.
 func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 	return func(stage protocol.Stage, taskID string) (string, []string) {
 		sc, ok := pc.Stages[stage]
-		if ok && sc.Command != "" {
+		if !ok {
+			return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
+		}
+
+		// Priority 1: explicit command override.
+		if sc.Command != "" {
 			return sc.Command, sc.Args
 		}
+
+		// Priority 2: runner + prompt path.
+		if pc.Runner != "" && sc.Prompt != "" {
+			args := append(append([]string(nil), pc.RunnerArgs...), sc.Prompt)
+			return pc.Runner, args
+		}
+
+		// Fallback: echo placeholder.
 		return "echo", []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
 	}
 }
