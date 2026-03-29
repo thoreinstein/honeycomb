@@ -48,7 +48,7 @@ func LoadPrompt(path string) (string, error) {
 
 // RenderPrompt parses tmplText as a Go text/template and executes it with data.
 func RenderPrompt(tmplText string, data PromptData) (string, error) {
-	tmpl, err := template.New("prompt").Parse(tmplText)
+	tmpl, err := template.New("prompt").Option("missingkey=error").Parse(tmplText)
 	if err != nil {
 		return "", fmt.Errorf("parse prompt template: %w", err)
 	}

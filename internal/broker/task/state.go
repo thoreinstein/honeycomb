@@ -48,6 +48,7 @@ var transitions = map[transitionKey]State{
 	{StateFailed, EventRouteDecision}:  StateRouting,
 	{StateFailed, EventStageRetry}:     StateQueued, // retry in place, no routing
 	{StateRouting, EventRouteDecision}: StateQueued,
+	{StateRouting, EventStageFailed}:  StateFailed, // rollback if routing fails
 }
 
 // Transition records a state change in the task history.
