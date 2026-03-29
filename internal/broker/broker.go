@@ -28,13 +28,13 @@ func DefaultStageCommand(stage protocol.Stage, taskID string) (string, []string)
 // process manager. It reacts to process exits and drives tasks through
 // their pipeline stages.
 type Broker struct {
-	mu       sync.RWMutex
-	procMgr  *process.Manager
-	tasks    map[string]*task.Task // keyed by task ID
-	procs    map[string]string     // process name → task ID
+	mu         sync.RWMutex
+	procMgr    *process.Manager
+	tasks      map[string]*task.Task // keyed by task ID
+	procs      map[string]string     // process name → task ID
 	stages     []protocol.Stage
-	entry      protocol.Stage                        // starting stage
-	successors map[protocol.Stage]protocol.Stage      // on_success DAG edges
+	entry      protocol.Stage                    // starting stage
+	successors map[protocol.Stage]protocol.Stage // on_success DAG edges
 	stageCmd   StageCommand
 	store      RunStore
 	coord      coordinator.Coordinator // optional LLM routing on failure
@@ -80,8 +80,14 @@ func (b *Broker) WithEntry(entry protocol.Stage) *Broker {
 
 // WithSuccessors sets the DAG edge map for stage advancement.
 // Each key maps to its on_success target. Stages not in the map are terminal.
+// The map is defensively copied.
 func (b *Broker) WithSuccessors(successors map[protocol.Stage]protocol.Stage) *Broker {
-	b.successors = successors
+	if successors != nil {
+		b.successors = make(map[protocol.Stage]protocol.Stage, len(successors))
+		for k, v := range successors {
+			b.successors[k] = v
+		}
+	}
 	return b
 }
 

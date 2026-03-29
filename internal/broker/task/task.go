@@ -30,6 +30,16 @@ func NewTask(id, ticketID string, entry protocol.Stage, stages []protocol.Stage,
 	if len(stages) == 0 {
 		panic("task: stages cannot be empty")
 	}
+	found := false
+	for _, s := range stages {
+		if s == entry {
+			found = true
+			break
+		}
+	}
+	if !found {
+		panic(fmt.Sprintf("task: entry stage %q not in stages", entry))
+	}
 	stagesCopy := append([]protocol.Stage(nil), stages...)
 	var succs map[protocol.Stage]protocol.Stage
 	if successors != nil {
