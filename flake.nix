@@ -37,6 +37,7 @@
             python314
           ];
           buildInputs = with pkgs; [
+            codex
             irssi
             ngircd
             leafnode  # local NNTP for dev/testing (production uses INN2 on chicago)
