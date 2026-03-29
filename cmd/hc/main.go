@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
 	"github.com/firebase/genkit/go/genkit"
 	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
+	_ "github.com/go-sql-driver/mysql"
 	"github.com/openai/openai-go/option"
 
 	"github.com/theappiary/honeycomb/internal/broker"
@@ -407,7 +407,11 @@ func cmdRun(ctx context.Context, ticketID string) error {
 			genkit.WithPlugins(plugin),
 		)
 
-		timeout := time.Duration(cfg.Coordinator.TimeoutSeconds) * time.Second
+		timeoutSec := cfg.Coordinator.TimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = 30
+		}
+		timeout := time.Duration(timeoutSec) * time.Second
 		coord := coordinator.NewGenkitCoordinator(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.SystemPromptPath)
 		b = b.WithCoordinator(coord)
 

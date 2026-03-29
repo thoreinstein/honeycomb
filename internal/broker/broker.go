@@ -36,8 +36,8 @@ type Broker struct {
 	stageCmd StageCommand
 	store    RunStore
 	coord    coordinator.Coordinator // optional LLM routing on failure
-	submitCh chan struct{} // signals Run to dispatch newly queued tasks
-	failed   int           // count of tasks that reached FAILED state
+	submitCh chan struct{}           // signals Run to dispatch newly queued tasks
+	failed   int                     // count of tasks that reached FAILED state
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -318,6 +318,9 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				task.WithTargetStage(decision.TargetStage)); err != nil {
 				logger.ErrorContext(ctx, "routing to target stage failed",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, decision.TargetStage, hclog.KeyError, err)
+				// Force back to StateFailed so the broker doesn't hang
+				// with a task stuck in StateRouting.
+				t.State = task.StateFailed
 			} else {
 				logger.InfoContext(ctx, "coordinator routed task",
 					hclog.KeyRunID, t.ID,
