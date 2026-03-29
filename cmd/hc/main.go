@@ -380,7 +380,10 @@ func cmdRun(ctx context.Context, ticketID string) error {
 
 	// Resolve pipeline from .honeycomb/pipeline.toml or embedded default.
 	eng := engine.New(cfg)
-	workDir, _ := os.Getwd()
+	workDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
 	pc, err := eng.Resolve(workDir)
 	if err != nil {
 		return fmt.Errorf("resolve pipeline: %w", err)
