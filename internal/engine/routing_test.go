@@ -90,12 +90,12 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 	re := &ruleEvaluator{stages: stages}
 
 	tests := []struct {
-		name          string
-		stage         protocol.Stage
-		exitCode      int
-		wantTarget    protocol.Stage
-		wantReason    string
-		wantMatched   bool
+		name        string
+		stage       protocol.Stage
+		exitCode    int
+		wantTarget  protocol.Stage
+		wantReason  string
+		wantMatched bool
 	}{
 		{
 			name:        "label match via exit_codes map",
