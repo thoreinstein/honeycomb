@@ -171,6 +171,19 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			prompt = filepath.Join(rootDir, prompt)
 		}
 
+		// Convert gate config.
+		var gate *GateConfig
+		if st.Gate != nil {
+			gatePrompt := st.Gate.Prompt
+			if gatePrompt != "" && !filepath.IsAbs(gatePrompt) {
+				gatePrompt = filepath.Join(rootDir, gatePrompt)
+			}
+			gate = &GateConfig{
+				Prompt:      gatePrompt,
+				Description: st.Gate.Description,
+			}
+		}
+
 		stages[protocol.Stage(name)] = StageConfig{
 			Description: st.Description,
 			Prompt:      prompt,
@@ -180,6 +193,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			OnFailure:   onFailure,
 			Routing:     routing,
 			ExitCodes:   exitCodes,
+			Gate:        gate,
 			Worktree:    st.Worktree,
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,

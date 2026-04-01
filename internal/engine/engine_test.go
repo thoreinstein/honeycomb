@@ -424,6 +424,29 @@ func TestConvertPipeline_ExitCodes_InvalidKey(t *testing.T) {
 	assert.Contains(t, err.Error(), "not an integer")
 }
 
+func TestConvertPipeline_GatePromptResolution(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "review"},
+		Stages: map[string]stageTOML{
+			"review": {
+				Command: "review-agent",
+				Gate: &gateTOML{
+					Prompt:      "prompts/gate.md",
+					Description: "Gate review",
+				},
+			},
+		},
+	}
+
+	pc, err := convertPipeline(pt, "/project/root")
+	require.NoError(t, err)
+
+	review := pc.Stages["review"]
+	require.NotNil(t, review.Gate)
+	assert.Equal(t, "/project/root/prompts/gate.md", review.Gate.Prompt)
+	assert.Equal(t, "Gate review", review.Gate.Description)
+}
+
 func TestStageCommand_RunnerWithResolvedPrompt(t *testing.T) {
 	e := New(testConfig(t))
 	pc := &PipelineConfig{

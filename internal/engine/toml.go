@@ -49,9 +49,16 @@ type stageTOML struct {
 	OnFailure   stringOrStrings   `toml:"on_failure"`
 	Routing     []routingTOML     `toml:"routing"`
 	ExitCodes   map[string]string `toml:"exit_codes"`
+	Gate        *gateTOML         `toml:"gate"`
 	Worktree    bool              `toml:"worktree"`
 	Timeout     durationString    `toml:"timeout"`
 	MaxRetries  *int              `toml:"max_retries"`
+}
+
+// gateTOML describes an optional review gate attached to a stage.
+type gateTOML struct {
+	Prompt      string `toml:"prompt"`
+	Description string `toml:"description"`
 }
 
 // routingTOML is a conditional transition rule evaluated by the workflow engine
@@ -82,6 +89,7 @@ type shadowStage struct {
 	OnFailure   interface{}       `toml:"on_failure"`
 	Routing     []routingTOML     `toml:"routing"`
 	ExitCodes   map[string]string `toml:"exit_codes"`
+	Gate        *gateTOML         `toml:"gate"`
 	Worktree    bool              `toml:"worktree"`
 	Timeout     string            `toml:"timeout"`
 	MaxRetries  *int              `toml:"max_retries"`
@@ -144,6 +152,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			OnFailure:   onFailure,
 			Routing:     ss.Routing,
 			ExitCodes:   ss.ExitCodes,
+			Gate:        ss.Gate,
 			Worktree:    ss.Worktree,
 			Timeout:     stageTimeout,
 			MaxRetries:  ss.MaxRetries,

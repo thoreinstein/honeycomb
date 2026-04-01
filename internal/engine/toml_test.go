@@ -270,6 +270,54 @@ command = "review-agent"
 	}, review.ExitCodes)
 }
 
+func TestParsePipelineFile_GateConfig(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "refine"
+
+[stages.refine]
+command = "refine-agent"
+on_success = "review"
+
+[stages.refine.gate]
+prompt = "prompts/refine-review.md"
+description = "Review the refined spec"
+
+[stages.review]
+command = "review-agent"
+`)
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	refine := cfg.Stages["refine"]
+	require.NotNil(t, refine.Gate)
+	assert.Equal(t, "prompts/refine-review.md", refine.Gate.Prompt)
+	assert.Equal(t, "Review the refined spec", refine.Gate.Description)
+
+	review := cfg.Stages["review"]
+	assert.Nil(t, review.Gate)
+}
+
+func TestParsePipelineFile_GateConfig_NoPrompt(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "build"
+
+[stages.build]
+command = "make"
+
+[stages.build.gate]
+description = "Manual approval gate"
+`)
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	build := cfg.Stages["build"]
+	require.NotNil(t, build.Gate)
+	assert.Empty(t, build.Gate.Prompt)
+	assert.Equal(t, "Manual approval gate", build.Gate.Description)
+}
+
 func TestParsePipelineFile_InvalidTOML(t *testing.T) {
 	data := []byte(`this is not valid [[[ toml !!!`)
 	_, err := parsePipelineFile(data)
