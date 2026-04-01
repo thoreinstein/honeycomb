@@ -272,7 +272,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
-		if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
+		if err := b.procMgr.Start(ctx, name, stageEnv(t), "", cmd, args...); err != nil {
 			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 		} else {
@@ -449,7 +449,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		} else {
 			// Dispatch gate review process.
 			name := gateProcessName(t.ID, t.Stage)
-			if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
+			if err := b.procMgr.Start(ctx, name, stageEnv(t), "", cmd, args...); err != nil {
 				logger.ErrorContext(ctx, "gate process failed to start",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				// Override exit code so routing/coordinator see a failure,
@@ -480,7 +480,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, args := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
-			if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
+			if err := b.procMgr.Start(ctx, name, stageEnv(t), "", cmd, args...); err != nil {
 				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
 			} else {
