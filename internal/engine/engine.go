@@ -255,10 +255,10 @@ func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
 		}
 
 		// Gate is configured but runner or prompt is missing.
-		// Fail closed: return an invalid command so the broker rejects
-		// the gate rather than silently auto-approving.
+		// Fail closed: return a non-executable absolute path so the
+		// broker rejects the gate rather than silently auto-approving.
 		if pc.Runner == "" || sc.Gate.Prompt == "" {
-			return "honeycomb:gate-misconfigured", nil
+			return "/dev/null", nil
 		}
 
 		args := append(append([]string(nil), pc.RunnerArgs...), sc.Gate.Prompt)
