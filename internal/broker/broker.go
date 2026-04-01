@@ -327,6 +327,41 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		UpdatedAt:  time.Now(),
 	})
 
+	// Deterministic routing rules: try before coordinator LLM.
+	if t.State == task.StateFailed && b.evaluator != nil {
+		target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
+		if matched {
+			fromStage := t.Stage // capture before transitions mutate it
+			if err := t.Transition(task.EventRouteDecision); err != nil {
+				logger.ErrorContext(ctx, "evaluator transition to routing failed",
+					hclog.KeyRunID, t.ID, hclog.KeyError, err)
+			} else if err := t.Transition(task.EventRouteDecision,
+				task.WithTargetStage(target)); err != nil {
+				logger.ErrorContext(ctx, "evaluator routing to target failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, target, hclog.KeyError, err)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+			} else {
+				logger.InfoContext(ctx, "routing rule matched",
+					hclog.KeyRunID, t.ID,
+					hclog.KeyTicketID, t.TicketID,
+					"from_stage", string(fromStage),
+					"to_stage", string(target),
+					"reason", reason,
+				)
+			}
+
+			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+				RunID:      t.ID,
+				TicketID:   t.TicketID,
+				State:      t.State,
+				Stage:      t.Stage,
+				RetryCount: t.RetryCount,
+				CreatedAt:  t.CreatedAt,
+				UpdatedAt:  time.Now(),
+			})
+		}
+	}
+
 	// Coordinator routing: if a stage failed and a coordinator is configured,
 	// transition to StateRouting (prevents pruning) then offload the LLM
 	// call to a goroutine so the event loop keeps draining process exits.

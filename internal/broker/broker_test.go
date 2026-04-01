@@ -249,3 +249,90 @@ func TestRun_FailedStage_NilCoordinator_StaysFailed(t *testing.T) {
 	err = b.Run(ctx)
 	assert.Error(t, err)
 }
+
+type mockEvaluator struct {
+	target  protocol.Stage
+	reason  string
+	matched bool
+}
+
+func (m *mockEvaluator) Evaluate(_ protocol.Stage, _ int) (protocol.Stage, string, bool) {
+	return m.target, m.reason, m.matched
+}
+
+func TestRun_FailedStage_WithEvaluator_Routes(t *testing.T) {
+	callCount := 0
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRouteEvaluator(&mockEvaluator{
+			target:  protocol.StageRefine,
+			reason:  "rule matched",
+			matched: true,
+		}).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			callCount++
+			if stage == protocol.StageRefine && callCount == 1 {
+				return "false", nil // fail first time
+			}
+			return "true", nil // succeed after routing
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+}
+
+func TestRun_FailedStage_EvaluatorNoMatch_FallsToCoordinator(t *testing.T) {
+	callCount := 0
+	mock := &mockCoordinator{
+		decision: coordinator.RoutingDecision{
+			TargetStage: protocol.StageRefine,
+			Reasoning:   "llm decided",
+		},
+	}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRouteEvaluator(&mockEvaluator{matched: false}).
+		WithCoordinator(mock).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			callCount++
+			if stage == protocol.StageRefine && callCount == 1 {
+				return "false", nil
+			}
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+	assert.True(t, mock.called, "coordinator should be called when evaluator doesn't match")
+}
+
+func TestRun_FailedStage_EvaluatorNoMatch_NoCoordinator_Fails(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRouteEvaluator(&mockEvaluator{matched: false}).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "false", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed")
+}
