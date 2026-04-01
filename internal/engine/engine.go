@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -139,6 +140,19 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			}
 		}
 
+		// Convert exit_codes string keys to int keys.
+		var exitCodes map[int]string
+		if len(st.ExitCodes) > 0 {
+			exitCodes = make(map[int]string, len(st.ExitCodes))
+			for k, v := range st.ExitCodes {
+				code, err := strconv.Atoi(k)
+				if err != nil {
+					return nil, fmt.Errorf("stages.%s.exit_codes: key %q is not an integer: %w", name, k, err)
+				}
+				exitCodes[code] = v
+			}
+		}
+
 		// Timeout: stage-level overrides default.
 		timeout := defaultTimeout
 		if time.Duration(st.Timeout) != 0 {
@@ -165,6 +179,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			OnSuccess:   onSuccess,
 			OnFailure:   onFailure,
 			Routing:     routing,
+			ExitCodes:   exitCodes,
 			Worktree:    st.Worktree,
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,

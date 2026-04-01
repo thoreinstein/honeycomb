@@ -29,6 +29,7 @@ type StageConfig struct {
 	OnSuccess   []protocol.Stage
 	OnFailure   []protocol.Stage
 	Routing     []RoutingRule
+	ExitCodes   map[int]string
 	Worktree    bool
 	Timeout     time.Duration
 	MaxRetries  int

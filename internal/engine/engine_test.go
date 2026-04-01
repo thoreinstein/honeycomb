@@ -362,6 +362,68 @@ func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
 	assert.Empty(t, pc.Stages["c"].Prompt)
 }
 
+func TestConvertPipeline_ExitCodes(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "review"},
+		Stages: map[string]stageTOML{
+			"review": {
+				ExitCodes: map[string]string{
+					"0": "approved",
+					"1": "changes_requested",
+					"2": "rejected",
+				},
+			},
+		},
+	}
+
+	pc, err := convertPipeline(pt, t.TempDir())
+	require.NoError(t, err)
+
+	review := pc.Stages[protocol.Stage("review")]
+	assert.Equal(t, map[int]string{
+		0: "approved",
+		1: "changes_requested",
+		2: "rejected",
+	}, review.ExitCodes)
+}
+
+func TestConvertPipeline_NoExitCodes(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "refine"},
+		Stages: map[string]stageTOML{
+			"refine": {
+				Description: "Refine stage",
+				// No exit_codes field
+			},
+		},
+	}
+
+	pc, err := convertPipeline(pt, t.TempDir())
+	require.NoError(t, err)
+
+	refine := pc.Stages[protocol.Stage("refine")]
+	assert.Nil(t, refine.ExitCodes)
+}
+
+func TestConvertPipeline_ExitCodes_InvalidKey(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "review"},
+		Stages: map[string]stageTOML{
+			"review": {
+				ExitCodes: map[string]string{
+					"not-an-int": "approved",
+				},
+			},
+		},
+	}
+
+	_, err := convertPipeline(pt, t.TempDir())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exit_codes")
+	assert.Contains(t, err.Error(), "not-an-int")
+	assert.Contains(t, err.Error(), "not an integer")
+}
+
 func TestStageCommand_RunnerWithResolvedPrompt(t *testing.T) {
 	e := New(testConfig(t))
 	pc := &PipelineConfig{

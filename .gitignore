@@ -6,5 +6,8 @@
 .remember
 .claude
 
+# Worktrees
+.worktrees/
+
 # Go binary
 /hc

@@ -24,6 +24,13 @@ func DefaultStageCommand(stage protocol.Stage, taskID string) (string, []string)
 	return "echo", []string{string(stage) + "-" + taskID}
 }
 
+// RouteEvaluator evaluates deterministic routing rules for a failed stage.
+// Returns the target stage and reason if a rule matched, or matched=false
+// to fall through to the coordinator LLM.
+type RouteEvaluator interface {
+	Evaluate(stage protocol.Stage, exitCode int) (target protocol.Stage, reason string, matched bool)
+}
+
 // Broker is the core event loop that wires the task state machine to the
 // process manager. It reacts to process exits and drives tasks through
 // their pipeline stages.
@@ -38,6 +45,7 @@ type Broker struct {
 	stageCmd   StageCommand
 	store      RunStore
 	coord      coordinator.Coordinator // optional LLM routing on failure
+	evaluator  RouteEvaluator          // optional deterministic routing rules
 	submitCh   chan struct{}           // signals Run to dispatch newly queued tasks
 	failed     int                     // count of tasks that reached FAILED state
 }
@@ -104,6 +112,13 @@ func (b *Broker) WithRunStore(store RunStore) *Broker {
 		store = &NoopRunStore{}
 	}
 	b.store = store
+	return b
+}
+
+// WithRouteEvaluator sets the deterministic routing rules evaluator.
+// When set, routing rules are tried before the coordinator LLM on stage failure.
+func (b *Broker) WithRouteEvaluator(eval RouteEvaluator) *Broker {
+	b.evaluator = eval
 	return b
 }
 
@@ -311,6 +326,41 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		CreatedAt:  t.CreatedAt,
 		UpdatedAt:  time.Now(),
 	})
+
+	// Deterministic routing rules: try before coordinator LLM.
+	if t.State == task.StateFailed && b.evaluator != nil {
+		target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
+		if matched {
+			fromStage := t.Stage // capture before transitions mutate it
+			if err := t.Transition(task.EventRouteDecision); err != nil {
+				logger.ErrorContext(ctx, "evaluator transition to routing failed",
+					hclog.KeyRunID, t.ID, hclog.KeyError, err)
+			} else if err := t.Transition(task.EventRouteDecision,
+				task.WithTargetStage(target)); err != nil {
+				logger.ErrorContext(ctx, "evaluator routing to target failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, target, hclog.KeyError, err)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+			} else {
+				logger.InfoContext(ctx, "routing rule matched",
+					hclog.KeyRunID, t.ID,
+					hclog.KeyTicketID, t.TicketID,
+					"from_stage", string(fromStage),
+					"to_stage", string(target),
+					"reason", reason,
+				)
+			}
+
+			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+				RunID:      t.ID,
+				TicketID:   t.TicketID,
+				State:      t.State,
+				Stage:      t.Stage,
+				RetryCount: t.RetryCount,
+				CreatedAt:  t.CreatedAt,
+				UpdatedAt:  time.Now(),
+			})
+		}
+	}
 
 	// Coordinator routing: if a stage failed and a coordinator is configured,
 	// transition to StateRouting (prevents pruning) then offload the LLM

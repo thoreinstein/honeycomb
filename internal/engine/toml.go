@@ -41,16 +41,17 @@ type defaultsSection struct {
 
 // stageTOML describes one stage of the pipeline.
 type stageTOML struct {
-	Description string          `toml:"description"`
-	Prompt      string          `toml:"prompt"`
-	Command     string          `toml:"command"`
-	Args        []string        `toml:"args"`
-	OnSuccess   stringOrStrings `toml:"on_success"`
-	OnFailure   stringOrStrings `toml:"on_failure"`
-	Routing     []routingTOML   `toml:"routing"`
-	Worktree    bool            `toml:"worktree"`
-	Timeout     durationString  `toml:"timeout"`
-	MaxRetries  *int            `toml:"max_retries"`
+	Description string            `toml:"description"`
+	Prompt      string            `toml:"prompt"`
+	Command     string            `toml:"command"`
+	Args        []string          `toml:"args"`
+	OnSuccess   stringOrStrings   `toml:"on_success"`
+	OnFailure   stringOrStrings   `toml:"on_failure"`
+	Routing     []routingTOML     `toml:"routing"`
+	ExitCodes   map[string]string `toml:"exit_codes"`
+	Worktree    bool              `toml:"worktree"`
+	Timeout     durationString    `toml:"timeout"`
+	MaxRetries  *int              `toml:"max_retries"`
 }
 
 // routingTOML is a conditional transition rule evaluated by the workflow engine
@@ -73,16 +74,17 @@ type shadowDefaults struct {
 }
 
 type shadowStage struct {
-	Description string        `toml:"description"`
-	Prompt      string        `toml:"prompt"`
-	Command     string        `toml:"command"`
-	Args        []string      `toml:"args"`
-	OnSuccess   interface{}   `toml:"on_success"`
-	OnFailure   interface{}   `toml:"on_failure"`
-	Routing     []routingTOML `toml:"routing"`
-	Worktree    bool          `toml:"worktree"`
-	Timeout     string        `toml:"timeout"`
-	MaxRetries  *int          `toml:"max_retries"`
+	Description string            `toml:"description"`
+	Prompt      string            `toml:"prompt"`
+	Command     string            `toml:"command"`
+	Args        []string          `toml:"args"`
+	OnSuccess   interface{}       `toml:"on_success"`
+	OnFailure   interface{}       `toml:"on_failure"`
+	Routing     []routingTOML     `toml:"routing"`
+	ExitCodes   map[string]string `toml:"exit_codes"`
+	Worktree    bool              `toml:"worktree"`
+	Timeout     string            `toml:"timeout"`
+	MaxRetries  *int              `toml:"max_retries"`
 }
 
 type shadowPipeline struct {
@@ -141,6 +143,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			OnSuccess:   onSuccess,
 			OnFailure:   onFailure,
 			Routing:     ss.Routing,
+			ExitCodes:   ss.ExitCodes,
 			Worktree:    ss.Worktree,
 			Timeout:     stageTimeout,
 			MaxRetries:  ss.MaxRetries,

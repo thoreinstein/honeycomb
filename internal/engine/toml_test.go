@@ -244,6 +244,32 @@ prompt = "prompt.md"
 	assert.Equal(t, []string{"-p"}, pt.Defaults.RunnerArgs)
 }
 
+func TestParsePipelineFile_ExitCodes(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "review"
+
+[stages.review]
+command = "review-agent"
+
+[stages.review.exit_codes]
+"0" = "approved"
+"1" = "changes_requested"
+"2" = "rejected"
+`)
+
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	review := cfg.Stages["review"]
+	require.NotNil(t, review.ExitCodes)
+	assert.Equal(t, map[string]string{
+		"0": "approved",
+		"1": "changes_requested",
+		"2": "rejected",
+	}, review.ExitCodes)
+}
+
 func TestParsePipelineFile_InvalidTOML(t *testing.T) {
 	data := []byte(`this is not valid [[[ toml !!!`)
 	_, err := parsePipelineFile(data)
