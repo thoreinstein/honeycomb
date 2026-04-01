@@ -331,6 +331,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	}
 
 	// Gate process exit: task is in StateGated, process is the gate reviewer.
+	gateRejected := false
 	if t.State == task.StateGated {
 		if event.ExitCode == 0 {
 			t.Transition(task.EventGateApproved) //nolint:errcheck
@@ -338,11 +339,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
 			t.Transition(task.EventGateRejected) //nolint:errcheck
+			gateRejected = true
 			logger.ErrorContext(ctx, "gate rejected",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 				hclog.KeyExitCode, event.ExitCode)
 		}
-		// Fall through to routing/dispatch/prune logic below.
+		// Fall through to dispatch/prune logic below.
 		// Store upsert happens at the common path after stage transitions.
 	}
 
@@ -368,7 +370,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	})
 
 	// Deterministic routing rules: try before coordinator LLM.
-	if t.State == task.StateFailed && b.evaluator != nil {
+	// Skip routing for gate rejections — a rejected gate means stop, not reroute.
+	if t.State == task.StateFailed && !gateRejected && b.evaluator != nil {
 		target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
 		if matched {
 			fromStage := t.Stage // capture before transitions mutate it
@@ -405,7 +408,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// Coordinator routing: if a stage failed and a coordinator is configured,
 	// transition to StateRouting (prevents pruning) then offload the LLM
 	// call to a goroutine so the event loop keeps draining process exits.
-	if t.State == task.StateFailed && b.coord != nil {
+	// Skip for gate rejections — gates are terminal decisions.
+	if t.State == task.StateFailed && !gateRejected && b.coord != nil {
 		if err := t.Transition(task.EventRouteDecision); err != nil {
 			logger.ErrorContext(ctx, "transition to routing failed",
 				hclog.KeyRunID, t.ID, hclog.KeyError, err)

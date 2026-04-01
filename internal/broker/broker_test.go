@@ -400,3 +400,42 @@ func TestRun_GatedStage_Rejects(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed")
 }
+
+func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {
+	mock := &mockCoordinator{
+		decision: coordinator.RoutingDecision{
+			TargetStage: protocol.StageRefine,
+			Reasoning:   "should not be called",
+		},
+	}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageRefine {
+				return "false", nil // gate rejects
+			}
+			return "", nil
+		}).
+		WithRouteEvaluator(&mockEvaluator{
+			target:  protocol.StageRefine,
+			reason:  "should not be called",
+			matched: true,
+		}).
+		WithCoordinator(mock)
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Gate rejection should go straight to terminal failure,
+	// not through routing rules or coordinator.
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed")
+	assert.False(t, mock.called, "coordinator should not be called on gate rejection")
+}
