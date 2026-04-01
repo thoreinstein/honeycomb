@@ -1,0 +1,68 @@
+package worktree
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+)
+
+// CommandRunner executes an external command and returns its combined output.
+type CommandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	return cmd.CombinedOutput()
+}
+
+// Manager creates and removes git worktrees.
+type Manager struct {
+	repoRoot string
+	baseDir  string
+	runner   CommandRunner
+}
+
+// Option configures a Manager.
+type Option func(*Manager)
+
+// WithRunner sets a custom CommandRunner (for testing).
+func WithRunner(r CommandRunner) Option {
+	return func(m *Manager) { m.runner = r }
+}
+
+// NewManager creates a worktree manager for the given repo root.
+// Worktrees are created under <repoRoot>/.worktrees/.
+func NewManager(repoRoot string, opts ...Option) *Manager {
+	m := &Manager{
+		repoRoot: repoRoot,
+		baseDir:  filepath.Join(repoRoot, ".worktrees"),
+		runner:   defaultRunner,
+	}
+	for _, o := range opts {
+		o(m)
+	}
+	return m
+}
+
+// Create creates a new worktree on a new branch.
+// Returns the absolute path to the worktree directory.
+func (m *Manager) Create(ctx context.Context, branch string) (string, error) {
+	path := filepath.Join(m.baseDir, branch)
+	_, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "add", path, "-b", branch)
+	if err != nil {
+		return "", fmt.Errorf("create worktree %q: %w", branch, err)
+	}
+	return path, nil
+}
+
+// Remove removes a worktree and deletes its branch.
+func (m *Manager) Remove(ctx context.Context, branch string) error {
+	path := filepath.Join(m.baseDir, branch)
+	if _, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "remove", path); err != nil {
+		return fmt.Errorf("remove worktree %q: %w", branch, err)
+	}
+	if _, err := m.runner(ctx, "git", "-C", m.repoRoot, "branch", "-D", branch); err != nil {
+		return fmt.Errorf("delete branch %q: %w", branch, err)
+	}
+	return nil
+}
