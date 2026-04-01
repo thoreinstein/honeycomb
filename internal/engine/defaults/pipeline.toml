@@ -28,6 +28,11 @@ description = "Code review"
 prompt = ".honeycomb/prompts/review.md"
 on_success = "compound"
 
+[[stages.review.routing]]
+condition = "exit:nonzero"
+target = "implement"
+reason = "Review failed, iterate on implementation"
+
 [stages.compound]
 description = "Extract and compound knowledge"
 prompt = ".honeycomb/prompts/compound.md"

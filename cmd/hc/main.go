@@ -400,7 +400,8 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		WithEntry(pc.Entry).
 		WithSuccessors(eng.Successors(pc)).
 		WithRunStore(store).
-		WithStageCommand(eng.StageCommand(pc))
+		WithStageCommand(eng.StageCommand(pc)).
+		WithRouteEvaluator(eng.RouteEvaluator(pc))
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {
