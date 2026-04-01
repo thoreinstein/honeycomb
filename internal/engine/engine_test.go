@@ -562,3 +562,21 @@ func TestMermaid_StageLabels(t *testing.T) {
 	assert.True(t, strings.Contains(m, "`build`[\"Build the project\"]"))
 	assert.True(t, strings.Contains(m, "`test`[\"test\"]"))
 }
+
+func TestEngine_WorktreeStages(t *testing.T) {
+	cfg := &config.Config{}
+	eng := New(cfg)
+
+	pc := &PipelineConfig{
+		Stages: map[protocol.Stage]StageConfig{
+			"implement": {Worktree: true},
+			"review":    {Worktree: false},
+			"refine":    {},
+		},
+	}
+
+	stages := eng.WorktreeStages(pc)
+	assert.True(t, stages["implement"])
+	assert.False(t, stages["review"])
+	assert.False(t, stages["refine"])
+}

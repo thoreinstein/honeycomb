@@ -279,6 +279,17 @@ func (e *Engine) Successors(pc *PipelineConfig) map[protocol.Stage]protocol.Stag
 	return succs
 }
 
+// WorktreeStages returns a map of stages that have worktree = true.
+func (e *Engine) WorktreeStages(pc *PipelineConfig) map[protocol.Stage]bool {
+	stages := make(map[protocol.Stage]bool)
+	for name, sc := range pc.Stages {
+		if sc.Worktree {
+			stages[name] = true
+		}
+	}
+	return stages
+}
+
 // Mermaid produces a Mermaid flowchart string from a PipelineConfig.
 func (e *Engine) Mermaid(pc *PipelineConfig) string {
 	var b strings.Builder
