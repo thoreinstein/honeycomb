@@ -171,6 +171,19 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			prompt = filepath.Join(rootDir, prompt)
 		}
 
+		// Convert gate config.
+		var gate *GateConfig
+		if st.Gate != nil {
+			gatePrompt := st.Gate.Prompt
+			if gatePrompt != "" && !filepath.IsAbs(gatePrompt) {
+				gatePrompt = filepath.Join(rootDir, gatePrompt)
+			}
+			gate = &GateConfig{
+				Prompt:      gatePrompt,
+				Description: st.Gate.Description,
+			}
+		}
+
 		stages[protocol.Stage(name)] = StageConfig{
 			Description: st.Description,
 			Prompt:      prompt,
@@ -180,6 +193,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			OnFailure:   onFailure,
 			Routing:     routing,
 			ExitCodes:   exitCodes,
+			Gate:        gate,
 			Worktree:    st.Worktree,
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,
@@ -223,6 +237,27 @@ func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 
 		// Fallback: echo placeholder.
 		return "echo", echoArgs
+	}
+}
+
+// GateCommand returns a broker.GateCommand function that maps pipeline
+// stages to gate review commands. Returns ("", nil) for ungated stages.
+// Dispatch priority:
+//  1. Gate prompt + runner → runner command with gate prompt.
+//  2. No gate config → ("", nil) = auto-approve.
+func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
+	return func(stage protocol.Stage, taskID string) (string, []string) {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Gate == nil || sc.Gate.Prompt == "" {
+			return "", nil
+		}
+
+		if pc.Runner == "" {
+			return "", nil
+		}
+
+		args := append(append([]string(nil), pc.RunnerArgs...), sc.Gate.Prompt)
+		return pc.Runner, args
 	}
 }
 

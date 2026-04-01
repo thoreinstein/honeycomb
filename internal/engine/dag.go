@@ -30,9 +30,18 @@ type StageConfig struct {
 	OnFailure   []protocol.Stage
 	Routing     []RoutingRule
 	ExitCodes   map[int]string
+	Gate        *GateConfig
 	Worktree    bool
 	Timeout     time.Duration
 	MaxRetries  int
+}
+
+// GateConfig defines an optional review gate for a stage.
+// When present, the gate prompt is dispatched after stage completion.
+// Exit 0 = approved, non-zero = rejected.
+type GateConfig struct {
+	Prompt      string
+	Description string
 }
 
 // RoutingRule defines a conditional routing edge from a stage.
