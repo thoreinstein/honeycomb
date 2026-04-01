@@ -342,17 +342,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 				hclog.KeyExitCode, event.ExitCode)
 		}
-
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
 		// Fall through to routing/dispatch/prune logic below.
+		// Store upsert happens at the common path after stage transitions.
 	}
 
 	// Transition based on exit code (stage processes only).
@@ -457,6 +448,9 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
 				logger.ErrorContext(ctx, "gate process failed to start",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+				// Override exit code so routing/coordinator see a failure,
+				// not the stage's success exit code.
+				event.ExitCode = -1
 				t.Transition(task.EventGateRejected) //nolint:errcheck
 			} else {
 				logger.InfoContext(ctx, "gate review started",
