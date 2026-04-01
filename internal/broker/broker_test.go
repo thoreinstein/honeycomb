@@ -336,3 +336,67 @@ func TestRun_FailedStage_EvaluatorNoMatch_NoCoordinator_Fails(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed")
 }
+
+func TestRun_UngatedStage_AutoApproves(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+}
+
+func TestRun_GatedStage_Approves(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageRefine {
+				return "true", nil // gate approves
+			}
+			return "", nil // no gate for other stages
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+}
+
+func TestRun_GatedStage_Rejects(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageRefine {
+				return "false", nil // gate rejects
+			}
+			return "", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed")
+}

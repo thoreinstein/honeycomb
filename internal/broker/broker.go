@@ -248,6 +248,11 @@ func processName(taskID string, stage protocol.Stage) string {
 	return fmt.Sprintf("%s-%s", string(stage), taskID)
 }
 
+// gateProcessName returns a unique name for a gate review process.
+func gateProcessName(taskID string, stage protocol.Stage) string {
+	return fmt.Sprintf("gate-%s-%s", string(stage), taskID)
+}
+
 // dispatchQueued starts processes for all tasks in QUEUED state.
 func (b *Broker) dispatchQueued(ctx context.Context) {
 	b.mu.Lock()
@@ -325,13 +330,40 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		return
 	}
 
-	// Transition based on exit code.
-	if event.ExitCode == 0 {
-		t.Transition(task.EventStageComplete) //nolint:errcheck
-		logger.InfoContext(ctx, "stage completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
-	} else {
-		t.Transition(task.EventStageFailed) //nolint:errcheck
-		logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
+	// Gate process exit: task is in StateGated, process is the gate reviewer.
+	if t.State == task.StateGated {
+		if event.ExitCode == 0 {
+			t.Transition(task.EventGateApproved) //nolint:errcheck
+			logger.InfoContext(ctx, "gate approved",
+				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+		} else {
+			t.Transition(task.EventGateRejected) //nolint:errcheck
+			logger.ErrorContext(ctx, "gate rejected",
+				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
+				hclog.KeyExitCode, event.ExitCode)
+		}
+
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
+		// Fall through to routing/dispatch/prune logic below.
+	}
+
+	// Transition based on exit code (stage processes only).
+	if t.State == task.StateRunning {
+		if event.ExitCode == 0 {
+			t.Transition(task.EventStageComplete) //nolint:errcheck
+			logger.InfoContext(ctx, "stage completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
+		} else {
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+			logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
+		}
 	}
 
 	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
@@ -411,10 +443,37 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		}
 	}
 
-	// Auto-approve gating (real gate review is future work).
+	// Gate handling: dispatch gate review or auto-approve.
 	if t.State == task.StateGated {
-		t.Transition(task.EventGateApproved) //nolint:errcheck
-		logger.InfoContext(ctx, "gate approved", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+		cmd, args := b.gateCmd(t.Stage, t.ID)
+		if cmd == "" {
+			// No gate configured — auto-approve.
+			t.Transition(task.EventGateApproved) //nolint:errcheck
+			logger.InfoContext(ctx, "gate auto-approved",
+				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+		} else {
+			// Dispatch gate review process.
+			name := gateProcessName(t.ID, t.Stage)
+			if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
+				logger.ErrorContext(ctx, "gate process failed to start",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+				t.Transition(task.EventGateRejected) //nolint:errcheck
+			} else {
+				logger.InfoContext(ctx, "gate review started",
+					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+				b.procs[name] = t.ID
+			}
+		}
+
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
 	}
 
 	// If task is now QUEUED at next stage, dispatch it.
