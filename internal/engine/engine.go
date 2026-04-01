@@ -243,17 +243,22 @@ func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 // GateCommand returns a broker.GateCommand function that maps pipeline
 // stages to gate review commands. Returns ("", nil) for ungated stages.
 // Dispatch priority:
-//  1. Gate prompt + runner → runner command with gate prompt.
-//  2. No gate config → ("", nil) = auto-approve.
+//  1. Gate config + runner + prompt → runner command with gate prompt.
+//  2. Gate config but missing runner or prompt → fail-closed (non-empty
+//     invalid command that will fail to start, rejecting the gate).
+//  3. No gate config → ("", nil) = auto-approve.
 func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
 	return func(stage protocol.Stage, taskID string) (string, []string) {
 		sc, ok := pc.Stages[stage]
-		if !ok || sc.Gate == nil || sc.Gate.Prompt == "" {
+		if !ok || sc.Gate == nil {
 			return "", nil
 		}
 
-		if pc.Runner == "" {
-			return "", nil
+		// Gate is configured but runner or prompt is missing.
+		// Fail closed: return an invalid command so the broker rejects
+		// the gate rather than silently auto-approving.
+		if pc.Runner == "" || sc.Gate.Prompt == "" {
+			return "honeycomb:gate-misconfigured", nil
 		}
 
 		args := append(append([]string(nil), pc.RunnerArgs...), sc.Gate.Prompt)

@@ -277,6 +277,50 @@ func TestEngine_GateCommand(t *testing.T) {
 	assert.Nil(t, args)
 }
 
+func TestEngine_GateCommand_FailsClosed_NoRunner(t *testing.T) {
+	cfg := &config.Config{}
+	eng := New(cfg)
+
+	pc := &PipelineConfig{
+		Runner: "", // no runner
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {
+				Gate: &GateConfig{
+					Prompt: "/abs/path/gate.md",
+				},
+			},
+		},
+	}
+
+	gateCmd := eng.GateCommand(pc)
+
+	// Gate configured but no runner: fail closed, not auto-approve.
+	cmd, _ := gateCmd("refine", "run-123")
+	assert.NotEmpty(t, cmd, "gate with no runner should return non-empty command to fail closed")
+}
+
+func TestEngine_GateCommand_FailsClosed_NoPrompt(t *testing.T) {
+	cfg := &config.Config{}
+	eng := New(cfg)
+
+	pc := &PipelineConfig{
+		Runner: "claude",
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {
+				Gate: &GateConfig{
+					Description: "Manual gate with no prompt",
+				},
+			},
+		},
+	}
+
+	gateCmd := eng.GateCommand(pc)
+
+	// Gate configured but no prompt: fail closed, not auto-approve.
+	cmd, _ := gateCmd("refine", "run-123")
+	assert.NotEmpty(t, cmd, "gate with no prompt should return non-empty command to fail closed")
+}
+
 func TestMermaid_LinearPipeline(t *testing.T) {
 	e := New(testConfig(t))
 	pc, err := e.Resolve(t.TempDir()) // uses embedded default
