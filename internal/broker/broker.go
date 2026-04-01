@@ -24,6 +24,15 @@ func DefaultStageCommand(stage protocol.Stage, taskID string) (string, []string)
 	return "echo", []string{string(stage) + "-" + taskID}
 }
 
+// GateCommand returns the command and args to run for a gate review.
+// Returns ("", nil) if the stage has no gate (auto-approve).
+type GateCommand func(stage protocol.Stage, taskID string) (string, []string)
+
+// DefaultGateCommand returns no command (auto-approve all gates).
+func DefaultGateCommand(_ protocol.Stage, _ string) (string, []string) {
+	return "", nil
+}
+
 // RouteEvaluator evaluates deterministic routing rules for a failed stage.
 // Returns the target stage and reason if a rule matched, or matched=false
 // to fall through to the coordinator LLM.
@@ -43,6 +52,7 @@ type Broker struct {
 	entry      protocol.Stage                    // starting stage
 	successors map[protocol.Stage]protocol.Stage // on_success DAG edges
 	stageCmd   StageCommand
+	gateCmd    GateCommand
 	store      RunStore
 	coord      coordinator.Coordinator // optional LLM routing on failure
 	evaluator  RouteEvaluator          // optional deterministic routing rules
@@ -63,6 +73,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		stages:   append([]protocol.Stage(nil), stages...),
 		entry:    stages[0],
 		stageCmd: DefaultStageCommand,
+		gateCmd:  DefaultGateCommand,
 		store:    &NoopRunStore{},
 		submitCh: make(chan struct{}, 1),
 	}
@@ -71,6 +82,12 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 // WithStageCommand sets a custom stage command function (for testing).
 func (b *Broker) WithStageCommand(fn StageCommand) *Broker {
 	b.stageCmd = fn
+	return b
+}
+
+// WithGateCommand sets a custom gate command function.
+func (b *Broker) WithGateCommand(fn GateCommand) *Broker {
+	b.gateCmd = fn
 	return b
 }
 
