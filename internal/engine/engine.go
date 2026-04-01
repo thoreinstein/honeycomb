@@ -240,6 +240,27 @@ func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 	}
 }
 
+// GateCommand returns a broker.GateCommand function that maps pipeline
+// stages to gate review commands. Returns ("", nil) for ungated stages.
+// Dispatch priority:
+//  1. Gate prompt + runner → runner command with gate prompt.
+//  2. No gate config → ("", nil) = auto-approve.
+func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
+	return func(stage protocol.Stage, taskID string) (string, []string) {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Gate == nil || sc.Gate.Prompt == "" {
+			return "", nil
+		}
+
+		if pc.Runner == "" {
+			return "", nil
+		}
+
+		args := append(append([]string(nil), pc.RunnerArgs...), sc.Gate.Prompt)
+		return pc.Runner, args
+	}
+}
+
 // Successors builds the DAG edge map from a PipelineConfig.
 // Maps each stage to its single on_success target. Stages with no
 // on_success edge (terminal stages) are not in the map.

@@ -240,6 +240,43 @@ func TestStageCommand_NoRunnerNoCommand_Echo(t *testing.T) {
 	assert.Equal(t, "echo", name)
 }
 
+func TestEngine_GateCommand(t *testing.T) {
+	cfg := &config.Config{}
+	eng := New(cfg)
+
+	pc := &PipelineConfig{
+		Runner:     "claude",
+		RunnerArgs: []string{"-p"},
+		Stages: map[protocol.Stage]StageConfig{
+			"refine": {
+				Gate: &GateConfig{
+					Prompt: "/abs/path/gate.md",
+				},
+			},
+			"analyze": {
+				// No gate
+			},
+		},
+	}
+
+	gateCmd := eng.GateCommand(pc)
+
+	// Gated stage returns runner + gate prompt.
+	cmd, args := gateCmd("refine", "run-123")
+	assert.Equal(t, "claude", cmd)
+	assert.Equal(t, []string{"-p", "/abs/path/gate.md"}, args)
+
+	// Ungated stage returns empty (auto-approve).
+	cmd, args = gateCmd("analyze", "run-123")
+	assert.Empty(t, cmd)
+	assert.Nil(t, args)
+
+	// Unknown stage returns empty.
+	cmd, args = gateCmd("unknown", "run-123")
+	assert.Empty(t, cmd)
+	assert.Nil(t, args)
+}
+
 func TestMermaid_LinearPipeline(t *testing.T) {
 	e := New(testConfig(t))
 	pc, err := e.Resolve(t.TempDir()) // uses embedded default
