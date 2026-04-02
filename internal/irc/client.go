@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"net"
+	"strings"
 )
 
 // Client is a minimal IRC client for sending PRIVMSG signals.
@@ -39,9 +40,17 @@ func NewClient(conn net.Conn, nick string) (*Client, error) {
 	return c, nil
 }
 
+// sanitize strips CR and LF to prevent IRC protocol injection.
+func sanitize(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}
+
 // send writes a formatted IRC command with CRLF termination.
+// All arguments are sanitized to prevent protocol injection.
 func (c *Client) send(format string, args ...any) error {
-	line := fmt.Sprintf(format, args...)
+	line := sanitize(fmt.Sprintf(format, args...))
 	if _, err := c.writer.WriteString(line + "\r\n"); err != nil {
 		return err
 	}

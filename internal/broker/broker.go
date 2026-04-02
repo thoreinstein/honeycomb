@@ -72,7 +72,7 @@ type Broker struct {
 	store           RunStore
 	coord           coordinator.Coordinator // optional LLM routing on failure
 	evaluator       RouteEvaluator          // optional deterministic routing rules
-	submitCh        chan struct{}            // signals Run to dispatch newly queued tasks
+	submitCh        chan struct{}           // signals Run to dispatch newly queued tasks
 	failed          int                     // count of tasks that reached FAILED state
 	worktreeStages  map[protocol.Stage]bool // stages with worktree = true
 	worktreeMgr     *worktree.Manager       // optional worktree manager

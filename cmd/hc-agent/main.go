@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -37,13 +39,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := run(runID, ticketID, stage, repo, parentMsgID, nntpAddr, ircAddr, ircChannel, *backend, promptPath); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	if err := run(ctx, runID, ticketID, stage, repo, parentMsgID, nntpAddr, ircAddr, ircChannel, *backend, promptPath); err != nil {
 		fmt.Fprintf(os.Stderr, "hc-agent: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(runID, ticketID string, stage protocol.Stage, repo, parentMsgID, nntpAddr, ircAddr, ircChannel, backend, promptPath string) error {
+func run(ctx context.Context, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, nntpAddr, ircAddr, ircChannel, backend, promptPath string) error {
 	// 1. Fetch input from NNTP if parent message exists.
 	input, err := fetchInput(nntpAddr, parentMsgID)
 	if err != nil {
@@ -57,7 +62,7 @@ func run(runID, ticketID string, stage protocol.Stage, repo, parentMsgID, nntpAd
 	}
 
 	// 3. Call backend.
-	output, err := callBackend(backend, promptPath, input)
+	output, err := callBackend(ctx, backend, promptPath, input)
 	if err != nil {
 		// Post failure article, then return error.
 		postResult(nntpAddr, ircAddr, ircChannel, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
@@ -96,12 +101,12 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 	return article.Body, nil
 }
 
-func callBackend(backend, promptPath, input string) (string, error) {
+func callBackend(ctx context.Context, backend, promptPath, input string) (string, error) {
 	if backend == "" {
 		return "", fmt.Errorf("no backend configured (use --backend flag)")
 	}
 
-	cmd := exec.Command(backend, "-p", promptPath)
+	cmd := exec.CommandContext(ctx, backend, "-p", promptPath)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stderr = os.Stderr
 
