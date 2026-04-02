@@ -30,7 +30,7 @@ A checklist of conditions that must be true for this work to be considered compl
 
 ## Guidelines
 
-- If the input is ambiguous or missing critical information, output a **Questions** section instead of a full spec. List specific questions that need answers before you can write the spec. The pipeline will route back for clarification.
+- If the input is ambiguous or missing critical information, produce the best spec you can with what you have. Note assumptions explicitly in the Requirements section (e.g., "Assumes X — verify with stakeholder"). The review gate will catch gaps.
 - Be concrete. "The system should be fast" is not a requirement. "API responses complete within 200ms at p95" is.
 - Don't invent requirements. If the input doesn't mention authentication, don't add it. Stick to what was asked for.
 - Keep the spec concise. A good spec is one page, not ten.
