@@ -42,27 +42,36 @@ type RouteEvaluator interface {
 	Evaluate(stage protocol.Stage, exitCode int) (target protocol.Stage, reason string, matched bool)
 }
 
+// SubstrateConfig holds substrate connection addresses for stage env vars.
+type SubstrateConfig struct {
+	NNTPAddr   string
+	IRCAddr    string
+	IRCChannel string
+	Repo       string
+}
+
 // Broker is the core event loop that wires the task state machine to the
 // process manager. It reacts to process exits and drives tasks through
 // their pipeline stages.
 type Broker struct {
-	mu             sync.RWMutex
-	procMgr        *process.Manager
-	tasks          map[string]*task.Task // keyed by task ID
-	procs          map[string]string     // process name → task ID
-	stages         []protocol.Stage
-	entry          protocol.Stage                    // starting stage
-	successors     map[protocol.Stage]protocol.Stage // on_success DAG edges
-	stageCmd       StageCommand
-	gateCmd        GateCommand
-	store          RunStore
-	coord          coordinator.Coordinator // optional LLM routing on failure
-	evaluator      RouteEvaluator          // optional deterministic routing rules
-	submitCh       chan struct{}           // signals Run to dispatch newly queued tasks
-	failed         int                     // count of tasks that reached FAILED state
-	worktreeStages map[protocol.Stage]bool // stages with worktree = true
-	worktreeMgr    *worktree.Manager       // optional worktree manager
-	worktrees      map[string]string       // taskID → worktree branch (for cleanup)
+	mu              sync.RWMutex
+	procMgr         *process.Manager
+	tasks           map[string]*task.Task // keyed by task ID
+	procs           map[string]string     // process name → task ID
+	stages          []protocol.Stage
+	entry           protocol.Stage                    // starting stage
+	successors      map[protocol.Stage]protocol.Stage // on_success DAG edges
+	stageCmd        StageCommand
+	gateCmd         GateCommand
+	store           RunStore
+	coord           coordinator.Coordinator // optional LLM routing on failure
+	evaluator       RouteEvaluator          // optional deterministic routing rules
+	submitCh        chan struct{}            // signals Run to dispatch newly queued tasks
+	failed          int                     // count of tasks that reached FAILED state
+	worktreeStages  map[protocol.Stage]bool // stages with worktree = true
+	worktreeMgr     *worktree.Manager       // optional worktree manager
+	worktrees       map[string]string       // taskID → worktree branch (for cleanup)
+	substrateConfig SubstrateConfig         // substrate connection addresses for stage env vars
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -160,6 +169,17 @@ func (b *Broker) WithWorktreeStages(stages map[protocol.Stage]bool) *Broker {
 // WithWorktreeManager sets the worktree manager used to create and remove git worktrees.
 func (b *Broker) WithWorktreeManager(mgr *worktree.Manager) *Broker {
 	b.worktreeMgr = mgr
+	return b
+}
+
+// WithSubstrateAddrs sets the substrate addresses passed to stage processes as env vars.
+func (b *Broker) WithSubstrateAddrs(nntpAddr, ircAddr, ircChannel, repo string) *Broker {
+	b.substrateConfig = SubstrateConfig{
+		NNTPAddr:   nntpAddr,
+		IRCAddr:    ircAddr,
+		IRCChannel: ircChannel,
+		Repo:       repo,
+	}
 	return b
 }
 
@@ -261,12 +281,25 @@ func (b *Broker) Run(ctx context.Context) error {
 }
 
 // stageEnv builds the HONEYCOMB_* environment variables for a stage process.
-func stageEnv(t *task.Task) []string {
-	return []string{
+func stageEnv(t *task.Task, sc SubstrateConfig) []string {
+	env := []string{
 		"HONEYCOMB_RUN_ID=" + t.ID,
 		"HONEYCOMB_TICKET_ID=" + t.TicketID,
 		"HONEYCOMB_STAGE=" + string(t.Stage),
 	}
+	if sc.NNTPAddr != "" {
+		env = append(env, "HONEYCOMB_NNTP_ADDR="+sc.NNTPAddr)
+	}
+	if sc.IRCAddr != "" {
+		env = append(env, "HONEYCOMB_IRC_ADDR="+sc.IRCAddr)
+	}
+	if sc.IRCChannel != "" {
+		env = append(env, "HONEYCOMB_IRC_CHANNEL="+sc.IRCChannel)
+	}
+	if sc.Repo != "" {
+		env = append(env, "HONEYCOMB_REPO="+sc.Repo)
+	}
+	return env
 }
 
 // processName returns a unique name for a stage process.
@@ -331,7 +364,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		// Worktree handling: reuse existing worktree for this task,
 		// create one if this stage requires isolation, or inherit CWD.
 		dir := ""
-		env := stageEnv(t)
+		env := stageEnv(t, b.substrateConfig)
 		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 			// Task already has a worktree — all subsequent stages use it.
 			dir = b.worktreeMgr.Path(branch)
@@ -538,7 +571,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		} else {
 			// Dispatch gate review process in the task's worktree if one exists.
 			gateDir := ""
-			gateEnv := stageEnv(t)
+			gateEnv := stageEnv(t, b.substrateConfig)
 			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 				gateDir = b.worktreeMgr.Path(branch)
 				gateEnv = append(gateEnv, "HONEYCOMB_WORKTREE="+gateDir)
@@ -578,7 +611,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			// Worktree handling: reuse existing worktree for this task,
 			// create one if this stage requires isolation, or inherit CWD.
 			dir := ""
-			env := stageEnv(t)
+			env := stageEnv(t, b.substrateConfig)
 			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 				// Task already has a worktree — all subsequent stages use it.
 				dir = b.worktreeMgr.Path(branch)

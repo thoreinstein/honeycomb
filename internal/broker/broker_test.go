@@ -494,6 +494,33 @@ func TestRun_WorktreeStage_CreatesAndCleansUp(t *testing.T) {
 	assert.True(t, removed, "worktree should have been cleaned up after pipeline completion")
 }
 
+func TestStageEnv_IncludesSubstrateAddrs(t *testing.T) {
+	sc := SubstrateConfig{
+		NNTPAddr:   "localhost:1119",
+		IRCAddr:    "localhost:6667",
+		IRCChannel: "#honeycomb",
+		Repo:       "myrepo",
+	}
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+	env := stageEnv(tsk, sc)
+
+	assert.Contains(t, env, "HONEYCOMB_RUN_ID=run-123")
+	assert.Contains(t, env, "HONEYCOMB_TICKET_ID=ticket-42")
+	assert.Contains(t, env, "HONEYCOMB_STAGE=refine")
+	assert.Contains(t, env, "HONEYCOMB_NNTP_ADDR=localhost:1119")
+	assert.Contains(t, env, "HONEYCOMB_IRC_ADDR=localhost:6667")
+	assert.Contains(t, env, "HONEYCOMB_IRC_CHANNEL=#honeycomb")
+	assert.Contains(t, env, "HONEYCOMB_REPO=myrepo")
+}
+
+func TestStageEnv_EmptySubstrateConfig(t *testing.T) {
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+	env := stageEnv(tsk, SubstrateConfig{})
+
+	assert.Contains(t, env, "HONEYCOMB_RUN_ID=run-123")
+	assert.Len(t, env, 3) // only the base 3 vars
+}
+
 func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {
 	mock := &mockCoordinator{
 		decision: coordinator.RoutingDecision{
