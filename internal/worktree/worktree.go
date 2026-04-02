@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 )
@@ -49,6 +50,10 @@ func NewManager(repoRoot string, opts ...Option) *Manager {
 // Returns the absolute path to the worktree directory.
 func (m *Manager) Create(ctx context.Context, branch string) (string, error) {
 	path := filepath.Join(m.baseDir, branch)
+	// Ensure parent directories exist for nested branch names (e.g., honeycomb/<id>).
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", fmt.Errorf("create worktree parent dir: %w", err)
+	}
 	out, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "add", path, "-b", branch)
 	if err != nil {
 		return "", fmt.Errorf("create worktree %q: %w: %s", branch, err, bytes.TrimSpace(out))

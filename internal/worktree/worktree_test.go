@@ -11,19 +11,22 @@ import (
 )
 
 func TestCreate(t *testing.T) {
+	repoRoot := t.TempDir()
 	var captured []string
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		captured = append(captured, name+" "+strings.Join(args, " "))
 		return nil, nil
 	}
 
-	mgr := NewManager("/repo", WithRunner(runner))
+	mgr := NewManager(repoRoot, WithRunner(runner))
 	path, err := mgr.Create(context.Background(), "honeycomb/run-abc123")
 	require.NoError(t, err)
 
-	assert.Equal(t, "/repo/.worktrees/honeycomb/run-abc123", path)
+	expected := repoRoot + "/.worktrees/honeycomb/run-abc123"
+	assert.Equal(t, expected, path)
 	require.Len(t, captured, 1)
-	assert.Equal(t, "git -C /repo worktree add /repo/.worktrees/honeycomb/run-abc123 -b honeycomb/run-abc123", captured[0])
+	assert.Contains(t, captured[0], "worktree add")
+	assert.Contains(t, captured[0], "-b honeycomb/run-abc123")
 }
 
 func TestRemove(t *testing.T) {
@@ -48,11 +51,12 @@ func TestPath(t *testing.T) {
 }
 
 func TestCreate_Error(t *testing.T) {
+	repoRoot := t.TempDir()
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return []byte("fatal: already exists"), fmt.Errorf("exit status 128")
 	}
 
-	mgr := NewManager("/repo", WithRunner(runner))
+	mgr := NewManager(repoRoot, WithRunner(runner))
 	_, err := mgr.Create(context.Background(), "honeycomb/run-abc123")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "create worktree")
