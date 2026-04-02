@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -252,7 +253,9 @@ func (b *Broker) Run(ctx context.Context) error {
 		case <-b.submitCh:
 			b.dispatchQueued(ctx)
 		case <-ctx.Done():
-			return b.procMgr.StopAll()
+			stopErr := b.procMgr.StopAll()
+			b.cleanupWorktrees()
+			return stopErr
 		}
 	}
 }
@@ -274,6 +277,36 @@ func processName(taskID string, stage protocol.Stage) string {
 // gateProcessName returns a unique name for a gate review process.
 func gateProcessName(taskID string, stage protocol.Stage) string {
 	return fmt.Sprintf("gate-%s-%s", string(stage), taskID)
+}
+
+// cleanupWorktrees removes all active worktrees. Called during shutdown
+// (e.g., context cancellation) to prevent leaked worktrees and branches.
+// Uses a fresh context with a timeout since the original may be cancelled.
+func (b *Broker) cleanupWorktrees() {
+	// Copy and clear the map under lock, then release before running
+	// git commands so we don't block other broker operations.
+	b.mu.Lock()
+	if b.worktreeMgr == nil || len(b.worktrees) == 0 {
+		b.mu.Unlock()
+		return
+	}
+	pending := make(map[string]string, len(b.worktrees))
+	for k, v := range b.worktrees {
+		pending[k] = v
+	}
+	b.worktrees = make(map[string]string)
+	mgr := b.worktreeMgr
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for taskID, branch := range pending {
+		if err := mgr.Remove(ctx, branch); err != nil {
+			slog.Warn("worktree cleanup on shutdown failed",
+				slog.String(hclog.KeyRunID, taskID), slog.Any(hclog.KeyError, err))
+		}
+	}
 }
 
 // dispatchQueued starts processes for all tasks in QUEUED state.
