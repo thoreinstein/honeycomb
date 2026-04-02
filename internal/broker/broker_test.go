@@ -139,6 +139,53 @@ func TestRun_ContextCancellation(t *testing.T) {
 	assert.Empty(t, procMgr.Running())
 }
 
+func TestRun_ContextCancellation_CleansUpWorktrees(t *testing.T) {
+	repoRoot := t.TempDir()
+	var removed bool
+	mockMgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+		func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			for i, a := range args {
+				if a == "add" && i+1 < len(args) {
+					// Create the directory so procMgr.Start can chdir into it.
+					os.MkdirAll(args[i+1], 0o755) //nolint:errcheck
+					return nil, nil
+				}
+				if a == "remove" {
+					removed = true
+					return nil, nil
+				}
+				if a == "-D" {
+					return nil, nil
+				}
+			}
+			return nil, nil
+		},
+	))
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageImplement {
+				return "sleep", []string{"60"} // blocks until cancelled
+			}
+			return "true", nil
+		}).
+		WithWorktreeStages(map[protocol.Stage]bool{
+			protocol.StageImplement: true,
+		}).
+		WithWorktreeManager(mockMgr)
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+	assert.True(t, removed, "worktree should be cleaned up on context cancellation")
+}
+
 func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages)

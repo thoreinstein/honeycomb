@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -252,7 +253,9 @@ func (b *Broker) Run(ctx context.Context) error {
 		case <-b.submitCh:
 			b.dispatchQueued(ctx)
 		case <-ctx.Done():
-			return b.procMgr.StopAll()
+			stopErr := b.procMgr.StopAll()
+			b.cleanupWorktrees()
+			return stopErr
 		}
 	}
 }
@@ -274,6 +277,29 @@ func processName(taskID string, stage protocol.Stage) string {
 // gateProcessName returns a unique name for a gate review process.
 func gateProcessName(taskID string, stage protocol.Stage) string {
 	return fmt.Sprintf("gate-%s-%s", string(stage), taskID)
+}
+
+// cleanupWorktrees removes all active worktrees. Called during shutdown
+// (e.g., context cancellation) to prevent leaked worktrees and branches.
+// Uses a fresh context with a timeout since the original may be cancelled.
+func (b *Broker) cleanupWorktrees() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.worktreeMgr == nil || len(b.worktrees) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for taskID, branch := range b.worktrees {
+		if err := b.worktreeMgr.Remove(ctx, branch); err != nil {
+			slog.Warn("worktree cleanup on shutdown failed",
+				hclog.KeyRunID, taskID, hclog.KeyError, err)
+		}
+		delete(b.worktrees, taskID)
+	}
 }
 
 // dispatchQueued starts processes for all tasks in QUEUED state.
