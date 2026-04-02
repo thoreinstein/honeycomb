@@ -64,7 +64,7 @@ func (m *Manager) Events() <-chan Event {
 // Context cancellation triggers a graceful Stop (SIGTERM), matching the
 // substrate pattern. The child is NOT started via CommandContext (which
 // would SIGKILL on cancel) — instead a goroutine watches ctx.Done().
-func (m *Manager) Start(ctx context.Context, name string, env []string, cmd string, args ...string) error {
+func (m *Manager) Start(ctx context.Context, name string, env []string, dir string, cmd string, args ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -77,6 +77,9 @@ func (m *Manager) Start(ctx context.Context, name string, env []string, cmd stri
 	c := exec.Command(cmd, args...)
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
+	if dir != "" {
+		c.Dir = dir
+	}
 	if len(env) > 0 {
 		c.Env = append(os.Environ(), env...)
 	}

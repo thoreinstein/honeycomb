@@ -13,6 +13,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 // StageCommand returns the command and args to run for a given stage and task.
@@ -44,20 +45,23 @@ type RouteEvaluator interface {
 // process manager. It reacts to process exits and drives tasks through
 // their pipeline stages.
 type Broker struct {
-	mu         sync.RWMutex
-	procMgr    *process.Manager
-	tasks      map[string]*task.Task // keyed by task ID
-	procs      map[string]string     // process name → task ID
-	stages     []protocol.Stage
-	entry      protocol.Stage                    // starting stage
-	successors map[protocol.Stage]protocol.Stage // on_success DAG edges
-	stageCmd   StageCommand
-	gateCmd    GateCommand
-	store      RunStore
-	coord      coordinator.Coordinator // optional LLM routing on failure
-	evaluator  RouteEvaluator          // optional deterministic routing rules
-	submitCh   chan struct{}           // signals Run to dispatch newly queued tasks
-	failed     int                     // count of tasks that reached FAILED state
+	mu             sync.RWMutex
+	procMgr        *process.Manager
+	tasks          map[string]*task.Task // keyed by task ID
+	procs          map[string]string     // process name → task ID
+	stages         []protocol.Stage
+	entry          protocol.Stage                    // starting stage
+	successors     map[protocol.Stage]protocol.Stage // on_success DAG edges
+	stageCmd       StageCommand
+	gateCmd        GateCommand
+	store          RunStore
+	coord          coordinator.Coordinator // optional LLM routing on failure
+	evaluator      RouteEvaluator          // optional deterministic routing rules
+	submitCh       chan struct{}           // signals Run to dispatch newly queued tasks
+	failed         int                     // count of tasks that reached FAILED state
+	worktreeStages map[protocol.Stage]bool // stages with worktree = true
+	worktreeMgr    *worktree.Manager       // optional worktree manager
+	worktrees      map[string]string       // taskID → worktree branch (for cleanup)
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -67,15 +71,16 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		panic("broker: stages cannot be empty")
 	}
 	return &Broker{
-		procMgr:  procMgr,
-		tasks:    make(map[string]*task.Task),
-		procs:    make(map[string]string),
-		stages:   append([]protocol.Stage(nil), stages...),
-		entry:    stages[0],
-		stageCmd: DefaultStageCommand,
-		gateCmd:  DefaultGateCommand,
-		store:    &NoopRunStore{},
-		submitCh: make(chan struct{}, 1),
+		procMgr:   procMgr,
+		tasks:     make(map[string]*task.Task),
+		procs:     make(map[string]string),
+		stages:    append([]protocol.Stage(nil), stages...),
+		entry:     stages[0],
+		stageCmd:  DefaultStageCommand,
+		gateCmd:   DefaultGateCommand,
+		store:     &NoopRunStore{},
+		submitCh:  make(chan struct{}, 1),
+		worktrees: make(map[string]string),
 	}
 }
 
@@ -136,6 +141,24 @@ func (b *Broker) WithRunStore(store RunStore) *Broker {
 // When set, routing rules are tried before the coordinator LLM on stage failure.
 func (b *Broker) WithRouteEvaluator(eval RouteEvaluator) *Broker {
 	b.evaluator = eval
+	return b
+}
+
+// WithWorktreeStages sets the map of stages that require worktree isolation.
+// The map is defensively copied.
+func (b *Broker) WithWorktreeStages(stages map[protocol.Stage]bool) *Broker {
+	if stages != nil {
+		b.worktreeStages = make(map[protocol.Stage]bool, len(stages))
+		for k, v := range stages {
+			b.worktreeStages[k] = v
+		}
+	}
+	return b
+}
+
+// WithWorktreeManager sets the worktree manager used to create and remove git worktrees.
+func (b *Broker) WithWorktreeManager(mgr *worktree.Manager) *Broker {
+	b.worktreeMgr = mgr
 	return b
 }
 
@@ -272,12 +295,45 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
-		if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
-			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-			t.Transition(task.EventStageFailed) //nolint:errcheck
-		} else {
-			logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-			b.procs[name] = t.ID
+		// Worktree handling: reuse existing worktree for this task,
+		// create one if this stage requires isolation, or inherit CWD.
+		dir := ""
+		env := stageEnv(t)
+		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+			// Task already has a worktree — all subsequent stages use it.
+			dir = b.worktreeMgr.Path(branch)
+			env = append(env, "HONEYCOMB_WORKTREE="+dir)
+		} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
+			// First worktree stage — create it.
+			branch := fmt.Sprintf("honeycomb/%s", t.ID)
+			wtPath, err := b.worktreeMgr.Create(ctx, branch)
+			if err != nil {
+				logger.ErrorContext(ctx, "worktree creation failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+			} else {
+				dir = wtPath
+				b.worktrees[t.ID] = branch
+				env = append(env, "HONEYCOMB_WORKTREE="+dir)
+			}
+		}
+
+		if t.State == task.StateRunning {
+			if err := b.procMgr.Start(ctx, name, env, dir, cmd, args...); err != nil {
+				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+				// Clean up worktree on process start failure to prevent leaks.
+				if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+					if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
+						logger.WarnContext(ctx, "worktree cleanup failed",
+							hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
+					}
+					delete(b.worktrees, t.ID)
+				}
+			} else {
+				logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+				b.procs[name] = t.ID
+			}
 		}
 
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
@@ -447,9 +503,15 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
-			// Dispatch gate review process.
+			// Dispatch gate review process in the task's worktree if one exists.
+			gateDir := ""
+			gateEnv := stageEnv(t)
+			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+				gateDir = b.worktreeMgr.Path(branch)
+				gateEnv = append(gateEnv, "HONEYCOMB_WORKTREE="+gateDir)
+			}
 			name := gateProcessName(t.ID, t.Stage)
-			if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
+			if err := b.procMgr.Start(ctx, name, gateEnv, gateDir, cmd, args...); err != nil {
 				logger.ErrorContext(ctx, "gate process failed to start",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				// Override exit code so routing/coordinator see a failure,
@@ -480,12 +542,45 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, args := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
-			if err := b.procMgr.Start(ctx, name, stageEnv(t), cmd, args...); err != nil {
-				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-			} else {
-				logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-				b.procs[name] = t.ID
+			// Worktree handling: reuse existing worktree for this task,
+			// create one if this stage requires isolation, or inherit CWD.
+			dir := ""
+			env := stageEnv(t)
+			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+				// Task already has a worktree — all subsequent stages use it.
+				dir = b.worktreeMgr.Path(branch)
+				env = append(env, "HONEYCOMB_WORKTREE="+dir)
+			} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
+				// First worktree stage — create it.
+				branch := fmt.Sprintf("honeycomb/%s", t.ID)
+				wtPath, err := b.worktreeMgr.Create(ctx, branch)
+				if err != nil {
+					logger.ErrorContext(ctx, "worktree creation failed",
+						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+					t.Transition(task.EventStageFailed) //nolint:errcheck
+				} else {
+					dir = wtPath
+					b.worktrees[t.ID] = branch
+					env = append(env, "HONEYCOMB_WORKTREE="+dir)
+				}
+			}
+
+			if t.State == task.StateRunning {
+				if err := b.procMgr.Start(ctx, name, env, dir, cmd, args...); err != nil {
+					logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+					t.Transition(task.EventStageFailed) //nolint:errcheck
+					// Clean up worktree on process start failure to prevent leaks.
+					if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+						if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
+							logger.WarnContext(ctx, "worktree cleanup failed",
+								hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
+						}
+						delete(b.worktrees, t.ID)
+					}
+				} else {
+					logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+					b.procs[name] = t.ID
+				}
 			}
 		}
 
@@ -510,6 +605,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		logger.InfoContext(ctx, "pipeline completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
 	}
 	if t.State == task.StateCompleted || t.State == task.StateFailed {
+		// Clean up worktree if one was created for this task.
+		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+			if err := b.worktreeMgr.Remove(ctx, branch); err != nil {
+				logger.WarnContext(ctx, "worktree cleanup failed",
+					hclog.KeyRunID, t.ID, hclog.KeyError, err)
+			}
+			delete(b.worktrees, t.ID)
+		}
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 			RunID:      t.ID,
 			TicketID:   t.TicketID,

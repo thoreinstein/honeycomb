@@ -26,6 +26,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/engine"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/substrate"
+	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 func usage() {
@@ -395,6 +396,8 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		"entry", string(pc.Entry),
 	)
 
+	wtMgr := worktree.NewManager(workDir)
+
 	procMgr := process.NewManager()
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
@@ -402,7 +405,9 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		WithRunStore(store).
 		WithStageCommand(eng.StageCommand(pc)).
 		WithRouteEvaluator(eng.RouteEvaluator(pc)).
-		WithGateCommand(eng.GateCommand(pc))
+		WithGateCommand(eng.GateCommand(pc)).
+		WithWorktreeStages(eng.WorktreeStages(pc)).
+		WithWorktreeManager(wtMgr)
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {

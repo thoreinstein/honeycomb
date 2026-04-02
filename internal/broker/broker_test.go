@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 var defaultStages = []protocol.Stage{
@@ -399,6 +401,50 @@ func TestRun_GatedStage_Rejects(t *testing.T) {
 	err = b.Run(ctx)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed")
+}
+
+func TestRun_WorktreeStage_CreatesAndCleansUp(t *testing.T) {
+	var created, removed bool
+	tmpDir := t.TempDir()
+	mockMgr := worktree.NewManager(tmpDir, worktree.WithRunner(
+		func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			for i, a := range args {
+				if a == "add" {
+					created = true
+					// Create the target directory so the process manager can chdir into it.
+					// In real usage git creates this; the mock must simulate it.
+					if i+1 < len(args) {
+						_ = os.MkdirAll(args[i+1], 0o755)
+					}
+				}
+				if a == "remove" {
+					removed = true
+				}
+			}
+			return nil, nil
+		},
+	))
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithWorktreeStages(map[protocol.Stage]bool{
+			protocol.StageImplement: true,
+		}).
+		WithWorktreeManager(mockMgr)
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+	assert.True(t, created, "worktree should have been created for implement stage")
+	assert.True(t, removed, "worktree should have been cleaned up after pipeline completion")
 }
 
 func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {

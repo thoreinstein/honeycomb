@@ -18,7 +18,7 @@ func TestNewManager(t *testing.T) {
 func TestStart_AndExitEvent(t *testing.T) {
 	mgr := NewManager()
 
-	err := mgr.Start(t.Context(), "echo-test", nil, "echo", "hello")
+	err := mgr.Start(t.Context(), "echo-test", nil, "", "echo", "hello")
 	require.NoError(t, err)
 
 	select {
@@ -34,7 +34,7 @@ func TestStart_AndExitEvent(t *testing.T) {
 func TestStart_FailedProcess(t *testing.T) {
 	mgr := NewManager()
 
-	err := mgr.Start(t.Context(), "fail-test", nil, "false")
+	err := mgr.Start(t.Context(), "fail-test", nil, "", "false")
 	require.NoError(t, err)
 
 	select {
@@ -49,17 +49,17 @@ func TestStart_FailedProcess(t *testing.T) {
 func TestStart_BadBinary(t *testing.T) {
 	mgr := NewManager()
 
-	err := mgr.Start(t.Context(), "bad", nil, "nonexistent-binary-xyz")
+	err := mgr.Start(t.Context(), "bad", nil, "", "nonexistent-binary-xyz")
 	assert.Error(t, err)
 }
 
 func TestStart_DuplicateName(t *testing.T) {
 	mgr := NewManager()
 
-	err := mgr.Start(t.Context(), "sleeper", nil, "sleep", "60")
+	err := mgr.Start(t.Context(), "sleeper", nil, "", "sleep", "60")
 	require.NoError(t, err)
 
-	err = mgr.Start(t.Context(), "sleeper", nil, "echo", "hi")
+	err = mgr.Start(t.Context(), "sleeper", nil, "", "echo", "hi")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "already running")
 
@@ -69,8 +69,8 @@ func TestStart_DuplicateName(t *testing.T) {
 func TestRunning(t *testing.T) {
 	mgr := NewManager()
 
-	require.NoError(t, mgr.Start(t.Context(), "s1", nil, "sleep", "60"))
-	require.NoError(t, mgr.Start(t.Context(), "s2", nil, "sleep", "60"))
+	require.NoError(t, mgr.Start(t.Context(), "s1", nil, "", "sleep", "60"))
+	require.NoError(t, mgr.Start(t.Context(), "s2", nil, "", "sleep", "60"))
 
 	running := mgr.Running()
 	assert.Len(t, running, 2)
@@ -83,7 +83,7 @@ func TestRunning(t *testing.T) {
 func TestStop(t *testing.T) {
 	mgr := NewManager()
 
-	require.NoError(t, mgr.Start(t.Context(), "sleeper", nil, "sleep", "60"))
+	require.NoError(t, mgr.Start(t.Context(), "sleeper", nil, "", "sleep", "60"))
 
 	err := mgr.Stop("sleeper")
 	require.NoError(t, err)
@@ -107,8 +107,8 @@ func TestStop_UnknownProcess(t *testing.T) {
 func TestStopAll(t *testing.T) {
 	mgr := NewManager()
 
-	require.NoError(t, mgr.Start(t.Context(), "s1", nil, "sleep", "60"))
-	require.NoError(t, mgr.Start(t.Context(), "s2", nil, "sleep", "60"))
+	require.NoError(t, mgr.Start(t.Context(), "s1", nil, "", "sleep", "60"))
+	require.NoError(t, mgr.Start(t.Context(), "s2", nil, "", "sleep", "60"))
 	assert.Len(t, mgr.Running(), 2)
 
 	err := mgr.StopAll()
@@ -128,7 +128,7 @@ func TestStopAll(t *testing.T) {
 func TestStatus_Running(t *testing.T) {
 	mgr := NewManager()
 
-	require.NoError(t, mgr.Start(t.Context(), "sleeper", nil, "sleep", "60"))
+	require.NoError(t, mgr.Start(t.Context(), "sleeper", nil, "", "sleep", "60"))
 
 	status, err := mgr.Status("sleeper")
 	require.NoError(t, err)
@@ -149,7 +149,7 @@ func TestStopAll_ToleratesAlreadyExited(t *testing.T) {
 	mgr := NewManager()
 
 	// Start a short-lived process that will exit on its own.
-	require.NoError(t, mgr.Start(t.Context(), "quick", nil, "true"))
+	require.NoError(t, mgr.Start(t.Context(), "quick", nil, "", "true"))
 
 	// Wait for it to exit.
 	select {
@@ -159,7 +159,7 @@ func TestStopAll_ToleratesAlreadyExited(t *testing.T) {
 	}
 
 	// Start a long-lived process.
-	require.NoError(t, mgr.Start(t.Context(), "sleeper", nil, "sleep", "60"))
+	require.NoError(t, mgr.Start(t.Context(), "sleeper", nil, "", "sleep", "60"))
 
 	// StopAll should succeed even though "quick" already exited.
 	err := mgr.StopAll()
@@ -170,7 +170,7 @@ func TestStart_ContextCancellation_StopsProcess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	mgr := NewManager()
 
-	require.NoError(t, mgr.Start(ctx, "sleeper", nil, "sleep", "60"))
+	require.NoError(t, mgr.Start(ctx, "sleeper", nil, "", "sleep", "60"))
 	assert.Len(t, mgr.Running(), 1)
 
 	// Cancel the context — should trigger graceful stop.
@@ -189,7 +189,7 @@ func TestStart_ContextCancellation_StopsProcess(t *testing.T) {
 func TestExitCode_Success(t *testing.T) {
 	mgr := NewManager()
 
-	require.NoError(t, mgr.Start(t.Context(), "true-test", nil, "true"))
+	require.NoError(t, mgr.Start(t.Context(), "true-test", nil, "", "true"))
 
 	select {
 	case event := <-mgr.Events():
@@ -203,7 +203,7 @@ func TestExitCode_Success(t *testing.T) {
 func TestExitCode_Failure(t *testing.T) {
 	mgr := NewManager()
 
-	require.NoError(t, mgr.Start(t.Context(), "false-test", nil, "false"))
+	require.NoError(t, mgr.Start(t.Context(), "false-test", nil, "", "false"))
 
 	select {
 	case event := <-mgr.Events():
@@ -219,7 +219,7 @@ func TestStart_WithEnv(t *testing.T) {
 
 	// Use sh -c to verify env vars are passed through to the child process.
 	// test exits non-zero when $TEST_VAR != "hello", so a broken env injection fails the test.
-	err := mgr.Start(t.Context(), "env-test", []string{"TEST_VAR=hello"}, "sh", "-c", `test "$TEST_VAR" = hello`)
+	err := mgr.Start(t.Context(), "env-test", []string{"TEST_VAR=hello"}, "", "sh", "-c", `test "$TEST_VAR" = hello`)
 	require.NoError(t, err)
 
 	select {
@@ -228,5 +228,21 @@ func TestStart_WithEnv(t *testing.T) {
 		assert.Equal(t, 0, event.ExitCode)
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for exit event")
+	}
+}
+
+func TestStart_WithWorkingDirectory(t *testing.T) {
+	mgr := NewManager()
+
+	dir := t.TempDir()
+	err := mgr.Start(t.Context(), "pwd-test", nil, dir, "pwd")
+	require.NoError(t, err)
+
+	select {
+	case event := <-mgr.Events():
+		assert.Equal(t, "pwd-test", event.Name)
+		assert.Equal(t, 0, event.ExitCode)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out")
 	}
 }
