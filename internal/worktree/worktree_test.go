@@ -38,8 +38,13 @@ func TestRemove(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, captured, 2)
-	assert.Equal(t, "git -C /repo worktree remove /repo/.worktrees/honeycomb/run-abc123", captured[0])
+	assert.Equal(t, "git -C /repo worktree remove --force /repo/.worktrees/honeycomb/run-abc123", captured[0])
 	assert.Equal(t, "git -C /repo branch -D honeycomb/run-abc123", captured[1])
+}
+
+func TestPath(t *testing.T) {
+	mgr := NewManager("/repo")
+	assert.Equal(t, "/repo/.worktrees/honeycomb/run-abc123", mgr.Path("honeycomb/run-abc123"))
 }
 
 func TestCreate_Error(t *testing.T) {

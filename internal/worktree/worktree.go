@@ -55,10 +55,17 @@ func (m *Manager) Create(ctx context.Context, branch string) (string, error) {
 	return path, nil
 }
 
+// Path returns the filesystem path for a worktree branch.
+func (m *Manager) Path(branch string) string {
+	return filepath.Join(m.baseDir, branch)
+}
+
 // Remove removes a worktree and deletes its branch.
+// Uses --force because stage processes (e.g., implement) typically leave
+// modified or untracked files in the worktree.
 func (m *Manager) Remove(ctx context.Context, branch string) error {
 	path := filepath.Join(m.baseDir, branch)
-	if _, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "remove", path); err != nil {
+	if _, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "remove", "--force", path); err != nil {
 		return fmt.Errorf("remove worktree %q: %w", branch, err)
 	}
 	if _, err := m.runner(ctx, "git", "-C", m.repoRoot, "branch", "-D", branch); err != nil {

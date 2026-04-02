@@ -289,10 +289,16 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
-		// Create worktree if this stage requires isolation.
+		// Worktree handling: reuse existing worktree for this task,
+		// create one if this stage requires isolation, or inherit CWD.
 		dir := ""
 		env := stageEnv(t)
-		if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
+		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+			// Task already has a worktree — all subsequent stages use it.
+			dir = b.worktreeMgr.Path(branch)
+			env = append(env, "HONEYCOMB_WORKTREE="+dir)
+		} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
+			// First worktree stage — create it.
 			branch := fmt.Sprintf("honeycomb/%s", t.ID)
 			wtPath, err := b.worktreeMgr.Create(ctx, branch)
 			if err != nil {
