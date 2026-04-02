@@ -136,8 +136,15 @@ func (c *Client) readLine() (string, error) {
 }
 
 // command sends a formatted command (with CRLF) and reads the response line.
+// sanitize strips CR and LF to prevent NNTP command injection.
+func sanitize(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}
+
 func (c *Client) command(format string, args ...any) (string, error) {
-	cmd := fmt.Sprintf(format, args...)
+	cmd := sanitize(fmt.Sprintf(format, args...))
 	if _, err := fmt.Fprintf(c.writer, "%s\r\n", cmd); err != nil {
 		return "", err
 	}

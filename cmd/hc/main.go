@@ -267,6 +267,9 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 	defer nc.Close() //nolint:errcheck
 
 	msgID := extractMessageID(article)
+	if msgID == "" {
+		return "", fmt.Errorf("article missing Message-ID header")
+	}
 	if err := nc.Post(article); err != nil {
 		return "", err
 	}
