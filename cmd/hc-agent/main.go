@@ -33,7 +33,7 @@ func main() {
 	ircChannel := envOrDefault("HONEYCOMB_IRC_CHANNEL", protocol.IRCChannel)
 
 	if runID == "" || ticketID == "" || stage == "" || repo == "" {
-		fmt.Fprintf(os.Stderr, "hc-agent: missing required env vars (HONEYCOMB_RUN_ID, TICKET_ID, STAGE, REPO)\n")
+		fmt.Fprintf(os.Stderr, "hc-agent: missing required env vars (HONEYCOMB_RUN_ID, HONEYCOMB_TICKET_ID, HONEYCOMB_STAGE, HONEYCOMB_REPO)\n")
 		os.Exit(1)
 	}
 
@@ -171,9 +171,9 @@ func signalIRC(ircAddr, ircChannel, runID, ticketID string, stage protocol.Stage
 		return
 	}
 
-	// FormatSignal always uses protocol.IRCChannel in the PRIVMSG prefix.
-	// Extract just the payload — irc.Privmsg adds its own PRIVMSG prefix.
-	payload := strings.TrimPrefix(ircMsg, "PRIVMSG "+protocol.IRCChannel+" :")
+	// FormatSignal includes the full PRIVMSG line with hardcoded channel.
+	// Extract the payload after the first ":" — irc.Privmsg adds its own prefix.
+	_, payload, _ := strings.Cut(ircMsg, ":")
 
 	// IRC nick: max 9 chars.
 	nick := runID
