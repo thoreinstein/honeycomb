@@ -45,23 +45,23 @@ type RouteEvaluator interface {
 // process manager. It reacts to process exits and drives tasks through
 // their pipeline stages.
 type Broker struct {
-	mu              sync.RWMutex
-	procMgr         *process.Manager
-	tasks           map[string]*task.Task // keyed by task ID
-	procs           map[string]string     // process name → task ID
-	stages          []protocol.Stage
-	entry           protocol.Stage                    // starting stage
-	successors      map[protocol.Stage]protocol.Stage // on_success DAG edges
-	stageCmd        StageCommand
-	gateCmd         GateCommand
-	store           RunStore
-	coord           coordinator.Coordinator // optional LLM routing on failure
-	evaluator       RouteEvaluator          // optional deterministic routing rules
-	submitCh        chan struct{}            // signals Run to dispatch newly queued tasks
-	failed          int                     // count of tasks that reached FAILED state
-	worktreeStages  map[protocol.Stage]bool // stages with worktree = true
-	worktreeMgr     *worktree.Manager       // optional worktree manager
-	worktrees       map[string]string       // taskID → worktree branch (for cleanup)
+	mu             sync.RWMutex
+	procMgr        *process.Manager
+	tasks          map[string]*task.Task // keyed by task ID
+	procs          map[string]string     // process name → task ID
+	stages         []protocol.Stage
+	entry          protocol.Stage                    // starting stage
+	successors     map[protocol.Stage]protocol.Stage // on_success DAG edges
+	stageCmd       StageCommand
+	gateCmd        GateCommand
+	store          RunStore
+	coord          coordinator.Coordinator // optional LLM routing on failure
+	evaluator      RouteEvaluator          // optional deterministic routing rules
+	submitCh       chan struct{}           // signals Run to dispatch newly queued tasks
+	failed         int                     // count of tasks that reached FAILED state
+	worktreeStages map[protocol.Stage]bool // stages with worktree = true
+	worktreeMgr    *worktree.Manager       // optional worktree manager
+	worktrees      map[string]string       // taskID → worktree branch (for cleanup)
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -145,8 +145,14 @@ func (b *Broker) WithRouteEvaluator(eval RouteEvaluator) *Broker {
 }
 
 // WithWorktreeStages sets the map of stages that require worktree isolation.
+// The map is defensively copied.
 func (b *Broker) WithWorktreeStages(stages map[protocol.Stage]bool) *Broker {
-	b.worktreeStages = stages
+	if stages != nil {
+		b.worktreeStages = make(map[protocol.Stage]bool, len(stages))
+		for k, v := range stages {
+			b.worktreeStages[k] = v
+		}
+	}
 	return b
 }
 
@@ -316,6 +322,14 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			if err := b.procMgr.Start(ctx, name, env, dir, cmd, args...); err != nil {
 				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
+				// Clean up worktree on process start failure to prevent leaks.
+				if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+					if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
+						logger.WarnContext(ctx, "worktree cleanup failed",
+							hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
+					}
+					delete(b.worktrees, t.ID)
+				}
 			} else {
 				logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 				b.procs[name] = t.ID
@@ -543,6 +557,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				if err := b.procMgr.Start(ctx, name, env, dir, cmd, args...); err != nil {
 					logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
+					// Clean up worktree on process start failure to prevent leaks.
+					if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+						if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
+							logger.WarnContext(ctx, "worktree cleanup failed",
+								hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
+						}
+						delete(b.worktrees, t.ID)
+					}
 				} else {
 					logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 					b.procs[name] = t.ID

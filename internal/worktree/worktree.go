@@ -1,6 +1,7 @@
 package worktree
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -48,9 +49,9 @@ func NewManager(repoRoot string, opts ...Option) *Manager {
 // Returns the absolute path to the worktree directory.
 func (m *Manager) Create(ctx context.Context, branch string) (string, error) {
 	path := filepath.Join(m.baseDir, branch)
-	_, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "add", path, "-b", branch)
+	out, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "add", path, "-b", branch)
 	if err != nil {
-		return "", fmt.Errorf("create worktree %q: %w", branch, err)
+		return "", fmt.Errorf("create worktree %q: %w: %s", branch, err, bytes.TrimSpace(out))
 	}
 	return path, nil
 }
@@ -65,11 +66,11 @@ func (m *Manager) Path(branch string) string {
 // modified or untracked files in the worktree.
 func (m *Manager) Remove(ctx context.Context, branch string) error {
 	path := filepath.Join(m.baseDir, branch)
-	if _, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "remove", "--force", path); err != nil {
-		return fmt.Errorf("remove worktree %q: %w", branch, err)
+	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "remove", "--force", path); err != nil {
+		return fmt.Errorf("remove worktree %q: %w: %s", branch, err, bytes.TrimSpace(out))
 	}
-	if _, err := m.runner(ctx, "git", "-C", m.repoRoot, "branch", "-D", branch); err != nil {
-		return fmt.Errorf("delete branch %q: %w", branch, err)
+	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "branch", "-D", branch); err != nil {
+		return fmt.Errorf("delete branch %q: %w: %s", branch, err, bytes.TrimSpace(out))
 	}
 	return nil
 }
