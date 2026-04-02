@@ -503,9 +503,15 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
-			// Dispatch gate review process.
+			// Dispatch gate review process in the task's worktree if one exists.
+			gateDir := ""
+			gateEnv := stageEnv(t)
+			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+				gateDir = b.worktreeMgr.Path(branch)
+				gateEnv = append(gateEnv, "HONEYCOMB_WORKTREE="+gateDir)
+			}
 			name := gateProcessName(t.ID, t.Stage)
-			if err := b.procMgr.Start(ctx, name, stageEnv(t), "", cmd, args...); err != nil {
+			if err := b.procMgr.Start(ctx, name, gateEnv, gateDir, cmd, args...); err != nil {
 				logger.ErrorContext(ctx, "gate process failed to start",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				// Override exit code so routing/coordinator see a failure,
