@@ -22,7 +22,7 @@ func Dial(addr string) (*Client, error) {
 	}
 	c, err := NewClient(conn)
 	if err != nil {
-		conn.Close()
+		conn.Close() //nolint:errcheck
 		return nil, err
 	}
 	return c, nil

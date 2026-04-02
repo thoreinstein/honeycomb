@@ -11,7 +11,7 @@ import (
 
 func TestConnect(t *testing.T) {
 	server, client := net.Pipe()
-	defer server.Close()
+	defer server.Close() //nolint:errcheck
 
 	done := make(chan struct{})
 	go func() {
@@ -28,27 +28,27 @@ func TestConnect(t *testing.T) {
 	c, err := NewClient(client, "hc-test")
 	require.NoError(t, err)
 	assert.NotNil(t, c)
-	c.Close()
+	c.Close() //nolint:errcheck
 	<-done
 }
 
 func TestPrivmsg(t *testing.T) {
 	server, client := net.Pipe()
-	defer server.Close()
+	defer server.Close() //nolint:errcheck
 
 	done := make(chan string, 1)
 	go func() {
 		r := bufio.NewReader(server)
-		r.ReadString('\n') // NICK
-		r.ReadString('\n') // USER
+		r.ReadString('\n') //nolint:errcheck // NICK
+		r.ReadString('\n') //nolint:errcheck // USER
 		msg, _ := r.ReadString('\n')
 		done <- msg
-		r.ReadString('\n') // QUIT
+		r.ReadString('\n') //nolint:errcheck // QUIT
 	}()
 
 	c, err := NewClient(client, "hc-test")
 	require.NoError(t, err)
-	defer c.Close()
+	defer c.Close() //nolint:errcheck
 
 	err = c.Privmsg("#honeycomb", "STAGE_COMPLETE run=run-123")
 	require.NoError(t, err)
@@ -59,13 +59,13 @@ func TestPrivmsg(t *testing.T) {
 
 func TestClose(t *testing.T) {
 	server, client := net.Pipe()
-	defer server.Close()
+	defer server.Close() //nolint:errcheck
 
 	done := make(chan string, 1)
 	go func() {
 		r := bufio.NewReader(server)
-		r.ReadString('\n') // NICK
-		r.ReadString('\n') // USER
+		r.ReadString('\n') //nolint:errcheck // NICK
+		r.ReadString('\n') //nolint:errcheck // USER
 		quit, _ := r.ReadString('\n')
 		done <- quit
 	}()
@@ -73,7 +73,7 @@ func TestClose(t *testing.T) {
 	c, err := NewClient(client, "hc-test")
 	require.NoError(t, err)
 
-	c.Close()
+	c.Close() //nolint:errcheck
 
 	received := <-done
 	assert.Contains(t, received, "QUIT")

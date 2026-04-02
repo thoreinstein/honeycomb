@@ -20,7 +20,7 @@ func serveOnce(t *testing.T, fn func(rw *bufio.ReadWriter) error) (clientConn ne
 
 	ch := make(chan error, 1)
 	go func() {
-		defer serverConn.Close()
+		defer serverConn.Close() //nolint:errcheck
 		rw := bufio.NewReadWriter(bufio.NewReader(serverConn), bufio.NewWriter(serverConn))
 		ch <- fn(rw)
 	}()

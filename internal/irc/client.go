@@ -29,11 +29,11 @@ func NewClient(conn net.Conn, nick string) (*Client, error) {
 		writer: bufio.NewWriter(conn),
 	}
 	if err := c.send("NICK %s", nick); err != nil {
-		conn.Close()
+		conn.Close() //nolint:errcheck
 		return nil, fmt.Errorf("irc NICK: %w", err)
 	}
 	if err := c.send("USER %s 0 * :%s", nick, nick); err != nil {
-		conn.Close()
+		conn.Close() //nolint:errcheck
 		return nil, fmt.Errorf("irc USER: %w", err)
 	}
 	return c, nil
