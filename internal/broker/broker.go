@@ -283,22 +283,29 @@ func gateProcessName(taskID string, stage protocol.Stage) string {
 // (e.g., context cancellation) to prevent leaked worktrees and branches.
 // Uses a fresh context with a timeout since the original may be cancelled.
 func (b *Broker) cleanupWorktrees() {
+	// Copy and clear the map under lock, then release before running
+	// git commands so we don't block other broker operations.
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	if b.worktreeMgr == nil || len(b.worktrees) == 0 {
+		b.mu.Unlock()
 		return
 	}
+	pending := make(map[string]string, len(b.worktrees))
+	for k, v := range b.worktrees {
+		pending[k] = v
+	}
+	b.worktrees = make(map[string]string)
+	mgr := b.worktreeMgr
+	b.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	for taskID, branch := range b.worktrees {
-		if err := b.worktreeMgr.Remove(ctx, branch); err != nil {
+	for taskID, branch := range pending {
+		if err := mgr.Remove(ctx, branch); err != nil {
 			slog.Warn("worktree cleanup on shutdown failed",
-				hclog.KeyRunID, taskID, hclog.KeyError, err)
+				slog.String(hclog.KeyRunID, taskID), slog.Any(hclog.KeyError, err))
 		}
-		delete(b.worktrees, taskID)
 	}
 }
 
