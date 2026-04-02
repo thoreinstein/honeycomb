@@ -17,6 +17,12 @@ import (
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
+// NNTPPoster posts articles to the NNTP substrate.
+// Returns the message-ID on success.
+type NNTPPoster interface {
+	Post(ctx context.Context, article string) (string, error)
+}
+
 // StageCommand returns the command and args to run for a given stage and task.
 // The default returns ["echo", "<stage>-<taskID>"] for testing.
 type StageCommand func(stage protocol.Stage, taskID string) (string, []string)
@@ -72,6 +78,7 @@ type Broker struct {
 	worktreeMgr     *worktree.Manager       // optional worktree manager
 	worktrees       map[string]string       // taskID → worktree branch (for cleanup)
 	substrateConfig SubstrateConfig         // substrate connection addresses for stage env vars
+	poster          NNTPPoster              // optional NNTP poster for initial task articles
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -183,6 +190,12 @@ func (b *Broker) WithSubstrateAddrs(nntpAddr, ircAddr, ircChannel, repo string) 
 	return b
 }
 
+// WithNNTPPoster sets the NNTP poster used to post initial task articles.
+func (b *Broker) WithNNTPPoster(p NNTPPoster) *Broker {
+	b.poster = p
+	return b
+}
+
 // Submit creates a new task for the given ticket and puts it in QUEUED state.
 // Returns the generated task ID.
 func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
@@ -192,6 +205,35 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 
 	logger := hclog.FromContext(ctx)
 	logger.InfoContext(ctx, "task submitted", hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID)
+
+	// Post initial NNTP article for the first stage.
+	if b.poster != nil && b.substrateConfig.Repo != "" {
+		msgID := protocol.NewMessageID()
+		article := protocol.Article{
+			From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
+			Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, b.entry),
+			Subject:    fmt.Sprintf("Task %s: %s", taskID, ticketID),
+			MessageID:  msgID,
+			Date:       time.Now().Format(time.RFC1123Z),
+			Stage:      b.entry,
+			RunID:      taskID,
+			TicketID:   ticketID,
+			Status:     protocol.StatusComplete,
+			Repo:       b.substrateConfig.Repo,
+			Body:       fmt.Sprintf("# Task\n\nTicket: %s\n", ticketID),
+		}
+
+		formatted, err := protocol.FormatArticle(article)
+		if err != nil {
+			logger.WarnContext(ctx, "failed to format initial article",
+				hclog.KeyRunID, taskID, hclog.KeyError, err)
+		} else if _, postErr := b.poster.Post(ctx, formatted); postErr != nil {
+			logger.WarnContext(ctx, "failed to post initial article",
+				hclog.KeyRunID, taskID, hclog.KeyError, postErr)
+		} else {
+			t.ParentMsgID = msgID
+		}
+	}
 
 	now := time.Now()
 	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
@@ -298,6 +340,9 @@ func stageEnv(t *task.Task, sc SubstrateConfig) []string {
 	}
 	if sc.Repo != "" {
 		env = append(env, "HONEYCOMB_REPO="+sc.Repo)
+	}
+	if t.ParentMsgID != "" {
+		env = append(env, "HONEYCOMB_PARENT_MSGID="+t.ParentMsgID)
 	}
 	return env
 }
