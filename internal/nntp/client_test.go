@@ -1,0 +1,252 @@
+package nntp
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// serveOnce runs a simple fake NNTP server using the server-side of a net.Pipe.
+// The fn callback performs the server-side protocol exchange and should close
+// serverConn when done. Errors from fn are sent on the returned channel.
+func serveOnce(t *testing.T, fn func(rw *bufio.ReadWriter) error) (clientConn net.Conn, errCh <-chan error) {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+
+	ch := make(chan error, 1)
+	go func() {
+		defer serverConn.Close() //nolint:errcheck
+		rw := bufio.NewReadWriter(bufio.NewReader(serverConn), bufio.NewWriter(serverConn))
+		ch <- fn(rw)
+	}()
+	return clientConn, ch
+}
+
+// sendLine writes a CRLF-terminated line to the writer and flushes.
+func sendLine(rw *bufio.ReadWriter, line string) error {
+	if _, err := fmt.Fprintf(rw, "%s\r\n", line); err != nil {
+		return err
+	}
+	return rw.Flush()
+}
+
+// readLine reads a CRLF-terminated line from the reader, stripping the CRLF.
+func readLineFrom(rw *bufio.ReadWriter) (string, error) {
+	line, err := rw.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func TestConnect(t *testing.T) {
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		return sendLine(rw, "200 ready")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+	assert.NotNil(t, c)
+	_ = c.Close()
+
+	// Drain any server error (server closed after greeting, which is fine).
+	<-errCh
+}
+
+func TestConnect_BadGreeting(t *testing.T) {
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		return sendLine(rw, "500 error")
+	})
+
+	c, err := NewClient(conn)
+	assert.Nil(t, c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected greeting")
+
+	<-errCh
+}
+
+func TestGroup(t *testing.T) {
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		// Send greeting.
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		// Read GROUP command.
+		line, err := readLineFrom(rw)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(line, "GROUP ") {
+			return fmt.Errorf("expected GROUP command, got: %q", line)
+		}
+		// Respond with 211.
+		if err := sendLine(rw, "211 1 1 1 "+strings.TrimPrefix(line, "GROUP ")); err != nil {
+			return err
+		}
+		// Read QUIT.
+		_, _ = readLineFrom(rw)
+		return sendLine(rw, "205 bye")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	err = c.Group("honeycomb.test.pipeline.refine")
+	assert.NoError(t, err)
+
+	_ = c.Close()
+	<-errCh
+}
+
+func TestArticleByID(t *testing.T) {
+	const msgID = "<test-123@honeycomb.local>"
+	const body = "From: agent@honeycomb.local\r\nSubject: test\r\n\r\nHello world"
+
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		// Greeting.
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		// Read ARTICLE command.
+		line, err := readLineFrom(rw)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(line, "ARTICLE ") {
+			return fmt.Errorf("expected ARTICLE command, got: %q", line)
+		}
+		// Send 220 + body + dot terminator.
+		if err := sendLine(rw, "220 0 "+msgID+" article"); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(rw, "%s\r\n.\r\n", body); err != nil {
+			return err
+		}
+		if err := rw.Flush(); err != nil {
+			return err
+		}
+		// Read QUIT.
+		_, _ = readLineFrom(rw)
+		return sendLine(rw, "205 bye")
+	})
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	got, err := c.ArticleByID(msgID)
+	require.NoError(t, err)
+	assert.Contains(t, got, "Hello world")
+	assert.Contains(t, got, "From: agent@honeycomb.local")
+
+	_ = c.Close()
+	<-errCh
+}
+
+func TestPost(t *testing.T) {
+	const article = "From: agent@honeycomb.local\r\nSubject: test\r\n\r\nBody text"
+
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		// Greeting.
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		// Read POST command.
+		line, err := readLineFrom(rw)
+		if err != nil {
+			return err
+		}
+		if line != "POST" {
+			return fmt.Errorf("expected POST, got: %q", line)
+		}
+		// Send 340 send-article.
+		if err := sendLine(rw, "340 send article"); err != nil {
+			return err
+		}
+		// Read until dot terminator, collecting article lines.
+		var received strings.Builder
+		for {
+			l, err := readLineFrom(rw)
+			if err != nil {
+				return err
+			}
+			if l == "." {
+				break
+			}
+			received.WriteString(l)
+			received.WriteString("\r\n")
+		}
+		// Respond 240.
+		if err := sendLine(rw, "240 article posted"); err != nil {
+			return err
+		}
+		// Read QUIT.
+		_, _ = readLineFrom(rw)
+		return sendLine(rw, "205 bye")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	err = c.Post(article)
+	assert.NoError(t, err)
+
+	_ = c.Close()
+	<-errCh
+}
+
+func TestPost_DotStuffing(t *testing.T) {
+	// Article body contains a line starting with "." — must be sent as ".." on the wire.
+	const article = "From: agent@honeycomb.local\r\nSubject: test\r\n\r\n.dotline\r\nnormal line"
+
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		// Greeting.
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		// Read POST command.
+		_, err := readLineFrom(rw)
+		if err != nil {
+			return err
+		}
+		// Send 340.
+		if err := sendLine(rw, "340 send article"); err != nil {
+			return err
+		}
+		// Read all lines until "." terminator, capturing the raw wire content.
+		var wire strings.Builder
+		for {
+			l, err := readLineFrom(rw)
+			if err != nil {
+				return err
+			}
+			if l == "." {
+				break
+			}
+			wire.WriteString(l)
+			wire.WriteString("\n")
+		}
+		// The dot-stuffed line "..dotline" must appear on the wire.
+		if !strings.Contains(wire.String(), "..dotline") {
+			return fmt.Errorf("dot stuffing missing: wire was:\n%s", wire.String())
+		}
+		// Respond 240.
+		return sendLine(rw, "240 article posted")
+		// No QUIT exchange needed — c.Close() will close the pipe.
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	err = c.Post(article)
+	assert.NoError(t, err)
+
+	serverErr := <-errCh
+	assert.NoError(t, serverErr, "server-side dot stuffing check failed")
+
+	_ = c.Close()
+}

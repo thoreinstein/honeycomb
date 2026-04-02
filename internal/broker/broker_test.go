@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -492,6 +493,80 @@ func TestRun_WorktreeStage_CreatesAndCleansUp(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, created, "worktree should have been created for implement stage")
 	assert.True(t, removed, "worktree should have been cleaned up after pipeline completion")
+}
+
+func TestStageEnv_IncludesSubstrateAddrs(t *testing.T) {
+	sc := SubstrateConfig{
+		NNTPAddr:   "localhost:1119",
+		IRCAddr:    "localhost:6667",
+		IRCChannel: "#honeycomb",
+		Repo:       "myrepo",
+	}
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+	env := stageEnv(tsk, sc)
+
+	assert.Contains(t, env, "HONEYCOMB_RUN_ID=run-123")
+	assert.Contains(t, env, "HONEYCOMB_TICKET_ID=ticket-42")
+	assert.Contains(t, env, "HONEYCOMB_STAGE=refine")
+	assert.Contains(t, env, "HONEYCOMB_NNTP_ADDR=localhost:1119")
+	assert.Contains(t, env, "HONEYCOMB_IRC_ADDR=localhost:6667")
+	assert.Contains(t, env, "HONEYCOMB_IRC_CHANNEL=#honeycomb")
+	assert.Contains(t, env, "HONEYCOMB_REPO=myrepo")
+}
+
+func TestStageEnv_EmptySubstrateConfig(t *testing.T) {
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+	env := stageEnv(tsk, SubstrateConfig{})
+
+	assert.Contains(t, env, "HONEYCOMB_RUN_ID=run-123")
+	assert.Len(t, env, 3) // only the base 3 vars
+}
+
+type mockPoster struct {
+	posted string
+	called bool
+}
+
+func (m *mockPoster) Post(_ context.Context, article string) (string, error) {
+	m.posted = article
+	m.called = true
+	// Extract message-ID from the article.
+	for _, line := range strings.Split(article, "\r\n") {
+		if strings.HasPrefix(strings.ToLower(line), "message-id:") {
+			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), nil
+		}
+	}
+	return "<unknown@honeycomb.local>", nil
+}
+
+func TestSubmit_PostsInitialArticle(t *testing.T) {
+	poster := &mockPoster{}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster)
+
+	taskID, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	assert.True(t, poster.called, "should post initial article on submit")
+	assert.Contains(t, poster.posted, "ticket-42")
+	assert.Contains(t, poster.posted, taskID)
+	assert.Contains(t, poster.posted, "honeycomb.myrepo.pipeline.refine")
+
+	// Verify ParentMsgID was set on the task.
+	b.mu.RLock()
+	tsk := b.tasks[taskID]
+	b.mu.RUnlock()
+	assert.NotEmpty(t, tsk.ParentMsgID, "task should have ParentMsgID set")
+}
+
+func TestSubmit_NoPoster_StillWorks(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages)
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	assert.NoError(t, err)
 }
 
 func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {

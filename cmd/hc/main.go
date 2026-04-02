@@ -25,6 +25,8 @@ import (
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/engine"
 	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/nntp"
+	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
@@ -253,6 +255,36 @@ func cmdDown(ctx context.Context) error {
 	return nil
 }
 
+type brokerPoster struct {
+	addr string
+}
+
+func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
+	nc, err := nntp.Dial(p.addr)
+	if err != nil {
+		return "", err
+	}
+	defer nc.Close() //nolint:errcheck
+
+	msgID := extractMessageID(article)
+	if msgID == "" {
+		return "", fmt.Errorf("article missing Message-ID header")
+	}
+	if err := nc.Post(article); err != nil {
+		return "", err
+	}
+	return msgID, nil
+}
+
+func extractMessageID(article string) string {
+	for _, line := range strings.Split(article, "\r\n") {
+		if strings.HasPrefix(strings.ToLower(line), "message-id:") {
+			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+		}
+	}
+	return ""
+}
+
 func cmdStatus(ctx context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
@@ -398,6 +430,11 @@ func cmdRun(ctx context.Context, ticketID string) error {
 
 	wtMgr := worktree.NewManager(workDir)
 
+	// Substrate addresses for stage env vars.
+	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
+	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
+	repo := filepath.Base(workDir)
+
 	procMgr := process.NewManager()
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
@@ -407,7 +444,9 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		WithRouteEvaluator(eng.RouteEvaluator(pc)).
 		WithGateCommand(eng.GateCommand(pc)).
 		WithWorktreeStages(eng.WorktreeStages(pc)).
-		WithWorktreeManager(wtMgr)
+		WithWorktreeManager(wtMgr).
+		WithSubstrateAddrs(nntpAddr, ircAddr, protocol.IRCChannel, repo).
+		WithNNTPPoster(&brokerPoster{addr: nntpAddr})
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {
