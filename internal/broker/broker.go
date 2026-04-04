@@ -81,6 +81,7 @@ type Broker struct {
 	poster          NNTPPoster              // optional NNTP poster for initial task articles
 	maxRetries      func(protocol.Stage) int // optional: max gate retries per stage
 	gateResultIDs   map[string]string        // taskID → pre-generated result message-ID for current gate
+	stageResultIDs  map[string]string        // taskID → pre-generated result message-ID for current stage
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -99,8 +100,9 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		gateCmd:   DefaultGateCommand,
 		store:     &NoopRunStore{},
 		submitCh:  make(chan struct{}, 1),
-		worktrees:     make(map[string]string),
-		gateResultIDs: make(map[string]string),
+		worktrees:      make(map[string]string),
+		gateResultIDs:  make(map[string]string),
+		stageResultIDs: make(map[string]string),
 	}
 }
 
@@ -331,29 +333,66 @@ func (b *Broker) Run(ctx context.Context) error {
 	}
 }
 
-// stageEnv builds the HONEYCOMB_* environment variables for a stage process.
-func stageEnv(t *task.Task, sc SubstrateConfig) []string {
-	env := []string{
-		"HONEYCOMB_RUN_ID=" + t.ID,
-		"HONEYCOMB_TICKET_ID=" + t.TicketID,
-		"HONEYCOMB_STAGE=" + string(t.Stage),
+// postAssignment posts an assignment article to NNTP and returns the
+// assignment message-ID and the args to pass to the agent (with the prompt
+// path replaced by the assignment message-ID). When no poster is configured
+// (tests), falls back to passing baseArgs directly with nil env.
+func (b *Broker) postAssignment(ctx context.Context, t *task.Task, baseArgs []string) ([]string, error) {
+	logger := hclog.FromContext(ctx)
+
+	// Pre-generate a result message-ID for the stage agent to use.
+	resultID := protocol.NewMessageID()
+	b.stageResultIDs[t.ID] = resultID
+
+	if b.poster == nil || b.substrateConfig.Repo == "" {
+		// No poster — pass args directly (test mode).
+		return baseArgs, nil
 	}
-	if sc.NNTPAddr != "" {
-		env = append(env, "HONEYCOMB_NNTP_ADDR="+sc.NNTPAddr)
+
+	// Extract prompt path from the last element of baseArgs.
+	promptPath := ""
+	if len(baseArgs) > 0 {
+		promptPath = baseArgs[len(baseArgs)-1]
 	}
-	if sc.IRCAddr != "" {
-		env = append(env, "HONEYCOMB_IRC_ADDR="+sc.IRCAddr)
+
+	article := protocol.Article{
+		From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
+		Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
+		Subject:    fmt.Sprintf("[%s] %s assigned", t.Stage, t.ID),
+		MessageID:  protocol.NewMessageID(),
+		Date:       time.Now().Format(time.RFC1123Z),
+		Stage:      t.Stage,
+		RunID:      t.ID,
+		TicketID:   t.TicketID,
+		Status:     protocol.StatusAssigned,
+		Parent:     t.ParentMsgID,
+		Repo:       b.substrateConfig.Repo,
+		Prompt:     promptPath,
+		ResultID:   resultID,
+		Body:       fmt.Sprintf("Assignment for stage %s, run %s", t.Stage, t.ID),
 	}
-	if sc.IRCChannel != "" {
-		env = append(env, "HONEYCOMB_IRC_CHANNEL="+sc.IRCChannel)
+
+	formatted, err := protocol.FormatArticle(article)
+	if err != nil {
+		logger.WarnContext(ctx, "failed to format assignment article",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+		return baseArgs, nil // fall back to direct args
 	}
-	if sc.Repo != "" {
-		env = append(env, "HONEYCOMB_REPO="+sc.Repo)
+
+	assignmentMsgID, postErr := b.poster.Post(ctx, formatted)
+	if postErr != nil {
+		logger.WarnContext(ctx, "failed to post assignment article",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, postErr)
+		return baseArgs, nil // fall back to direct args
 	}
-	if t.ParentMsgID != "" {
-		env = append(env, "HONEYCOMB_PARENT_MSGID="+t.ParentMsgID)
+
+	// Replace prompt path with assignment message-ID in args.
+	var agentArgs []string
+	if len(baseArgs) > 0 {
+		agentArgs = append(agentArgs, baseArgs[:len(baseArgs)-1]...)
 	}
-	return env
+	agentArgs = append(agentArgs, assignmentMsgID)
+	return agentArgs, nil
 }
 
 // processName returns a unique name for a stage process.
@@ -415,14 +454,15 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
+		// Post assignment article and get agent args.
+		agentArgs, _ := b.postAssignment(ctx, t, args)
+
 		// Worktree handling: reuse existing worktree for this task,
 		// create one if this stage requires isolation, or inherit CWD.
 		dir := ""
-		env := stageEnv(t, b.substrateConfig)
 		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 			// Task already has a worktree — all subsequent stages use it.
 			dir = b.worktreeMgr.Path(branch)
-			env = append(env, "HONEYCOMB_WORKTREE="+dir)
 		} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
 			// First worktree stage — create it.
 			branch := fmt.Sprintf("honeycomb/%s", t.ID)
@@ -434,12 +474,11 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			} else {
 				dir = wtPath
 				b.worktrees[t.ID] = branch
-				env = append(env, "HONEYCOMB_WORKTREE="+dir)
 			}
 		}
 
 		if t.State == task.StateRunning {
-			if err := b.procMgr.Start(ctx, name, env, dir, cmd, args...); err != nil {
+			if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
 				// Clean up worktree on process start failure to prevent leaks.
@@ -634,7 +673,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Gate handling: dispatch gate review or auto-approve.
 	if t.State == task.StateGated {
-		cmd, args := b.gateCmd(t.Stage, t.ID)
+		cmd, gateBaseArgs := b.gateCmd(t.Stage, t.ID)
 		if cmd == "" {
 			// No gate configured — auto-approve.
 			t.Transition(task.EventGateApproved) //nolint:errcheck
@@ -645,15 +684,55 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			resultID := protocol.NewMessageID()
 			b.gateResultIDs[t.ID] = resultID
 
+			// Post gate assignment article with parent = stage's result ID.
+			gateArgs := gateBaseArgs
+			if b.poster != nil && b.substrateConfig.Repo != "" {
+				parentForGate := ""
+				if stageResultID, ok := b.stageResultIDs[t.ID]; ok {
+					parentForGate = stageResultID
+				}
+				promptPath := ""
+				if len(gateBaseArgs) > 0 {
+					promptPath = gateBaseArgs[len(gateBaseArgs)-1]
+				}
+				gateArticle := protocol.Article{
+					From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
+					Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
+					Subject:    fmt.Sprintf("[%s] %s gate", t.Stage, t.ID),
+					MessageID:  protocol.NewMessageID(),
+					Date:       time.Now().Format(time.RFC1123Z),
+					Stage:      t.Stage,
+					RunID:      t.ID,
+					TicketID:   t.TicketID,
+					Status:     protocol.StatusAssigned,
+					Parent:     parentForGate,
+					Repo:       b.substrateConfig.Repo,
+					Prompt:     promptPath,
+					ResultID:   resultID,
+					Body:       fmt.Sprintf("Gate review for stage %s, run %s", t.Stage, t.ID),
+				}
+
+				formatted, fmtErr := protocol.FormatArticle(gateArticle)
+				if fmtErr == nil {
+					gateMsgID, postErr := b.poster.Post(ctx, formatted)
+					if postErr == nil {
+						var newArgs []string
+						if len(gateBaseArgs) > 0 {
+							newArgs = append(newArgs, gateBaseArgs[:len(gateBaseArgs)-1]...)
+						}
+						newArgs = append(newArgs, gateMsgID)
+						gateArgs = newArgs
+					}
+				}
+			}
+
 			// Dispatch gate review process in the task's worktree if one exists.
 			gateDir := ""
-			gateEnv := []string{"HONEYCOMB_RESULT_ID=" + resultID}
 			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 				gateDir = b.worktreeMgr.Path(branch)
-				gateEnv = append(gateEnv, "HONEYCOMB_WORKTREE="+gateDir)
 			}
 			name := gateProcessName(t.ID, t.Stage)
-			if err := b.procMgr.Start(ctx, name, gateEnv, gateDir, cmd, args...); err != nil {
+			if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
 				logger.ErrorContext(ctx, "gate process failed to start",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				// Override exit code so routing/coordinator see a failure,
@@ -684,14 +763,15 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, args := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
+			// Post assignment article and get agent args.
+			agentArgs, _ := b.postAssignment(ctx, t, args)
+
 			// Worktree handling: reuse existing worktree for this task,
 			// create one if this stage requires isolation, or inherit CWD.
 			dir := ""
-			env := stageEnv(t, b.substrateConfig)
 			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 				// Task already has a worktree — all subsequent stages use it.
 				dir = b.worktreeMgr.Path(branch)
-				env = append(env, "HONEYCOMB_WORKTREE="+dir)
 			} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
 				// First worktree stage — create it.
 				branch := fmt.Sprintf("honeycomb/%s", t.ID)
@@ -703,12 +783,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				} else {
 					dir = wtPath
 					b.worktrees[t.ID] = branch
-					env = append(env, "HONEYCOMB_WORKTREE="+dir)
 				}
 			}
 
 			if t.State == task.StateRunning {
-				if err := b.procMgr.Start(ctx, name, env, dir, cmd, args...); err != nil {
+				if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 					logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
 					// Clean up worktree on process start failure to prevent leaks.

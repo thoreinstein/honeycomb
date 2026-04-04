@@ -16,85 +16,99 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
+const (
+	nntpAddr = "localhost:119"
+	ircAddr  = "localhost:6667"
+)
+
 func main() {
 	backend := flag.String("backend", "", "LLM backend command (e.g., claude, gemini, codex)")
 	flag.Parse()
 
 	if flag.NArg() < 1 {
-		fmt.Fprintf(os.Stderr, "Usage: hc-agent [--backend <name>] <prompt-path>\n")
+		fmt.Fprintf(os.Stderr, "Usage: hc-agent [--backend <name>] <assignment-message-id>\n")
 		os.Exit(1)
 	}
-	promptPath := flag.Arg(0)
-
-	runID := os.Getenv("HONEYCOMB_RUN_ID")
-	ticketID := os.Getenv("HONEYCOMB_TICKET_ID")
-	stage := protocol.Stage(os.Getenv("HONEYCOMB_STAGE"))
-	repo := os.Getenv("HONEYCOMB_REPO")
-	parentMsgID := os.Getenv("HONEYCOMB_PARENT_MSGID")
-	nntpAddr := envOrDefault("HONEYCOMB_NNTP_ADDR", "localhost:1119")
-	ircAddr := envOrDefault("HONEYCOMB_IRC_ADDR", "localhost:6667")
-	ircChannel := envOrDefault("HONEYCOMB_IRC_CHANNEL", protocol.IRCChannel)
-
-	if runID == "" || ticketID == "" || stage == "" || repo == "" {
-		fmt.Fprintf(os.Stderr, "hc-agent: missing required env vars (HONEYCOMB_RUN_ID, HONEYCOMB_TICKET_ID, HONEYCOMB_STAGE, HONEYCOMB_REPO)\n")
-		os.Exit(1)
-	}
+	assignmentMsgID := flag.Arg(0)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, runID, ticketID, stage, repo, parentMsgID, nntpAddr, ircAddr, ircChannel, *backend, promptPath); err != nil {
+	if err := run(ctx, *backend, assignmentMsgID); err != nil {
 		fmt.Fprintf(os.Stderr, "hc-agent: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, nntpAddr, ircAddr, ircChannel, backend, promptPath string) error {
-	// 1. Fetch input from NNTP if parent message exists.
-	input, err := fetchInput(nntpAddr, parentMsgID)
+func run(ctx context.Context, backend, assignmentMsgID string) error {
+	// 1. Fetch assignment article from NNTP.
+	assignment, err := fetchArticle(assignmentMsgID)
+	if err != nil {
+		return fmt.Errorf("fetch assignment: %w", err)
+	}
+
+	runID := assignment.RunID
+	ticketID := assignment.TicketID
+	stage := assignment.Stage
+	repo := assignment.Repo
+	parentMsgID := assignment.Parent
+	promptPath := assignment.Prompt
+	resultID := assignment.ResultID
+
+	if resultID == "" {
+		resultID = protocol.NewMessageID()
+	}
+
+	// 2. Fetch input from parent article if one exists.
+	input, err := fetchInput(parentMsgID)
 	if err != nil {
 		return fmt.Errorf("fetch input: %w", err)
 	}
 
-	// 2. Read prompt file to verify it exists — backend receives the path, not the content.
-	_, err = os.ReadFile(promptPath)
-	if err != nil {
+	// 3. Verify prompt file exists.
+	if promptPath == "" {
+		return fmt.Errorf("assignment has no prompt path")
+	}
+	if _, err := os.ReadFile(promptPath); err != nil {
 		return fmt.Errorf("read prompt %s: %w", promptPath, err)
 	}
 
-	// 3. Call backend.
+	// 4. Call backend.
 	output, err := callBackend(ctx, backend, promptPath, input)
 	if err != nil {
-		// Post failure article, then return error.
-		postResult(nntpAddr, ircAddr, ircChannel, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
+		postResult(resultID, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
 		return fmt.Errorf("backend: %w", err)
 	}
 
-	// 4. Post success result.
-	if err := postResult(nntpAddr, ircAddr, ircChannel, runID, ticketID, stage, repo, parentMsgID, output, protocol.StatusComplete); err != nil {
+	// 5. Post success result.
+	if err := postResult(resultID, runID, ticketID, stage, repo, parentMsgID, output, protocol.StatusComplete); err != nil {
 		return fmt.Errorf("post result: %w", err)
 	}
 
 	return nil
 }
 
-func fetchInput(nntpAddr, parentMsgID string) (string, error) {
+func fetchArticle(msgID string) (protocol.Article, error) {
+	nc, err := nntp.Dial(nntpAddr)
+	if err != nil {
+		return protocol.Article{}, err
+	}
+	defer nc.Close() //nolint:errcheck
+
+	raw, err := nc.ArticleByID(msgID)
+	if err != nil {
+		return protocol.Article{}, err
+	}
+
+	return protocol.ParseArticle(raw)
+}
+
+func fetchInput(parentMsgID string) (string, error) {
 	if parentMsgID == "" {
 		return "", nil
 	}
 
-	nc, err := nntp.Dial(nntpAddr)
-	if err != nil {
-		return "", err
-	}
-	defer nc.Close() //nolint:errcheck
-
-	raw, err := nc.ArticleByID(parentMsgID)
-	if err != nil {
-		return "", err
-	}
-
-	article, err := protocol.ParseArticle(raw)
+	article, err := fetchArticle(parentMsgID)
 	if err != nil {
 		return "", err
 	}
@@ -119,9 +133,7 @@ func callBackend(ctx context.Context, backend, promptPath, input string) (string
 	return string(out), nil
 }
 
-func postResult(nntpAddr, ircAddr, ircChannel, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, body string, status protocol.Status) error {
-	msgID := protocol.NewMessageID()
-
+func postResult(msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, body string, status protocol.Status) error {
 	article := protocol.Article{
 		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(repo, stage),
@@ -142,7 +154,6 @@ func postResult(nntpAddr, ircAddr, ircChannel, runID, ticketID string, stage pro
 		return fmt.Errorf("format article: %w", err)
 	}
 
-	// Post to NNTP.
 	nc, err := nntp.Dial(nntpAddr)
 	if err != nil {
 		return fmt.Errorf("nntp connect: %w", err)
@@ -153,13 +164,12 @@ func postResult(nntpAddr, ircAddr, ircChannel, runID, ticketID string, stage pro
 		return fmt.Errorf("nntp post: %w", err)
 	}
 
-	// Signal IRC (best-effort — article is the record).
-	signalIRC(ircAddr, ircChannel, runID, ticketID, stage, msgID, status)
+	signalIRC(runID, ticketID, stage, msgID, status)
 
 	return nil
 }
 
-func signalIRC(ircAddr, ircChannel, runID, ticketID string, stage protocol.Stage, msgID string, status protocol.Status) {
+func signalIRC(runID, ticketID string, stage protocol.Stage, msgID string, status protocol.Status) {
 	sig := protocol.SignalStageComplete
 	if status == protocol.StatusFailed {
 		sig = protocol.SignalStageFailed
@@ -177,11 +187,8 @@ func signalIRC(ircAddr, ircChannel, runID, ticketID string, stage protocol.Stage
 		return
 	}
 
-	// FormatSignal includes the full PRIVMSG line with hardcoded channel.
-	// Extract the payload after the first ":" — irc.Privmsg adds its own prefix.
 	_, payload, _ := strings.Cut(ircMsg, ":")
 
-	// IRC nick: max 9 chars.
 	nick := runID
 	if len(nick) > 9 {
 		nick = nick[:9]
@@ -194,14 +201,7 @@ func signalIRC(ircAddr, ircChannel, runID, ticketID string, stage protocol.Stage
 	}
 	defer ic.Close() //nolint:errcheck
 
-	if err := ic.Privmsg(ircChannel, payload); err != nil {
+	if err := ic.Privmsg(protocol.IRCChannel, payload); err != nil {
 		fmt.Fprintf(os.Stderr, "hc-agent: irc privmsg: %v\n", err)
 	}
-}
-
-func envOrDefault(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }
