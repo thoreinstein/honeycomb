@@ -64,12 +64,22 @@ One paragraph: what was implemented and your overall assessment.
 
 ### Verdict
 
-VERDICT: PASS|FAIL
-CATEGORIES: [comma-separated list, only present on FAIL]
+Use exactly one of these two footer forms:
+
+If overall verdict is PASS:
+
+VERDICT: PASS
+
+If overall verdict is FAIL:
+
+VERDICT: FAIL
+CATEGORIES: [comma-separated list of only the categories for dimensions whose verdict is `fail`]
+
+Omit the `CATEGORIES:` line entirely on PASS.
 
 Category values: `security_issues`, `design_issues`, `spec_issues`, `test_issues`, `style_issues`
 
-Map dimensions to categories: Security fail → `security_issues`, Performance fail → `design_issues`, Correctness fail → `spec_issues`, Test Coverage fail → `test_issues`, Style fail → `style_issues`.
+Map dimensions to categories, and on FAIL list only the categories corresponding to dimensions that actually failed: Security fail → `security_issues`, Performance fail → `design_issues`, Correctness fail → `spec_issues`, Test Coverage fail → `test_issues`, Style fail → `style_issues`.
 
 ## Guidelines
 

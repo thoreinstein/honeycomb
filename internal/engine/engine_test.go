@@ -51,6 +51,7 @@ func TestResolve_EmbeddedDefault(t *testing.T) {
 
 	// Verify worktree flag.
 	assert.True(t, pc.Stages[protocol.Stage("implement")].Worktree)
+	assert.True(t, pc.Stages[protocol.Stage("review")].Worktree)
 	assert.False(t, pc.Stages[protocol.Stage("refine")].Worktree)
 }
 
@@ -605,13 +606,13 @@ func TestEngine_WorktreeStages(t *testing.T) {
 	pc := &PipelineConfig{
 		Stages: map[protocol.Stage]StageConfig{
 			"implement": {Worktree: true},
-			"review":    {Worktree: false},
+			"review":    {Worktree: true},
 			"refine":    {},
 		},
 	}
 
 	stages := eng.WorktreeStages(pc)
 	assert.True(t, stages["implement"])
-	assert.False(t, stages["review"])
+	assert.True(t, stages["review"])
 	assert.False(t, stages["refine"])
 }
