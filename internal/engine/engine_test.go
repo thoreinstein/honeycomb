@@ -257,10 +257,10 @@ func TestEngine_GateCommand(t *testing.T) {
 
 	gateCmd := eng.GateCommand(pc)
 
-	// Gated stage returns hc-agent.
+	// Gated stage returns hc-agent with --gate flag.
 	cmd, args := gateCmd("refine", "run-123")
 	assert.Equal(t, "hc-agent", cmd)
-	assert.Nil(t, args)
+	assert.Equal(t, []string{"--gate"}, args)
 
 	// Ungated stage returns empty (auto-approve).
 	cmd, args = gateCmd("analyze", "run-123")

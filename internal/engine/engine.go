@@ -265,8 +265,9 @@ func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
 			return "/dev/null", nil
 		}
 
-		// Gate uses hc-agent, same as stages.
-		return "hc-agent", nil
+		// Gate uses hc-agent with --gate flag so VERDICT: FAIL
+		// produces a non-zero exit code for the broker.
+		return "hc-agent", []string{"--gate"}
 	}
 }
 

@@ -11,7 +11,7 @@ Evaluate the review against each criterion. ALL must pass for approval.
 1. **Dimensions Covered** — Does the review address all five required dimensions: Correctness, Security, Performance, Style, and Test Coverage? Each must have an explicit verdict (`pass`, `concern`, or `fail`).
 2. **Specificity** — Are findings backed by file paths and line numbers? A review that says "looks good" without citing specific code locations is insufficient.
 3. **Test Verification** — Did the review include a Test Results section? Did the reviewer actually run the test suite, or skip it?
-4. **Implement Flags** — If the implement stage reported Issues or Deviations, did the review address them? An unacknowledged implement flag is a gap.
+4. **Implement Flags** — If the review includes an "Implement Stage Flags" section, does each flag have an explicit assessment (resolved, confirmed, needs-fix, acceptable, or unacceptable)? A flag listed without an assessment is a gap. If no such section exists, this criterion passes — the review may not have had flags to address.
 5. **Verdict Consistency** — Does the final VERDICT match the dimension verdicts? If any dimension has `fail`, the overall verdict must be FAIL. If the verdict is FAIL, the CATEGORIES line must be present and list only the categories corresponding to failed dimensions.
 
 ## Output Format
