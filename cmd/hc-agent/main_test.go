@@ -27,7 +27,8 @@ func TestBuildCommand_Claude(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd := buildCommand(context.Background(), "claude", promptPath, "spec input")
+	cmd, err := buildCommand(context.Background(), "claude", promptPath, "spec input")
+	require.NoError(t, err)
 	assert.Contains(t, cmd.Args, "claude")
 	assert.Contains(t, cmd.Args, "-p")
 	assert.Contains(t, cmd.Args, "--system-prompt-file")
@@ -40,17 +41,18 @@ func TestBuildCommand_Gemini(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd := buildCommand(context.Background(), "gemini", promptPath, "spec input")
+	cmd, err := buildCommand(context.Background(), "gemini", promptPath, "spec input")
+	require.NoError(t, err)
 	assert.Contains(t, cmd.Args, "gemini")
 	assert.Contains(t, cmd.Args, "--yolo")
-	// Gemini receives combined prompt+input via -p flag, not stdin
 }
 
 func TestBuildCommand_Codex(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd := buildCommand(context.Background(), "codex", promptPath, "spec input")
+	cmd, err := buildCommand(context.Background(), "codex", promptPath, "spec input")
+	require.NoError(t, err)
 	assert.Contains(t, cmd.Args, "codex")
 	assert.Contains(t, cmd.Args, "exec")
 	assert.NotNil(t, cmd.Stdin, "codex should receive combined input on stdin")
@@ -60,7 +62,14 @@ func TestBuildCommand_Unknown(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd := buildCommand(context.Background(), "ollama", promptPath, "spec input")
+	cmd, err := buildCommand(context.Background(), "ollama", promptPath, "spec input")
+	require.NoError(t, err)
 	assert.Contains(t, cmd.Args, "ollama")
 	assert.NotNil(t, cmd.Stdin, "unknown runner should receive combined input on stdin")
+}
+
+func TestBuildCommand_MissingPromptFile(t *testing.T) {
+	_, err := buildCommand(context.Background(), "gemini", "/nonexistent/prompt.md", "input")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "read prompt")
 }

@@ -83,7 +83,10 @@ func run(ctx context.Context, assignmentMsgID string) error {
 	}
 
 	// 5. Call runner.
-	cmd := buildCommand(ctx, runner, promptPath, input)
+	cmd, err := buildCommand(ctx, runner, promptPath, input)
+	if err != nil {
+		return fmt.Errorf("build command: %w", err)
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
@@ -101,9 +104,10 @@ func run(ctx context.Context, assignmentMsgID string) error {
 
 // buildCommand constructs an exec.Cmd for the given runner with the prompt
 // and input wired appropriately. Each runner has its own invocation pattern.
-func buildCommand(ctx context.Context, runner, promptPath, input string) *exec.Cmd {
+func buildCommand(ctx context.Context, runner, promptPath, input string) (*exec.Cmd, error) {
 	switch runner {
 	case "claude":
+		// Claude reads the prompt file itself via --system-prompt-file.
 		cmd := exec.CommandContext(ctx, "claude",
 			"-p",
 			"--system-prompt-file", promptPath,
@@ -111,34 +115,43 @@ func buildCommand(ctx context.Context, runner, promptPath, input string) *exec.C
 		)
 		cmd.Stdin = strings.NewReader(input)
 		cmd.Stderr = os.Stderr
-		return cmd
+		return cmd, nil
 
 	case "gemini":
-		prompt, _ := os.ReadFile(promptPath)
+		prompt, err := os.ReadFile(promptPath)
+		if err != nil {
+			return nil, fmt.Errorf("read prompt for gemini: %w", err)
+		}
 		combined := string(prompt) + "\n\n" + input
 		cmd := exec.CommandContext(ctx, "gemini",
 			"-p", combined,
 			"--yolo",
 		)
 		cmd.Stderr = os.Stderr
-		return cmd
+		return cmd, nil
 
 	case "codex":
-		prompt, _ := os.ReadFile(promptPath)
+		prompt, err := os.ReadFile(promptPath)
+		if err != nil {
+			return nil, fmt.Errorf("read prompt for codex: %w", err)
+		}
 		combined := string(prompt) + "\n\n" + input
 		cmd := exec.CommandContext(ctx, "codex", "exec")
 		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
-		return cmd
+		return cmd, nil
 
 	default:
 		// Unknown runner — generic: prompt + input on stdin.
-		prompt, _ := os.ReadFile(promptPath)
+		prompt, err := os.ReadFile(promptPath)
+		if err != nil {
+			return nil, fmt.Errorf("read prompt for %s: %w", runner, err)
+		}
 		combined := string(prompt) + "\n\n" + input
 		cmd := exec.CommandContext(ctx, runner)
 		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
-		return cmd
+		return cmd, nil
 	}
 }
 
