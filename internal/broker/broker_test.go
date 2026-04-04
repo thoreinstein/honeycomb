@@ -125,7 +125,7 @@ func TestRun_ContextCancellation(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
-			return "sleep", []string{"60"}
+			return "cat", nil // blocks on stdin until killed
 		})
 
 	_, err := b.Submit(context.Background(), "ticket-42")
@@ -167,7 +167,7 @@ func TestRun_ContextCancellation_CleansUpWorktrees(t *testing.T) {
 	b := NewBroker(procMgr, defaultStages).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			if stage == protocol.StageImplement {
-				return "sleep", []string{"60"} // blocks until cancelled
+				return "cat", nil // blocks on stdin until cancelled
 			}
 			return "true", nil
 		}).
@@ -500,24 +500,24 @@ func TestPostAssignment_WithPoster(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
 		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
-		WithNNTPPoster(poster)
+		WithNNTPPoster(poster).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
 
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
 	tsk.ParentMsgID = "<parent@honeycomb.local>"
 
-	agentArgs, err := b.postAssignment(context.Background(), tsk, []string{"--backend", "claude", "/path/to/prompt.md"})
+	assignMsgID, err := b.postAssignment(context.Background(), tsk)
 	require.NoError(t, err)
 
 	assert.True(t, poster.called, "should post assignment article")
 	assert.Contains(t, poster.posted, "assigned")
 	assert.Contains(t, poster.posted, protocol.HeaderPrompt)
 	assert.Contains(t, poster.posted, protocol.HeaderResultID)
+	assert.Contains(t, poster.posted, protocol.HeaderRunner)
 
-	// Agent args should have assignment message-ID replacing prompt path.
-	assert.Len(t, agentArgs, 3)
-	assert.Equal(t, "--backend", agentArgs[0])
-	assert.Equal(t, "claude", agentArgs[1])
-	assert.Contains(t, agentArgs[2], "@honeycomb.local>") // message-ID
+	// Assignment message-ID should be returned.
+	assert.Contains(t, assignMsgID, "@honeycomb.local>")
 
 	// stageResultIDs should be populated.
 	assert.NotEmpty(t, b.stageResultIDs["run-123"])
@@ -528,27 +528,14 @@ func TestPostAssignment_NoPoster(t *testing.T) {
 	b := NewBroker(procMgr, defaultStages)
 
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
-	baseArgs := []string{"--backend", "claude", "/path/to/prompt.md"}
 
-	agentArgs, err := b.postAssignment(context.Background(), tsk, baseArgs)
+	assignMsgID, err := b.postAssignment(context.Background(), tsk)
 	require.NoError(t, err)
 
-	// Without poster, args should be passed through unchanged.
-	assert.Equal(t, baseArgs, agentArgs)
+	// Without poster, no assignment message-ID.
+	assert.Empty(t, assignMsgID)
 	// stageResultIDs should still be populated.
 	assert.NotEmpty(t, b.stageResultIDs["run-123"])
-}
-
-func TestPostAssignment_NilArgs(t *testing.T) {
-	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
-
-	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
-
-	agentArgs, err := b.postAssignment(context.Background(), tsk, nil)
-	require.NoError(t, err)
-
-	assert.Nil(t, agentArgs)
 }
 
 type mockPoster struct {

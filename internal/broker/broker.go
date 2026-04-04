@@ -70,18 +70,21 @@ type Broker struct {
 	stageCmd        StageCommand
 	gateCmd         GateCommand
 	store           RunStore
-	coord           coordinator.Coordinator  // optional LLM routing on failure
-	evaluator       RouteEvaluator           // optional deterministic routing rules
-	submitCh        chan struct{}            // signals Run to dispatch newly queued tasks
-	failed          int                      // count of tasks that reached FAILED state
-	worktreeStages  map[protocol.Stage]bool  // stages with worktree = true
-	worktreeMgr     *worktree.Manager        // optional worktree manager
-	worktrees       map[string]string        // taskID → worktree branch (for cleanup)
-	substrateConfig SubstrateConfig          // substrate connection addresses for stage env vars
-	poster          NNTPPoster               // optional NNTP poster for initial task articles
-	maxRetries      func(protocol.Stage) int // optional: max gate retries per stage
-	gateResultIDs   map[string]string        // taskID → pre-generated result message-ID for current gate
-	stageResultIDs  map[string]string        // taskID → pre-generated result message-ID for current stage
+	coord           coordinator.Coordinator     // optional LLM routing on failure
+	evaluator       RouteEvaluator              // optional deterministic routing rules
+	submitCh        chan struct{}               // signals Run to dispatch newly queued tasks
+	failed          int                         // count of tasks that reached FAILED state
+	worktreeStages  map[protocol.Stage]bool     // stages with worktree = true
+	worktreeMgr     *worktree.Manager           // optional worktree manager
+	worktrees       map[string]string           // taskID → worktree branch (for cleanup)
+	substrateConfig SubstrateConfig             // substrate connection addresses for stage env vars
+	poster          NNTPPoster                  // optional NNTP poster for initial task articles
+	maxRetries      func(protocol.Stage) int    // optional: max gate retries per stage
+	gateResultIDs   map[string]string           // taskID → pre-generated result message-ID for current gate
+	stageResultIDs  map[string]string           // taskID → pre-generated result message-ID for current stage
+	stageRunner     func(protocol.Stage) string // resolves runner name per stage
+	stagePrompt     func(protocol.Stage) string // resolves prompt path per stage
+	gatePrompt      func(protocol.Stage) string // resolves gate prompt path per stage
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -204,6 +207,24 @@ func (b *Broker) WithNNTPPoster(p NNTPPoster) *Broker {
 // WithMaxRetries sets the function that returns max retry count per stage.
 func (b *Broker) WithMaxRetries(fn func(protocol.Stage) int) *Broker {
 	b.maxRetries = fn
+	return b
+}
+
+// WithStageRunner sets the function that resolves the runner name per stage.
+func (b *Broker) WithStageRunner(fn func(protocol.Stage) string) *Broker {
+	b.stageRunner = fn
+	return b
+}
+
+// WithStagePrompt sets the function that resolves the prompt path per stage.
+func (b *Broker) WithStagePrompt(fn func(protocol.Stage) string) *Broker {
+	b.stagePrompt = fn
+	return b
+}
+
+// WithGatePrompt sets the function that resolves the gate prompt path per stage.
+func (b *Broker) WithGatePrompt(fn func(protocol.Stage) string) *Broker {
+	b.gatePrompt = fn
 	return b
 }
 
@@ -334,23 +355,26 @@ func (b *Broker) Run(ctx context.Context) error {
 }
 
 // postAssignment posts an assignment article to NNTP and returns the
-// assignment message-ID and the args to pass to the agent (with the prompt
-// path replaced by the assignment message-ID). When no poster is configured
-// (tests), falls back to passing baseArgs directly with nil env.
-func (b *Broker) postAssignment(ctx context.Context, t *task.Task, baseArgs []string) ([]string, error) {
+// assignment message-ID. When no poster is configured (tests), returns
+// empty string.
+func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, error) {
 	// Pre-generate a result message-ID for the stage agent to use.
 	resultID := protocol.NewMessageID()
 	b.stageResultIDs[t.ID] = resultID
 
 	if b.poster == nil || b.substrateConfig.Repo == "" {
-		// No poster — pass args directly (test mode).
-		return baseArgs, nil
+		// No poster — test mode, no assignment article.
+		return "", nil
 	}
 
-	// Extract prompt path from the last element of baseArgs.
-	promptPath := ""
-	if len(baseArgs) > 0 {
-		promptPath = baseArgs[len(baseArgs)-1]
+	// Resolve runner and prompt for this stage.
+	runner := ""
+	if b.stageRunner != nil {
+		runner = b.stageRunner(t.Stage)
+	}
+	prompt := ""
+	if b.stagePrompt != nil {
+		prompt = b.stagePrompt(t.Stage)
 	}
 
 	article := protocol.Article{
@@ -365,28 +389,23 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task, baseArgs []st
 		Status:     protocol.StatusAssigned,
 		Parent:     t.ParentMsgID,
 		Repo:       b.substrateConfig.Repo,
-		Prompt:     promptPath,
+		Prompt:     prompt,
 		ResultID:   resultID,
-		Body:       fmt.Sprintf("Assignment for stage %s, run %s", t.Stage, t.ID),
+		Runner:     runner,
+		Body:       "",
 	}
 
 	formatted, err := protocol.FormatArticle(article)
 	if err != nil {
-		return nil, fmt.Errorf("format assignment article: %w", err)
+		return "", fmt.Errorf("format assignment article: %w", err)
 	}
 
 	assignmentMsgID, postErr := b.poster.Post(ctx, formatted)
 	if postErr != nil {
-		return nil, fmt.Errorf("post assignment article: %w", postErr)
+		return "", fmt.Errorf("post assignment article: %w", postErr)
 	}
 
-	// Replace prompt path with assignment message-ID in args.
-	var agentArgs []string
-	if len(baseArgs) > 0 {
-		agentArgs = append(agentArgs, baseArgs[:len(baseArgs)-1]...)
-	}
-	agentArgs = append(agentArgs, assignmentMsgID)
-	return agentArgs, nil
+	return assignmentMsgID, nil
 }
 
 // processName returns a unique name for a stage process.
@@ -442,19 +461,25 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		}
 
 		name := processName(t.ID, t.Stage)
-		cmd, args := b.stageCmd(t.Stage, t.ID)
+		cmd, _ := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err != nil {
 			continue
 		}
 
-		// Post assignment article and get agent args.
-		agentArgs, assignErr := b.postAssignment(ctx, t, args)
+		// Post assignment article.
+		assignMsgID, assignErr := b.postAssignment(ctx, t)
 		if assignErr != nil {
 			logger.ErrorContext(ctx, "assignment posting failed",
 				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 			continue
+		}
+
+		// Build args: just the assignment message-ID (if posted).
+		var agentArgs []string
+		if assignMsgID != "" {
+			agentArgs = []string{assignMsgID}
 		}
 
 		// Worktree handling: reuse existing worktree for this task,
@@ -676,7 +701,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Gate handling: dispatch gate review or auto-approve.
 	if t.State == task.StateGated {
-		cmd, gateBaseArgs := b.gateCmd(t.Stage, t.ID)
+		cmd, _ := b.gateCmd(t.Stage, t.ID)
 		if cmd == "" {
 			// No gate configured — auto-approve.
 			t.Transition(task.EventGateApproved) //nolint:errcheck
@@ -688,45 +713,46 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			b.gateResultIDs[t.ID] = resultID
 
 			// Post gate assignment article with parent = stage's result ID.
-			gateArgs := gateBaseArgs
+			gateAssignMsgID := ""
 			if b.poster != nil && b.substrateConfig.Repo != "" {
-				parentForGate := ""
-				if stageResultID, ok := b.stageResultIDs[t.ID]; ok {
-					parentForGate = stageResultID
+				gateRunner := ""
+				if b.stageRunner != nil {
+					gateRunner = b.stageRunner(t.Stage)
 				}
-				promptPath := ""
-				if len(gateBaseArgs) > 0 {
-					promptPath = gateBaseArgs[len(gateBaseArgs)-1]
+				gatePromptPath := ""
+				if b.gatePrompt != nil {
+					gatePromptPath = b.gatePrompt(t.Stage)
 				}
+
 				gateArticle := protocol.Article{
 					From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
 					Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
-					Subject:    fmt.Sprintf("[%s] %s gate", t.Stage, t.ID),
+					Subject:    fmt.Sprintf("[%s] %s gate-review", t.Stage, t.ID),
 					MessageID:  protocol.NewMessageID(),
 					Date:       time.Now().Format(time.RFC1123Z),
 					Stage:      t.Stage,
 					RunID:      t.ID,
 					TicketID:   t.TicketID,
 					Status:     protocol.StatusAssigned,
-					Parent:     parentForGate,
+					Parent:     b.stageResultIDs[t.ID],
 					Repo:       b.substrateConfig.Repo,
-					Prompt:     promptPath,
+					Prompt:     gatePromptPath,
 					ResultID:   resultID,
-					Body:       fmt.Sprintf("Gate review for stage %s, run %s", t.Stage, t.ID),
+					Runner:     gateRunner,
+					Body:       "",
 				}
 
 				formatted, fmtErr := protocol.FormatArticle(gateArticle)
 				if fmtErr == nil {
-					gateMsgID, postErr := b.poster.Post(ctx, formatted)
-					if postErr == nil {
-						var newArgs []string
-						if len(gateBaseArgs) > 0 {
-							newArgs = append(newArgs, gateBaseArgs[:len(gateBaseArgs)-1]...)
-						}
-						newArgs = append(newArgs, gateMsgID)
-						gateArgs = newArgs
+					if msgID, postErr := b.poster.Post(ctx, formatted); postErr == nil {
+						gateAssignMsgID = msgID
 					}
 				}
+			}
+
+			var gateArgs []string
+			if gateAssignMsgID != "" {
+				gateArgs = []string{gateAssignMsgID}
 			}
 
 			// Dispatch gate review process in the task's worktree if one exists.
@@ -762,15 +788,21 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// If task is now QUEUED at next stage, dispatch it.
 	if t.State == task.StateQueued {
 		name := processName(t.ID, t.Stage)
-		cmd, args := b.stageCmd(t.Stage, t.ID)
+		cmd, _ := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
-			// Post assignment article and get agent args.
-			agentArgs, assignErr := b.postAssignment(ctx, t, args)
+			// Post assignment article.
+			assignMsgID, assignErr := b.postAssignment(ctx, t)
 			if assignErr != nil {
 				logger.ErrorContext(ctx, "assignment posting failed",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
+			}
+
+			// Build args: just the assignment message-ID (if posted).
+			var agentArgs []string
+			if assignMsgID != "" {
+				agentArgs = []string{assignMsgID}
 			}
 
 			// Worktree handling: reuse existing worktree for this task,
