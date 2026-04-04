@@ -165,6 +165,12 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			maxRetries = *st.MaxRetries
 		}
 
+		// Runner: stage-level overrides default.
+		runner := pt.Defaults.Runner
+		if st.Runner != "" {
+			runner = st.Runner
+		}
+
 		// Resolve relative prompt paths against the pipeline root directory.
 		prompt := st.Prompt
 		if prompt != "" && !filepath.IsAbs(prompt) {
@@ -187,6 +193,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		stages[protocol.Stage(name)] = StageConfig{
 			Description: st.Description,
 			Prompt:      prompt,
+			Runner:      runner,
 			Command:     st.Command,
 			Args:        st.Args,
 			OnSuccess:   onSuccess,
@@ -200,54 +207,52 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		}
 	}
 
+	// Validate: non-command stages must have a prompt and a resolved runner.
+	for name, sc := range stages {
+		if sc.Command != "" {
+			continue
+		}
+		if sc.Prompt == "" {
+			return nil, fmt.Errorf("stage %q has no command and no prompt", name)
+		}
+		if sc.Runner == "" {
+			return nil, fmt.Errorf("stage %q has a prompt but no runner (set defaults.runner or stage-level runner)", name)
+		}
+	}
+
 	return &PipelineConfig{
 		Name:              pt.Pipeline.Name,
 		Description:       pt.Pipeline.Description,
 		Entry:             protocol.Stage(pt.Pipeline.Entry),
 		Stages:            stages,
-		Runner:            pt.Defaults.Runner,
-		RunnerArgs:        append([]string(nil), pt.Defaults.RunnerArgs...),
+		DefaultRunner:     pt.Defaults.Runner,
 		DefaultMaxRetries: pt.Defaults.MaxRetries,
 	}, nil
 }
 
-// StageCommand returns a broker.StageCommand function that maps
-// pipeline stages to executable commands. Dispatch priority:
-//  1. Explicit command override (sc.Command != "").
-//  2. Runner + prompt path (pc.Runner != "" && sc.Prompt != "").
-//  3. Echo placeholder.
+// StageCommand returns a broker.StageCommand function.
+// Always returns ("hc-agent", nil) -- the agent gets everything from its
+// assignment article. Stages with an explicit command override bypass
+// hc-agent entirely.
 func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 	return func(stage protocol.Stage, taskID string) (string, []string) {
-		echoArgs := []string{fmt.Sprintf("[%-10s] COMPLETED %s", stage, taskID)}
-
 		sc, ok := pc.Stages[stage]
 		if !ok {
-			return "echo", echoArgs
+			return "hc-agent", nil
 		}
 
-		// Priority 1: explicit command override.
+		// Priority 1: explicit command override (non-agent stages).
 		if sc.Command != "" {
 			return sc.Command, sc.Args
 		}
 
-		// Priority 2: runner + prompt path.
-		if pc.Runner != "" && sc.Prompt != "" {
-			args := append(append([]string(nil), pc.RunnerArgs...), sc.Prompt)
-			return pc.Runner, args
-		}
-
-		// Fallback: echo placeholder.
-		return "echo", echoArgs
+		// Default: hc-agent reads assignment from NNTP.
+		return "hc-agent", nil
 	}
 }
 
 // GateCommand returns a broker.GateCommand function that maps pipeline
 // stages to gate review commands. Returns ("", nil) for ungated stages.
-// Dispatch priority:
-//  1. Gate config + runner + prompt → runner command with gate prompt.
-//  2. Gate config but missing runner or prompt → fail-closed (non-empty
-//     invalid command that will fail to start, rejecting the gate).
-//  3. No gate config → ("", nil) = auto-approve.
 func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
 	return func(stage protocol.Stage, taskID string) (string, []string) {
 		sc, ok := pc.Stages[stage]
@@ -255,15 +260,13 @@ func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
 			return "", nil
 		}
 
-		// Gate is configured but runner or prompt is missing.
-		// Fail closed: return a non-executable absolute path so the
-		// broker rejects the gate rather than silently auto-approving.
-		if pc.Runner == "" || sc.Gate.Prompt == "" {
+		// Gate is configured but prompt is missing -- fail closed.
+		if sc.Gate.Prompt == "" {
 			return "/dev/null", nil
 		}
 
-		args := append(append([]string(nil), pc.RunnerArgs...), sc.Gate.Prompt)
-		return pc.Runner, args
+		// Gate uses hc-agent, same as stages.
+		return "hc-agent", nil
 	}
 }
 
@@ -300,6 +303,42 @@ func (e *Engine) MaxRetries(pc *PipelineConfig) func(protocol.Stage) int {
 			return pc.DefaultMaxRetries
 		}
 		return sc.MaxRetries
+	}
+}
+
+// StageRunner returns a function that maps a stage to its resolved runner name.
+// Falls back to the pipeline default for unknown stages.
+func (e *Engine) StageRunner(pc *PipelineConfig) func(protocol.Stage) string {
+	return func(stage protocol.Stage) string {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Runner == "" {
+			return pc.DefaultRunner
+		}
+		return sc.Runner
+	}
+}
+
+// StagePrompt returns a function that maps a stage to its prompt path.
+// Returns empty string for unknown stages or stages with no prompt.
+func (e *Engine) StagePrompt(pc *PipelineConfig) func(protocol.Stage) string {
+	return func(stage protocol.Stage) string {
+		sc, ok := pc.Stages[stage]
+		if !ok {
+			return ""
+		}
+		return sc.Prompt
+	}
+}
+
+// GatePrompt returns a function that maps a stage to its gate prompt path.
+// Returns empty string for ungated stages.
+func (e *Engine) GatePrompt(pc *PipelineConfig) func(protocol.Stage) string {
+	return func(stage protocol.Stage) string {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Gate == nil {
+			return ""
+		}
+		return sc.Gate.Prompt
 	}
 }
 

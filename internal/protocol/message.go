@@ -50,6 +50,7 @@ const (
 
 const HeaderPrompt = "X-Honeycomb-Prompt"
 const HeaderResultID = "X-Honeycomb-Result-ID"
+const HeaderRunner = "X-Honeycomb-Runner"
 
 // MessageIDDomain is the domain used for locally-generated NNTP Message-IDs.
 const MessageIDDomain = "honeycomb.local"
@@ -84,6 +85,7 @@ type Article struct {
 	Repo     string
 	Prompt   string // prompt file path (assignment articles only)
 	ResultID string // pre-generated message-ID for the result article (assignment articles only)
+	Runner   string // runner name (assignment articles only)
 
 	// Body is the markdown content.
 	Body string

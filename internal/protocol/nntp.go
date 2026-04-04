@@ -68,6 +68,9 @@ func FormatArticle(a Article) (string, error) {
 	if strings.TrimSpace(a.ResultID) != "" {
 		writeHeader(&b, HeaderResultID, a.ResultID)
 	}
+	if strings.TrimSpace(a.Runner) != "" {
+		writeHeader(&b, HeaderRunner, a.Runner)
+	}
 	writeHeader(&b, HeaderRepo, a.Repo)
 
 	// Blank line separates headers from body.
@@ -184,6 +187,7 @@ func ParseArticle(raw string) (Article, error) {
 		Repo:       h(HeaderRepo),
 		Prompt:     h(HeaderPrompt),
 		ResultID:   h(HeaderResultID),
+		Runner:     h(HeaderRunner),
 		// Reverse CRLF canonicalization so callers get clean LF markdown.
 		Body: strings.ReplaceAll(body, "\r\n", "\n"),
 	}, nil

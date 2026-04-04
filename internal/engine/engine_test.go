@@ -93,8 +93,12 @@ func TestResolve_FileWalk(t *testing.T) {
 name = "walked"
 entry = "only"
 
+[defaults]
+runner = "claude"
+
 [stages.only]
 description = "Only stage"
+prompt = "test.md"
 `)
 
 	e := New(testConfig(t))
@@ -112,10 +116,15 @@ func TestResolve_InvalidPipeline(t *testing.T) {
 [pipeline]
 entry = "a"
 
+[defaults]
+runner = "claude"
+
 [stages.a]
+prompt = "test.md"
 on_success = "b"
 
 [stages.b]
+prompt = "test.md"
 on_success = "a"
 `)
 
@@ -149,7 +158,7 @@ func TestFindPipelineFile_WalksParents(t *testing.T) {
 	assert.Equal(t, filepath.Join(parent, ".honeycomb", "pipeline.toml"), result)
 }
 
-func TestStageCommand_Echo(t *testing.T) {
+func TestStageCommand_HcAgent(t *testing.T) {
 	e := New(testConfig(t))
 	pc := &PipelineConfig{
 		Stages: map[protocol.Stage]StageConfig{
@@ -159,10 +168,8 @@ func TestStageCommand_Echo(t *testing.T) {
 
 	fn := e.StageCommand(pc)
 	cmd, args := fn("refine", "task-123")
-	assert.Equal(t, "echo", cmd)
-	assert.Len(t, args, 1)
-	assert.Contains(t, args[0], "COMPLETED")
-	assert.Contains(t, args[0], "task-123")
+	assert.Equal(t, "hc-agent", cmd)
+	assert.Nil(t, args)
 }
 
 func TestStageCommand_CustomCommand(t *testing.T) {
@@ -182,11 +189,10 @@ func TestStageCommand_CustomCommand(t *testing.T) {
 	assert.Equal(t, []string{"all"}, args)
 }
 
-func TestStageCommand_RunnerWithPrompt(t *testing.T) {
+func TestStageCommand_PromptStage_ReturnsHcAgent(t *testing.T) {
 	e := New(testConfig(t))
 	pc := &PipelineConfig{
-		Runner:     "claude",
-		RunnerArgs: []string{"-p"},
+		DefaultRunner: "claude",
 		Stages: map[protocol.Stage]StageConfig{
 			"refine": {Prompt: ".honeycomb/prompts/refine.md"},
 		},
@@ -194,28 +200,14 @@ func TestStageCommand_RunnerWithPrompt(t *testing.T) {
 
 	cmd := e.StageCommand(pc)
 	name, args := cmd("refine", "run-abc")
-	assert.Equal(t, "claude", name)
-	assert.Equal(t, []string{"-p", ".honeycomb/prompts/refine.md"}, args)
+	assert.Equal(t, "hc-agent", name)
+	assert.Nil(t, args)
 }
 
-func TestStageCommand_RunnerNoPrompt_FallsBackToEcho(t *testing.T) {
+func TestStageCommand_CommandOverridesHcAgent(t *testing.T) {
 	e := New(testConfig(t))
 	pc := &PipelineConfig{
-		Runner: "claude",
-		Stages: map[protocol.Stage]StageConfig{
-			"lint": {},
-		},
-	}
-
-	cmd := e.StageCommand(pc)
-	name, _ := cmd("lint", "run-abc")
-	assert.Equal(t, "echo", name)
-}
-
-func TestStageCommand_CommandOverridesRunner(t *testing.T) {
-	e := New(testConfig(t))
-	pc := &PipelineConfig{
-		Runner: "claude",
+		DefaultRunner: "claude",
 		Stages: map[protocol.Stage]StageConfig{
 			"lint": {Command: "golangci-lint", Args: []string{"run", "./..."}},
 		},
@@ -227,17 +219,16 @@ func TestStageCommand_CommandOverridesRunner(t *testing.T) {
 	assert.Equal(t, []string{"run", "./..."}, args)
 }
 
-func TestStageCommand_NoRunnerNoCommand_Echo(t *testing.T) {
+func TestStageCommand_UnknownStage_ReturnsHcAgent(t *testing.T) {
 	e := New(testConfig(t))
 	pc := &PipelineConfig{
-		Stages: map[protocol.Stage]StageConfig{
-			"refine": {Prompt: ".honeycomb/prompts/refine.md"},
-		},
+		Stages: map[protocol.Stage]StageConfig{},
 	}
 
 	cmd := e.StageCommand(pc)
-	name, _ := cmd("refine", "run-abc")
-	assert.Equal(t, "echo", name)
+	name, args := cmd("unknown", "run-abc")
+	assert.Equal(t, "hc-agent", name)
+	assert.Nil(t, args)
 }
 
 func TestEngine_GateCommand(t *testing.T) {
@@ -245,8 +236,7 @@ func TestEngine_GateCommand(t *testing.T) {
 	eng := New(cfg)
 
 	pc := &PipelineConfig{
-		Runner:     "claude",
-		RunnerArgs: []string{"-p"},
+		DefaultRunner: "claude",
 		Stages: map[protocol.Stage]StageConfig{
 			"refine": {
 				Gate: &GateConfig{
@@ -261,10 +251,10 @@ func TestEngine_GateCommand(t *testing.T) {
 
 	gateCmd := eng.GateCommand(pc)
 
-	// Gated stage returns runner + gate prompt.
+	// Gated stage returns hc-agent.
 	cmd, args := gateCmd("refine", "run-123")
-	assert.Equal(t, "claude", cmd)
-	assert.Equal(t, []string{"-p", "/abs/path/gate.md"}, args)
+	assert.Equal(t, "hc-agent", cmd)
+	assert.Nil(t, args)
 
 	// Ungated stage returns empty (auto-approve).
 	cmd, args = gateCmd("analyze", "run-123")
@@ -277,35 +267,12 @@ func TestEngine_GateCommand(t *testing.T) {
 	assert.Nil(t, args)
 }
 
-func TestEngine_GateCommand_FailsClosed_NoRunner(t *testing.T) {
-	cfg := &config.Config{}
-	eng := New(cfg)
-
-	pc := &PipelineConfig{
-		Runner: "", // no runner
-		Stages: map[protocol.Stage]StageConfig{
-			"refine": {
-				Gate: &GateConfig{
-					Prompt: "/abs/path/gate.md",
-				},
-			},
-		},
-	}
-
-	gateCmd := eng.GateCommand(pc)
-
-	// Gate configured but no runner: fail closed with non-executable path.
-	cmd, args := gateCmd("refine", "run-123")
-	assert.Equal(t, "/dev/null", cmd)
-	assert.Nil(t, args)
-}
-
 func TestEngine_GateCommand_FailsClosed_NoPrompt(t *testing.T) {
 	cfg := &config.Config{}
 	eng := New(cfg)
 
 	pc := &PipelineConfig{
-		Runner: "claude",
+		DefaultRunner: "claude",
 		Stages: map[protocol.Stage]StageConfig{
 			"refine": {
 				Gate: &GateConfig{
@@ -364,14 +331,16 @@ func TestConvertPipeline_DefaultsApplied(t *testing.T) {
 		Defaults: defaultsSection{
 			Timeout:    durationString(30 * time.Minute),
 			MaxRetries: 2,
+			Runner:     "claude",
 		},
 		Stages: map[string]stageTOML{
 			"a": {
+				Prompt:     "test.md",
 				OnSuccess:  stringOrStrings{"b"},
 				Timeout:    durationString(15 * time.Minute), // override
 				MaxRetries: &threeRetries,                    // override
 			},
-			"b": {}, // inherits defaults
+			"b": {Prompt: "test.md"}, // inherits defaults
 		},
 	}
 
@@ -405,8 +374,10 @@ func TestConvertPipeline_MissingEntry(t *testing.T) {
 func TestConvertPipeline_RoutingRules(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"a": {
+				Prompt: "test.md",
 				Routing: []routingTOML{
 					{Condition: "needs-rework", Target: "a", Reason: "loop"},
 				},
@@ -427,10 +398,11 @@ func TestConvertPipeline_RoutingRules(t *testing.T) {
 func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Name: "t", Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"a": {Prompt: ".honeycomb/prompts/refine.md"},
 			"b": {Prompt: "/absolute/path/prompt.md"},
-			"c": {}, // no prompt
+			"c": {Command: "make"}, // no prompt; command stage is valid without prompt
 		},
 	}
 
@@ -448,8 +420,10 @@ func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
 func TestConvertPipeline_ExitCodes(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "review"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"review": {
+				Prompt: "test.md",
 				ExitCodes: map[string]string{
 					"0": "approved",
 					"1": "changes_requested",
@@ -473,9 +447,11 @@ func TestConvertPipeline_ExitCodes(t *testing.T) {
 func TestConvertPipeline_NoExitCodes(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "refine"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"refine": {
 				Description: "Refine stage",
+				Prompt:      "test.md",
 				// No exit_codes field
 			},
 		},
@@ -530,11 +506,10 @@ func TestConvertPipeline_GatePromptResolution(t *testing.T) {
 	assert.Equal(t, "Gate review", review.Gate.Description)
 }
 
-func TestStageCommand_RunnerWithResolvedPrompt(t *testing.T) {
+func TestStageCommand_WithResolvedPrompt_ReturnsHcAgent(t *testing.T) {
 	e := New(testConfig(t))
 	pc := &PipelineConfig{
-		Runner:     "claude",
-		RunnerArgs: []string{"-p"},
+		DefaultRunner: "claude",
 		Stages: map[protocol.Stage]StageConfig{
 			"refine": {Prompt: "/repo/root/.honeycomb/prompts/refine.md"},
 		},
@@ -542,8 +517,8 @@ func TestStageCommand_RunnerWithResolvedPrompt(t *testing.T) {
 
 	cmd := e.StageCommand(pc)
 	name, args := cmd("refine", "run-abc")
-	assert.Equal(t, "claude", name)
-	assert.Equal(t, []string{"-p", "/repo/root/.honeycomb/prompts/refine.md"}, args)
+	assert.Equal(t, "hc-agent", name)
+	assert.Nil(t, args)
 }
 
 func TestMermaid_StageLabels(t *testing.T) {
@@ -567,14 +542,16 @@ func TestMaxRetries(t *testing.T) {
 	threeRetries := 3
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "a"},
-		Defaults: defaultsSection{MaxRetries: 2},
+		Defaults: defaultsSection{MaxRetries: 2, Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"a": {
 				Description: "stage a",
+				Prompt:      "a.md",
 				MaxRetries:  &threeRetries,
 			},
 			"b": {
 				Description: "stage b",
+				Prompt:      "b.md",
 				OnSuccess:   stringOrStrings{"a"},
 			},
 		},
@@ -588,6 +565,37 @@ func TestMaxRetries(t *testing.T) {
 	assert.Equal(t, 3, maxRetries(protocol.Stage("a")))
 	assert.Equal(t, 2, maxRetries(protocol.Stage("b")))
 	assert.Equal(t, 2, maxRetries(protocol.Stage("nonexistent")))
+}
+
+func TestStageRunner(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{
+			MaxRetries: 2,
+			Runner:     "claude",
+		},
+		Stages: map[string]stageTOML{
+			"a": {
+				Description: "stage a with default runner",
+				Prompt:      "a.md",
+			},
+			"b": {
+				Description: "stage b with override",
+				Prompt:      "b.md",
+				Runner:      "codex",
+				OnSuccess:   stringOrStrings{"a"},
+			},
+		},
+	}
+
+	eng := New(nil)
+	pc, err := convertPipeline(pt, "/tmp")
+	require.NoError(t, err)
+
+	stageRunner := eng.StageRunner(pc)
+	assert.Equal(t, "claude", stageRunner(protocol.Stage("a")), "should inherit default")
+	assert.Equal(t, "codex", stageRunner(protocol.Stage("b")), "should use override")
+	assert.Equal(t, "claude", stageRunner(protocol.Stage("nonexistent")), "unknown falls back to default")
 }
 
 func TestEngine_WorktreeStages(t *testing.T) {

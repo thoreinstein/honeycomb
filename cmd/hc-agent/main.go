@@ -18,11 +18,10 @@ import (
 )
 
 func main() {
-	backend := flag.String("backend", "", "LLM backend command (e.g., claude, gemini, codex)")
 	flag.Parse()
 
 	if flag.NArg() < 1 {
-		fmt.Fprintf(os.Stderr, "Usage: hc-agent [--backend <name>] <assignment-message-id>\n")
+		fmt.Fprintf(os.Stderr, "Usage: hc-agent <assignment-message-id>\n")
 		os.Exit(1)
 	}
 	assignmentMsgID := flag.Arg(0)
@@ -30,13 +29,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, *backend, assignmentMsgID); err != nil {
+	if err := run(ctx, assignmentMsgID); err != nil {
 		fmt.Fprintf(os.Stderr, "hc-agent: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, backend, assignmentMsgID string) error {
+func run(ctx context.Context, assignmentMsgID string) error {
 	// Resolve substrate addresses from config cascade.
 	cfg, err := config.Resolve()
 	if err != nil {
@@ -73,23 +72,78 @@ func run(ctx context.Context, backend, assignmentMsgID string) error {
 	if promptPath == "" {
 		return fmt.Errorf("assignment has no prompt path")
 	}
-	if _, err := os.ReadFile(promptPath); err != nil {
-		return fmt.Errorf("read prompt %s: %w", promptPath, err)
+	if _, err := os.Stat(promptPath); err != nil {
+		return fmt.Errorf("prompt %s: %w", promptPath, err)
 	}
 
-	// 4. Call backend.
-	output, err := callBackend(ctx, backend, promptPath, input)
+	// 4. Resolve runner from assignment.
+	runner := assignment.Runner
+	if runner == "" {
+		return fmt.Errorf("assignment has no runner")
+	}
+
+	// 5. Call runner.
+	cmd, err := buildCommand(ctx, runner, promptPath, input)
+	if err != nil {
+		return fmt.Errorf("build command: %w", err)
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
-		return fmt.Errorf("backend: %w", err)
+		return fmt.Errorf("runner %s: %w", runner, err)
 	}
+	output := string(out)
 
-	// 5. Post success result.
+	// 6. Post success result.
 	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, output, protocol.StatusComplete); err != nil {
 		return fmt.Errorf("post result: %w", err)
 	}
 
 	return nil
+}
+
+// buildCommand constructs an exec.Cmd for the given runner with the prompt
+// and input wired appropriately. Each runner has its own invocation pattern.
+func buildCommand(ctx context.Context, runner, promptPath, input string) (*exec.Cmd, error) {
+	switch runner {
+	case "claude":
+		// Claude reads the prompt file itself via --system-prompt-file.
+		cmd := exec.CommandContext(ctx, "claude",
+			"-p",
+			"--system-prompt-file", promptPath,
+			"--dangerously-skip-permissions",
+		)
+		cmd.Stdin = strings.NewReader(input)
+		cmd.Stderr = os.Stderr
+		return cmd, nil
+
+	case "gemini":
+		prompt, err := os.ReadFile(promptPath)
+		if err != nil {
+			return nil, fmt.Errorf("read prompt for gemini: %w", err)
+		}
+		combined := string(prompt) + "\n\n" + input
+		cmd := exec.CommandContext(ctx, "gemini",
+			"--yolo",
+		)
+		cmd.Stdin = strings.NewReader(combined)
+		cmd.Stderr = os.Stderr
+		return cmd, nil
+
+	case "codex":
+		prompt, err := os.ReadFile(promptPath)
+		if err != nil {
+			return nil, fmt.Errorf("read prompt for codex: %w", err)
+		}
+		combined := string(prompt) + "\n\n" + input
+		cmd := exec.CommandContext(ctx, "codex", "exec")
+		cmd.Stdin = strings.NewReader(combined)
+		cmd.Stderr = os.Stderr
+		return cmd, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported runner: %s", runner)
+	}
 }
 
 func fetchArticle(nntpAddr, msgID string) (protocol.Article, error) {
@@ -118,23 +172,6 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 	}
 
 	return article.Body, nil
-}
-
-func callBackend(ctx context.Context, backend, promptPath, input string) (string, error) {
-	if backend == "" {
-		return "", fmt.Errorf("no backend configured (use --backend flag)")
-	}
-
-	cmd := exec.CommandContext(ctx, backend, "-p", promptPath)
-	cmd.Stdin = strings.NewReader(input)
-	cmd.Stderr = os.Stderr
-
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("run %s: %w", backend, err)
-	}
-
-	return string(out), nil
 }
 
 func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, body string, status protocol.Status) error {

@@ -447,7 +447,10 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		WithWorktreeManager(wtMgr).
 		WithSubstrateAddrs(nntpAddr, ircAddr, protocol.IRCChannel, repo).
 		WithNNTPPoster(&brokerPoster{addr: nntpAddr}).
-		WithMaxRetries(eng.MaxRetries(pc))
+		WithMaxRetries(eng.MaxRetries(pc)).
+		WithStageRunner(eng.StageRunner(pc)).
+		WithStagePrompt(eng.StagePrompt(pc)).
+		WithGatePrompt(eng.GatePrompt(pc))
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {
