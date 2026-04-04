@@ -35,6 +35,7 @@ type Status string
 const (
 	StatusComplete Status = "complete"
 	StatusFailed   Status = "failed"
+	StatusAssigned Status = "assigned"
 )
 
 // NNTP custom header names.
@@ -46,6 +47,9 @@ const (
 	HeaderParent = "X-Honeycomb-Parent"
 	HeaderRepo   = "X-Honeycomb-Repo"
 )
+
+const HeaderPrompt = "X-Honeycomb-Prompt"
+const HeaderResultID = "X-Honeycomb-Result-ID"
 
 // MessageIDDomain is the domain used for locally-generated NNTP Message-IDs.
 const MessageIDDomain = "honeycomb.local"
@@ -78,6 +82,8 @@ type Article struct {
 	Status   Status
 	Parent   string // may be empty (first stage in a run)
 	Repo     string
+	Prompt   string // prompt file path (assignment articles only)
+	ResultID string // pre-generated message-ID for the result article (assignment articles only)
 
 	// Body is the markdown content.
 	Body string
