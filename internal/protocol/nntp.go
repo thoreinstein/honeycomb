@@ -9,6 +9,7 @@ import (
 var validStatuses = map[string]Status{
 	string(StatusComplete): StatusComplete,
 	string(StatusFailed):   StatusFailed,
+	string(StatusAssigned): StatusAssigned,
 }
 
 // FormatArticle formats an Article into an RFC 2822-compliant NNTP article.
@@ -60,6 +61,12 @@ func FormatArticle(a Article) (string, error) {
 	writeHeader(&b, HeaderStatus, string(a.Status))
 	if strings.TrimSpace(a.Parent) != "" {
 		writeHeader(&b, HeaderParent, a.Parent)
+	}
+	if strings.TrimSpace(a.Prompt) != "" {
+		writeHeader(&b, HeaderPrompt, a.Prompt)
+	}
+	if strings.TrimSpace(a.ResultID) != "" {
+		writeHeader(&b, HeaderResultID, a.ResultID)
 	}
 	writeHeader(&b, HeaderRepo, a.Repo)
 
@@ -175,6 +182,8 @@ func ParseArticle(raw string) (Article, error) {
 		Status:     validStatuses[h(HeaderStatus)],
 		Parent:     h(HeaderParent),
 		Repo:       h(HeaderRepo),
+		Prompt:     h(HeaderPrompt),
+		ResultID:   h(HeaderResultID),
 		// Reverse CRLF canonicalization so callers get clean LF markdown.
 		Body: strings.ReplaceAll(body, "\r\n", "\n"),
 	}, nil

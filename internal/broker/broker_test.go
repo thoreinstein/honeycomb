@@ -495,31 +495,60 @@ func TestRun_WorktreeStage_CreatesAndCleansUp(t *testing.T) {
 	assert.True(t, removed, "worktree should have been cleaned up after pipeline completion")
 }
 
-func TestStageEnv_IncludesSubstrateAddrs(t *testing.T) {
-	sc := SubstrateConfig{
-		NNTPAddr:   "localhost:1119",
-		IRCAddr:    "localhost:6667",
-		IRCChannel: "#honeycomb",
-		Repo:       "myrepo",
-	}
-	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
-	env := stageEnv(tsk, sc)
+func TestPostAssignment_WithPoster(t *testing.T) {
+	poster := &mockPoster{}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster)
 
-	assert.Contains(t, env, "HONEYCOMB_RUN_ID=run-123")
-	assert.Contains(t, env, "HONEYCOMB_TICKET_ID=ticket-42")
-	assert.Contains(t, env, "HONEYCOMB_STAGE=refine")
-	assert.Contains(t, env, "HONEYCOMB_NNTP_ADDR=localhost:1119")
-	assert.Contains(t, env, "HONEYCOMB_IRC_ADDR=localhost:6667")
-	assert.Contains(t, env, "HONEYCOMB_IRC_CHANNEL=#honeycomb")
-	assert.Contains(t, env, "HONEYCOMB_REPO=myrepo")
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+	tsk.ParentMsgID = "<parent@honeycomb.local>"
+
+	agentArgs, err := b.postAssignment(context.Background(), tsk, []string{"--backend", "claude", "/path/to/prompt.md"})
+	require.NoError(t, err)
+
+	assert.True(t, poster.called, "should post assignment article")
+	assert.Contains(t, poster.posted, "assigned")
+	assert.Contains(t, poster.posted, protocol.HeaderPrompt)
+	assert.Contains(t, poster.posted, protocol.HeaderResultID)
+
+	// Agent args should have assignment message-ID replacing prompt path.
+	assert.Len(t, agentArgs, 3)
+	assert.Equal(t, "--backend", agentArgs[0])
+	assert.Equal(t, "claude", agentArgs[1])
+	assert.Contains(t, agentArgs[2], "@honeycomb.local>") // message-ID
+
+	// stageResultIDs should be populated.
+	assert.NotEmpty(t, b.stageResultIDs["run-123"])
 }
 
-func TestStageEnv_EmptySubstrateConfig(t *testing.T) {
-	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
-	env := stageEnv(tsk, SubstrateConfig{})
+func TestPostAssignment_NoPoster(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages)
 
-	assert.Contains(t, env, "HONEYCOMB_RUN_ID=run-123")
-	assert.Len(t, env, 3) // only the base 3 vars
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+	baseArgs := []string{"--backend", "claude", "/path/to/prompt.md"}
+
+	agentArgs, err := b.postAssignment(context.Background(), tsk, baseArgs)
+	require.NoError(t, err)
+
+	// Without poster, args should be passed through unchanged.
+	assert.Equal(t, baseArgs, agentArgs)
+	// stageResultIDs should still be populated.
+	assert.NotEmpty(t, b.stageResultIDs["run-123"])
+}
+
+func TestPostAssignment_NilArgs(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages)
+
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+
+	agentArgs, err := b.postAssignment(context.Background(), tsk, nil)
+	require.NoError(t, err)
+
+	assert.Nil(t, agentArgs)
 }
 
 type mockPoster struct {
@@ -567,6 +596,64 @@ func TestSubmit_NoPoster_StillWorks(t *testing.T) {
 
 	_, err := b.Submit(context.Background(), "ticket-42")
 	assert.NoError(t, err)
+}
+
+func TestRun_GatedStage_RetriesOnRejection(t *testing.T) {
+	rejectCount := 0
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageRefine {
+				rejectCount++
+				if rejectCount <= 1 {
+					return "false", nil // reject first time
+				}
+				return "true", nil // approve second time
+			}
+			return "", nil
+		}).
+		WithMaxRetries(func(stage protocol.Stage) int {
+			return 2
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err, "pipeline should succeed after gate retry")
+}
+
+func TestRun_GatedStage_RetriesExhausted(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageRefine {
+				return "false", nil // always reject
+			}
+			return "", nil
+		}).
+		WithMaxRetries(func(stage protocol.Stage) int {
+			return 1
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed")
 }
 
 func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {

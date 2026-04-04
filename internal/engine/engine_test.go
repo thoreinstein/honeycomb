@@ -563,6 +563,33 @@ func TestMermaid_StageLabels(t *testing.T) {
 	assert.True(t, strings.Contains(m, "`test`[\"test\"]"))
 }
 
+func TestMaxRetries(t *testing.T) {
+	threeRetries := 3
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{MaxRetries: 2},
+		Stages: map[string]stageTOML{
+			"a": {
+				Description: "stage a",
+				MaxRetries:  &threeRetries,
+			},
+			"b": {
+				Description: "stage b",
+				OnSuccess:   stringOrStrings{"a"},
+			},
+		},
+	}
+
+	eng := New(nil)
+	pc, err := convertPipeline(pt, "/tmp")
+	require.NoError(t, err)
+
+	maxRetries := eng.MaxRetries(pc)
+	assert.Equal(t, 3, maxRetries(protocol.Stage("a")))
+	assert.Equal(t, 2, maxRetries(protocol.Stage("b")))
+	assert.Equal(t, 2, maxRetries(protocol.Stage("nonexistent")))
+}
+
 func TestEngine_WorktreeStages(t *testing.T) {
 	cfg := &config.Config{}
 	eng := New(cfg)

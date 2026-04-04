@@ -379,6 +379,54 @@ func TestParseArticle_RejectsEmptyRequiredHeaders(t *testing.T) {
 	}
 }
 
+func TestFormatArticle_AssignedStatus(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-assign@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Status: assigned")
+}
+
+func TestFormatParseArticle_AssignmentHeaders(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-assign@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Prompt:     ".honeycomb/prompts/refine.md",
+		ResultID:   "<result-abc@honeycomb.local>",
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Prompt: .honeycomb/prompts/refine.md")
+	assert.Contains(t, formatted, "X-Honeycomb-Result-ID: <result-abc@honeycomb.local>")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Equal(t, ".honeycomb/prompts/refine.md", parsed.Prompt)
+	assert.Equal(t, "<result-abc@honeycomb.local>", parsed.ResultID)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 	a := Article{
 		From:       "refine@honeycomb.local",

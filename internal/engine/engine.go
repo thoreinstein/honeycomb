@@ -201,12 +201,13 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 	}
 
 	return &PipelineConfig{
-		Name:        pt.Pipeline.Name,
-		Description: pt.Pipeline.Description,
-		Entry:       protocol.Stage(pt.Pipeline.Entry),
-		Stages:      stages,
-		Runner:      pt.Defaults.Runner,
-		RunnerArgs:  append([]string(nil), pt.Defaults.RunnerArgs...),
+		Name:              pt.Pipeline.Name,
+		Description:       pt.Pipeline.Description,
+		Entry:             protocol.Stage(pt.Pipeline.Entry),
+		Stages:            stages,
+		Runner:            pt.Defaults.Runner,
+		RunnerArgs:        append([]string(nil), pt.Defaults.RunnerArgs...),
+		DefaultMaxRetries: pt.Defaults.MaxRetries,
 	}, nil
 }
 
@@ -288,6 +289,18 @@ func (e *Engine) WorktreeStages(pc *PipelineConfig) map[protocol.Stage]bool {
 		}
 	}
 	return stages
+}
+
+// MaxRetries returns a function that maps a stage to its max retry count.
+// Falls back to the pipeline default for unknown stages.
+func (e *Engine) MaxRetries(pc *PipelineConfig) func(protocol.Stage) int {
+	return func(stage protocol.Stage) int {
+		sc, ok := pc.Stages[stage]
+		if !ok {
+			return pc.DefaultMaxRetries
+		}
+		return sc.MaxRetries
+	}
 }
 
 // Mermaid produces a Mermaid flowchart string from a PipelineConfig.
