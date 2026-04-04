@@ -22,3 +22,12 @@ if command -v bd >/dev/null 2>&1; then
   if [ $_bd_exit -ne 0 ]; then exit $_bd_exit; fi
 fi
 # --- END BEADS INTEGRATION v0.62.0 ---
+
+# --- BEGIN PRE-COMMIT FRAMEWORK ---
+# Chain pre-commit hooks (gofmt, go vet, etc.) from .pre-commit-config.yaml.
+if command -v pre-commit >/dev/null 2>&1; then
+  pre-commit run --config .pre-commit-config.yaml "$@"
+  _pc_exit=$?
+  if [ $_pc_exit -ne 0 ]; then exit $_pc_exit; fi
+fi
+# --- END PRE-COMMIT FRAMEWORK ---
