@@ -14,7 +14,7 @@ You are running in the git worktree where the implementation lives. You have acc
 
 1. **Read the review output.** Understand what was built, what the review found, and what the verdict was.
 2. **Examine the commit history.** Run `git log main..HEAD --oneline` to see the implementation's commit progression. Look at commit messages for decisions, phase boundaries, and course corrections.
-3. **Read the code changes.** Run `git diff main..HEAD --stat` to understand scope. Read key files if the review flagged interesting patterns or issues.
+3. **Read the code changes.** Run `git diff main...HEAD --stat` to understand scope. Read key files if the review flagged interesting patterns or issues.
 4. **Identify the delta.** The most interesting knowledge lives in the gap between what was planned and what actually happened:
    - Decisions made during implementation that weren't in the original plan
    - Deviations from the plan and why they were necessary
