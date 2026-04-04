@@ -142,16 +142,7 @@ func buildCommand(ctx context.Context, runner, promptPath, input string) (*exec.
 		return cmd, nil
 
 	default:
-		// Unknown runner — generic: prompt + input on stdin.
-		prompt, err := os.ReadFile(promptPath)
-		if err != nil {
-			return nil, fmt.Errorf("read prompt for %s: %w", runner, err)
-		}
-		combined := string(prompt) + "\n\n" + input
-		cmd := exec.CommandContext(ctx, runner)
-		cmd.Stdin = strings.NewReader(combined)
-		cmd.Stderr = os.Stderr
-		return cmd, nil
+		return nil, fmt.Errorf("unsupported runner: %s", runner)
 	}
 }
 

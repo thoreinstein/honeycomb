@@ -59,14 +59,13 @@ func TestBuildCommand_Codex(t *testing.T) {
 	assert.NotNil(t, cmd.Stdin, "codex should receive combined input on stdin")
 }
 
-func TestBuildCommand_Unknown(t *testing.T) {
+func TestBuildCommand_Unknown_ReturnsError(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd, err := buildCommand(context.Background(), "ollama", promptPath, "spec input")
-	require.NoError(t, err)
-	assert.Contains(t, cmd.Args, "ollama")
-	assert.NotNil(t, cmd.Stdin, "unknown runner should receive combined input on stdin")
+	_, err := buildCommand(context.Background(), "ollama", promptPath, "spec input")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported runner")
 }
 
 func TestBuildCommand_MissingPromptFile(t *testing.T) {

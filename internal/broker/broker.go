@@ -355,8 +355,7 @@ func (b *Broker) Run(ctx context.Context) error {
 }
 
 // postAssignment posts an assignment article to NNTP and returns the
-// assignment message-ID. When no poster is configured (tests), returns
-// empty string.
+// assignment message-ID. Returns an error when no poster is configured.
 func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, error) {
 	// Pre-generate a result message-ID for the stage agent to use.
 	resultID := protocol.NewMessageID()
@@ -429,6 +428,101 @@ func gateProcessName(taskID string, stage protocol.Stage) string {
 // gateParentMsgID returns the stage's result message-ID for the gate's parent.
 // Falls back to the task's current parent if no stage result was recorded
 // (e.g., the stage used an explicit command instead of hc-agent).
+// dispatchGate handles the gate dispatch logic: validates runner/prompt,
+// posts assignment article, and starts the gate process.
+func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, event process.Event, logger *slog.Logger) {
+	resultID := protocol.NewMessageID()
+	b.gateResultIDs[t.ID] = resultID
+
+	// Resolve gate runner and prompt.
+	gateRunner := ""
+	if b.stageRunner != nil {
+		gateRunner = b.stageRunner(t.Stage)
+	}
+	gatePromptPath := ""
+	if b.gatePrompt != nil {
+		gatePromptPath = b.gatePrompt(t.Stage)
+	}
+
+	// Validate: hc-agent gates require both runner and prompt.
+	if cmd == "hc-agent" && (gateRunner == "" || gatePromptPath == "") {
+		logger.ErrorContext(ctx, "gate missing runner or prompt",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage,
+			"runner", gateRunner, "prompt", gatePromptPath)
+		event.ExitCode = -1
+		delete(b.gateResultIDs, t.ID)
+		t.Transition(task.EventGateRejected) //nolint:errcheck
+		return
+	}
+
+	// Post gate assignment article.
+	gateAssignMsgID := ""
+	if b.poster != nil && b.substrateConfig.Repo != "" {
+		gateArticle := protocol.Article{
+			From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
+			Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
+			Subject:    fmt.Sprintf("[%s] %s gate-review", t.Stage, t.ID),
+			MessageID:  protocol.NewMessageID(),
+			Date:       time.Now().Format(time.RFC1123Z),
+			Stage:      t.Stage,
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			Status:     protocol.StatusAssigned,
+			Parent:     gateParentMsgID(b.stageResultIDs[t.ID], t.ParentMsgID),
+			Repo:       b.substrateConfig.Repo,
+			Prompt:     gatePromptPath,
+			ResultID:   resultID,
+			Runner:     gateRunner,
+			Body:       "",
+		}
+
+		formatted, fmtErr := protocol.FormatArticle(gateArticle)
+		if fmtErr == nil {
+			if msgID, postErr := b.poster.Post(ctx, formatted); postErr == nil {
+				gateAssignMsgID = msgID
+			} else {
+				logger.ErrorContext(ctx, "gate assignment posting failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, postErr)
+			}
+		} else {
+			logger.ErrorContext(ctx, "gate assignment format failed",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, fmtErr)
+		}
+	}
+
+	// If gate uses hc-agent and assignment posting failed, reject.
+	if cmd == "hc-agent" && gateAssignMsgID == "" {
+		logger.ErrorContext(ctx, "gate assignment unavailable, rejecting gate",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+		event.ExitCode = -1
+		delete(b.gateResultIDs, t.ID)
+		t.Transition(task.EventGateRejected) //nolint:errcheck
+		return
+	}
+
+	var gateArgs []string
+	if gateAssignMsgID != "" {
+		gateArgs = []string{gateAssignMsgID}
+	}
+
+	gateDir := ""
+	if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+		gateDir = b.worktreeMgr.Path(branch)
+	}
+	name := gateProcessName(t.ID, t.Stage)
+	if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
+		logger.ErrorContext(ctx, "gate process failed to start",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+		event.ExitCode = -1
+		delete(b.gateResultIDs, t.ID)
+		t.Transition(task.EventGateRejected) //nolint:errcheck
+	} else {
+		logger.InfoContext(ctx, "gate review started",
+			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+		b.procs[name] = t.ID
+	}
+}
+
 func gateParentMsgID(stageResult, taskParent string) string {
 	if stageResult != "" {
 		return stageResult
@@ -733,86 +827,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
-			// Pre-generate a result message-ID for the gate to write feedback into.
-			resultID := protocol.NewMessageID()
-			b.gateResultIDs[t.ID] = resultID
-
-			// Post gate assignment article with parent = stage's result ID.
-			gateAssignMsgID := ""
-			if b.poster != nil && b.substrateConfig.Repo != "" {
-				gateRunner := ""
-				if b.stageRunner != nil {
-					gateRunner = b.stageRunner(t.Stage)
-				}
-				gatePromptPath := ""
-				if b.gatePrompt != nil {
-					gatePromptPath = b.gatePrompt(t.Stage)
-				}
-
-				gateArticle := protocol.Article{
-					From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
-					Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
-					Subject:    fmt.Sprintf("[%s] %s gate-review", t.Stage, t.ID),
-					MessageID:  protocol.NewMessageID(),
-					Date:       time.Now().Format(time.RFC1123Z),
-					Stage:      t.Stage,
-					RunID:      t.ID,
-					TicketID:   t.TicketID,
-					Status:     protocol.StatusAssigned,
-					Parent:     gateParentMsgID(b.stageResultIDs[t.ID], t.ParentMsgID),
-					Repo:       b.substrateConfig.Repo,
-					Prompt:     gatePromptPath,
-					ResultID:   resultID,
-					Runner:     gateRunner,
-					Body:       "",
-				}
-
-				formatted, fmtErr := protocol.FormatArticle(gateArticle)
-				if fmtErr == nil {
-					if msgID, postErr := b.poster.Post(ctx, formatted); postErr == nil {
-						gateAssignMsgID = msgID
-					} else {
-						logger.ErrorContext(ctx, "gate assignment posting failed",
-							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, postErr)
-					}
-				} else {
-					logger.ErrorContext(ctx, "gate assignment format failed",
-						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, fmtErr)
-				}
-			}
-
-			// If gate uses hc-agent and assignment posting failed, reject the gate
-			// rather than launching hc-agent with no args.
-			if cmd == "hc-agent" && gateAssignMsgID == "" {
-				logger.ErrorContext(ctx, "gate assignment unavailable, rejecting gate",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
-				event.ExitCode = -1
-				delete(b.gateResultIDs, t.ID)
-				t.Transition(task.EventGateRejected) //nolint:errcheck
-			} else {
-				var gateArgs []string
-				if gateAssignMsgID != "" {
-					gateArgs = []string{gateAssignMsgID}
-				}
-
-				// Dispatch gate review process in the task's worktree if one exists.
-				gateDir := ""
-				if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-					gateDir = b.worktreeMgr.Path(branch)
-				}
-				name := gateProcessName(t.ID, t.Stage)
-				if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
-					logger.ErrorContext(ctx, "gate process failed to start",
-						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-					event.ExitCode = -1
-					delete(b.gateResultIDs, t.ID)
-					t.Transition(task.EventGateRejected) //nolint:errcheck
-				} else {
-					logger.InfoContext(ctx, "gate review started",
-						hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-					b.procs[name] = t.ID
-				}
-			}
+			b.dispatchGate(ctx, t, cmd, event, logger)
 		}
 
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
