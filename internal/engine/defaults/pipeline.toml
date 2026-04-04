@@ -4,6 +4,7 @@ description = "Standard development pipeline"
 entry = "refine"
 
 [defaults]
+runner = "claude"
 timeout = "30m"
 max_retries = 2
 

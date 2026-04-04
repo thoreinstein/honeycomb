@@ -16,8 +16,7 @@ type PipelineConfig struct {
 	Entry             protocol.Stage
 	Stages            map[protocol.Stage]StageConfig
 	Order             []protocol.Stage // topological sort of on_success edges
-	Runner            string           // default runner binary for prompt stages
-	RunnerArgs        []string         // args inserted before prompt path
+	DefaultRunner     string           // default runner for prompt stages
 	DefaultMaxRetries int              // pipeline-level default
 }
 
@@ -25,6 +24,7 @@ type PipelineConfig struct {
 type StageConfig struct {
 	Description string
 	Prompt      string
+	Runner      string
 	Command     string
 	Args        []string
 	OnSuccess   []protocol.Stage

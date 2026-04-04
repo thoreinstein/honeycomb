@@ -233,7 +233,6 @@ entry = "a"
 
 [defaults]
 runner = "claude"
-runner_args = ["-p"]
 
 [stages.a]
 prompt = "prompt.md"
@@ -241,7 +240,25 @@ prompt = "prompt.md"
 	pt, err := parsePipelineFile(data)
 	require.NoError(t, err)
 	assert.Equal(t, "claude", pt.Defaults.Runner)
-	assert.Equal(t, []string{"-p"}, pt.Defaults.RunnerArgs)
+}
+
+func TestParsePipelineFile_StageRunner(t *testing.T) {
+	data := []byte(`
+[pipeline]
+name = "t"
+entry = "a"
+
+[defaults]
+runner = "claude"
+
+[stages.a]
+prompt = "prompt.md"
+runner = "codex"
+`)
+	pt, err := parsePipelineFile(data)
+	require.NoError(t, err)
+	assert.Equal(t, "claude", pt.Defaults.Runner)
+	assert.Equal(t, "codex", pt.Stages["a"].Runner)
 }
 
 func TestParsePipelineFile_ExitCodes(t *testing.T) {

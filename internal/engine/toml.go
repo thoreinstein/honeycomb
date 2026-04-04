@@ -36,13 +36,13 @@ type defaultsSection struct {
 	Timeout    durationString `toml:"timeout"`
 	MaxRetries int            `toml:"max_retries"`
 	Runner     string         `toml:"runner"`
-	RunnerArgs []string       `toml:"runner_args"`
 }
 
 // stageTOML describes one stage of the pipeline.
 type stageTOML struct {
 	Description string            `toml:"description"`
 	Prompt      string            `toml:"prompt"`
+	Runner      string            `toml:"runner"`
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
 	OnSuccess   stringOrStrings   `toml:"on_success"`
@@ -74,15 +74,15 @@ type routingTOML struct {
 // interface{} first and convert afterward.
 
 type shadowDefaults struct {
-	Timeout    string   `toml:"timeout"`
-	MaxRetries int      `toml:"max_retries"`
-	Runner     string   `toml:"runner"`
-	RunnerArgs []string `toml:"runner_args"`
+	Timeout    string `toml:"timeout"`
+	MaxRetries int    `toml:"max_retries"`
+	Runner     string `toml:"runner"`
 }
 
 type shadowStage struct {
 	Description string            `toml:"description"`
 	Prompt      string            `toml:"prompt"`
+	Runner      string            `toml:"runner"`
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
 	OnSuccess   interface{}       `toml:"on_success"`
@@ -122,7 +122,6 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Timeout:    defaultsTimeout,
 			MaxRetries: shadow.Defaults.MaxRetries,
 			Runner:     shadow.Defaults.Runner,
-			RunnerArgs: shadow.Defaults.RunnerArgs,
 		},
 		Stages: make(map[string]stageTOML, len(shadow.Stages)),
 	}
@@ -146,6 +145,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 		result.Stages[name] = stageTOML{
 			Description: ss.Description,
 			Prompt:      ss.Prompt,
+			Runner:      ss.Runner,
 			Command:     ss.Command,
 			Args:        ss.Args,
 			OnSuccess:   onSuccess,
