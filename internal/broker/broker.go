@@ -554,30 +554,8 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
-		// For hc-agent stages, post assignment article and pass message-ID as arg.
-		// For explicit command stages, pass through configured args unchanged.
-		var agentArgs []string
-		if cmd == "hc-agent" {
-			assignMsgID, assignErr := b.postAssignment(ctx, t)
-			if assignErr != nil {
-				logger.ErrorContext(ctx, "assignment posting failed",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-				continue
-			}
-			if assignMsgID == "" {
-				logger.ErrorContext(ctx, "assignment posting returned empty message-id",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-				continue
-			}
-			agentArgs = []string{assignMsgID}
-		} else {
-			agentArgs = cmdArgs
-		}
-
-		// Worktree handling: reuse existing worktree for this task,
-		// create one if this stage requires isolation, or inherit CWD.
+		// Worktree handling: create/reuse BEFORE posting assignment so the
+		// branch name is available for the X-Honeycomb-Branch header.
 		dir := ""
 		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 			// Task already has a worktree — all subsequent stages use it.
@@ -594,6 +572,28 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 				dir = wtPath
 				b.worktrees[t.ID] = branch
 			}
+		}
+
+		// For hc-agent stages, post assignment article and pass message-ID as arg.
+		// For explicit command stages, pass through configured args unchanged.
+		var agentArgs []string
+		if cmd == "hc-agent" && t.State == task.StateRunning {
+			assignMsgID, assignErr := b.postAssignment(ctx, t)
+			if assignErr != nil {
+				logger.ErrorContext(ctx, "assignment posting failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+				continue
+			}
+			if assignMsgID == "" {
+				logger.ErrorContext(ctx, "assignment posting returned empty message-id",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+				continue
+			}
+			agentArgs = []string{assignMsgID}
+		} else if cmd != "hc-agent" {
+			agentArgs = cmdArgs
 		}
 
 		if t.State == task.StateRunning {
