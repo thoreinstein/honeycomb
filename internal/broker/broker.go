@@ -461,25 +461,28 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		}
 
 		name := processName(t.ID, t.Stage)
-		cmd, _ := b.stageCmd(t.Stage, t.ID)
+		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err != nil {
 			continue
 		}
 
-		// Post assignment article.
-		assignMsgID, assignErr := b.postAssignment(ctx, t)
-		if assignErr != nil {
-			logger.ErrorContext(ctx, "assignment posting failed",
-				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
-			t.Transition(task.EventStageFailed) //nolint:errcheck
-			continue
-		}
-
-		// Build args: just the assignment message-ID (if posted).
+		// For hc-agent stages, post assignment article and pass message-ID as arg.
+		// For explicit command stages, pass through configured args unchanged.
 		var agentArgs []string
-		if assignMsgID != "" {
-			agentArgs = []string{assignMsgID}
+		if cmd == "hc-agent" {
+			assignMsgID, assignErr := b.postAssignment(ctx, t)
+			if assignErr != nil {
+				logger.ErrorContext(ctx, "assignment posting failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+				continue
+			}
+			if assignMsgID != "" {
+				agentArgs = []string{assignMsgID}
+			}
+		} else {
+			agentArgs = cmdArgs
 		}
 
 		// Worktree handling: reuse existing worktree for this task,
@@ -746,31 +749,47 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				if fmtErr == nil {
 					if msgID, postErr := b.poster.Post(ctx, formatted); postErr == nil {
 						gateAssignMsgID = msgID
+					} else {
+						logger.ErrorContext(ctx, "gate assignment posting failed",
+							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, postErr)
 					}
+				} else {
+					logger.ErrorContext(ctx, "gate assignment format failed",
+						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, fmtErr)
 				}
 			}
 
-			var gateArgs []string
-			if gateAssignMsgID != "" {
-				gateArgs = []string{gateAssignMsgID}
-			}
-
-			// Dispatch gate review process in the task's worktree if one exists.
-			gateDir := ""
-			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-				gateDir = b.worktreeMgr.Path(branch)
-			}
-			name := gateProcessName(t.ID, t.Stage)
-			if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
-				logger.ErrorContext(ctx, "gate process failed to start",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+			// If gate uses hc-agent and assignment posting failed, reject the gate
+			// rather than launching hc-agent with no args.
+			if cmd == "hc-agent" && gateAssignMsgID == "" && b.poster != nil {
+				logger.ErrorContext(ctx, "gate assignment unavailable, rejecting gate",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 				event.ExitCode = -1
 				delete(b.gateResultIDs, t.ID)
 				t.Transition(task.EventGateRejected) //nolint:errcheck
 			} else {
-				logger.InfoContext(ctx, "gate review started",
-					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-				b.procs[name] = t.ID
+				var gateArgs []string
+				if gateAssignMsgID != "" {
+					gateArgs = []string{gateAssignMsgID}
+				}
+
+				// Dispatch gate review process in the task's worktree if one exists.
+				gateDir := ""
+				if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+					gateDir = b.worktreeMgr.Path(branch)
+				}
+				name := gateProcessName(t.ID, t.Stage)
+				if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
+					logger.ErrorContext(ctx, "gate process failed to start",
+						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+					event.ExitCode = -1
+					delete(b.gateResultIDs, t.ID)
+					t.Transition(task.EventGateRejected) //nolint:errcheck
+				} else {
+					logger.InfoContext(ctx, "gate review started",
+						hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+					b.procs[name] = t.ID
+				}
 			}
 		}
 
@@ -788,21 +807,24 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// If task is now QUEUED at next stage, dispatch it.
 	if t.State == task.StateQueued {
 		name := processName(t.ID, t.Stage)
-		cmd, _ := b.stageCmd(t.Stage, t.ID)
+		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
-			// Post assignment article.
-			assignMsgID, assignErr := b.postAssignment(ctx, t)
-			if assignErr != nil {
-				logger.ErrorContext(ctx, "assignment posting failed",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-			}
-
-			// Build args: just the assignment message-ID (if posted).
+			// For hc-agent stages, post assignment article and pass message-ID as arg.
+			// For explicit command stages, pass through configured args unchanged.
 			var agentArgs []string
-			if assignMsgID != "" {
-				agentArgs = []string{assignMsgID}
+			if cmd == "hc-agent" {
+				assignMsgID, assignErr := b.postAssignment(ctx, t)
+				if assignErr != nil {
+					logger.ErrorContext(ctx, "assignment posting failed",
+						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
+					t.Transition(task.EventStageFailed) //nolint:errcheck
+				}
+				if assignMsgID != "" {
+					agentArgs = []string{assignMsgID}
+				}
+			} else {
+				agentArgs = cmdArgs
 			}
 
 			// Worktree handling: reuse existing worktree for this task,
