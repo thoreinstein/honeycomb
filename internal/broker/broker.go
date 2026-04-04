@@ -523,6 +523,8 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 				UpdatedAt:  time.Now(),
 			})
 			delete(b.tasks, id)
+			delete(b.stageResultIDs, id)
+			delete(b.gateResultIDs, id)
 		}
 	}
 }
@@ -844,6 +846,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			UpdatedAt:  time.Now(),
 		})
 		delete(b.tasks, taskID)
+		delete(b.stageResultIDs, taskID)
+		delete(b.gateResultIDs, taskID)
 	}
 }
 
