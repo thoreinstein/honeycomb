@@ -523,19 +523,15 @@ func TestPostAssignment_WithPoster(t *testing.T) {
 	assert.NotEmpty(t, b.stageResultIDs["run-123"])
 }
 
-func TestPostAssignment_NoPoster(t *testing.T) {
+func TestPostAssignment_NoPoster_ReturnsError(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages)
 
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
 
-	assignMsgID, err := b.postAssignment(context.Background(), tsk)
-	require.NoError(t, err)
-
-	// Without poster, no assignment message-ID.
-	assert.Empty(t, assignMsgID)
-	// stageResultIDs should still be populated.
-	assert.NotEmpty(t, b.stageResultIDs["run-123"])
+	_, err := b.postAssignment(context.Background(), tsk)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "no NNTP poster configured")
 }
 
 type mockPoster struct {

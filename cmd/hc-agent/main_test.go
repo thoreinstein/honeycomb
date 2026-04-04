@@ -45,6 +45,7 @@ func TestBuildCommand_Gemini(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, cmd.Args, "gemini")
 	assert.Contains(t, cmd.Args, "--yolo")
+	assert.NotNil(t, cmd.Stdin, "gemini should receive combined input on stdin")
 }
 
 func TestBuildCommand_Codex(t *testing.T) {

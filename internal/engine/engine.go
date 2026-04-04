@@ -207,6 +207,19 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		}
 	}
 
+	// Validate: non-command stages must have a prompt and a resolved runner.
+	for name, sc := range stages {
+		if sc.Command != "" {
+			continue
+		}
+		if sc.Prompt == "" {
+			return nil, fmt.Errorf("stage %q has no command and no prompt", name)
+		}
+		if sc.Runner == "" {
+			return nil, fmt.Errorf("stage %q has a prompt but no runner (set defaults.runner or stage-level runner)", name)
+		}
+	}
+
 	return &PipelineConfig{
 		Name:              pt.Pipeline.Name,
 		Description:       pt.Pipeline.Description,

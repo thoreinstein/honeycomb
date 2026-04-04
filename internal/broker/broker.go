@@ -362,9 +362,11 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	resultID := protocol.NewMessageID()
 	b.stageResultIDs[t.ID] = resultID
 
-	if b.poster == nil || b.substrateConfig.Repo == "" {
-		// No poster — test mode, no assignment article.
-		return "", nil
+	if b.poster == nil {
+		return "", fmt.Errorf("no NNTP poster configured")
+	}
+	if b.substrateConfig.Repo == "" {
+		return "", fmt.Errorf("no repo configured for assignment posting")
 	}
 
 	// Resolve runner and prompt for this stage.
@@ -372,9 +374,15 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	if b.stageRunner != nil {
 		runner = b.stageRunner(t.Stage)
 	}
+	if runner == "" {
+		return "", fmt.Errorf("no runner configured for stage %s", t.Stage)
+	}
 	prompt := ""
 	if b.stagePrompt != nil {
 		prompt = b.stagePrompt(t.Stage)
+	}
+	if prompt == "" {
+		return "", fmt.Errorf("no prompt configured for stage %s", t.Stage)
 	}
 
 	article := protocol.Article{

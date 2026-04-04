@@ -72,8 +72,8 @@ func run(ctx context.Context, assignmentMsgID string) error {
 	if promptPath == "" {
 		return fmt.Errorf("assignment has no prompt path")
 	}
-	if _, err := os.ReadFile(promptPath); err != nil {
-		return fmt.Errorf("read prompt %s: %w", promptPath, err)
+	if _, err := os.Stat(promptPath); err != nil {
+		return fmt.Errorf("prompt %s: %w", promptPath, err)
 	}
 
 	// 4. Resolve runner from assignment.
@@ -124,9 +124,9 @@ func buildCommand(ctx context.Context, runner, promptPath, input string) (*exec.
 		}
 		combined := string(prompt) + "\n\n" + input
 		cmd := exec.CommandContext(ctx, "gemini",
-			"-p", combined,
 			"--yolo",
 		)
+		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
 		return cmd, nil
 
