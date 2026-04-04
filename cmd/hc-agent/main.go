@@ -11,14 +11,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/irc"
 	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
-)
-
-const (
-	nntpAddr = "localhost:119"
-	ircAddr  = "localhost:6667"
 )
 
 func main() {
@@ -41,8 +37,16 @@ func main() {
 }
 
 func run(ctx context.Context, backend, assignmentMsgID string) error {
+	// Resolve substrate addresses from config cascade.
+	cfg, err := config.Resolve()
+	if err != nil {
+		return fmt.Errorf("resolve config: %w", err)
+	}
+	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
+	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
+
 	// 1. Fetch assignment article from NNTP.
-	assignment, err := fetchArticle(assignmentMsgID)
+	assignment, err := fetchArticle(nntpAddr, assignmentMsgID)
 	if err != nil {
 		return fmt.Errorf("fetch assignment: %w", err)
 	}
@@ -60,7 +64,7 @@ func run(ctx context.Context, backend, assignmentMsgID string) error {
 	}
 
 	// 2. Fetch input from parent article if one exists.
-	input, err := fetchInput(parentMsgID)
+	input, err := fetchInput(nntpAddr, parentMsgID)
 	if err != nil {
 		return fmt.Errorf("fetch input: %w", err)
 	}
@@ -76,19 +80,19 @@ func run(ctx context.Context, backend, assignmentMsgID string) error {
 	// 4. Call backend.
 	output, err := callBackend(ctx, backend, promptPath, input)
 	if err != nil {
-		postResult(resultID, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
+		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
 		return fmt.Errorf("backend: %w", err)
 	}
 
 	// 5. Post success result.
-	if err := postResult(resultID, runID, ticketID, stage, repo, parentMsgID, output, protocol.StatusComplete); err != nil {
+	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, output, protocol.StatusComplete); err != nil {
 		return fmt.Errorf("post result: %w", err)
 	}
 
 	return nil
 }
 
-func fetchArticle(msgID string) (protocol.Article, error) {
+func fetchArticle(nntpAddr, msgID string) (protocol.Article, error) {
 	nc, err := nntp.Dial(nntpAddr)
 	if err != nil {
 		return protocol.Article{}, err
@@ -103,12 +107,12 @@ func fetchArticle(msgID string) (protocol.Article, error) {
 	return protocol.ParseArticle(raw)
 }
 
-func fetchInput(parentMsgID string) (string, error) {
+func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 	if parentMsgID == "" {
 		return "", nil
 	}
 
-	article, err := fetchArticle(parentMsgID)
+	article, err := fetchArticle(nntpAddr, parentMsgID)
 	if err != nil {
 		return "", err
 	}
@@ -133,7 +137,7 @@ func callBackend(ctx context.Context, backend, promptPath, input string) (string
 	return string(out), nil
 }
 
-func postResult(msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, body string, status protocol.Status) error {
+func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, body string, status protocol.Status) error {
 	article := protocol.Article{
 		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(repo, stage),
@@ -164,12 +168,12 @@ func postResult(msgID, runID, ticketID string, stage protocol.Stage, repo, paren
 		return fmt.Errorf("nntp post: %w", err)
 	}
 
-	signalIRC(runID, ticketID, stage, msgID, status)
+	signalIRC(ircAddr, runID, ticketID, stage, msgID, status)
 
 	return nil
 }
 
-func signalIRC(runID, ticketID string, stage protocol.Stage, msgID string, status protocol.Status) {
+func signalIRC(ircAddr, runID, ticketID string, stage protocol.Stage, msgID string, status protocol.Status) {
 	sig := protocol.SignalStageComplete
 	if status == protocol.StatusFailed {
 		sig = protocol.SignalStageFailed

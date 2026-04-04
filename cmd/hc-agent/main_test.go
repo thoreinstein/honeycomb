@@ -4,10 +4,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/config"
 )
 
-func TestMainUsage(t *testing.T) {
-	// Verify the constants are set to standard ports.
-	assert.Equal(t, "localhost:119", nntpAddr)
-	assert.Equal(t, "localhost:6667", ircAddr)
+func TestConfigResolvesSubstratePorts(t *testing.T) {
+	cfg, err := config.Resolve()
+	require.NoError(t, err)
+	assert.Equal(t, 1119, cfg.NNTPPort, "default NNTP port")
+	assert.Equal(t, 6667, cfg.IRCPort, "default IRC port")
 }
