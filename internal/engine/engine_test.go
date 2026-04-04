@@ -93,8 +93,12 @@ func TestResolve_FileWalk(t *testing.T) {
 name = "walked"
 entry = "only"
 
+[defaults]
+runner = "claude"
+
 [stages.only]
 description = "Only stage"
+prompt = "test.md"
 `)
 
 	e := New(testConfig(t))
@@ -112,10 +116,15 @@ func TestResolve_InvalidPipeline(t *testing.T) {
 [pipeline]
 entry = "a"
 
+[defaults]
+runner = "claude"
+
 [stages.a]
+prompt = "test.md"
 on_success = "b"
 
 [stages.b]
+prompt = "test.md"
 on_success = "a"
 `)
 
@@ -322,14 +331,16 @@ func TestConvertPipeline_DefaultsApplied(t *testing.T) {
 		Defaults: defaultsSection{
 			Timeout:    durationString(30 * time.Minute),
 			MaxRetries: 2,
+			Runner:     "claude",
 		},
 		Stages: map[string]stageTOML{
 			"a": {
+				Prompt:     "test.md",
 				OnSuccess:  stringOrStrings{"b"},
 				Timeout:    durationString(15 * time.Minute), // override
 				MaxRetries: &threeRetries,                    // override
 			},
-			"b": {}, // inherits defaults
+			"b": {Prompt: "test.md"}, // inherits defaults
 		},
 	}
 
@@ -363,8 +374,10 @@ func TestConvertPipeline_MissingEntry(t *testing.T) {
 func TestConvertPipeline_RoutingRules(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"a": {
+				Prompt: "test.md",
 				Routing: []routingTOML{
 					{Condition: "needs-rework", Target: "a", Reason: "loop"},
 				},
@@ -385,10 +398,11 @@ func TestConvertPipeline_RoutingRules(t *testing.T) {
 func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Name: "t", Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"a": {Prompt: ".honeycomb/prompts/refine.md"},
 			"b": {Prompt: "/absolute/path/prompt.md"},
-			"c": {}, // no prompt
+			"c": {Command: "make"}, // no prompt; command stage is valid without prompt
 		},
 	}
 
@@ -406,8 +420,10 @@ func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
 func TestConvertPipeline_ExitCodes(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "review"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"review": {
+				Prompt: "test.md",
 				ExitCodes: map[string]string{
 					"0": "approved",
 					"1": "changes_requested",
@@ -431,9 +447,11 @@ func TestConvertPipeline_ExitCodes(t *testing.T) {
 func TestConvertPipeline_NoExitCodes(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "refine"},
+		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"refine": {
 				Description: "Refine stage",
+				Prompt:      "test.md",
 				// No exit_codes field
 			},
 		},
@@ -524,14 +542,16 @@ func TestMaxRetries(t *testing.T) {
 	threeRetries := 3
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "a"},
-		Defaults: defaultsSection{MaxRetries: 2},
+		Defaults: defaultsSection{MaxRetries: 2, Runner: "claude"},
 		Stages: map[string]stageTOML{
 			"a": {
 				Description: "stage a",
+				Prompt:      "a.md",
 				MaxRetries:  &threeRetries,
 			},
 			"b": {
 				Description: "stage b",
+				Prompt:      "b.md",
 				OnSuccess:   stringOrStrings{"a"},
 			},
 		},
@@ -557,9 +577,11 @@ func TestStageRunner(t *testing.T) {
 		Stages: map[string]stageTOML{
 			"a": {
 				Description: "stage a with default runner",
+				Prompt:      "a.md",
 			},
 			"b": {
 				Description: "stage b with override",
+				Prompt:      "b.md",
 				Runner:      "codex",
 				OnSuccess:   stringOrStrings{"a"},
 			},
