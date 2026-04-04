@@ -681,6 +681,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	if t.State == task.StateGated {
 		if event.ExitCode == 0 {
 			delete(b.gateResultIDs, t.ID)
+			// Thread the Parent chain: set ParentMsgID to the completed
+			// stage's result so the next stage's assignment points back
+			// through the full pipeline history.
+			if resultID, ok := b.stageResultIDs[t.ID]; ok {
+				t.ParentMsgID = resultID
+			}
 			t.Transition(task.EventGateApproved) //nolint:errcheck
 			logger.InfoContext(ctx, "gate approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
@@ -808,6 +814,10 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, cmdArgs := b.gateCmd(t.Stage, t.ID)
 		if cmd == "" {
 			// No gate configured — auto-approve.
+			// Thread the Parent chain for the next stage.
+			if resultID, ok := b.stageResultIDs[t.ID]; ok {
+				t.ParentMsgID = resultID
+			}
 			t.Transition(task.EventGateApproved) //nolint:errcheck
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
