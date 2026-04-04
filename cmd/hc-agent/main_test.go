@@ -73,3 +73,24 @@ func TestBuildCommand_MissingPromptFile(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "read prompt")
 }
+
+func TestVerdictFailed(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{"pass verdict", "VERDICT: PASS\n", false},
+		{"fail verdict", "VERDICT: FAIL\nCATEGORIES: security_issues\n", true},
+		{"fail with surrounding text", "## Verdict\n\nVERDICT: FAIL\nCATEGORIES: spec_issues\n", true},
+		{"empty output", "", false},
+		{"verdict in middle of line", "the VERDICT: FAIL was found", false},
+		{"pass with whitespace", "  VERDICT: PASS  \n", false},
+		{"fail with whitespace", "  VERDICT: FAIL  \n", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, verdictFailed(tt.output))
+		})
+	}
+}

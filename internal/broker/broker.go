@@ -457,7 +457,7 @@ func gateProcessName(taskID string, stage protocol.Stage) string {
 // (e.g., the stage used an explicit command instead of hc-agent).
 // dispatchGate handles the gate dispatch logic: validates runner/prompt,
 // posts assignment article, and starts the gate process.
-func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, event process.Event, logger *slog.Logger) {
+func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmdArgs []string, event process.Event, logger *slog.Logger) {
 	resultID := protocol.NewMessageID()
 	b.gateResultIDs[t.ID] = resultID
 
@@ -527,9 +527,10 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, eve
 		return
 	}
 
-	var gateArgs []string
+	// Prepend GateCommand args (e.g. --gate) before the assignment message ID.
+	gateArgs := append([]string{}, cmdArgs...)
 	if gateAssignMsgID != "" {
-		gateArgs = []string{gateAssignMsgID}
+		gateArgs = append(gateArgs, gateAssignMsgID)
 	}
 
 	gateDir := ""
@@ -804,14 +805,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Gate handling: dispatch gate review or auto-approve.
 	if t.State == task.StateGated {
-		cmd, _ := b.gateCmd(t.Stage, t.ID)
+		cmd, cmdArgs := b.gateCmd(t.Stage, t.ID)
 		if cmd == "" {
 			// No gate configured — auto-approve.
 			t.Transition(task.EventGateApproved) //nolint:errcheck
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
-			b.dispatchGate(ctx, t, cmd, event, logger)
+			b.dispatchGate(ctx, t, cmd, cmdArgs, event, logger)
 		}
 
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck

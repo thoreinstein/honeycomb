@@ -17,11 +17,13 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
+var gateMode = flag.Bool("gate", false, "run as a gate: exit non-zero when output contains VERDICT: FAIL")
+
 func main() {
 	flag.Parse()
 
 	if flag.NArg() < 1 {
-		fmt.Fprintf(os.Stderr, "Usage: hc-agent <assignment-message-id>\n")
+		fmt.Fprintf(os.Stderr, "Usage: hc-agent [--gate] <assignment-message-id>\n")
 		os.Exit(1)
 	}
 	assignmentMsgID := flag.Arg(0)
@@ -29,13 +31,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, assignmentMsgID); err != nil {
+	if err := run(ctx, assignmentMsgID, *gateMode); err != nil {
 		fmt.Fprintf(os.Stderr, "hc-agent: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, assignmentMsgID string) error {
+// errGateRejected is returned when the gate output contains VERDICT: FAIL.
+var errGateRejected = fmt.Errorf("gate verdict: FAIL")
+
+func run(ctx context.Context, assignmentMsgID string, gate bool) error {
 	// Resolve substrate addresses from config cascade.
 	cfg, err := config.Resolve()
 	if err != nil {
@@ -100,7 +105,23 @@ func run(ctx context.Context, assignmentMsgID string) error {
 		return fmt.Errorf("post result: %w", err)
 	}
 
+	// 7. In gate mode, parse the output for VERDICT: FAIL and exit non-zero
+	// so the broker treats this as a gate rejection.
+	if gate && verdictFailed(output) {
+		return errGateRejected
+	}
+
 	return nil
+}
+
+// verdictFailed scans the output for a VERDICT: FAIL line.
+func verdictFailed(output string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		if strings.TrimSpace(line) == "VERDICT: FAIL" {
+			return true
+		}
+	}
+	return false
 }
 
 // buildCommand constructs an exec.Cmd for the given runner with the prompt
