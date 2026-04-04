@@ -189,6 +189,23 @@ func TestTransition_StageRetry_IncrementsRetryCount(t *testing.T) {
 	assert.Equal(t, 2, task.RetryCount)
 }
 
+func TestTransition_Gated_StageRetry(t *testing.T) {
+	stages := []protocol.Stage{protocol.StageRefine, protocol.StageAnalyze}
+	succs := map[protocol.Stage]protocol.Stage{protocol.StageRefine: protocol.StageAnalyze}
+	tk := NewTask("run-1", "ticket-1", protocol.StageRefine, stages, succs)
+
+	// QUEUED → RUNNING → GATED
+	require.NoError(t, tk.Transition(EventStageStarted))
+	require.NoError(t, tk.Transition(EventStageComplete))
+	assert.Equal(t, StateGated, tk.State)
+
+	// GATED → QUEUED via retry (same stage, retry count incremented)
+	require.NoError(t, tk.Transition(EventStageRetry))
+	assert.Equal(t, StateQueued, tk.State)
+	assert.Equal(t, protocol.StageRefine, tk.Stage, "stage should not advance on retry")
+	assert.Equal(t, 1, tk.RetryCount)
+}
+
 func TestTransition_InvalidFromCompleted(t *testing.T) {
 	task := NewTask("run-1", "ticket-42", protocol.StageCompound, []protocol.Stage{protocol.StageCompound}, nil)
 	require.NoError(t, task.Transition(EventStageStarted))
