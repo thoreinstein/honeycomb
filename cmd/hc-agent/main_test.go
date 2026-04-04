@@ -9,7 +9,12 @@ import (
 )
 
 func TestConfigResolvesSubstratePorts(t *testing.T) {
-	cfg, err := config.Resolve()
+	tempDir := t.TempDir()
+	cfg, err := config.Resolve(
+		config.WithHomeDir(tempDir),
+		config.WithWorkDir(tempDir),
+		config.WithEnvFunc(func(string) string { return "" }),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, 1119, cfg.NNTPPort, "default NNTP port")
 	assert.Equal(t, 6667, cfg.IRCPort, "default IRC port")

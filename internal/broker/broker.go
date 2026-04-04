@@ -338,8 +338,6 @@ func (b *Broker) Run(ctx context.Context) error {
 // path replaced by the assignment message-ID). When no poster is configured
 // (tests), falls back to passing baseArgs directly with nil env.
 func (b *Broker) postAssignment(ctx context.Context, t *task.Task, baseArgs []string) ([]string, error) {
-	logger := hclog.FromContext(ctx)
-
 	// Pre-generate a result message-ID for the stage agent to use.
 	resultID := protocol.NewMessageID()
 	b.stageResultIDs[t.ID] = resultID
@@ -374,16 +372,12 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task, baseArgs []st
 
 	formatted, err := protocol.FormatArticle(article)
 	if err != nil {
-		logger.WarnContext(ctx, "failed to format assignment article",
-			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-		return baseArgs, nil // fall back to direct args
+		return nil, fmt.Errorf("format assignment article: %w", err)
 	}
 
 	assignmentMsgID, postErr := b.poster.Post(ctx, formatted)
 	if postErr != nil {
-		logger.WarnContext(ctx, "failed to post assignment article",
-			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, postErr)
-		return baseArgs, nil // fall back to direct args
+		return nil, fmt.Errorf("post assignment article: %w", postErr)
 	}
 
 	// Replace prompt path with assignment message-ID in args.
@@ -455,7 +449,13 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		}
 
 		// Post assignment article and get agent args.
-		agentArgs, _ := b.postAssignment(ctx, t, args)
+		agentArgs, assignErr := b.postAssignment(ctx, t, args)
+		if assignErr != nil {
+			logger.ErrorContext(ctx, "assignment posting failed",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+			continue
+		}
 
 		// Worktree handling: reuse existing worktree for this task,
 		// create one if this stage requires isolation, or inherit CWD.
@@ -766,7 +766,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
 			// Post assignment article and get agent args.
-			agentArgs, _ := b.postAssignment(ctx, t, args)
+			agentArgs, assignErr := b.postAssignment(ctx, t, args)
+			if assignErr != nil {
+				logger.ErrorContext(ctx, "assignment posting failed",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+			}
 
 			// Worktree handling: reuse existing worktree for this task,
 			// create one if this stage requires isolation, or inherit CWD.
