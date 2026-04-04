@@ -418,6 +418,16 @@ func gateProcessName(taskID string, stage protocol.Stage) string {
 	return fmt.Sprintf("gate-%s-%s", string(stage), taskID)
 }
 
+// gateParentMsgID returns the stage's result message-ID for the gate's parent.
+// Falls back to the task's current parent if no stage result was recorded
+// (e.g., the stage used an explicit command instead of hc-agent).
+func gateParentMsgID(stageResult, taskParent string) string {
+	if stageResult != "" {
+		return stageResult
+	}
+	return taskParent
+}
+
 // cleanupWorktrees removes all active worktrees. Called during shutdown
 // (e.g., context cancellation) to prevent leaked worktrees and branches.
 // Uses a fresh context with a timeout since the original may be cancelled.
@@ -478,9 +488,13 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 				t.Transition(task.EventStageFailed) //nolint:errcheck
 				continue
 			}
-			if assignMsgID != "" {
-				agentArgs = []string{assignMsgID}
+			if assignMsgID == "" {
+				logger.ErrorContext(ctx, "assignment posting returned empty message-id",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+				continue
 			}
+			agentArgs = []string{assignMsgID}
 		} else {
 			agentArgs = cmdArgs
 		}
@@ -737,7 +751,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					RunID:      t.ID,
 					TicketID:   t.TicketID,
 					Status:     protocol.StatusAssigned,
-					Parent:     b.stageResultIDs[t.ID],
+					Parent:     gateParentMsgID(b.stageResultIDs[t.ID], t.ParentMsgID),
 					Repo:       b.substrateConfig.Repo,
 					Prompt:     gatePromptPath,
 					ResultID:   resultID,
@@ -761,7 +775,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 			// If gate uses hc-agent and assignment posting failed, reject the gate
 			// rather than launching hc-agent with no args.
-			if cmd == "hc-agent" && gateAssignMsgID == "" && b.poster != nil {
+			if cmd == "hc-agent" && gateAssignMsgID == "" {
 				logger.ErrorContext(ctx, "gate assignment unavailable, rejecting gate",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 				event.ExitCode = -1
@@ -819,8 +833,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					logger.ErrorContext(ctx, "assignment posting failed",
 						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
-				}
-				if assignMsgID != "" {
+				} else if assignMsgID == "" {
+					logger.ErrorContext(ctx, "assignment posting returned empty message-id",
+						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+					t.Transition(task.EventStageFailed) //nolint:errcheck
+				} else {
 					agentArgs = []string{assignMsgID}
 				}
 			} else {
