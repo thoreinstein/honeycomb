@@ -53,6 +53,11 @@ func TestResolve_EmbeddedDefault(t *testing.T) {
 	assert.True(t, pc.Stages[protocol.Stage("implement")].Worktree)
 	assert.True(t, pc.Stages[protocol.Stage("review")].Worktree)
 	assert.False(t, pc.Stages[protocol.Stage("refine")].Worktree)
+
+	// Verify gates.
+	require.NotNil(t, pc.Stages[protocol.Stage("refine")].Gate, "refine should have a gate")
+	require.NotNil(t, pc.Stages[protocol.Stage("review")].Gate, "review should have a gate")
+	assert.Nil(t, pc.Stages[protocol.Stage("implement")].Gate, "implement should not have a gate")
 }
 
 func TestResolve_CustomFile(t *testing.T) {
