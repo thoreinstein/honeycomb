@@ -79,6 +79,8 @@ type Broker struct {
 	worktrees       map[string]string       // taskID → worktree branch (for cleanup)
 	substrateConfig SubstrateConfig         // substrate connection addresses for stage env vars
 	poster          NNTPPoster              // optional NNTP poster for initial task articles
+	maxRetries      func(protocol.Stage) int // optional: max gate retries per stage
+	gateResultIDs   map[string]string        // taskID → pre-generated result message-ID for current gate
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -97,7 +99,8 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		gateCmd:   DefaultGateCommand,
 		store:     &NoopRunStore{},
 		submitCh:  make(chan struct{}, 1),
-		worktrees: make(map[string]string),
+		worktrees:     make(map[string]string),
+		gateResultIDs: make(map[string]string),
 	}
 }
 
@@ -193,6 +196,12 @@ func (b *Broker) WithSubstrateAddrs(nntpAddr, ircAddr, ircChannel, repo string) 
 // WithNNTPPoster sets the NNTP poster used to post initial task articles.
 func (b *Broker) WithNNTPPoster(p NNTPPoster) *Broker {
 	b.poster = p
+	return b
+}
+
+// WithMaxRetries sets the function that returns max retry count per stage.
+func (b *Broker) WithMaxRetries(fn func(protocol.Stage) int) *Broker {
+	b.maxRetries = fn
 	return b
 }
 
@@ -501,15 +510,33 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	gateRejected := false
 	if t.State == task.StateGated {
 		if event.ExitCode == 0 {
+			delete(b.gateResultIDs, t.ID)
 			t.Transition(task.EventGateApproved) //nolint:errcheck
 			logger.InfoContext(ctx, "gate approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
-			t.Transition(task.EventGateRejected) //nolint:errcheck
-			gateRejected = true
-			logger.ErrorContext(ctx, "gate rejected",
-				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
-				hclog.KeyExitCode, event.ExitCode)
+			maxRetries := 0
+			if b.maxRetries != nil {
+				maxRetries = b.maxRetries(t.Stage)
+			}
+			if t.RetryCount < maxRetries {
+				// Set ParentMsgID to gate's feedback article so stage reads feedback on retry.
+				if resultID, ok := b.gateResultIDs[t.ID]; ok {
+					t.ParentMsgID = resultID
+				}
+				delete(b.gateResultIDs, t.ID)
+				t.Transition(task.EventStageRetry) //nolint:errcheck
+				logger.InfoContext(ctx, "gate rejected, retrying",
+					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
+					"retry_count", t.RetryCount, "max_retries", maxRetries)
+			} else {
+				delete(b.gateResultIDs, t.ID)
+				t.Transition(task.EventGateRejected) //nolint:errcheck
+				gateRejected = true
+				logger.ErrorContext(ctx, "gate rejected, retries exhausted",
+					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
+					hclog.KeyExitCode, event.ExitCode, "retry_count", t.RetryCount)
+			}
 		}
 		// Fall through to dispatch/prune logic below.
 		// Store upsert happens at the common path after stage transitions.
@@ -614,9 +641,13 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
+			// Pre-generate a result message-ID for the gate to write feedback into.
+			resultID := protocol.NewMessageID()
+			b.gateResultIDs[t.ID] = resultID
+
 			// Dispatch gate review process in the task's worktree if one exists.
 			gateDir := ""
-			gateEnv := stageEnv(t, b.substrateConfig)
+			gateEnv := []string{"HONEYCOMB_RESULT_ID=" + resultID}
 			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 				gateDir = b.worktreeMgr.Path(branch)
 				gateEnv = append(gateEnv, "HONEYCOMB_WORKTREE="+gateDir)

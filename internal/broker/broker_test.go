@@ -569,6 +569,64 @@ func TestSubmit_NoPoster_StillWorks(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestRun_GatedStage_RetriesOnRejection(t *testing.T) {
+	rejectCount := 0
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageRefine {
+				rejectCount++
+				if rejectCount <= 1 {
+					return "false", nil // reject first time
+				}
+				return "true", nil // approve second time
+			}
+			return "", nil
+		}).
+		WithMaxRetries(func(stage protocol.Stage) int {
+			return 2
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err, "pipeline should succeed after gate retry")
+}
+
+func TestRun_GatedStage_RetriesExhausted(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageRefine {
+				return "false", nil // always reject
+			}
+			return "", nil
+		}).
+		WithMaxRetries(func(stage protocol.Stage) int {
+			return 1
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed")
+}
+
 func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {
 	mock := &mockCoordinator{
 		decision: coordinator.RoutingDecision{
