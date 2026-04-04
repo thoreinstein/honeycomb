@@ -420,6 +420,28 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	return assignmentMsgID, nil
 }
 
+// ensureWorktree creates or reuses a worktree for the given task.
+// Returns the worktree directory path (empty if no worktree needed)
+// and false if worktree creation failed (task transitioned to FAILED).
+func (b *Broker) ensureWorktree(ctx context.Context, t *task.Task) (string, bool) {
+	if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+		return b.worktreeMgr.Path(branch), true
+	}
+	if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
+		branch := fmt.Sprintf("honeycomb/%s", t.ID)
+		wtPath, err := b.worktreeMgr.Create(ctx, branch)
+		if err != nil {
+			hclog.FromContext(ctx).ErrorContext(ctx, "worktree creation failed",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+			return "", false
+		}
+		b.worktrees[t.ID] = branch
+		return wtPath, true
+	}
+	return "", true
+}
+
 // processName returns a unique name for a stage process.
 func processName(taskID string, stage protocol.Stage) string {
 	return fmt.Sprintf("%s-%s", string(stage), taskID)
@@ -554,24 +576,11 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
-		// Worktree handling: create/reuse BEFORE posting assignment so the
+		// Create/reuse worktree BEFORE posting assignment so the
 		// branch name is available for the X-Honeycomb-Branch header.
-		dir := ""
-		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-			// Task already has a worktree — all subsequent stages use it.
-			dir = b.worktreeMgr.Path(branch)
-		} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
-			// First worktree stage — create it.
-			branch := fmt.Sprintf("honeycomb/%s", t.ID)
-			wtPath, err := b.worktreeMgr.Create(ctx, branch)
-			if err != nil {
-				logger.ErrorContext(ctx, "worktree creation failed",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-			} else {
-				dir = wtPath
-				b.worktrees[t.ID] = branch
-			}
+		dir, wtOK := b.ensureWorktree(ctx, t)
+		if !wtOK {
+			continue
 		}
 
 		// For hc-agent stages, post assignment article and pass message-ID as arg.
@@ -822,23 +831,9 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
-			// Worktree handling: create/reuse BEFORE posting assignment so the
-			// branch name is available for the X-Honeycomb-Branch header.
-			dir := ""
-			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-				dir = b.worktreeMgr.Path(branch)
-			} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
-				branch := fmt.Sprintf("honeycomb/%s", t.ID)
-				wtPath, err := b.worktreeMgr.Create(ctx, branch)
-				if err != nil {
-					logger.ErrorContext(ctx, "worktree creation failed",
-						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-					t.Transition(task.EventStageFailed) //nolint:errcheck
-				} else {
-					dir = wtPath
-					b.worktrees[t.ID] = branch
-				}
-			}
+			// Create/reuse worktree BEFORE posting assignment.
+			dir, wtOK := b.ensureWorktree(ctx, t)
+			_ = wtOK // if failed, t.State is already FAILED and dispatch is skipped below
 
 			// For hc-agent stages, post assignment article and pass message-ID as arg.
 			// For explicit command stages, pass through configured args unchanged.
