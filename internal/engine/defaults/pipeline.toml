@@ -34,6 +34,10 @@ prompt = ".honeycomb/prompts/review.md"
 on_success = "compound"
 worktree = true
 
+[stages.review.gate]
+prompt = ".honeycomb/prompts/review-gate.md"
+description = "Validate review covers all dimensions and verdict is well-formed"
+
 [stages.compound]
 description = "Extract and compound knowledge"
 prompt = ".honeycomb/prompts/compound.md"
