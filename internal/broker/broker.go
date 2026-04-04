@@ -822,10 +822,28 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
+			// Worktree handling: create/reuse BEFORE posting assignment so the
+			// branch name is available for the X-Honeycomb-Branch header.
+			dir := ""
+			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+				dir = b.worktreeMgr.Path(branch)
+			} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
+				branch := fmt.Sprintf("honeycomb/%s", t.ID)
+				wtPath, err := b.worktreeMgr.Create(ctx, branch)
+				if err != nil {
+					logger.ErrorContext(ctx, "worktree creation failed",
+						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+					t.Transition(task.EventStageFailed) //nolint:errcheck
+				} else {
+					dir = wtPath
+					b.worktrees[t.ID] = branch
+				}
+			}
+
 			// For hc-agent stages, post assignment article and pass message-ID as arg.
 			// For explicit command stages, pass through configured args unchanged.
 			var agentArgs []string
-			if cmd == "hc-agent" {
+			if cmd == "hc-agent" && t.State == task.StateRunning {
 				assignMsgID, assignErr := b.postAssignment(ctx, t)
 				if assignErr != nil {
 					logger.ErrorContext(ctx, "assignment posting failed",
@@ -838,28 +856,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				} else {
 					agentArgs = []string{assignMsgID}
 				}
-			} else {
+			} else if cmd != "hc-agent" {
 				agentArgs = cmdArgs
-			}
-
-			// Worktree handling: reuse existing worktree for this task,
-			// create one if this stage requires isolation, or inherit CWD.
-			dir := ""
-			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-				// Task already has a worktree — all subsequent stages use it.
-				dir = b.worktreeMgr.Path(branch)
-			} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
-				// First worktree stage — create it.
-				branch := fmt.Sprintf("honeycomb/%s", t.ID)
-				wtPath, err := b.worktreeMgr.Create(ctx, branch)
-				if err != nil {
-					logger.ErrorContext(ctx, "worktree creation failed",
-						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-					t.Transition(task.EventStageFailed) //nolint:errcheck
-				} else {
-					dir = wtPath
-					b.worktrees[t.ID] = branch
-				}
 			}
 
 			if t.State == task.StateRunning {
@@ -914,6 +912,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		delete(b.tasks, taskID)
 		delete(b.stageResultIDs, taskID)
 		delete(b.gateResultIDs, taskID)
+		delete(b.worktrees, taskID)
 	}
 }
 
