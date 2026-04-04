@@ -179,11 +179,11 @@ func ParseArticle(raw string) (Article, error) {
 		Stage:      validStages[h(HeaderStage)],
 		RunID:      h(HeaderRun),
 		TicketID:   h(HeaderTicket),
-		Status:   validStatuses[h(HeaderStatus)],
-		Parent:   h(HeaderParent),
-		Repo:     h(HeaderRepo),
-		Prompt:   h(HeaderPrompt),
-		ResultID: h(HeaderResultID),
+		Status:     validStatuses[h(HeaderStatus)],
+		Parent:     h(HeaderParent),
+		Repo:       h(HeaderRepo),
+		Prompt:     h(HeaderPrompt),
+		ResultID:   h(HeaderResultID),
 		// Reverse CRLF canonicalization so callers get clean LF markdown.
 		Body: strings.ReplaceAll(body, "\r\n", "\n"),
 	}, nil

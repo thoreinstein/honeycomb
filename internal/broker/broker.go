@@ -70,15 +70,15 @@ type Broker struct {
 	stageCmd        StageCommand
 	gateCmd         GateCommand
 	store           RunStore
-	coord           coordinator.Coordinator // optional LLM routing on failure
-	evaluator       RouteEvaluator          // optional deterministic routing rules
-	submitCh        chan struct{}           // signals Run to dispatch newly queued tasks
-	failed          int                     // count of tasks that reached FAILED state
-	worktreeStages  map[protocol.Stage]bool // stages with worktree = true
-	worktreeMgr     *worktree.Manager       // optional worktree manager
-	worktrees       map[string]string       // taskID → worktree branch (for cleanup)
-	substrateConfig SubstrateConfig         // substrate connection addresses for stage env vars
-	poster          NNTPPoster              // optional NNTP poster for initial task articles
+	coord           coordinator.Coordinator  // optional LLM routing on failure
+	evaluator       RouteEvaluator           // optional deterministic routing rules
+	submitCh        chan struct{}            // signals Run to dispatch newly queued tasks
+	failed          int                      // count of tasks that reached FAILED state
+	worktreeStages  map[protocol.Stage]bool  // stages with worktree = true
+	worktreeMgr     *worktree.Manager        // optional worktree manager
+	worktrees       map[string]string        // taskID → worktree branch (for cleanup)
+	substrateConfig SubstrateConfig          // substrate connection addresses for stage env vars
+	poster          NNTPPoster               // optional NNTP poster for initial task articles
 	maxRetries      func(protocol.Stage) int // optional: max gate retries per stage
 	gateResultIDs   map[string]string        // taskID → pre-generated result message-ID for current gate
 	stageResultIDs  map[string]string        // taskID → pre-generated result message-ID for current stage
@@ -91,15 +91,15 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		panic("broker: stages cannot be empty")
 	}
 	return &Broker{
-		procMgr:   procMgr,
-		tasks:     make(map[string]*task.Task),
-		procs:     make(map[string]string),
-		stages:    append([]protocol.Stage(nil), stages...),
-		entry:     stages[0],
-		stageCmd:  DefaultStageCommand,
-		gateCmd:   DefaultGateCommand,
-		store:     &NoopRunStore{},
-		submitCh:  make(chan struct{}, 1),
+		procMgr:        procMgr,
+		tasks:          make(map[string]*task.Task),
+		procs:          make(map[string]string),
+		stages:         append([]protocol.Stage(nil), stages...),
+		entry:          stages[0],
+		stageCmd:       DefaultStageCommand,
+		gateCmd:        DefaultGateCommand,
+		store:          &NoopRunStore{},
+		submitCh:       make(chan struct{}, 1),
 		worktrees:      make(map[string]string),
 		gateResultIDs:  make(map[string]string),
 		stageResultIDs: make(map[string]string),
@@ -573,12 +573,13 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			} else {
 				delete(b.gateResultIDs, t.ID)
 				t.Transition(task.EventGateRejected) //nolint:errcheck
-				gateRejected = true
 				logger.ErrorContext(ctx, "gate rejected, retries exhausted",
 					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 					hclog.KeyExitCode, event.ExitCode, "retry_count", t.RetryCount)
 			}
 		}
+		// Any gate path that ended in StateFailed should skip routing.
+		gateRejected = t.State == task.StateFailed
 		// Fall through to dispatch/prune logic below.
 		// Store upsert happens at the common path after stage transitions.
 	}
@@ -737,9 +738,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
 				logger.ErrorContext(ctx, "gate process failed to start",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-				// Override exit code so routing/coordinator see a failure,
-				// not the stage's success exit code.
 				event.ExitCode = -1
+				delete(b.gateResultIDs, t.ID)
 				t.Transition(task.EventGateRejected) //nolint:errcheck
 			} else {
 				logger.InfoContext(ctx, "gate review started",
