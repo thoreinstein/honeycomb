@@ -25,6 +25,7 @@ VERDICT: PASS
 If ANY criterion fails, output:
 
 VERDICT: FAIL
+CATEGORIES: [comma-separated list of failed criteria: dimensions_missing, lacks_specificity, tests_skipped, flags_unaddressed, verdict_inconsistent]
 
 ## Deficiencies
 
