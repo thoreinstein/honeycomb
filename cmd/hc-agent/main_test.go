@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,4 +21,46 @@ func TestConfigResolvesSubstratePorts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1119, cfg.NNTPPort, "default NNTP port")
 	assert.Equal(t, 6667, cfg.IRCPort, "default IRC port")
+}
+
+func TestBuildCommand_Claude(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
+
+	cmd := buildCommand(context.Background(), "claude", promptPath, "spec input")
+	assert.Contains(t, cmd.Args, "claude")
+	assert.Contains(t, cmd.Args, "-p")
+	assert.Contains(t, cmd.Args, "--system-prompt-file")
+	assert.Contains(t, cmd.Args, promptPath)
+	assert.Contains(t, cmd.Args, "--dangerously-skip-permissions")
+	assert.NotNil(t, cmd.Stdin, "claude should receive input on stdin")
+}
+
+func TestBuildCommand_Gemini(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
+
+	cmd := buildCommand(context.Background(), "gemini", promptPath, "spec input")
+	assert.Contains(t, cmd.Args, "gemini")
+	assert.Contains(t, cmd.Args, "--yolo")
+	// Gemini receives combined prompt+input via -p flag, not stdin
+}
+
+func TestBuildCommand_Codex(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
+
+	cmd := buildCommand(context.Background(), "codex", promptPath, "spec input")
+	assert.Contains(t, cmd.Args, "codex")
+	assert.Contains(t, cmd.Args, "exec")
+	assert.NotNil(t, cmd.Stdin, "codex should receive combined input on stdin")
+}
+
+func TestBuildCommand_Unknown(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
+
+	cmd := buildCommand(context.Background(), "ollama", promptPath, "spec input")
+	assert.Contains(t, cmd.Args, "ollama")
+	assert.NotNil(t, cmd.Stdin, "unknown runner should receive combined input on stdin")
 }
