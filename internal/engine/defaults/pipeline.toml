@@ -32,6 +32,7 @@ worktree = true
 description = "Code review"
 prompt = ".honeycomb/prompts/review.md"
 on_success = "compound"
+worktree = true
 
 [stages.compound]
 description = "Extract and compound knowledge"
