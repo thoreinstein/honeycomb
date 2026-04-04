@@ -140,7 +140,7 @@ func TestRun_ContextCancellation(t *testing.T) {
 	assert.Empty(t, procMgr.Running())
 }
 
-func TestRun_ContextCancellation_CleansUpWorktrees(t *testing.T) {
+func TestRun_ContextCancellation_PreservesWorktrees(t *testing.T) {
 	repoRoot := t.TempDir()
 	var removed bool
 	mockMgr := worktree.NewManager(repoRoot, worktree.WithRunner(
@@ -184,7 +184,7 @@ func TestRun_ContextCancellation_CleansUpWorktrees(t *testing.T) {
 
 	err = b.Run(ctx)
 	assert.NoError(t, err)
-	assert.True(t, removed, "worktree should be cleaned up on context cancellation")
+	assert.False(t, removed, "worktree should persist on context cancellation")
 }
 
 func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
@@ -451,7 +451,7 @@ func TestRun_GatedStage_Rejects(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed")
 }
 
-func TestRun_WorktreeStage_CreatesAndCleansUp(t *testing.T) {
+func TestRun_WorktreeStage_CreatesAndPersists(t *testing.T) {
 	var created, removed bool
 	tmpDir := t.TempDir()
 	mockMgr := worktree.NewManager(tmpDir, worktree.WithRunner(
@@ -492,7 +492,7 @@ func TestRun_WorktreeStage_CreatesAndCleansUp(t *testing.T) {
 	err = b.Run(ctx)
 	assert.NoError(t, err)
 	assert.True(t, created, "worktree should have been created for implement stage")
-	assert.True(t, removed, "worktree should have been cleaned up after pipeline completion")
+	assert.False(t, removed, "worktree should persist after pipeline completion")
 }
 
 func TestPostAssignment_WithPoster(t *testing.T) {

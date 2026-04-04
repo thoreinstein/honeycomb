@@ -57,6 +57,7 @@ func run(ctx context.Context, assignmentMsgID string) error {
 	parentMsgID := assignment.Parent
 	promptPath := assignment.Prompt
 	resultID := assignment.ResultID
+	branch := assignment.Branch
 
 	if resultID == "" {
 		resultID = protocol.NewMessageID()
@@ -89,13 +90,13 @@ func run(ctx context.Context, assignmentMsgID string) error {
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
+		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
 		return fmt.Errorf("runner %s: %w", runner, err)
 	}
 	output := string(out)
 
 	// 6. Post success result.
-	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, output, protocol.StatusComplete); err != nil {
+	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, output, protocol.StatusComplete); err != nil {
 		return fmt.Errorf("post result: %w", err)
 	}
 
@@ -174,7 +175,7 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 	return article.Body, nil
 }
 
-func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, body string, status protocol.Status) error {
+func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, body string, status protocol.Status) error {
 	article := protocol.Article{
 		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(repo, stage),
@@ -187,6 +188,7 @@ func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol
 		Status:     status,
 		Parent:     parentMsgID,
 		Repo:       repo,
+		Branch:     branch,
 		Body:       body,
 	}
 

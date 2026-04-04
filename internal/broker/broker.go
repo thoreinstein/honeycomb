@@ -348,7 +348,6 @@ func (b *Broker) Run(ctx context.Context) error {
 			b.dispatchQueued(ctx)
 		case <-ctx.Done():
 			stopErr := b.procMgr.StopAll()
-			b.cleanupWorktrees()
 			return stopErr
 		}
 	}
@@ -384,6 +383,11 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		return "", fmt.Errorf("no prompt configured for stage %s", t.Stage)
 	}
 
+	branch := ""
+	if wt, ok := b.worktrees[t.ID]; ok {
+		branch = wt
+	}
+
 	article := protocol.Article{
 		From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
@@ -399,6 +403,7 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		Prompt:     prompt,
 		ResultID:   resultID,
 		Runner:     runner,
+		Branch:     branch,
 		Body:       "",
 	}
 
@@ -413,6 +418,28 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	}
 
 	return assignmentMsgID, nil
+}
+
+// ensureWorktree creates or reuses a worktree for the given task.
+// Returns the worktree directory path (empty if no worktree needed)
+// and false if worktree creation failed (task transitioned to FAILED).
+func (b *Broker) ensureWorktree(ctx context.Context, t *task.Task) (string, bool) {
+	if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+		return b.worktreeMgr.Path(branch), true
+	}
+	if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
+		branch := fmt.Sprintf("honeycomb/%s", t.ID)
+		wtPath, err := b.worktreeMgr.Create(ctx, branch)
+		if err != nil {
+			hclog.FromContext(ctx).ErrorContext(ctx, "worktree creation failed",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+			return "", false
+		}
+		b.worktrees[t.ID] = branch
+		return wtPath, true
+	}
+	return "", true
 }
 
 // processName returns a unique name for a stage process.
@@ -530,36 +557,6 @@ func gateParentMsgID(stageResult, taskParent string) string {
 	return taskParent
 }
 
-// cleanupWorktrees removes all active worktrees. Called during shutdown
-// (e.g., context cancellation) to prevent leaked worktrees and branches.
-// Uses a fresh context with a timeout since the original may be cancelled.
-func (b *Broker) cleanupWorktrees() {
-	// Copy and clear the map under lock, then release before running
-	// git commands so we don't block other broker operations.
-	b.mu.Lock()
-	if b.worktreeMgr == nil || len(b.worktrees) == 0 {
-		b.mu.Unlock()
-		return
-	}
-	pending := make(map[string]string, len(b.worktrees))
-	for k, v := range b.worktrees {
-		pending[k] = v
-	}
-	b.worktrees = make(map[string]string)
-	mgr := b.worktreeMgr
-	b.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	for taskID, branch := range pending {
-		if err := mgr.Remove(ctx, branch); err != nil {
-			slog.Warn("worktree cleanup on shutdown failed",
-				slog.String(hclog.KeyRunID, taskID), slog.Any(hclog.KeyError, err))
-		}
-	}
-}
-
 // dispatchQueued starts processes for all tasks in QUEUED state.
 func (b *Broker) dispatchQueued(ctx context.Context) {
 	b.mu.Lock()
@@ -579,10 +576,17 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
+		// Create/reuse worktree BEFORE posting assignment so the
+		// branch name is available for the X-Honeycomb-Branch header.
+		dir, wtOK := b.ensureWorktree(ctx, t)
+		if !wtOK {
+			continue
+		}
+
 		// For hc-agent stages, post assignment article and pass message-ID as arg.
 		// For explicit command stages, pass through configured args unchanged.
 		var agentArgs []string
-		if cmd == "hc-agent" {
+		if cmd == "hc-agent" && t.State == task.StateRunning {
 			assignMsgID, assignErr := b.postAssignment(ctx, t)
 			if assignErr != nil {
 				logger.ErrorContext(ctx, "assignment posting failed",
@@ -597,28 +601,8 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 				continue
 			}
 			agentArgs = []string{assignMsgID}
-		} else {
+		} else if cmd != "hc-agent" {
 			agentArgs = cmdArgs
-		}
-
-		// Worktree handling: reuse existing worktree for this task,
-		// create one if this stage requires isolation, or inherit CWD.
-		dir := ""
-		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-			// Task already has a worktree — all subsequent stages use it.
-			dir = b.worktreeMgr.Path(branch)
-		} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
-			// First worktree stage — create it.
-			branch := fmt.Sprintf("honeycomb/%s", t.ID)
-			wtPath, err := b.worktreeMgr.Create(ctx, branch)
-			if err != nil {
-				logger.ErrorContext(ctx, "worktree creation failed",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-			} else {
-				dir = wtPath
-				b.worktrees[t.ID] = branch
-			}
 		}
 
 		if t.State == task.StateRunning {
@@ -847,10 +831,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
+			// Create/reuse worktree BEFORE posting assignment.
+			dir, wtOK := b.ensureWorktree(ctx, t)
+			_ = wtOK // if failed, t.State is already FAILED and dispatch is skipped below
+
 			// For hc-agent stages, post assignment article and pass message-ID as arg.
 			// For explicit command stages, pass through configured args unchanged.
 			var agentArgs []string
-			if cmd == "hc-agent" {
+			if cmd == "hc-agent" && t.State == task.StateRunning {
 				assignMsgID, assignErr := b.postAssignment(ctx, t)
 				if assignErr != nil {
 					logger.ErrorContext(ctx, "assignment posting failed",
@@ -863,28 +851,8 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				} else {
 					agentArgs = []string{assignMsgID}
 				}
-			} else {
+			} else if cmd != "hc-agent" {
 				agentArgs = cmdArgs
-			}
-
-			// Worktree handling: reuse existing worktree for this task,
-			// create one if this stage requires isolation, or inherit CWD.
-			dir := ""
-			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-				// Task already has a worktree — all subsequent stages use it.
-				dir = b.worktreeMgr.Path(branch)
-			} else if b.worktreeStages[t.Stage] && b.worktreeMgr != nil {
-				// First worktree stage — create it.
-				branch := fmt.Sprintf("honeycomb/%s", t.ID)
-				wtPath, err := b.worktreeMgr.Create(ctx, branch)
-				if err != nil {
-					logger.ErrorContext(ctx, "worktree creation failed",
-						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-					t.Transition(task.EventStageFailed) //nolint:errcheck
-				} else {
-					dir = wtPath
-					b.worktrees[t.ID] = branch
-				}
 			}
 
 			if t.State == task.StateRunning {
@@ -927,14 +895,6 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		logger.InfoContext(ctx, "pipeline completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
 	}
 	if t.State == task.StateCompleted || t.State == task.StateFailed {
-		// Clean up worktree if one was created for this task.
-		if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-			if err := b.worktreeMgr.Remove(ctx, branch); err != nil {
-				logger.WarnContext(ctx, "worktree cleanup failed",
-					hclog.KeyRunID, t.ID, hclog.KeyError, err)
-			}
-			delete(b.worktrees, t.ID)
-		}
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 			RunID:      t.ID,
 			TicketID:   t.TicketID,
@@ -947,6 +907,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		delete(b.tasks, taskID)
 		delete(b.stageResultIDs, taskID)
 		delete(b.gateResultIDs, taskID)
+		delete(b.worktrees, taskID)
 	}
 }
 
