@@ -208,8 +208,9 @@ func (m *Manager) Status() []ServiceStatus {
 	return statuses
 }
 
-// EnsureNewsgroups creates local.groups and spool directories so leafnode
-// accepts POSTs to the given groups. Safe to call multiple times.
+// EnsureNewsgroups creates spool/leaf.node/groupinfo and per-group spool
+// directories so leafnode accepts POSTs to the given groups. Safe to call
+// multiple times.
 func (m *Manager) EnsureNewsgroups(groups []string) error {
 	return m.leafnode.EnsureNewsgroups(groups)
 }

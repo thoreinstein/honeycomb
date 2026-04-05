@@ -429,6 +429,9 @@ func cmdRun(ctx context.Context, ticketID string) error {
 	)
 
 	repo := filepath.Base(workDir)
+	if err := validateRepoName(repo); err != nil {
+		return err
+	}
 
 	// Ensure NNTP newsgroups exist for every pipeline stage + knowledge.
 	var groups []string
@@ -506,5 +509,19 @@ func cmdRun(ctx context.Context, ticketID string) error {
 	}
 
 	fmt.Printf("pipeline complete for %s\n", ticketID)
+	return nil
+}
+
+// validateRepoName checks that the directory basename is safe for use
+// in NNTP newsgroup names (no control chars, tabs, or whitespace).
+func validateRepoName(name string) error {
+	if name == "" || name == "." || name == "/" {
+		return fmt.Errorf("invalid repo name: %q", name)
+	}
+	for _, c := range name {
+		if c < 0x20 || c == '\t' || c == ' ' {
+			return fmt.Errorf("repo name %q contains invalid character %q", name, c)
+		}
+	}
 	return nil
 }

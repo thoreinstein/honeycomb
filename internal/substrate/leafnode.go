@@ -236,8 +236,8 @@ func (l *Leafnode) Stop() error {
 //	#A <count>
 //	name\tstatus\tlast\tfirst\tage\tdescription
 func (l *Leafnode) EnsureNewsgroups(groups []string) error {
-	groupinfoPath := filepath.Join(l.spoolDir(), "leaf.node", "groupinfo")
-	if err := os.MkdirAll(filepath.Dir(groupinfoPath), 0770); err != nil {
+	groupinfoDir := filepath.Join(l.spoolDir(), "leaf.node")
+	if err := os.MkdirAll(groupinfoDir, 0770); err != nil {
 		return fmt.Errorf("create leaf.node dir: %w", err)
 	}
 
@@ -247,8 +247,29 @@ func (l *Leafnode) EnsureNewsgroups(groups []string) error {
 		// status=y (posting allowed), last=0, first=1, age=0, desc
 		buf = append(buf, []byte(fmt.Sprintf("%s\ty\t0\t1\t0\t-x-\n", g))...)
 	}
-	if err := os.WriteFile(groupinfoPath, buf, 0644); err != nil {
-		return fmt.Errorf("write groupinfo: %w", err)
+
+	// Atomic write: leafnode mmap's groupinfo, so truncating an open
+	// file could cause SIGBUS. Write to a temp file and rename.
+	tmp, err := os.CreateTemp(groupinfoDir, "groupinfo.*")
+	if err != nil {
+		return fmt.Errorf("create temp groupinfo: %w", err)
+	}
+	tmpPath := tmp.Name()
+
+	if _, err := tmp.Write(buf); err != nil {
+		tmp.Close()        //nolint:errcheck
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("write temp groupinfo: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("close temp groupinfo: %w", err)
+	}
+
+	groupinfoPath := filepath.Join(groupinfoDir, "groupinfo")
+	if err := os.Rename(tmpPath, groupinfoPath); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("rename groupinfo: %w", err)
 	}
 
 	// Create spool directories — leafnode expects a directory per group
