@@ -228,6 +228,53 @@ func (l *Leafnode) Stop() error {
 	}
 }
 
+// EnsureNewsgroups writes the leafnode groupinfo file and creates spool
+// directories so leafnode accepts POSTs to the given groups.
+//
+// Leafnode 2.x groupinfo format (TAB-separated):
+//
+//	#A <count>
+//	name\tstatus\tlast\tfirst\tage\tdescription
+func (l *Leafnode) EnsureNewsgroups(groups []string) error {
+	groupinfoPath := filepath.Join(l.spoolDir(), "leaf.node", "groupinfo")
+	if err := os.MkdirAll(filepath.Dir(groupinfoPath), 0770); err != nil {
+		return fmt.Errorf("create leaf.node dir: %w", err)
+	}
+
+	var buf []byte
+	buf = append(buf, []byte(fmt.Sprintf("#A %d\n", len(groups)))...)
+	for _, g := range groups {
+		// status=y (posting allowed), last=0, first=1, age=0, desc
+		buf = append(buf, []byte(fmt.Sprintf("%s\ty\t0\t1\t0\t-x-\n", g))...)
+	}
+	if err := os.WriteFile(groupinfoPath, buf, 0644); err != nil {
+		return fmt.Errorf("write groupinfo: %w", err)
+	}
+
+	// Create spool directories — leafnode expects a directory per group
+	// component (dots become path separators).
+	for _, g := range groups {
+		dir := filepath.Join(l.spoolDir(), filepath.FromSlash(dotToSlash(g)))
+		if err := os.MkdirAll(dir, 0770); err != nil {
+			return fmt.Errorf("create spool dir for %s: %w", g, err)
+		}
+	}
+	return nil
+}
+
+// dotToSlash converts dotted newsgroup names to slash-separated paths.
+func dotToSlash(group string) string {
+	result := make([]byte, len(group))
+	for i := range group {
+		if group[i] == '.' {
+			result[i] = '/'
+		} else {
+			result[i] = group[i]
+		}
+	}
+	return string(result)
+}
+
 // HealthCheck connects to the NNTP port and verifies the greeting.
 func (l *Leafnode) HealthCheck(ctx context.Context) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", l.cfg.NNTPPort)

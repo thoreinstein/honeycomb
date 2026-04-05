@@ -208,6 +208,12 @@ func (m *Manager) Status() []ServiceStatus {
 	return statuses
 }
 
+// EnsureNewsgroups creates local.groups and spool directories so leafnode
+// accepts POSTs to the given groups. Safe to call multiple times.
+func (m *Manager) EnsureNewsgroups(groups []string) error {
+	return m.leafnode.EnsureNewsgroups(groups)
+}
+
 // DoltDSN returns the DSN for connecting to the honeycomb database on the
 // local Dolt SQL server. Suitable for sql.Open("mysql", ...).
 func (m *Manager) DoltDSN() string {

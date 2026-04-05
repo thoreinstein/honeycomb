@@ -428,12 +428,23 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		"entry", string(pc.Entry),
 	)
 
+	repo := filepath.Base(workDir)
+
+	// Ensure NNTP newsgroups exist for every pipeline stage + knowledge.
+	var groups []string
+	for _, stage := range pc.Order {
+		groups = append(groups, protocol.Newsgroup(repo, stage))
+	}
+	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
+	if err := mgr.EnsureNewsgroups(groups); err != nil {
+		return fmt.Errorf("ensure newsgroups: %w", err)
+	}
+
 	wtMgr := worktree.NewManager(workDir)
 
 	// Substrate addresses for stage env vars.
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
 	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
-	repo := filepath.Base(workDir)
 
 	procMgr := process.NewManager()
 	b := broker.NewBroker(procMgr, pc.Order).
