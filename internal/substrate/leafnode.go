@@ -228,6 +228,74 @@ func (l *Leafnode) Stop() error {
 	}
 }
 
+// EnsureNewsgroups writes the leafnode groupinfo file and creates spool
+// directories so leafnode accepts POSTs to the given groups.
+//
+// Leafnode 2.x groupinfo format (TAB-separated):
+//
+//	#A <count>
+//	name\tstatus\tlast\tfirst\tage\tdescription
+func (l *Leafnode) EnsureNewsgroups(groups []string) error {
+	groupinfoDir := filepath.Join(l.spoolDir(), "leaf.node")
+	if err := os.MkdirAll(groupinfoDir, 0770); err != nil {
+		return fmt.Errorf("create leaf.node dir: %w", err)
+	}
+
+	var buf []byte
+	buf = append(buf, []byte(fmt.Sprintf("#A %d\n", len(groups)))...)
+	for _, g := range groups {
+		// status=y (posting allowed), last=0, first=1, age=0, desc
+		buf = append(buf, []byte(fmt.Sprintf("%s\ty\t0\t1\t0\t-x-\n", g))...)
+	}
+
+	// Atomic write: leafnode mmap's groupinfo, so truncating an open
+	// file could cause SIGBUS. Write to a temp file and rename.
+	tmp, err := os.CreateTemp(groupinfoDir, "groupinfo.*")
+	if err != nil {
+		return fmt.Errorf("create temp groupinfo: %w", err)
+	}
+	tmpPath := tmp.Name()
+
+	if _, err := tmp.Write(buf); err != nil {
+		tmp.Close()        //nolint:errcheck
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("write temp groupinfo: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("close temp groupinfo: %w", err)
+	}
+
+	groupinfoPath := filepath.Join(groupinfoDir, "groupinfo")
+	if err := os.Rename(tmpPath, groupinfoPath); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("rename groupinfo: %w", err)
+	}
+
+	// Create spool directories — leafnode expects a directory per group
+	// component (dots become path separators).
+	for _, g := range groups {
+		dir := filepath.Join(l.spoolDir(), filepath.FromSlash(dotToSlash(g)))
+		if err := os.MkdirAll(dir, 0770); err != nil {
+			return fmt.Errorf("create spool dir for %s: %w", g, err)
+		}
+	}
+	return nil
+}
+
+// dotToSlash converts dotted newsgroup names to slash-separated paths.
+func dotToSlash(group string) string {
+	result := make([]byte, len(group))
+	for i := range group {
+		if group[i] == '.' {
+			result[i] = '/'
+		} else {
+			result[i] = group[i]
+		}
+	}
+	return string(result)
+}
+
 // HealthCheck connects to the NNTP port and verifies the greeting.
 func (l *Leafnode) HealthCheck(ctx context.Context) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", l.cfg.NNTPPort)

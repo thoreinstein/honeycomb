@@ -428,12 +428,26 @@ func cmdRun(ctx context.Context, ticketID string) error {
 		"entry", string(pc.Entry),
 	)
 
+	repo := filepath.Base(workDir)
+	if err := validateRepoName(repo); err != nil {
+		return err
+	}
+
+	// Ensure NNTP newsgroups exist for every pipeline stage + knowledge.
+	var groups []string
+	for _, stage := range pc.Order {
+		groups = append(groups, protocol.Newsgroup(repo, stage))
+	}
+	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
+	if err := mgr.EnsureNewsgroups(groups); err != nil {
+		return fmt.Errorf("ensure newsgroups: %w", err)
+	}
+
 	wtMgr := worktree.NewManager(workDir)
 
 	// Substrate addresses for stage env vars.
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
 	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
-	repo := filepath.Base(workDir)
 
 	procMgr := process.NewManager()
 	b := broker.NewBroker(procMgr, pc.Order).
@@ -495,5 +509,19 @@ func cmdRun(ctx context.Context, ticketID string) error {
 	}
 
 	fmt.Printf("pipeline complete for %s\n", ticketID)
+	return nil
+}
+
+// validateRepoName checks that the directory basename is safe for use
+// in NNTP newsgroup names (no control chars, tabs, or whitespace).
+func validateRepoName(name string) error {
+	if name == "" || name == "." || name == "/" {
+		return fmt.Errorf("invalid repo name: %q", name)
+	}
+	for _, c := range name {
+		if c < 0x20 || c == '\t' || c == ' ' {
+			return fmt.Errorf("repo name %q contains invalid character %q", name, c)
+		}
+	}
 	return nil
 }
