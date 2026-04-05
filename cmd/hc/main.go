@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,75 +30,9 @@ import (
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
-func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: hc [--json] [-v] <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n  run     Run a ticket through the pipeline\n\nFlags:\n  --json     Output structured logs as JSON\n  -v         Verbose logging (debug level)\n")
-}
-
-func parseFlags(args []string) (jsonFlag bool, verbose bool, remaining []string) {
-	if len(args) == 0 {
-		return
-	}
-	remaining = append(remaining, args[0]) // program name
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "--json":
-			jsonFlag = true
-		case "-v", "--verbose":
-			verbose = true
-		default:
-			remaining = append(remaining, args[i:]...)
-			return
-		}
-	}
-	return
-}
-
 func main() {
-	jsonFlag, verbose, args := parseFlags(os.Args)
-	if len(args) < 2 {
-		usage()
-		os.Exit(1)
-	}
-
-	level := slog.LevelInfo
-	if verbose {
-		level = slog.LevelDebug
-	}
-	logger := hclog.New(os.Stderr, hclog.Options{
-		JSON:  jsonFlag,
-		Level: level,
-	})
-	slog.SetDefault(logger)
-	ctx := hclog.NewContext(context.Background(), logger)
-
-	switch args[1] {
-	case "up":
-		if err := cmdUp(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "hc up: %v\n", err)
-			os.Exit(1)
-		}
-	case "down":
-		if err := cmdDown(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "hc down: %v\n", err)
-			os.Exit(1)
-		}
-	case "status":
-		if err := cmdStatus(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "hc status: %v\n", err)
-			os.Exit(1)
-		}
-	case "run":
-		if len(args) < 3 {
-			fmt.Fprintf(os.Stderr, "Usage: hc run <ticket-id>\n")
-			os.Exit(1)
-		}
-		if err := cmdRun(ctx, args[2]); err != nil {
-			fmt.Fprintf(os.Stderr, "hc run: %v\n", err)
-			os.Exit(1)
-		}
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", args[1])
-		usage()
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 }
@@ -151,7 +84,7 @@ func isSubstrateRunning(cfg *config.Config) bool {
 	return false
 }
 
-func cmdUp(ctx context.Context) error {
+func cmdUp(ctx context.Context) error { //nolint:unused // wired to cobra subcommand in Task 3
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -206,7 +139,7 @@ func cmdUp(ctx context.Context) error {
 	return nil
 }
 
-func cmdDown(ctx context.Context) error {
+func cmdDown(ctx context.Context) error { //nolint:unused // wired to cobra subcommand in Task 3
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -255,11 +188,11 @@ func cmdDown(ctx context.Context) error {
 	return nil
 }
 
-type brokerPoster struct {
+type brokerPoster struct { //nolint:unused // wired to cobra subcommand in Task 3
 	addr string
 }
 
-func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
+func (p *brokerPoster) Post(_ context.Context, article string) (string, error) { //nolint:unused // wired to cobra subcommand in Task 3
 	nc, err := nntp.Dial(p.addr)
 	if err != nil {
 		return "", err
@@ -276,7 +209,7 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 	return msgID, nil
 }
 
-func extractMessageID(article string) string {
+func extractMessageID(article string) string { //nolint:unused // wired to cobra subcommand in Task 3
 	for _, line := range strings.Split(article, "\r\n") {
 		if strings.HasPrefix(strings.ToLower(line), "message-id:") {
 			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
@@ -285,7 +218,7 @@ func extractMessageID(article string) string {
 	return ""
 }
 
-func cmdStatus(ctx context.Context) error {
+func cmdStatus(ctx context.Context) error { //nolint:unused // wired to cobra subcommand in Task 3
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -354,7 +287,7 @@ func cmdStatus(ctx context.Context) error {
 	return nil
 }
 
-func cmdRun(ctx context.Context, ticketID string) error {
+func cmdRun(ctx context.Context, ticketID string) error { //nolint:unused // wired to cobra subcommand in Task 3
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -514,7 +447,7 @@ func cmdRun(ctx context.Context, ticketID string) error {
 
 // validateRepoName checks that the directory basename is safe for use
 // in NNTP newsgroup names (no control chars, tabs, or whitespace).
-func validateRepoName(name string) error {
+func validateRepoName(name string) error { //nolint:unused // wired to cobra subcommand in Task 3
 	if name == "" || name == "." || name == "/" {
 		return fmt.Errorf("invalid repo name: %q", name)
 	}

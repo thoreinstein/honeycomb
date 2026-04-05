@@ -11,32 +11,6 @@ import (
 	"github.com/theappiary/honeycomb/internal/config"
 )
 
-func TestParseFlags(t *testing.T) {
-	tests := []struct {
-		name        string
-		args        []string
-		wantJSON    bool
-		wantVerbose bool
-		wantArgs    []string
-	}{
-		{"no flags", []string{"hc", "up"}, false, false, []string{"hc", "up"}},
-		{"json flag", []string{"hc", "--json", "up"}, true, false, []string{"hc", "up"}},
-		{"verbose flag", []string{"hc", "-v", "up"}, false, true, []string{"hc", "up"}},
-		{"long verbose", []string{"hc", "--verbose", "up"}, false, true, []string{"hc", "up"}},
-		{"both flags", []string{"hc", "--json", "-v", "status"}, true, true, []string{"hc", "status"}},
-		{"flags after cmd ignored", []string{"hc", "run", "--json", "ticket-1"}, false, false, []string{"hc", "run", "--json", "ticket-1"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			gotJSON, gotVerbose, gotArgs := parseFlags(tt.args)
-			assert.Equal(t, tt.wantJSON, gotJSON)
-			assert.Equal(t, tt.wantVerbose, gotVerbose)
-			assert.Equal(t, tt.wantArgs, gotArgs)
-		})
-	}
-}
-
 func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 	return &config.Config{DataDir: t.TempDir()}
