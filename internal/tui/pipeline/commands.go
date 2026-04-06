@@ -25,14 +25,14 @@ func StartListening(obs *broker.Observer) tea.Cmd {
 }
 
 // tickCmd returns a tea.Cmd that sends a TickMsg every second.
-func tickCmd() tea.Cmd { //nolint:unused // wired in the model's Init/Update (next phase)
+func tickCmd() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
 		return TickMsg{Time: t}
 	})
 }
 
 // fetchArticleCmd returns a tea.Cmd that fetches an NNTP article by Message-ID.
-func fetchArticleCmd(addr, messageID string, stage protocol.Stage) tea.Cmd { //nolint:unused // wired in the model's Update (next phase)
+func fetchArticleCmd(addr, messageID string, stage protocol.Stage) tea.Cmd {
 	return func() tea.Msg {
 		client, err := nntp.Dial(addr)
 		if err != nil {

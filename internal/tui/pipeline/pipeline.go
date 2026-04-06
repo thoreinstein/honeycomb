@@ -4,6 +4,7 @@
 package pipeline
 
 import (
+	"fmt"
 	"time"
 
 	"charm.land/bubbles/v2/viewport"
@@ -64,7 +65,7 @@ type Model struct {
 	mode        ViewMode
 	cursor      int
 	detail      viewport.Model
-	detailStage protocol.Stage //nolint:unused // wired in Phase 7 detail view
+	detailStage protocol.Stage
 	runID       string
 	ticketID    string
 	nntpAddr    string
@@ -125,9 +126,107 @@ func (m Model) Init() tea.Cmd {
 	return tea.Batch(StartListening(m.observer), tickCmd())
 }
 
-// Update processes incoming messages. Stubbed for Phase 5 — Phase 7 fills in
-// the real event-handling logic.
-func (m Model) Update(_ tea.Msg) (Model, tea.Cmd) {
+// Update processes incoming messages — broker events drive the stage state
+// machine, ticks update elapsed timers, and keyboard input handles navigation.
+func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
+	switch msg := msg.(type) {
+
+	case BrokerEventMsg:
+		idx, ok := m.stageIdx[msg.Event.Stage]
+		if !ok {
+			return m, StartListening(m.observer)
+		}
+		s := &m.stages[idx]
+
+		switch msg.Event.Type {
+		case broker.EventStageStarted:
+			s.State = StateRunning
+			s.StartedAt = msg.Event.Timestamp
+			s.TaskID = msg.Event.TaskID
+		case broker.EventStageCompleted:
+			s.State = StateCompleted
+			s.FinishedAt = msg.Event.Timestamp
+			if !s.StartedAt.IsZero() {
+				s.Elapsed = s.FinishedAt.Sub(s.StartedAt)
+			}
+			s.MessageID = msg.Event.MessageID
+		case broker.EventStageFailed:
+			s.State = StateFailed
+			s.FinishedAt = msg.Event.Timestamp
+			if !s.StartedAt.IsZero() {
+				s.Elapsed = s.FinishedAt.Sub(s.StartedAt)
+			}
+			s.MessageID = msg.Event.MessageID
+		case broker.EventGateStarted:
+			s.State = StateGated
+			s.GateState = GateWaiting
+		case broker.EventGateApproved:
+			s.GateState = GateApproved
+		case broker.EventGateRejected:
+			s.GateState = GateRejected
+		case broker.EventTaskCompleted, broker.EventTaskFailed,
+			broker.EventRouting, broker.EventRouteDecided:
+			// No stage state change needed.
+		}
+
+		return m, StartListening(m.observer)
+
+	case TickMsg:
+		for i := range m.stages {
+			if m.stages[i].State == StateRunning && !m.stages[i].StartedAt.IsZero() {
+				m.stages[i].Elapsed = msg.Time.Sub(m.stages[i].StartedAt)
+			}
+		}
+		return m, tickCmd()
+
+	case ArticleFetchedMsg:
+		if msg.Err != nil {
+			m.detail.SetContent(fmt.Sprintf("Error: %v", msg.Err))
+		} else {
+			m.detail.SetContent(msg.Article.Body)
+		}
+		m.detail.GotoTop()
+		return m, nil
+
+	case tea.KeyPressMsg:
+		switch m.mode {
+		case ViewOverview:
+			switch msg.String() {
+			case "j", "down":
+				if m.cursor < len(m.stages)-1 {
+					m.cursor++
+				}
+			case "k", "up":
+				if m.cursor > 0 {
+					m.cursor--
+				}
+			case "enter":
+				if m.cursor < len(m.stages) && m.stages[m.cursor].MessageID != "" {
+					m.mode = ViewDetail
+					m.detailStage = m.stages[m.cursor].Name
+					return m, fetchArticleCmd(m.nntpAddr, m.stages[m.cursor].MessageID, m.stages[m.cursor].Name)
+				}
+			case "esc":
+				return m, func() tea.Msg { return PipelineDismissMsg{} }
+			}
+
+		case ViewDetail:
+			switch msg.String() {
+			case "esc":
+				m.mode = ViewOverview
+				return m, nil
+			case "j", "down", "k", "up":
+				var cmd tea.Cmd
+				m.detail, cmd = m.detail.Update(msg)
+				return m, cmd
+			case "g":
+				m.detail.GotoTop()
+			case "G":
+				m.detail.GotoBottom()
+			}
+		}
+	}
+
 	return m, nil
 }
 
