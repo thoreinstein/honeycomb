@@ -1,0 +1,62 @@
+package tui
+
+import (
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/theappiary/honeycomb/internal/tui/chat"
+)
+
+// Model is the root TUI model. It owns the chat sub-model and manages terminal
+// dimensions. The root model satisfies tea.Model: Init/Update return tea.Cmd,
+// and View returns a tea.View struct (bubbletea v2 declarative API).
+type Model struct {
+	chat   chat.Model
+	width  int
+	height int
+	ready  bool
+}
+
+// New creates the root model.
+func New() Model {
+	return Model{
+		chat: chat.New(),
+	}
+}
+
+// Init initializes child models.
+func (m Model) Init() tea.Cmd {
+	return m.chat.Init()
+}
+
+// Update handles messages.
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.chat.SetSize(m.width, m.height)
+		m.ready = true
+		return m, nil
+
+	case tea.KeyPressMsg:
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		}
+	}
+
+	var cmd tea.Cmd
+	m.chat, cmd = m.chat.Update(msg)
+	return m, cmd
+}
+
+// View renders the TUI. In bubbletea v2, View() returns a tea.View struct.
+// AltScreen is set declaratively here rather than via a program option.
+func (m Model) View() tea.View {
+	if !m.ready {
+		return tea.NewView("loading...")
+	}
+	v := tea.NewView(m.chat.View())
+	v.AltScreen = true
+	return v
+}

@@ -7,7 +7,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	tea "charm.land/bubbletea/v2"
 	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/tui"
 )
 
 var (
@@ -45,7 +47,9 @@ func contextFromFlags(ctx context.Context) context.Context {
 	return hclog.NewContext(ctx, logger)
 }
 
-// cmdTUI is a placeholder for the interactive TUI mode.
+// cmdTUI launches the interactive Bubbletea TUI.
 func cmdTUI(_ context.Context) error {
-	return nil
+	p := tea.NewProgram(tui.New())
+	_, err := p.Run()
+	return err
 }

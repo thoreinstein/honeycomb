@@ -9,7 +9,7 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
-	"github.com/theappiary/honeycomb/internal/tui"
+	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
 // Message represents a single chat message with a role, content, and timestamp.
@@ -88,11 +88,11 @@ func (m *Model) renderMessages() {
 		var styled string
 		switch msg.Role {
 		case "user":
-			styled = tui.UserStyle.Render(msg.Content)
+			styled = style.UserStyle.Render(msg.Content)
 		case "system":
-			styled = tui.SystemStyle.Render(msg.Content)
+			styled = style.SystemStyle.Render(msg.Content)
 		case "coordinator":
-			styled = tui.CoordinatorStyle.Render(msg.Content)
+			styled = style.CoordinatorStyle.Render(msg.Content)
 		default:
 			styled = msg.Content
 		}
@@ -145,7 +145,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 // View renders the full chat UI: viewport on top, a separator line, then the
 // textarea with a prompt prefix.
 func (m Model) View() string {
-	separator := tui.SeparatorStyle.Render(strings.Repeat("─", m.width))
-	prompt := tui.InputPrompt.Render("> ")
+	separator := style.SeparatorStyle.Render(strings.Repeat("─", m.width))
+	prompt := style.InputPrompt.Render("> ")
 	return m.viewport.View() + "\n" + separator + "\n" + prompt + m.textarea.View()
 }
