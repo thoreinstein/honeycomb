@@ -327,7 +327,7 @@ func cmdRun(ctx context.Context, ticketID string) error {
 	}()
 	fmt.Println("substrate up")
 
-	setup, err := SetupPipeline(ctx, cfg, mgr)
+	setup, err := SetupPipeline(ctx, cfg, mgr, nil)
 	if err != nil {
 		return err
 	}

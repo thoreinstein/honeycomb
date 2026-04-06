@@ -33,8 +33,9 @@ type PipelineSetup struct {
 
 // SetupPipeline resolves the pipeline config, connects to Dolt, creates the
 // broker with all wiring, and ensures NNTP newsgroups exist. The caller is
-// responsible for calling Cleanup when done.
-func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manager) (*PipelineSetup, error) {
+// responsible for calling Cleanup when done. If logFile is non-nil, child
+// process stdout/stderr are directed there instead of inheriting the parent's.
+func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manager, logFile *os.File) (*PipelineSetup, error) {
 	// Connect to Dolt for pipeline state persistence.
 	var store broker.RunStore = &broker.NoopRunStore{}
 	var db *sql.DB
@@ -101,6 +102,9 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
 
 	procMgr := process.NewManager()
+	if logFile != nil {
+		procMgr = procMgr.WithOutput(logFile)
+	}
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
 		WithSuccessors(eng.Successors(pc)).

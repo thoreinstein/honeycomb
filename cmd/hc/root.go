@@ -147,7 +147,7 @@ func cmdTUI(ctx context.Context) error {
 	restoreIO()
 
 	setupFunc := func(ctx context.Context, ticketID string) (*tui.PipelineRun, error) {
-		setup, err := SetupPipeline(ctx, cfg, mgr)
+		setup, err := SetupPipeline(ctx, cfg, mgr, logFile)
 		if err != nil {
 			return nil, err
 		}
