@@ -107,6 +107,49 @@ func viewOverlay(ov any) string {
 	return ""
 }
 
+// placeOverlay composites an overlay string on top of a background string,
+// centering the overlay and preserving the surrounding background content.
+func placeOverlay(bg, fg string, width, height int) string {
+	bgLines := strings.Split(bg, "\n")
+	fgLines := strings.Split(fg, "\n")
+
+	// Pad background to full height.
+	for len(bgLines) < height {
+		bgLines = append(bgLines, "")
+	}
+
+	fgWidth := lipgloss.Width(fg)
+	fgHeight := len(fgLines)
+
+	// Center the overlay.
+	startY := (height - fgHeight) / 2
+	startX := (width - fgWidth) / 2
+	if startY < 0 {
+		startY = 0
+	}
+	if startX < 0 {
+		startX = 0
+	}
+
+	// Overwrite background lines with overlay lines.
+	for i, fgLine := range fgLines {
+		y := startY + i
+		if y >= len(bgLines) {
+			break
+		}
+		bgRunes := []rune(bgLines[y])
+		// Pad background line to startX.
+		for len(bgRunes) < startX {
+			bgRunes = append(bgRunes, ' ')
+		}
+		// Build: bg prefix + overlay line + bg suffix
+		prefix := string(bgRunes[:startX])
+		bgLines[y] = prefix + fgLine
+	}
+
+	return strings.Join(bgLines[:height], "\n")
+}
+
 // recalcSizes sets child model sizes based on current dimensions and whether
 // the pipeline panel is visible.
 func (m *Model) recalcSizes() {
@@ -127,6 +170,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Overlay dismiss: close overlay and return focus to underlying panels.
 	case overlay.OverlayDismissMsg:
 		m.overlay = nil
+		return m, nil
+
+	// Logs tick: forward to overlay if active.
+	case overlay.LogsTickMsg:
+		if m.overlay != nil {
+			var cmd tea.Cmd
+			m.overlay, cmd = updateOverlay(m.overlay, msg)
+			return m, cmd
+		}
 		return m, nil
 
 	// Status fetched: forward to overlay if active.
@@ -213,6 +265,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				w, h := m.overlayDimensions()
 				lm := overlay.NewLogs(m.ring, w, h)
 				m.overlay = &lm
+				return m, lm.Init()
 			}
 			return m, nil
 		}
@@ -292,11 +345,7 @@ func (m Model) View() tea.View {
 	// Composite overlay on top of base content when active.
 	if m.overlay != nil {
 		overlayContent := viewOverlay(m.overlay)
-		content = lipgloss.Place(
-			m.width, m.height,
-			lipgloss.Center, lipgloss.Center,
-			overlayContent,
-		)
+		content = placeOverlay(content, overlayContent, m.width, m.height)
 	}
 
 	v := tea.NewView(content)

@@ -1,9 +1,11 @@
 package log
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 )
@@ -57,7 +59,11 @@ func (h *RingHandler) Handle(ctx context.Context, record slog.Record) error {
 		return fmt.Errorf("inner handler: %w", err)
 	}
 
-	msg := fmt.Sprintf("%s %s %s", record.Time.Format("15:04:05"), record.Level, record.Message)
+	// Render through a TextHandler to capture structured attrs.
+	var buf bytes.Buffer
+	renderer := slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+	_ = renderer.Handle(ctx, record) //nolint:errcheck // best-effort rendering
+	msg := strings.TrimSpace(buf.String())
 
 	rendered := RenderedRecord{
 		Time:    record.Time,

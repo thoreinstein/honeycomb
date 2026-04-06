@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
@@ -12,6 +13,9 @@ import (
 	"github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
+
+// LogsTickMsg triggers a refresh of the logs viewport content.
+type LogsTickMsg struct{}
 
 // LogsModel is a Bubble Tea model that displays log records from a RingHandler
 // in a scrollable viewport with level filtering.
@@ -43,14 +47,25 @@ func NewLogs(ring *log.RingHandler, width, height int) LogsModel {
 	return m
 }
 
-// Init returns nil; no initial commands are needed.
+// logsTickCmd returns a command that sends a LogsTickMsg after 1 second.
+func logsTickCmd() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg {
+		return LogsTickMsg{}
+	})
+}
+
+// Init returns a tick command to start periodic log refresh.
 func (m LogsModel) Init() tea.Cmd {
-	return nil
+	return logsTickCmd()
 }
 
 // Update handles key presses for level filtering, scrolling, and dismissal.
+// LogsTickMsg triggers periodic content refresh.
 func (m LogsModel) Update(msg tea.Msg) (LogsModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case LogsTickMsg:
+		m.rebuildContent()
+		return m, logsTickCmd()
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "d":
