@@ -64,8 +64,21 @@ func TestBroker_EmitDropsWhenFull(t *testing.T) {
 	b.emit(BrokerEvent{Type: EventStageFailed, TaskID: "task-1"})
 
 	// Only the first event should be in the channel.
-	got := <-o.Events()
-	assert.Equal(t, EventStageStarted, got.Type)
+	select {
+	case got := <-o.Events():
+		assert.Equal(t, EventStageStarted, got.Type)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for observer event")
+	}
+}
+
+func TestNewObserver_CoercesMinBuffer(t *testing.T) {
+	for _, bufSize := range []int{-1, 0} {
+		o := NewObserver(bufSize)
+		require.NotNil(t, o)
+		// Channel should have capacity >= 1 (coerced from invalid input).
+		assert.Equal(t, 1, cap(o.ch), "bufSize=%d should be coerced to 1", bufSize)
+	}
 }
 
 func TestBroker_ObserverReceivesEventsOnHappyPath(t *testing.T) {
