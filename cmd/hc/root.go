@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -23,6 +24,9 @@ var rootCmd = &cobra.Command{
 	SilenceUsage:  true,
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if !isTerminal() {
+			return fmt.Errorf("TUI requires an interactive terminal; run `hc --help` for CLI usage")
+		}
 		return cmdTUI(contextFromFlags(cmd.Context()))
 	},
 }
@@ -45,6 +49,15 @@ func contextFromFlags(ctx context.Context) context.Context {
 	})
 	slog.SetDefault(logger)
 	return hclog.NewContext(ctx, logger)
+}
+
+// isTerminal reports whether stdin is connected to a terminal.
+func isTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
 }
 
 // cmdTUI launches the interactive Bubbletea TUI.

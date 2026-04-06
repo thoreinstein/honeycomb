@@ -10,6 +10,5 @@ var (
 	CoordinatorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("10")) // green
 
 	// Input area.
-	InputPrompt    = lipgloss.NewStyle().Foreground(lipgloss.Color("12")).Bold(true)
 	SeparatorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 )

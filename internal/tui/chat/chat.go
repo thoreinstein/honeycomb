@@ -37,6 +37,7 @@ const (
 // New creates a new chat Model with a focused textarea and empty viewport.
 func New() Model {
 	ta := textarea.New()
+	ta.Prompt = "> "
 	ta.Placeholder = "Type a message..."
 	ta.CharLimit = 0
 	ta.ShowLineNumbers = false
@@ -145,9 +146,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 }
 
 // View renders the full chat UI: viewport on top, a separator line, then the
-// textarea with a prompt prefix.
+// textarea. The textarea renders its own prompt (set in New()).
 func (m Model) View() string {
 	separator := style.SeparatorStyle.Render(strings.Repeat("─", m.width))
-	prompt := style.InputPrompt.Render("> ")
-	return m.viewport.View() + "\n" + separator + "\n" + prompt + m.textarea.View()
+	return m.viewport.View() + "\n" + separator + "\n" + m.textarea.View()
 }
