@@ -84,7 +84,7 @@ func isSubstrateRunning(cfg *config.Config) bool {
 	return false
 }
 
-func cmdUp(ctx context.Context) error { //nolint:unused // wired to cobra subcommand in Task 3
+func cmdUp(ctx context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -139,7 +139,7 @@ func cmdUp(ctx context.Context) error { //nolint:unused // wired to cobra subcom
 	return nil
 }
 
-func cmdDown(ctx context.Context) error { //nolint:unused // wired to cobra subcommand in Task 3
+func cmdDown(ctx context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -188,11 +188,11 @@ func cmdDown(ctx context.Context) error { //nolint:unused // wired to cobra subc
 	return nil
 }
 
-type brokerPoster struct { //nolint:unused // wired to cobra subcommand in Task 3
+type brokerPoster struct {
 	addr string
 }
 
-func (p *brokerPoster) Post(_ context.Context, article string) (string, error) { //nolint:unused // wired to cobra subcommand in Task 3
+func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 	nc, err := nntp.Dial(p.addr)
 	if err != nil {
 		return "", err
@@ -209,7 +209,7 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 	return msgID, nil
 }
 
-func extractMessageID(article string) string { //nolint:unused // wired to cobra subcommand in Task 3
+func extractMessageID(article string) string {
 	for _, line := range strings.Split(article, "\r\n") {
 		if strings.HasPrefix(strings.ToLower(line), "message-id:") {
 			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
@@ -218,7 +218,7 @@ func extractMessageID(article string) string { //nolint:unused // wired to cobra
 	return ""
 }
 
-func cmdStatus(ctx context.Context) error { //nolint:unused // wired to cobra subcommand in Task 3
+func cmdStatus(ctx context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -287,7 +287,7 @@ func cmdStatus(ctx context.Context) error { //nolint:unused // wired to cobra su
 	return nil
 }
 
-func cmdRun(ctx context.Context, ticketID string) error { //nolint:unused // wired to cobra subcommand in Task 3
+func cmdRun(ctx context.Context, ticketID string) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err
@@ -447,7 +447,7 @@ func cmdRun(ctx context.Context, ticketID string) error { //nolint:unused // wir
 
 // validateRepoName checks that the directory basename is safe for use
 // in NNTP newsgroup names (no control chars, tabs, or whitespace).
-func validateRepoName(name string) error { //nolint:unused // wired to cobra subcommand in Task 3
+func validateRepoName(name string) error {
 	if name == "" || name == "." || name == "/" {
 		return fmt.Errorf("invalid repo name: %q", name)
 	}
