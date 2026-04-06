@@ -12,6 +12,11 @@ import (
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
+// RunCommandMsg is emitted when the user types /run <ticket-id> in the chat.
+type RunCommandMsg struct {
+	TicketID string
+}
+
 // Message represents a single chat message with a role, content, and timestamp.
 type Message struct {
 	Role    string // "user", "system", or "coordinator"
@@ -130,14 +135,36 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if msg.String() == "enter" {
 			input := strings.TrimSpace(m.textarea.Value())
-			if input != "" {
-				m = m.AddMessage(Message{
-					Role:    "user",
-					Content: input,
-					Time:    time.Now(),
-				})
-				m.textarea.Reset()
+			if input == "" {
+				return m, nil
 			}
+
+			// Slash commands
+			if strings.HasPrefix(input, "/") {
+				m = m.AddMessage(Message{Role: "user", Content: input, Time: time.Now()})
+				m.textarea.Reset()
+
+				parts := strings.Fields(input)
+				switch parts[0] {
+				case "/run":
+					if len(parts) < 2 {
+						m = m.AddMessage(Message{
+							Role: "system", Content: "usage: /run <ticket-id>", Time: time.Now(),
+						})
+						return m, nil
+					}
+					return m, func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
+				default:
+					m = m.AddMessage(Message{
+						Role: "system", Content: "unknown command: " + parts[0], Time: time.Now(),
+					})
+				}
+				return m, nil
+			}
+
+			// Normal message
+			m = m.AddMessage(Message{Role: "user", Content: input, Time: time.Now()})
+			m.textarea.Reset()
 			return m, nil
 		}
 	}
