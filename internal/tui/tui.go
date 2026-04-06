@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"time"
+
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/theappiary/honeycomb/internal/tui/chat"
@@ -35,7 +37,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.chat.SetSize(m.width, m.height)
-		m.ready = true
+		if !m.ready {
+			m.ready = true
+			m.chat.AddMessage(chat.Message{
+				Role:    "system",
+				Content: "honeycomb — type /help for commands, or just start talking",
+				Time:    time.Now(),
+			})
+		}
 		return m, nil
 
 	case tea.KeyPressMsg:
