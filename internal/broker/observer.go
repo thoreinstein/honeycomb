@@ -7,27 +7,34 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-// EventType identifies the kind of broker event.
-type EventType string
+// BrokerEventType identifies the kind of state transition.
+type BrokerEventType string
 
 const (
-	EventStageStarted  EventType = "stage_started"
-	EventStageComplete EventType = "stage_complete"
-	EventStageFailed   EventType = "stage_failed"
-	EventGateStarted   EventType = "gate_started"
-	EventGateApproved  EventType = "gate_approved"
-	EventGateRejected  EventType = "gate_rejected"
-	EventTaskCompleted EventType = "task_completed"
+	EventStageStarted   BrokerEventType = "stage_started"
+	EventStageCompleted BrokerEventType = "stage_completed"
+	EventStageFailed    BrokerEventType = "stage_failed"
+	EventGateStarted    BrokerEventType = "gate_started"
+	EventGateApproved   BrokerEventType = "gate_approved"
+	EventGateRejected   BrokerEventType = "gate_rejected"
+	EventTaskCompleted  BrokerEventType = "task_completed"
+	EventTaskFailed     BrokerEventType = "task_failed"
+	EventRouting        BrokerEventType = "routing"
+	EventRouteDecided   BrokerEventType = "route_decided"
 )
 
-// BrokerEvent is a point-in-time snapshot of a task state change.
+// BrokerEvent is a snapshot emitted on every meaningful state transition.
 type BrokerEvent struct {
-	Type      EventType
-	TaskID    string
-	TicketID  string
-	State     task.State
-	Stage     protocol.Stage
-	Timestamp time.Time
+	Type       BrokerEventType
+	TaskID     string
+	TicketID   string
+	State      task.State
+	Stage      protocol.Stage
+	FromStage  protocol.Stage // set on routing events
+	ExitCode   int
+	RetryCount int
+	GateResult string // "approved", "rejected", "auto-approved"
+	Timestamp  time.Time
 }
 
 // Observer receives BrokerEvent notifications via a buffered channel.
