@@ -230,9 +230,11 @@ func (b *Broker) WithGatePrompt(fn func(protocol.Stage) string) *Broker {
 }
 
 // WithObserver adds an event observer. Events are sent via non-blocking
-// channel sends — slow consumers miss events.
+// channel sends — slow consumers miss events. Nil observers are ignored.
 func (b *Broker) WithObserver(o *Observer) *Broker {
-	b.observers = append(b.observers, o)
+	if o != nil {
+		b.observers = append(b.observers, o)
+	}
 	return b
 }
 
@@ -793,7 +795,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					logger.ErrorContext(ctx, "evaluator routing to target failed",
 						hclog.KeyRunID, t.ID, hclog.KeyStage, target, hclog.KeyError, err)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+					// EventTaskFailed emitted by terminal prune path.
 				} else {
 					b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 					logger.InfoContext(ctx, "routing rule matched",
@@ -1003,13 +1005,13 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 			hclog.KeyError, routeErr,
 		)
 		t.Transition(task.EventStageFailed) //nolint:errcheck
-		b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+		// EventTaskFailed emitted by terminal prune path.
 	} else if err := t.Transition(task.EventRouteDecision,
 		task.WithTargetStage(decision.TargetStage)); err != nil {
 		logger.ErrorContext(ctx, "routing to target stage failed",
 			hclog.KeyRunID, t.ID, hclog.KeyStage, decision.TargetStage, hclog.KeyError, err)
 		t.Transition(task.EventStageFailed) //nolint:errcheck
-		b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+		// EventTaskFailed emitted by terminal prune path.
 	} else {
 		b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: req.FailedStage, Timestamp: time.Now()})
 		logger.InfoContext(ctx, "coordinator routed task",
