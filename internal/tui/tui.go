@@ -71,7 +71,8 @@ func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 }
 
 // overlayDimensions returns the width and height for overlay panels,
-// approximately 80% x 70% of the terminal, clamped to min 3x5.
+// approximately 80% x 70% of the terminal, clamped to min 3x5 and
+// capped at the terminal size.
 func (m Model) overlayDimensions() (w, h int) {
 	w = m.width * 80 / 100
 	h = m.height * 70 / 100
@@ -81,6 +82,13 @@ func (m Model) overlayDimensions() (w, h int) {
 	}
 	if h < 5 {
 		h = 5
+	}
+	// Never exceed terminal dimensions.
+	if w > m.width {
+		w = m.width
+	}
+	if h > m.height {
+		h = m.height
 	}
 	return
 }
@@ -289,18 +297,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		// Ctrl+S opens status overlay (no-op if already showing status).
+		// Ctrl+S opens status overlay (no-op if already showing status or no manager).
 		if msg.String() == "ctrl+s" {
 			if _, ok := m.overlay.(*overlay.StatusModel); ok {
+				return m, nil
+			}
+			if m.subMgr == nil {
 				return m, nil
 			}
 			w, h := m.overlayDimensions()
 			sm := overlay.NewStatus(w, h)
 			m.overlay = &sm
-			if m.subMgr != nil {
-				return m, overlay.FetchStatusCmd(m.subMgr)
-			}
-			return m, nil
+			return m, overlay.FetchStatusCmd(m.subMgr)
 		}
 
 		// When overlay is active, route all other keys to it.
