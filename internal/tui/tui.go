@@ -219,6 +219,31 @@ func runPipelineCmd(ctx context.Context, run *PipelineRun) tea.Cmd {
 	}
 }
 
+// brokerEventChatMessage returns a human-readable status string for broker
+// events that should appear in chat. Returns empty for events that don't
+// warrant a chat message.
+func brokerEventChatMessage(msg pipeline.BrokerEventMsg) string {
+	e := msg.Event
+	stage := string(e.Stage)
+	switch e.Type {
+	case broker.EventStageStarted:
+		return "stage started: " + stage
+	case broker.EventStageCompleted:
+		return "stage completed: " + stage
+	case broker.EventStageFailed:
+		return "stage failed: " + stage
+	case broker.EventGateApproved:
+		return "gate approved: " + stage
+	case broker.EventGateRejected:
+		return "gate rejected: " + stage
+	case broker.EventTaskCompleted, broker.EventTaskFailed:
+		// Handled by PipelineCompleteMsg/PipelineErrorMsg to avoid duplicates.
+		return ""
+	default:
+		return ""
+	}
+}
+
 // recalcSizes sets child model sizes based on current dimensions and whether
 // the pipeline panel is visible.
 func (m *Model) recalcSizes() {
@@ -352,6 +377,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case pipeline.BrokerEventMsg:
+		// Post stage progress to chat so the user sees what's happening.
+		if statusMsg := brokerEventChatMessage(msg); statusMsg != "" {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: statusMsg, Time: time.Now(),
+			})
+		}
 		if m.pipeline != nil {
 			var cmd tea.Cmd
 			p := *m.pipeline

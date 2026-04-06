@@ -39,6 +39,7 @@ type Manager struct {
 	mu     sync.RWMutex
 	procs  map[string]*managedProcess
 	events chan Event
+	output *os.File // if set, child stdout/stderr go here instead of os.Stdout/os.Stderr
 }
 
 // NewManager creates a process manager with a buffered events channel.
@@ -47,6 +48,17 @@ func NewManager() *Manager {
 		procs:  make(map[string]*managedProcess),
 		events: make(chan Event, 16),
 	}
+}
+
+// WithOutput sets a file for child process stdout/stderr. Without this,
+// children inherit os.Stdout/os.Stderr which may be the terminal.
+// This is needed when the TUI has restored terminal I/O but child
+// processes should still write to a log file. Must be called before Start.
+func (m *Manager) WithOutput(f *os.File) *Manager {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.output = f
+	return m
 }
 
 // Events returns the read-only channel of process exit events.
@@ -75,8 +87,13 @@ func (m *Manager) Start(ctx context.Context, name string, env []string, dir stri
 	// Plain exec.Command (not CommandContext) so the caller's context
 	// doesn't kill long-lived children. Stop() handles graceful shutdown.
 	c := exec.Command(cmd, args...)
-	c.Stdout = os.Stdout
-	c.Stderr = os.Stderr
+	if m.output != nil {
+		c.Stdout = m.output
+		c.Stderr = m.output
+	} else {
+		c.Stdout = os.Stdout
+		c.Stderr = os.Stderr
+	}
 	if dir != "" {
 		c.Dir = dir
 	}

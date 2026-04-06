@@ -118,7 +118,7 @@ func cmdTUI(ctx context.Context) error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	mgr := substrate.NewManager(cfg)
+	mgr := substrate.NewManager(cfg).WithLogOutput(logFile)
 	weStarted := false
 
 	// Start substrate if it's not already running.
@@ -147,7 +147,7 @@ func cmdTUI(ctx context.Context) error {
 	restoreIO()
 
 	setupFunc := func(ctx context.Context, ticketID string) (*tui.PipelineRun, error) {
-		setup, err := SetupPipeline(ctx, cfg, mgr)
+		setup, err := SetupPipeline(ctx, cfg, mgr, logFile)
 		if err != nil {
 			return nil, err
 		}

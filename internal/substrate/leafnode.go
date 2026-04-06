@@ -20,8 +20,9 @@ import (
 // getpeername() on its stdin — which fails with pipes but works with
 // real TCP sockets. This is standard POSIX and portable across *nix.
 type Leafnode struct {
-	cfg      *config.Config
-	listener net.Listener
+	cfg       *config.Config
+	listener  net.Listener
+	logOutput *os.File // if set, child stderr goes here instead of os.Stderr
 
 	mu       sync.Mutex  // guards procs and stopping flag
 	procs    []*exec.Cmd // tracked child processes
@@ -160,7 +161,11 @@ func (l *Leafnode) handleConnection(conn net.Conn, confPath string) {
 	cmd := exec.Command(l.cfg.LeafnodeBin, "-e", "-d", l.spoolDir(), "-F", confPath)
 	cmd.Stdin = file
 	cmd.Stdout = file
-	cmd.Stderr = os.Stderr
+	if l.logOutput != nil {
+		cmd.Stderr = l.logOutput
+	} else {
+		cmd.Stderr = os.Stderr
+	}
 	// LEAFNODE_CONF_DIR prevents leafnode 2.x from defaulting to its
 	// read-only nix store path for config lookups.
 	cmd.Env = append(os.Environ(), "LEAFNODE_CONF_DIR="+filepath.Dir(confPath))

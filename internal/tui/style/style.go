@@ -18,7 +18,7 @@ var (
 	StageCompletedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("10")) // green
 	StageFailedStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))  // red
 	StageGatedStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("13")) // magenta
-	StageSelectedStyle  = lipgloss.NewStyle().Bold(true)
+	StageSelectedStyle  = lipgloss.NewStyle().Bold(true).Reverse(true)
 
 	// Gate indicators.
 	GateApprovedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("10")) // green

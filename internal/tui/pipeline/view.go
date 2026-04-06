@@ -100,7 +100,11 @@ func (m Model) renderOverview() string {
 		// Calculate dot leader length.
 		// "  {icon} {name} " = 2 + iconWidth(~1) + 1 + len(name) + 1
 		// We use lipgloss.Width for the icon since it may contain ANSI codes.
-		prefix := "  " + icon + " "
+		cursor := "  "
+		if i == m.cursor {
+			cursor = "> "
+		}
+		prefix := cursor + icon + " "
 		prefixWidth := lipgloss.Width(prefix) + len(name) + 1
 		rightWidth := lipgloss.Width(right)
 
