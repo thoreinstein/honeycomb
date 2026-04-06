@@ -37,6 +37,14 @@ func NewManager(cfg *config.Config) *Manager {
 	}
 }
 
+// WithLogOutput directs child process output (leafnode stderr) to the given
+// file instead of os.Stderr. Call before Up. This prevents leafnode's debug
+// output from corrupting the TUI after restoreIO gives the terminal back.
+func (m *Manager) WithLogOutput(f *os.File) *Manager {
+	m.leafnode.logOutput = f
+	return m
+}
+
 // Up starts all substrate services in order: Dolt → ngircd → leafnode.
 // Each service is health-checked after starting. If any service fails,
 // already-started services are rolled back (stopped in reverse order).
