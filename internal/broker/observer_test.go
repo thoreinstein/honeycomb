@@ -1,0 +1,67 @@
+package broker
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/theappiary/honeycomb/internal/broker/process"
+	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+func TestBroker_EmitToMultipleObservers(t *testing.T) {
+	procMgr := process.NewManager()
+	o1 := NewObserver(64)
+	o2 := NewObserver(64)
+	b := NewBroker(procMgr, defaultStages).
+		WithObserver(o1).
+		WithObserver(o2)
+
+	e := BrokerEvent{
+		Type:      EventStageStarted,
+		TaskID:    "task-1",
+		TicketID:  "ticket-42",
+		State:     task.StateRunning,
+		Stage:     protocol.StageRefine,
+		Timestamp: time.Now(),
+	}
+	b.emit(e)
+
+	select {
+	case got := <-o1.Events():
+		assert.Equal(t, e, got)
+	case <-time.After(time.Second):
+		t.Fatal("timeout on o1")
+	}
+
+	select {
+	case got := <-o2.Events():
+		assert.Equal(t, e, got)
+	case <-time.After(time.Second):
+		t.Fatal("timeout on o2")
+	}
+}
+
+func TestBroker_EmitNoObservers(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages)
+
+	// Should not panic.
+	b.emit(BrokerEvent{Type: EventStageStarted})
+}
+
+func TestBroker_EmitDropsWhenFull(t *testing.T) {
+	procMgr := process.NewManager()
+	o := NewObserver(1)
+	b := NewBroker(procMgr, defaultStages).WithObserver(o)
+
+	// Fill the buffer.
+	b.emit(BrokerEvent{Type: EventStageStarted, TaskID: "task-1"})
+	// Second emit should not block.
+	b.emit(BrokerEvent{Type: EventStageFailed, TaskID: "task-1"})
+
+	// Only the first event should be in the channel.
+	got := <-o.Events()
+	assert.Equal(t, EventStageStarted, got.Type)
+}

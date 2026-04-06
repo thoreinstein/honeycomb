@@ -85,6 +85,7 @@ type Broker struct {
 	stageRunner     func(protocol.Stage) string // resolves runner name per stage
 	stagePrompt     func(protocol.Stage) string // resolves prompt path per stage
 	gatePrompt      func(protocol.Stage) string // resolves gate prompt path per stage
+	observers       []*Observer                 // optional event observers for TUI
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
@@ -226,6 +227,24 @@ func (b *Broker) WithStagePrompt(fn func(protocol.Stage) string) *Broker {
 func (b *Broker) WithGatePrompt(fn func(protocol.Stage) string) *Broker {
 	b.gatePrompt = fn
 	return b
+}
+
+// WithObserver adds an event observer. Events are sent via non-blocking
+// channel sends — slow consumers miss events.
+func (b *Broker) WithObserver(o *Observer) *Broker {
+	b.observers = append(b.observers, o)
+	return b
+}
+
+// emit sends an event to all registered observers. Non-blocking — if an
+// observer's channel is full, the event is dropped.
+func (b *Broker) emit(e BrokerEvent) {
+	for _, o := range b.observers {
+		select {
+		case o.ch <- e:
+		default:
+		}
+	}
 }
 
 // Submit creates a new task for the given ticket and puts it in QUEUED state.
