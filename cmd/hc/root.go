@@ -9,7 +9,9 @@ import (
 	"github.com/spf13/cobra"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/theappiary/honeycomb/internal/config"
 	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui"
 )
 
@@ -60,9 +62,44 @@ func isTerminal() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
-// cmdTUI launches the interactive Bubbletea TUI.
-func cmdTUI(_ context.Context) error {
+// cmdTUI starts the substrate (if not already running), then launches
+// the interactive Bubbletea TUI. Tears down the substrate on exit if
+// we started it.
+func cmdTUI(ctx context.Context) error {
+	cfg, err := config.Resolve()
+	if err != nil {
+		return err
+	}
+
+	if err := cfg.EnsureDataDirs(); err != nil {
+		return err
+	}
+
+	mgr := substrate.NewManager(cfg)
+	weStarted := false
+
+	// Start substrate if it's not already running.
+	if !isSubstrateRunning(cfg) {
+		lockFile, err := acquireLock(cfg)
+		if err != nil {
+			return err
+		}
+		defer lockFile.Close() //nolint:errcheck
+
+		if err := mgr.Up(ctx); err != nil {
+			return fmt.Errorf("substrate up: %w", err)
+		}
+		weStarted = true
+		defer func() {
+			if err := mgr.Down(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "substrate down: %v\n", err)
+			}
+		}()
+	}
+
 	p := tea.NewProgram(tui.New())
-	_, err := p.Run()
+	_, err = p.Run()
+
+	_ = weStarted // will be used for status display in later tickets
 	return err
 }
