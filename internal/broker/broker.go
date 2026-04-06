@@ -453,6 +453,7 @@ func (b *Broker) ensureWorktree(ctx context.Context, t *task.Task) (string, bool
 			hclog.FromContext(ctx).ErrorContext(ctx, "worktree creation failed",
 				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 			return "", false
 		}
 		b.worktrees[t.ID] = branch
@@ -498,6 +499,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		event.ExitCode = -1
 		delete(b.gateResultIDs, t.ID)
 		t.Transition(task.EventGateRejected) //nolint:errcheck
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 		return
 	}
 
@@ -543,6 +545,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		event.ExitCode = -1
 		delete(b.gateResultIDs, t.ID)
 		t.Transition(task.EventGateRejected) //nolint:errcheck
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 		return
 	}
 
@@ -563,10 +566,12 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		event.ExitCode = -1
 		delete(b.gateResultIDs, t.ID)
 		t.Transition(task.EventGateRejected) //nolint:errcheck
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 	} else {
 		logger.InfoContext(ctx, "gate review started",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		b.procs[name] = t.ID
+		b.emit(BrokerEvent{Type: EventGateStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 	}
 }
 
@@ -595,6 +600,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		if err := t.Transition(task.EventStageStarted); err != nil {
 			continue
 		}
+		b.emit(BrokerEvent{Type: EventStageStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 
 		// Create/reuse worktree BEFORE posting assignment so the
 		// branch name is available for the X-Honeycomb-Branch header.
@@ -612,12 +618,14 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 				logger.ErrorContext(ctx, "assignment posting failed",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 				continue
 			}
 			if assignMsgID == "" {
 				logger.ErrorContext(ctx, "assignment posting returned empty message-id",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 				continue
 			}
 			agentArgs = []string{assignMsgID}
@@ -629,6 +637,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 				// Clean up worktree on process start failure to prevent leaks.
 				if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 					if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
@@ -658,6 +667,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 	for id, t := range b.tasks {
 		if t.State == task.StateFailed {
 			logger.ErrorContext(ctx, "task failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+			b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 			b.failed++
 		}
 		if t.State == task.StateCompleted || t.State == task.StateFailed {
@@ -707,6 +717,10 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				t.ParentMsgID = resultID
 			}
 			t.Transition(task.EventGateApproved) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "approved", Timestamp: time.Now()})
+			if t.State == task.StateCompleted {
+				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+			}
 			logger.InfoContext(ctx, "gate approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
@@ -721,12 +735,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				}
 				delete(b.gateResultIDs, t.ID)
 				t.Transition(task.EventStageRetry) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, GateResult: "rejected", RetryCount: t.RetryCount, Timestamp: time.Now()})
 				logger.InfoContext(ctx, "gate rejected, retrying",
 					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 					"retry_count", t.RetryCount, "max_retries", maxRetries)
 			} else {
 				delete(b.gateResultIDs, t.ID)
 				t.Transition(task.EventGateRejected) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, GateResult: "rejected", RetryCount: t.RetryCount, Timestamp: time.Now()})
 				logger.ErrorContext(ctx, "gate rejected, retries exhausted",
 					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 					hclog.KeyExitCode, event.ExitCode, "retry_count", t.RetryCount)
@@ -742,9 +758,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	if t.State == task.StateRunning {
 		if event.ExitCode == 0 {
 			t.Transition(task.EventStageComplete) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventStageCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 			logger.InfoContext(ctx, "stage completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
 		} else {
 			t.Transition(task.EventStageFailed) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 			logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
 		}
 	}
@@ -768,19 +786,24 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			if err := t.Transition(task.EventRouteDecision); err != nil {
 				logger.ErrorContext(ctx, "evaluator transition to routing failed",
 					hclog.KeyRunID, t.ID, hclog.KeyError, err)
-			} else if err := t.Transition(task.EventRouteDecision,
-				task.WithTargetStage(target)); err != nil {
-				logger.ErrorContext(ctx, "evaluator routing to target failed",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, target, hclog.KeyError, err)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
 			} else {
-				logger.InfoContext(ctx, "routing rule matched",
-					hclog.KeyRunID, t.ID,
-					hclog.KeyTicketID, t.TicketID,
-					"from_stage", string(fromStage),
-					"to_stage", string(target),
-					"reason", reason,
-				)
+				b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+				if err := t.Transition(task.EventRouteDecision,
+					task.WithTargetStage(target)); err != nil {
+					logger.ErrorContext(ctx, "evaluator routing to target failed",
+						hclog.KeyRunID, t.ID, hclog.KeyStage, target, hclog.KeyError, err)
+					t.Transition(task.EventStageFailed) //nolint:errcheck
+					b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+				} else {
+					b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
+					logger.InfoContext(ctx, "routing rule matched",
+						hclog.KeyRunID, t.ID,
+						hclog.KeyTicketID, t.TicketID,
+						"from_stage", string(fromStage),
+						"to_stage", string(target),
+						"reason", reason,
+					)
+				}
 			}
 
 			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
@@ -800,10 +823,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// call to a goroutine so the event loop keeps draining process exits.
 	// Skip for gate rejections — gates are terminal decisions.
 	if t.State == task.StateFailed && !gateRejected && b.coord != nil {
+		fromStage := t.Stage
 		if err := t.Transition(task.EventRouteDecision); err != nil {
 			logger.ErrorContext(ctx, "transition to routing failed",
 				hclog.KeyRunID, t.ID, hclog.KeyError, err)
 		} else {
+			b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 			req := coordinator.RoutingRequest{
 				TaskID:      t.ID,
 				TicketID:    t.TicketID,
@@ -838,6 +863,10 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				t.ParentMsgID = resultID
 			}
 			t.Transition(task.EventGateApproved) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "auto-approved", Timestamp: time.Now()})
+			if t.State == task.StateCompleted {
+				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+			}
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		} else {
@@ -861,6 +890,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
 
 		if err := t.Transition(task.EventStageStarted); err == nil {
+			b.emit(BrokerEvent{Type: EventStageStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 			// Create/reuse worktree BEFORE posting assignment.
 			dir, wtOK := b.ensureWorktree(ctx, t)
 			_ = wtOK // if failed, t.State is already FAILED and dispatch is skipped below
@@ -874,10 +904,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					logger.ErrorContext(ctx, "assignment posting failed",
 						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
+					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 				} else if assignMsgID == "" {
 					logger.ErrorContext(ctx, "assignment posting returned empty message-id",
 						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
+					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 				} else {
 					agentArgs = []string{assignMsgID}
 				}
@@ -889,6 +921,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 					logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
+					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 					// Clean up worktree on process start failure to prevent leaks.
 					if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 						if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
@@ -919,6 +952,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// This runs unconditionally so no early-return path can skip cleanup.
 	if t.State == task.StateFailed {
 		logger.ErrorContext(ctx, "task failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+		b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 		b.failed++
 	}
 	if t.State == task.StateCompleted {
@@ -969,12 +1003,15 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 			hclog.KeyError, routeErr,
 		)
 		t.Transition(task.EventStageFailed) //nolint:errcheck
+		b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 	} else if err := t.Transition(task.EventRouteDecision,
 		task.WithTargetStage(decision.TargetStage)); err != nil {
 		logger.ErrorContext(ctx, "routing to target stage failed",
 			hclog.KeyRunID, t.ID, hclog.KeyStage, decision.TargetStage, hclog.KeyError, err)
 		t.Transition(task.EventStageFailed) //nolint:errcheck
+		b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 	} else {
+		b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: req.FailedStage, Timestamp: time.Now()})
 		logger.InfoContext(ctx, "coordinator routed task",
 			hclog.KeyRunID, t.ID,
 			hclog.KeyTicketID, t.TicketID,
