@@ -7,7 +7,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 	"github.com/theappiary/honeycomb/internal/tui/style"
@@ -27,7 +26,6 @@ type Model struct {
 	chat     chat.Model
 	pipeline *pipeline.Model // nil when no pipeline visible
 	focus    Focus
-	observer *broker.Observer // stored to re-issue StartListening
 	width    int
 	height   int
 	ready    bool
@@ -87,7 +85,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pipeline.PipelineStartMsg:
 		p := pipeline.New(msg.Config, msg.RunID, msg.TicketID, msg.NNTPAddr, msg.Observer)
 		m.pipeline = &p
-		m.observer = msg.Observer
 		m.focus = FocusPipeline
 		m.recalcSizes()
 		m.chat.Blur()
@@ -95,8 +92,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case pipeline.PipelineDismissMsg:
+		if m.pipeline != nil {
+			m.pipeline.Close()
+		}
 		m.pipeline = nil
-		m.observer = nil
 		m.focus = FocusChat
 		m.recalcSizes()
 		cmd := m.chat.Focus()

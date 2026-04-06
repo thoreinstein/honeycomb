@@ -75,13 +75,12 @@ func (m Model) renderOverview() string {
 	// Border consumes 2 chars on each side.
 	const borderH = 2
 	innerWidth := m.width - borderH
-	if innerWidth < 20 {
-		innerWidth = 40
+	if innerWidth < 1 {
+		innerWidth = 1
 	}
 
-	header := fmt.Sprintf(" Pipeline: %s ", m.ticketID)
-
 	var lines []string
+	lines = append(lines, fmt.Sprintf(" Pipeline: %s", m.ticketID))
 	lines = append(lines, "")
 
 	for i, si := range m.stages {
@@ -146,47 +145,15 @@ func (m Model) renderOverview() string {
 		BorderRight(true).
 		Render(body)
 
-	// Inject the header into the top border.
-	if len(header) > 0 && len(panel) > 0 {
-		panel = injectBorderTitle(panel, header)
-	}
-
 	return panel
-}
-
-// injectBorderTitle replaces part of the first line of a bordered panel with
-// a title string, keeping the rounded border characters intact.
-func injectBorderTitle(panel, title string) string {
-	lines := strings.SplitN(panel, "\n", 2)
-	if len(lines) == 0 {
-		return panel
-	}
-
-	top := []rune(lines[0])
-	titleRunes := []rune(title)
-
-	// Start injecting after the border corner + one border char.
-	const insertAt = 2
-	if len(top) < insertAt+len(titleRunes) {
-		return panel
-	}
-
-	for i, r := range titleRunes {
-		top[insertAt+i] = r
-	}
-
-	if len(lines) == 2 {
-		return string(top) + "\n" + lines[1]
-	}
-	return string(top)
 }
 
 // renderDetail renders the drill-in detail view for a single stage.
 func (m Model) renderDetail() string {
 	const borderH = 2
 	innerWidth := m.width - borderH
-	if innerWidth < 20 {
-		innerWidth = 40
+	if innerWidth < 1 {
+		innerWidth = 1
 	}
 
 	header := fmt.Sprintf(" %s ", m.detailStage)

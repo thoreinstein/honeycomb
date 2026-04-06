@@ -13,14 +13,20 @@ import (
 
 // StartListening returns a tea.Cmd that blocks on the observer channel
 // and returns one BrokerEventMsg. The caller must re-issue StartListening
-// after each message to continue draining events.
-func StartListening(obs *broker.Observer) tea.Cmd {
+// after each message to continue draining events. The done channel allows
+// the root model to unblock the goroutine when the pipeline panel is
+// dismissed, preventing goroutine leaks.
+func StartListening(obs *broker.Observer, done <-chan struct{}) tea.Cmd {
 	return func() tea.Msg {
-		ev, ok := <-obs.Events()
-		if !ok {
+		select {
+		case ev, ok := <-obs.Events():
+			if !ok {
+				return nil
+			}
+			return BrokerEventMsg{Event: ev}
+		case <-done:
 			return nil
 		}
-		return BrokerEventMsg{Event: ev}
 	}
 }
 

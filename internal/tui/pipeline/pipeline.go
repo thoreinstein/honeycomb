@@ -70,6 +70,7 @@ type Model struct {
 	ticketID    string
 	nntpAddr    string
 	observer    *broker.Observer
+	done        chan struct{} // closed on dismiss to unblock StartListening
 	width       int
 	height      int
 }
@@ -108,6 +109,17 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 		ticketID: ticketID,
 		nntpAddr: nntpAddr,
 		observer: obs,
+		done:     make(chan struct{}),
+	}
+}
+
+// Close signals the listener goroutine to stop. Safe to call multiple times.
+func (m Model) Close() {
+	select {
+	case <-m.done:
+		// already closed
+	default:
+		close(m.done)
 	}
 }
 
@@ -119,9 +131,13 @@ const detailHeaderLines = 3
 func (m Model) SetSize(w, h int) Model {
 	m.width = w
 	m.height = h
-	// Border consumes 2 rows; the detail header consumes additional lines.
+	// Border consumes 2 rows/cols; the detail header consumes additional lines.
 	const borderH = 2
-	m.detail.SetWidth(w - borderH)
+	vpWidth := w - borderH
+	if vpWidth < 1 {
+		vpWidth = 1
+	}
+	m.detail.SetWidth(vpWidth)
 	vpHeight := h - borderH - detailHeaderLines
 	if vpHeight < 1 {
 		vpHeight = 1
@@ -133,7 +149,7 @@ func (m Model) SetSize(w, h int) Model {
 // Init returns commands to start listening for broker events and ticking the
 // elapsed timers.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(StartListening(m.observer), tickCmd())
+	return tea.Batch(StartListening(m.observer, m.done), tickCmd())
 }
 
 // Update processes incoming messages — broker events drive the stage state
@@ -144,11 +160,11 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case BrokerEventMsg:
 		// Ignore events from other pipeline runs.
 		if msg.Event.TicketID != "" && msg.Event.TicketID != m.ticketID {
-			return m, StartListening(m.observer)
+			return m, StartListening(m.observer, m.done)
 		}
 		idx, ok := m.stageIdx[msg.Event.Stage]
 		if !ok {
-			return m, StartListening(m.observer)
+			return m, StartListening(m.observer, m.done)
 		}
 		s := &m.stages[idx]
 
@@ -183,7 +199,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			// No stage state change needed.
 		}
 
-		return m, StartListening(m.observer)
+		return m, StartListening(m.observer, m.done)
 
 	case TickMsg:
 		for i := range m.stages {
