@@ -455,7 +455,7 @@ func (b *Broker) ensureWorktree(ctx context.Context, t *task.Task) (string, bool
 			hclog.FromContext(ctx).ErrorContext(ctx, "worktree creation failed",
 				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 			return "", false
 		}
 		b.worktrees[t.ID] = branch
@@ -620,14 +620,14 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 				logger.ErrorContext(ctx, "assignment posting failed",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
-				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 				continue
 			}
 			if assignMsgID == "" {
 				logger.ErrorContext(ctx, "assignment posting returned empty message-id",
 					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
-				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 				continue
 			}
 			agentArgs = []string{assignMsgID}
@@ -639,7 +639,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
-				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 				// Clean up worktree on process start failure to prevent leaks.
 				if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 					if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
@@ -761,11 +761,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	if t.State == task.StateRunning {
 		if event.ExitCode == 0 {
 			t.Transition(task.EventStageComplete) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventStageCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+			b.emit(BrokerEvent{Type: EventStageCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 			logger.InfoContext(ctx, "stage completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
 		} else {
 			t.Transition(task.EventStageFailed) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 			logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
 		}
 	}
@@ -908,12 +908,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					logger.ErrorContext(ctx, "assignment posting failed",
 						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 				} else if assignMsgID == "" {
 					logger.ErrorContext(ctx, "assignment posting returned empty message-id",
 						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 				} else {
 					agentArgs = []string{assignMsgID}
 				}
@@ -925,7 +925,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 					logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 					t.Transition(task.EventStageFailed) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 					// Clean up worktree on process start failure to prevent leaks.
 					if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 						if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {

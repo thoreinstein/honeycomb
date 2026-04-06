@@ -124,3 +124,32 @@ done:
 	assert.Equal(t, len(defaultStages), started, "expected one StageStarted per stage")
 	assert.Equal(t, len(defaultStages), completed, "expected one StageCompleted per stage")
 }
+
+func TestBroker_MessageIDPropagates(t *testing.T) {
+	procMgr := process.NewManager()
+	o := NewObserver(64)
+	b := NewBroker(procMgr, defaultStages).WithObserver(o)
+
+	// Seed a stageResultID for the task.
+	const taskID = "task-msg-1"
+	const wantMsgID = "<test-123@honeycomb.local>"
+	b.stageResultIDs[taskID] = wantMsgID
+
+	b.emit(BrokerEvent{
+		Type:      EventStageCompleted,
+		TaskID:    taskID,
+		TicketID:  "ticket-99",
+		State:     task.StateCompleted,
+		Stage:     protocol.StageRefine,
+		MessageID: b.stageResultIDs[taskID],
+		Timestamp: time.Now(),
+	})
+
+	select {
+	case got := <-o.Events():
+		assert.Equal(t, EventStageCompleted, got.Type)
+		assert.Equal(t, wantMsgID, got.MessageID, "MessageID should propagate through observer")
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for observer event")
+	}
+}
