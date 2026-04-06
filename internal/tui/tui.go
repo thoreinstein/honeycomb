@@ -36,10 +36,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.chat.SetSize(m.width, m.height)
+		m.chat = m.chat.SetSize(m.width, m.height)
 		if !m.ready {
 			m.ready = true
-			m.chat.AddMessage(chat.Message{
+			m.chat = m.chat.AddMessage(chat.Message{
 				Role:    "system",
 				Content: "honeycomb — type /help for commands, or just start talking",
 				Time:    time.Now(),

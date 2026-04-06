@@ -55,7 +55,7 @@ func New() Model {
 // SetSize updates the model dimensions and recalculates child component sizes.
 // Textarea gets textareaHeight rows, the separator gets separatorHeight row,
 // and the viewport fills the remaining height.
-func (m *Model) SetSize(width, height int) {
+func (m Model) SetSize(width, height int) Model {
 	m.width = width
 	m.height = height
 
@@ -70,14 +70,16 @@ func (m *Model) SetSize(width, height int) {
 	m.textarea.SetHeight(textareaHeight)
 
 	m.renderMessages()
+	return m
 }
 
 // AddMessage appends a message to the history, re-renders the viewport, and
 // scrolls to the bottom so the newest message is visible.
-func (m *Model) AddMessage(msg Message) {
+func (m Model) AddMessage(msg Message) Model {
 	m.messages = append(m.messages, msg)
 	m.renderMessages()
 	m.viewport.GotoBottom()
+	return m
 }
 
 // renderMessages rebuilds the viewport content string from all messages,
@@ -120,7 +122,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		if msg.String() == "enter" {
 			input := strings.TrimSpace(m.textarea.Value())
 			if input != "" {
-				m.AddMessage(Message{
+				m = m.AddMessage(Message{
 					Role:    "user",
 					Content: input,
 					Time:    time.Now(),
