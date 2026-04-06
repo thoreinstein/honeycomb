@@ -89,26 +89,17 @@ func cmdTUI(ctx context.Context) error {
 	}
 	defer logFile.Close() //nolint:errcheck
 
-	// Save original fd 1 and 2 before overwriting them.
-	savedStdoutFd, err := syscall.Dup(1)
+	restoreIO, err := redirectIO(logFile)
 	if err != nil {
-		return fmt.Errorf("save stdout fd: %w", err)
-	}
-	savedStderrFd, err := syscall.Dup(2)
-	if err != nil {
-		syscall.Close(savedStdoutFd) //nolint:errcheck
-		return fmt.Errorf("save stderr fd: %w", err)
+		return err
 	}
 
-	// Swap Go-level variables and file descriptors to log file.
-	origStdout, origStderr := os.Stdout, os.Stderr
-	os.Stdout = logFile
-	os.Stderr = logFile
-	syscall.Dup2(int(logFile.Fd()), 1) //nolint:errcheck
-	syscall.Dup2(int(logFile.Fd()), 2) //nolint:errcheck
-
-	// Re-point slog at the log file.
-	logger := hclog.New(logFile, hclog.Options{Level: slog.LevelInfo})
+	// Re-point slog at the log file, preserving --verbose and --json flags.
+	logOpts := hclog.Options{Level: slog.LevelInfo, JSON: jsonFlag}
+	if verbose {
+		logOpts.Level = slog.LevelDebug
+	}
+	logger := hclog.New(logFile, logOpts)
 	slog.SetDefault(logger)
 	ctx = hclog.NewContext(ctx, logger)
 
@@ -119,13 +110,13 @@ func cmdTUI(ctx context.Context) error {
 	if !isSubstrateRunning(cfg) {
 		lockFile, err := acquireLock(cfg)
 		if err != nil {
-			os.Stdout, os.Stderr = origStdout, origStderr
+			restoreIO()
 			return err
 		}
 		defer lockFile.Close() //nolint:errcheck
 
 		if err := mgr.Up(ctx); err != nil {
-			os.Stdout, os.Stderr = origStdout, origStderr
+			restoreIO()
 			return fmt.Errorf("substrate up: %w", err)
 		}
 		weStarted = true
@@ -138,16 +129,46 @@ func cmdTUI(ctx context.Context) error {
 
 	// Restore stdout/stderr for bubbletea — it needs the real terminal.
 	// Child processes already spawned still hold the log file fd.
-	os.Stdout = origStdout
-	os.Stderr = origStderr
-	syscall.Dup2(savedStdoutFd, 1) //nolint:errcheck
-	syscall.Dup2(savedStderrFd, 2) //nolint:errcheck
-	syscall.Close(savedStdoutFd)   //nolint:errcheck
-	syscall.Close(savedStderrFd)   //nolint:errcheck
+	restoreIO()
 
 	p := tea.NewProgram(tui.New())
 	_, err = p.Run()
 
 	_ = weStarted // will be used for status display in later tickets
 	return err
+}
+
+// redirectIO saves stdout/stderr (both Go variables and fd 1/2), redirects
+// them to dest, and returns a restore function that puts everything back.
+// The restore function is safe to call multiple times.
+func redirectIO(dest *os.File) (restore func(), err error) {
+	savedOut, err := syscall.Dup(1)
+	if err != nil {
+		return nil, fmt.Errorf("save stdout fd: %w", err)
+	}
+	savedErr, err := syscall.Dup(2)
+	if err != nil {
+		syscall.Close(savedOut) //nolint:errcheck
+		return nil, fmt.Errorf("save stderr fd: %w", err)
+	}
+
+	origStdout, origStderr := os.Stdout, os.Stderr
+	os.Stdout = dest
+	os.Stderr = dest
+	syscall.Dup2(int(dest.Fd()), 1) //nolint:errcheck
+	syscall.Dup2(int(dest.Fd()), 2) //nolint:errcheck
+
+	restored := false
+	return func() {
+		if restored {
+			return
+		}
+		restored = true
+		os.Stdout = origStdout
+		os.Stderr = origStderr
+		syscall.Dup2(savedOut, 1) //nolint:errcheck
+		syscall.Dup2(savedErr, 2) //nolint:errcheck
+		syscall.Close(savedOut)   //nolint:errcheck
+		syscall.Close(savedErr)   //nolint:errcheck
+	}, nil
 }
