@@ -158,7 +158,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 
 	case BrokerEventMsg:
-		// Ignore events from other pipeline runs.
+		// Ignore events for other tickets.
 		if msg.Event.TicketID != "" && msg.Event.TicketID != m.ticketID {
 			return m, StartListening(m.observer, m.done)
 		}
@@ -210,6 +210,11 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, tickCmd()
 
 	case ArticleFetchedMsg:
+		// Ignore stale fetch results if user navigated away or drilled into
+		// a different stage while the fetch was in-flight.
+		if m.mode != ViewDetail || msg.Stage != m.detailStage {
+			return m, nil
+		}
 		if msg.Err != nil {
 			m.detail.SetContent(fmt.Sprintf("Error: %v", msg.Err))
 		} else {
@@ -234,6 +239,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				if m.cursor < len(m.stages) && m.stages[m.cursor].MessageID != "" {
 					m.mode = ViewDetail
 					m.detailStage = m.stages[m.cursor].Name
+					m.detail.SetContent("Loading\u2026")
+					m.detail.GotoTop()
 					return m, fetchArticleCmd(m.nntpAddr, m.stages[m.cursor].MessageID, m.stages[m.cursor].Name)
 				}
 			case "esc":

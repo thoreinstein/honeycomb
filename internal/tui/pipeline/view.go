@@ -136,9 +136,14 @@ func (m Model) renderOverview() string {
 
 	body := strings.Join(lines, "\n")
 
+	innerHeight := m.height - borderH
+	if innerHeight < 1 {
+		innerHeight = 1
+	}
+
 	panel := style.PanelBorderStyle.
 		Width(innerWidth).
-		Height(m.height - borderH).
+		Height(innerHeight).
 		BorderTop(true).
 		BorderBottom(true).
 		BorderLeft(true).
@@ -155,6 +160,10 @@ func (m Model) renderDetail() string {
 	if innerWidth < 1 {
 		innerWidth = 1
 	}
+	innerHeight := m.height - borderH
+	if innerHeight < 1 {
+		innerHeight = 1
+	}
 
 	header := fmt.Sprintf(" %s ", m.detailStage)
 	hint := style.StagePendingStyle.Render("Esc to return")
@@ -163,7 +172,7 @@ func (m Model) renderDetail() string {
 
 	panel := style.PanelBorderStyle.
 		Width(innerWidth).
-		Height(m.height - borderH).
+		Height(innerHeight).
 		BorderTop(true).
 		BorderBottom(true).
 		BorderLeft(true).
