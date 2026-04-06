@@ -21,12 +21,15 @@ type Message struct {
 
 // Model is the Bubble Tea model for the chat UI. It holds a viewport for
 // message history, a textarea for user input, and the accumulated messages.
+// The textarea is stored as a pointer because bubbles v2 textarea uses
+// pointer receivers for mutations (Focus, Reset, SetValue, SetWidth, etc.).
 type Model struct {
 	viewport viewport.Model
-	textarea textarea.Model
+	textarea *textarea.Model
 	messages []Message
 	width    int
 	height   int
+	focusCmd tea.Cmd // stored from Focus() in New(), returned by Init()
 }
 
 const (
@@ -43,13 +46,18 @@ func New() Model {
 	ta.ShowLineNumbers = false
 	ta.SetHeight(textareaHeight)
 
+	// Focus must be called on the pointer before the value is copied
+	// into the Model — Focus is a pointer receiver that sets internal state.
+	focusCmd := ta.Focus()
+
 	vp := viewport.New()
 	vp.SoftWrap = true
 
 	return Model{
 		viewport: vp,
-		textarea: ta,
+		textarea: &ta,
 		messages: []Message{},
+		focusCmd: focusCmd,
 	}
 }
 
@@ -107,9 +115,9 @@ func (m *Model) renderMessages() {
 	m.viewport.SetContent(sb.String())
 }
 
-// Init returns the textarea's init command (starts the cursor blink animation).
+// Init returns the cursor blink command captured during New().
 func (m Model) Init() tea.Cmd {
-	return m.textarea.Focus()
+	return m.focusCmd
 }
 
 // Update handles incoming messages. On Enter, if the textarea is non-empty the
@@ -135,7 +143,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	}
 
 	var taCmd tea.Cmd
-	m.textarea, taCmd = m.textarea.Update(msg)
+	ta, taCmd := m.textarea.Update(msg)
+	m.textarea = &ta
 	cmds = append(cmds, taCmd)
 
 	var vpCmd tea.Cmd
