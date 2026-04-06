@@ -111,12 +111,22 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 	}
 }
 
+// detailHeaderLines is the number of lines consumed by the detail view header
+// (stage name + hint + blank line) before the viewport content.
+const detailHeaderLines = 3
+
 // SetSize updates the model dimensions and recalculates the detail viewport.
 func (m Model) SetSize(w, h int) Model {
 	m.width = w
 	m.height = h
-	m.detail.SetWidth(w)
-	m.detail.SetHeight(h)
+	// Border consumes 2 rows; the detail header consumes additional lines.
+	const borderH = 2
+	m.detail.SetWidth(w - borderH)
+	vpHeight := h - borderH - detailHeaderLines
+	if vpHeight < 1 {
+		vpHeight = 1
+	}
+	m.detail.SetHeight(vpHeight)
 	return m
 }
 
@@ -132,6 +142,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 
 	case BrokerEventMsg:
+		// Ignore events from other pipeline runs.
+		if msg.Event.TicketID != "" && msg.Event.TicketID != m.ticketID {
+			return m, StartListening(m.observer)
+		}
 		idx, ok := m.stageIdx[msg.Event.Stage]
 		if !ok {
 			return m, StartListening(m.observer)

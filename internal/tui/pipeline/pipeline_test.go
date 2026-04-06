@@ -294,6 +294,32 @@ func TestUpdate_EscInOverviewDismisses(t *testing.T) {
 	assert.IsType(t, PipelineDismissMsg{}, msg)
 }
 
+func TestUpdate_BrokerEventIgnoresDifferentRun(t *testing.T) {
+	m := testModel() // ticketID = "ticket-1"
+
+	// Event from a different ticket should be ignored.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-other",
+		TaskID:    "task-other",
+		Timestamp: time.Now(),
+	}})
+
+	assert.Equal(t, StatePending, m.stages[0].State, "event from another run should be ignored")
+
+	// Event from the same ticket should be applied.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		TaskID:    "task-1",
+		Timestamp: time.Now(),
+	}})
+
+	assert.Equal(t, StateRunning, m.stages[0].State, "event from same run should apply")
+}
+
 func TestFormatDuration(t *testing.T) {
 	tests := []struct {
 		d    time.Duration
