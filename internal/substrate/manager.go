@@ -38,9 +38,15 @@ func NewManager(cfg *config.Config) *Manager {
 }
 
 // WithLogOutput directs child process output (leafnode stderr) to the given
-// file instead of os.Stderr. Call before Up. This prevents leafnode's debug
-// output from corrupting the TUI after restoreIO gives the terminal back.
+// file instead of os.Stderr. Must be called before Up — panics if called
+// after the substrate is running. This prevents leafnode's debug output
+// from corrupting the TUI after restoreIO gives the terminal back.
 func (m *Manager) WithLogOutput(f *os.File) *Manager {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.running {
+		panic("substrate: WithLogOutput must be called before Up")
+	}
 	m.leafnode.logOutput = f
 	return m
 }

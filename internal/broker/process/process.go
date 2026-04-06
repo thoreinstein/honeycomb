@@ -53,8 +53,10 @@ func NewManager() *Manager {
 // WithOutput sets a file for child process stdout/stderr. Without this,
 // children inherit os.Stdout/os.Stderr which may be the terminal.
 // This is needed when the TUI has restored terminal I/O but child
-// processes should still write to a log file.
+// processes should still write to a log file. Must be called before Start.
 func (m *Manager) WithOutput(f *os.File) *Manager {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.output = f
 	return m
 }

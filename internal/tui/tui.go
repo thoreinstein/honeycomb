@@ -236,10 +236,9 @@ func brokerEventChatMessage(msg pipeline.BrokerEventMsg) string {
 		return "gate approved: " + stage
 	case broker.EventGateRejected:
 		return "gate rejected: " + stage
-	case broker.EventTaskCompleted:
-		return "pipeline complete"
-	case broker.EventTaskFailed:
-		return "pipeline failed"
+	case broker.EventTaskCompleted, broker.EventTaskFailed:
+		// Handled by PipelineCompleteMsg/PipelineErrorMsg to avoid duplicates.
+		return ""
 	default:
 		return ""
 	}
