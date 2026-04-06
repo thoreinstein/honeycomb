@@ -4,6 +4,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -73,11 +75,12 @@ func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 func (m Model) overlayDimensions() (w, h int) {
 	w = m.width * 80 / 100
 	h = m.height * 70 / 100
-	if w < 1 {
-		w = 1
+	// Overlays need room for borders (2) and headers (2-3 lines).
+	if w < 3 {
+		w = 3
 	}
-	if h < 1 {
-		h = 1
+	if h < 5 {
+		h = 5
 	}
 	return
 }
@@ -109,6 +112,7 @@ func viewOverlay(ov any) string {
 
 // placeOverlay composites an overlay string on top of a background string,
 // centering the overlay and preserving the surrounding background content.
+// Uses ANSI-aware slicing to avoid corrupting styled output.
 func placeOverlay(bg, fg string, width, height int) string {
 	bgLines := strings.Split(bg, "\n")
 	fgLines := strings.Split(fg, "\n")
@@ -131,20 +135,30 @@ func placeOverlay(bg, fg string, width, height int) string {
 		startX = 0
 	}
 
-	// Overwrite background lines with overlay lines.
+	// Overwrite background lines with overlay lines, preserving bg prefix and suffix.
 	for i, fgLine := range fgLines {
 		y := startY + i
 		if y >= len(bgLines) {
 			break
 		}
-		bgRunes := []rune(bgLines[y])
-		// Pad background line to startX.
-		for len(bgRunes) < startX {
-			bgRunes = append(bgRunes, ' ')
+		bgLine := bgLines[y]
+		bgW := ansi.StringWidth(bgLine)
+
+		// ANSI-aware prefix: bg content left of the overlay.
+		prefix := ansi.Truncate(bgLine, startX, "")
+		// Pad prefix if bg line is shorter than startX.
+		if pw := ansi.StringWidth(prefix); pw < startX {
+			prefix += strings.Repeat(" ", startX-pw)
 		}
-		// Build: bg prefix + overlay line + bg suffix
-		prefix := string(bgRunes[:startX])
-		bgLines[y] = prefix + fgLine
+
+		// ANSI-aware suffix: bg content right of the overlay.
+		suffixStart := startX + fgWidth
+		suffix := ""
+		if bgW > suffixStart {
+			suffix = ansi.Cut(bgLine, suffixStart, bgW)
+		}
+
+		bgLines[y] = prefix + fgLine + suffix
 	}
 
 	return strings.Join(bgLines[:height], "\n")

@@ -32,8 +32,16 @@ type LogsModel struct {
 func NewLogs(ring *log.RingHandler, width, height int) LogsModel {
 	vp := viewport.New()
 	vp.SoftWrap = true
-	vp.SetWidth(width - 2)   // border left + right
-	vp.SetHeight(height - 4) // border top/bottom + title + hint
+	vpWidth := width - 2 // border left + right
+	if vpWidth < 1 {
+		vpWidth = 1
+	}
+	vpHeight := height - 4 // border top/bottom + title + hint
+	if vpHeight < 1 {
+		vpHeight = 1
+	}
+	vp.SetWidth(vpWidth)
+	vp.SetHeight(vpHeight)
 
 	m := LogsModel{
 		ring:     ring,

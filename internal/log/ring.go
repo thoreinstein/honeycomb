@@ -61,7 +61,13 @@ func (h *RingHandler) Handle(ctx context.Context, record slog.Record) error {
 
 	// Render through a TextHandler to capture structured attrs.
 	var buf bytes.Buffer
-	renderer := slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+	var renderer slog.Handler = slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+	if h.group != "" {
+		renderer = renderer.WithGroup(h.group)
+	}
+	if len(h.attrs) > 0 {
+		renderer = renderer.WithAttrs(h.attrs)
+	}
 	_ = renderer.Handle(ctx, record) //nolint:errcheck // best-effort rendering
 	msg := strings.TrimSpace(buf.String())
 
