@@ -282,27 +282,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 			return m, nil
 		}
-		if m.pipeline != nil {
+		// Use cancelRun to detect a running broker — pipeline panel may
+		// persist after completion but the broker goroutine is what matters.
+		if m.cancelRun != nil {
 			m.chat = m.chat.AddMessage(chat.Message{
 				Role: "system", Content: "pipeline already running", Time: time.Now(),
 			})
 			return m, nil
 		}
-		setupCtx := context.Background()
-		run, err := m.setupPipeline(setupCtx, msg.TicketID)
+		// Create the cancellable context before setup so both SetupPipeline
+		// and Broker.Run share the same cancellation path.
+		runCtx, cancel := context.WithCancel(context.Background())
+		run, err := m.setupPipeline(runCtx, msg.TicketID)
 		if err != nil {
+			cancel() // release context resources
 			m.chat = m.chat.AddMessage(chat.Message{
 				Role: "system", Content: "pipeline setup failed: " + err.Error(), Time: time.Now(),
 			})
 			return m, nil
 		}
+		m.cancelRun = cancel
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline started: " + run.TaskID, Time: time.Now(),
 		})
-		// Create a cancellable context for the broker event loop so
-		// Ctrl+C can abort a running pipeline.
-		runCtx, cancel := context.WithCancel(context.Background())
-		m.cancelRun = cancel
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
 		m.pipeline = &p
 		m.focus = FocusPipeline
@@ -311,14 +313,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.pipeline.Init(), runPipelineCmd(runCtx, run))
 
 	case PipelineCompleteMsg:
-		m.cancelRun = nil
+		if m.cancelRun != nil {
+			m.cancelRun() // release context resources
+			m.cancelRun = nil
+		}
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline complete for " + msg.TicketID, Time: time.Now(),
 		})
 		return m, nil
 
 	case PipelineErrorMsg:
-		m.cancelRun = nil
+		if m.cancelRun != nil {
+			m.cancelRun()
+			m.cancelRun = nil
+		}
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline failed: " + msg.Err.Error(), Time: time.Now(),
 		})
