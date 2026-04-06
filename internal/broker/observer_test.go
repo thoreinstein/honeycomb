@@ -1,0 +1,126 @@
+package broker
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/broker/process"
+	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+func TestBroker_EmitToMultipleObservers(t *testing.T) {
+	procMgr := process.NewManager()
+	o1 := NewObserver(64)
+	o2 := NewObserver(64)
+	b := NewBroker(procMgr, defaultStages).
+		WithObserver(o1).
+		WithObserver(o2)
+
+	e := BrokerEvent{
+		Type:      EventStageStarted,
+		TaskID:    "task-1",
+		TicketID:  "ticket-42",
+		State:     task.StateRunning,
+		Stage:     protocol.StageRefine,
+		Timestamp: time.Now(),
+	}
+	b.emit(e)
+
+	select {
+	case got := <-o1.Events():
+		assert.Equal(t, e, got)
+	case <-time.After(time.Second):
+		t.Fatal("timeout on o1")
+	}
+
+	select {
+	case got := <-o2.Events():
+		assert.Equal(t, e, got)
+	case <-time.After(time.Second):
+		t.Fatal("timeout on o2")
+	}
+}
+
+func TestBroker_EmitNoObservers(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages)
+
+	// Should not panic.
+	b.emit(BrokerEvent{Type: EventStageStarted})
+}
+
+func TestBroker_EmitDropsWhenFull(t *testing.T) {
+	procMgr := process.NewManager()
+	o := NewObserver(1)
+	b := NewBroker(procMgr, defaultStages).WithObserver(o)
+
+	// Fill the buffer.
+	b.emit(BrokerEvent{Type: EventStageStarted, TaskID: "task-1"})
+	// Second emit should not block.
+	b.emit(BrokerEvent{Type: EventStageFailed, TaskID: "task-1"})
+
+	// Only the first event should be in the channel.
+	select {
+	case got := <-o.Events():
+		assert.Equal(t, EventStageStarted, got.Type)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for observer event")
+	}
+}
+
+func TestNewObserver_CoercesMinBuffer(t *testing.T) {
+	for _, bufSize := range []int{-1, 0} {
+		o := NewObserver(bufSize)
+		require.NotNil(t, o)
+		// Channel should have capacity >= 1 (coerced from invalid input).
+		assert.Equal(t, 1, cap(o.ch), "bufSize=%d should be coerced to 1", bufSize)
+	}
+}
+
+func TestBroker_ObserverReceivesEventsOnHappyPath(t *testing.T) {
+	procMgr := process.NewManager()
+	o := NewObserver(64)
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithObserver(o)
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	require.NoError(t, err)
+
+	// Drain all events from the observer.
+	var events []BrokerEvent
+	for {
+		select {
+		case e := <-o.Events():
+			events = append(events, e)
+		default:
+			goto done
+		}
+	}
+done:
+
+	// Should have at least one StageStarted and one StageCompleted per stage.
+	var started, completed int
+	for _, e := range events {
+		switch e.Type {
+		case EventStageStarted:
+			started++
+		case EventStageCompleted:
+			completed++
+		}
+	}
+	assert.Equal(t, len(defaultStages), started, "expected one StageStarted per stage")
+	assert.Equal(t, len(defaultStages), completed, "expected one StageCompleted per stage")
+}
