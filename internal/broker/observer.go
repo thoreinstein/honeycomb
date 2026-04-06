@@ -45,7 +45,12 @@ type Observer struct {
 }
 
 // NewObserver creates an Observer with a channel buffered to bufSize events.
+// A minimum buffer of 1 is enforced to prevent panics and ensure non-blocking
+// sends in emit() have at least one slot.
 func NewObserver(bufSize int) *Observer {
+	if bufSize < 1 {
+		bufSize = 1
+	}
 	return &Observer{ch: make(chan BrokerEvent, bufSize)}
 }
 
