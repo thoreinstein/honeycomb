@@ -131,8 +131,13 @@ func (m Model) Update(_ tea.Msg) (Model, tea.Cmd) {
 	return m, nil
 }
 
-// View renders the pipeline viewer. Stubbed for Phase 5 — Phase 6 fills in
-// the real rendering logic.
+// View renders the pipeline viewer, delegating to the overview or detail
+// renderer based on the current view mode.
 func (m Model) View() string {
-	return "pipeline viewer"
+	switch m.mode {
+	case ViewDetail:
+		return m.renderDetail()
+	default:
+		return m.renderOverview()
+	}
 }
