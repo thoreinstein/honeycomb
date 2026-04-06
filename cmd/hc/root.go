@@ -96,11 +96,15 @@ func cmdTUI(ctx context.Context) error {
 	}
 
 	// Re-point slog at the log file, preserving --verbose and --json flags.
+	// Wrap the handler in a RingHandler so the TUI log overlay can read
+	// recent entries without touching the log file.
 	logOpts := hclog.Options{Level: slog.LevelInfo, JSON: jsonFlag}
 	if verbose {
 		logOpts.Level = slog.LevelDebug
 	}
-	logger := hclog.New(logFile, logOpts)
+	baseLogger := hclog.New(logFile, logOpts)
+	ring := hclog.NewRingHandler(baseLogger.Handler(), 1000)
+	logger := slog.New(ring)
 	slog.SetDefault(logger)
 	ctx = hclog.NewContext(ctx, logger)
 
@@ -141,7 +145,7 @@ func cmdTUI(ctx context.Context) error {
 	// Child processes already spawned still hold the log file fd.
 	restoreIO()
 
-	p := tea.NewProgram(tui.New())
+	p := tea.NewProgram(tui.NewWithDeps(ring, mgr))
 
 	// Translate SIGTERM into a graceful bubbletea quit so deferred
 	// cleanup (mgr.Down) runs.
