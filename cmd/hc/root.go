@@ -1,0 +1,210 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/spf13/cobra"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/theappiary/honeycomb/internal/config"
+	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/substrate"
+	"github.com/theappiary/honeycomb/internal/tui"
+)
+
+var (
+	jsonFlag bool
+	verbose  bool
+)
+
+var rootCmd = &cobra.Command{
+	Use:           "hc",
+	Short:         "Honeycomb — AI development pipeline",
+	SilenceUsage:  true,
+	SilenceErrors: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if !isTerminal() {
+			return fmt.Errorf("TUI requires an interactive terminal; run `hc --help` for CLI usage")
+		}
+		return cmdTUI(contextFromFlags(cmd.Context()))
+	},
+}
+
+func init() {
+	rootCmd.PersistentFlags().BoolVar(&jsonFlag, "json", false, "Output structured logs as JSON")
+	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose logging (debug level)")
+}
+
+// contextFromFlags builds an slog logger from the persistent flags and returns
+// a context with the logger stored via the internal/log package.
+func contextFromFlags(ctx context.Context) context.Context {
+	level := slog.LevelInfo
+	if verbose {
+		level = slog.LevelDebug
+	}
+	logger := hclog.New(os.Stderr, hclog.Options{
+		JSON:  jsonFlag,
+		Level: level,
+	})
+	slog.SetDefault(logger)
+	return hclog.NewContext(ctx, logger)
+}
+
+// isTerminal reports whether stdin is connected to a terminal.
+func isTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// cmdTUI starts the substrate (if not already running), then launches
+// the interactive Bubbletea TUI. Tears down the substrate on exit if
+// we started it.
+func cmdTUI(ctx context.Context) error {
+	cfg, err := config.Resolve()
+	if err != nil {
+		return err
+	}
+
+	if err := cfg.EnsureDataDirs(); err != nil {
+		return err
+	}
+
+	// Redirect stdout/stderr to a log file so substrate child processes
+	// (ngircd, leafnode, dolt) don't bleed into the TUI. The substrate
+	// code assigns os.Stdout/os.Stderr to cmd.Stdout/cmd.Stderr at
+	// spawn time, so we must swap the Go-level variables before starting
+	// the substrate and restore them before launching bubbletea.
+	logPath := filepath.Join(cfg.DataDir, "tui.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return fmt.Errorf("open TUI log file: %w", err)
+	}
+	defer logFile.Close() //nolint:errcheck
+
+	restoreIO, err := redirectIO(logFile)
+	if err != nil {
+		return err
+	}
+
+	// Re-point slog at the log file, preserving --verbose and --json flags.
+	logOpts := hclog.Options{Level: slog.LevelInfo, JSON: jsonFlag}
+	if verbose {
+		logOpts.Level = slog.LevelDebug
+	}
+	logger := hclog.New(logFile, logOpts)
+	slog.SetDefault(logger)
+	ctx = hclog.NewContext(ctx, logger)
+
+	// Wire signal handling so SIGTERM from `hc down` triggers graceful
+	// shutdown (runs deferred mgr.Down) instead of immediate process death.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	mgr := substrate.NewManager(cfg)
+	weStarted := false
+
+	// Start substrate if it's not already running.
+	if !isSubstrateRunning(cfg) {
+		lockFile, err := acquireLock(cfg)
+		if err != nil {
+			restoreIO()
+			return err
+		}
+		defer lockFile.Close() //nolint:errcheck
+
+		if err := mgr.Up(ctx); err != nil {
+			restoreIO()
+			return fmt.Errorf("substrate up: %w", err)
+		}
+		weStarted = true
+		defer func() {
+			if err := mgr.Down(ctx); err != nil {
+				slog.Error("substrate down", "error", err)
+			}
+		}()
+	}
+
+	// Restore stdout/stderr for bubbletea — it needs the real terminal.
+	// Child processes already spawned still hold the log file fd.
+	restoreIO()
+
+	p := tea.NewProgram(tui.New())
+
+	// Translate SIGTERM into a graceful bubbletea quit so deferred
+	// cleanup (mgr.Down) runs.
+	go func() {
+		select {
+		case <-sigCh:
+			p.Quit()
+		case <-ctx.Done():
+		}
+	}()
+
+	_, err = p.Run()
+
+	_ = weStarted // will be used for status display in later tickets
+	return err
+}
+
+// redirectIO saves stdout/stderr (both Go variables and fd 1/2), redirects
+// them to dest, and returns a restore function that puts everything back.
+// The restore function is safe to call multiple times.
+func redirectIO(dest *os.File) (restore func(), err error) {
+	savedOut, err := syscall.Dup(1)
+	if err != nil {
+		return nil, fmt.Errorf("save stdout fd: %w", err)
+	}
+	syscall.CloseOnExec(savedOut)
+
+	savedErr, err := syscall.Dup(2)
+	if err != nil {
+		syscall.Close(savedOut) //nolint:errcheck
+		return nil, fmt.Errorf("save stderr fd: %w", err)
+	}
+	syscall.CloseOnExec(savedErr)
+
+	origStdout, origStderr := os.Stdout, os.Stderr
+	destFd := int(dest.Fd())
+
+	if err := syscall.Dup2(destFd, 1); err != nil {
+		syscall.Close(savedOut) //nolint:errcheck
+		syscall.Close(savedErr) //nolint:errcheck
+		return nil, fmt.Errorf("redirect stdout fd: %w", err)
+	}
+	if err := syscall.Dup2(destFd, 2); err != nil {
+		syscall.Dup2(savedOut, 1) //nolint:errcheck
+		syscall.Close(savedOut)   //nolint:errcheck
+		syscall.Close(savedErr)   //nolint:errcheck
+		return nil, fmt.Errorf("redirect stderr fd: %w", err)
+	}
+
+	os.Stdout = dest
+	os.Stderr = dest
+
+	restored := false
+	return func() {
+		if restored {
+			return
+		}
+		restored = true
+		syscall.Dup2(savedOut, 1) //nolint:errcheck
+		syscall.Dup2(savedErr, 2) //nolint:errcheck
+		os.Stdout = origStdout
+		os.Stderr = origStderr
+		syscall.Close(savedOut) //nolint:errcheck
+		syscall.Close(savedErr) //nolint:errcheck
+	}, nil
+}

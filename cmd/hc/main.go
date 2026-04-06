@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,75 +30,9 @@ import (
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
-func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: hc [--json] [-v] <command>\n\nCommands:\n  up      Start the substrate services (foreground)\n  down    Stop the substrate services\n  status  Show substrate service status\n  run     Run a ticket through the pipeline\n\nFlags:\n  --json     Output structured logs as JSON\n  -v         Verbose logging (debug level)\n")
-}
-
-func parseFlags(args []string) (jsonFlag bool, verbose bool, remaining []string) {
-	if len(args) == 0 {
-		return
-	}
-	remaining = append(remaining, args[0]) // program name
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "--json":
-			jsonFlag = true
-		case "-v", "--verbose":
-			verbose = true
-		default:
-			remaining = append(remaining, args[i:]...)
-			return
-		}
-	}
-	return
-}
-
 func main() {
-	jsonFlag, verbose, args := parseFlags(os.Args)
-	if len(args) < 2 {
-		usage()
-		os.Exit(1)
-	}
-
-	level := slog.LevelInfo
-	if verbose {
-		level = slog.LevelDebug
-	}
-	logger := hclog.New(os.Stderr, hclog.Options{
-		JSON:  jsonFlag,
-		Level: level,
-	})
-	slog.SetDefault(logger)
-	ctx := hclog.NewContext(context.Background(), logger)
-
-	switch args[1] {
-	case "up":
-		if err := cmdUp(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "hc up: %v\n", err)
-			os.Exit(1)
-		}
-	case "down":
-		if err := cmdDown(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "hc down: %v\n", err)
-			os.Exit(1)
-		}
-	case "status":
-		if err := cmdStatus(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "hc status: %v\n", err)
-			os.Exit(1)
-		}
-	case "run":
-		if len(args) < 3 {
-			fmt.Fprintf(os.Stderr, "Usage: hc run <ticket-id>\n")
-			os.Exit(1)
-		}
-		if err := cmdRun(ctx, args[2]); err != nil {
-			fmt.Fprintf(os.Stderr, "hc run: %v\n", err)
-			os.Exit(1)
-		}
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", args[1])
-		usage()
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 }
