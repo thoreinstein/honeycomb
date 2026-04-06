@@ -153,6 +153,16 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// Focus gives keyboard focus to the chat input.
+func (m *Model) Focus() tea.Cmd {
+	return m.textarea.Focus()
+}
+
+// Blur removes keyboard focus from the chat input.
+func (m *Model) Blur() {
+	m.textarea.Blur()
+}
+
 // View renders the full chat UI: viewport on top, a separator line, then the
 // textarea. The textarea renders its own prompt (set in New()).
 func (m Model) View() string {

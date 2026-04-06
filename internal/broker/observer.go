@@ -34,6 +34,7 @@ type BrokerEvent struct {
 	ExitCode   int
 	RetryCount int
 	GateResult string // "approved", "rejected", "auto-approved"
+	MessageID  string // NNTP message-ID of the stage result article
 	Timestamp  time.Time
 }
 
