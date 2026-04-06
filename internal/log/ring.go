@@ -27,7 +27,7 @@ type RingHandler struct {
 	size    int
 	count   *int
 	attrs   []slog.Attr // accumulated attrs from WithAttrs
-	group   string      // accumulated group from WithGroup
+	groups  []string    // accumulated groups from WithGroup (nested)
 }
 
 // NewRingHandler wraps inner and allocates a ring buffer of the given size.
@@ -62,8 +62,8 @@ func (h *RingHandler) Handle(ctx context.Context, record slog.Record) error {
 	// Render through a TextHandler to capture structured attrs.
 	var buf bytes.Buffer
 	var renderer slog.Handler = slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
-	if h.group != "" {
-		renderer = renderer.WithGroup(h.group)
+	for _, g := range h.groups {
+		renderer = renderer.WithGroup(g)
 	}
 	if len(h.attrs) > 0 {
 		renderer = renderer.WithAttrs(h.attrs)
@@ -99,12 +99,15 @@ func (h *RingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		size:    h.size,
 		count:   h.count,
 		attrs:   combined,
-		group:   h.group,
+		groups:  h.groups,
 	}
 }
 
-// WithGroup returns a new RingHandler with a group prefix, sharing the same ring buffer.
+// WithGroup returns a new RingHandler with an accumulated group, sharing the same ring buffer.
 func (h *RingHandler) WithGroup(name string) slog.Handler {
+	groups := make([]string, len(h.groups)+1)
+	copy(groups, h.groups)
+	groups[len(h.groups)] = name
 	return &RingHandler{
 		inner:   h.inner.WithGroup(name),
 		mu:      h.mu,
@@ -113,7 +116,7 @@ func (h *RingHandler) WithGroup(name string) slog.Handler {
 		size:    h.size,
 		count:   h.count,
 		attrs:   h.attrs,
-		group:   name,
+		groups:  groups,
 	}
 }
 

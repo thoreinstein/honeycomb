@@ -141,9 +141,12 @@ func (m LogsModel) levelName() string {
 }
 
 // rebuildContent reads records from the ring buffer, formats them with
-// level-colored output, and sets the viewport content. It scrolls to the
-// bottom so the latest entries are visible.
+// level-colored output, and sets the viewport content. Only auto-scrolls
+// to the bottom if the viewport was already there, so the user can scroll
+// up without being snapped back on the next tick refresh.
 func (m *LogsModel) rebuildContent() {
+	wasAtBottom := m.viewport.AtBottom()
+
 	records := m.ring.Records(m.level)
 
 	debugStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")) // gray
@@ -168,5 +171,7 @@ func (m *LogsModel) rebuildContent() {
 	}
 
 	m.viewport.SetContent(strings.Join(lines, "\n"))
-	m.viewport.GotoBottom()
+	if wasAtBottom {
+		m.viewport.GotoBottom()
+	}
 }

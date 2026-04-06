@@ -71,7 +71,7 @@ func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 }
 
 // overlayDimensions returns the width and height for overlay panels,
-// approximately 80% x 70% of the terminal, clamped to at least 1.
+// approximately 80% x 70% of the terminal, clamped to min 3x5.
 func (m Model) overlayDimensions() (w, h int) {
 	w = m.width * 80 / 100
 	h = m.height * 70 / 100
@@ -208,6 +208,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.recalcSizes()
+		// Dismiss overlay on resize — user can reopen at the new size.
+		m.overlay = nil
 		if !m.ready {
 			m.ready = true
 			m.chat = m.chat.AddMessage(chat.Message{
@@ -273,8 +275,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 
-		// Ctrl+L opens/switches to logs overlay.
+		// Ctrl+L opens logs overlay (no-op if already showing logs).
 		if msg.String() == "ctrl+l" {
+			if _, ok := m.overlay.(*overlay.LogsModel); ok {
+				return m, nil
+			}
 			if m.ring != nil {
 				w, h := m.overlayDimensions()
 				lm := overlay.NewLogs(m.ring, w, h)
@@ -284,8 +289,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		// Ctrl+S opens/switches to status overlay.
+		// Ctrl+S opens status overlay (no-op if already showing status).
 		if msg.String() == "ctrl+s" {
+			if _, ok := m.overlay.(*overlay.StatusModel); ok {
+				return m, nil
+			}
 			w, h := m.overlayDimensions()
 			sm := overlay.NewStatus(w, h)
 			m.overlay = &sm
