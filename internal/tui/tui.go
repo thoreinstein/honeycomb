@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -9,6 +10,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
@@ -16,6 +19,34 @@ import (
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
+
+// PipelineRun holds the state needed to display and manage a running pipeline.
+type PipelineRun struct {
+	Config   engine.PipelineConfig
+	Observer *broker.Observer
+	TaskID   string
+	TicketID string
+	NNTPAddr string
+	RunFunc  func(ctx context.Context) error // blocks until pipeline completes
+	Cleanup  func()
+}
+
+// PipelineSetupFunc creates and starts a pipeline for a ticket ID.
+// The entry point (cmd/hc) constructs this by closing over SetupPipeline,
+// config, and substrate manager so the TUI package stays decoupled.
+type PipelineSetupFunc func(ctx context.Context, ticketID string) (*PipelineRun, error)
+
+// PipelineCompleteMsg is sent when the broker event loop finishes successfully.
+type PipelineCompleteMsg struct {
+	TaskID   string
+	TicketID string
+}
+
+// PipelineErrorMsg is sent when the broker event loop fails.
+type PipelineErrorMsg struct {
+	TicketID string
+	Err      error
+}
 
 // Focus tracks which panel has keyboard focus.
 type Focus int
@@ -28,15 +59,17 @@ const (
 // Model is the root TUI model. It owns the chat sub-model and an optional
 // pipeline viewer panel, managing terminal dimensions and keyboard focus.
 type Model struct {
-	chat     chat.Model
-	pipeline *pipeline.Model // nil when no pipeline visible
-	focus    Focus
-	width    int
-	height   int
-	ready    bool
-	overlay  any                // nil, *overlay.LogsModel, or *overlay.StatusModel
-	ring     *log.RingHandler   // for log capture (may be nil in tests)
-	subMgr   *substrate.Manager // for status health checks (may be nil in tests)
+	chat          chat.Model
+	pipeline      *pipeline.Model // nil when no pipeline visible
+	focus         Focus
+	width         int
+	height        int
+	ready         bool
+	overlay       any                // nil, *overlay.LogsModel, or *overlay.StatusModel
+	ring          *log.RingHandler   // for log capture (may be nil in tests)
+	subMgr        *substrate.Manager // for status health checks (may be nil in tests)
+	setupPipeline PipelineSetupFunc  // creates pipeline from ticket ID (may be nil)
+	cancelRun     context.CancelFunc // cancels the running pipeline's context (nil when idle)
 }
 
 // New creates the root model.
@@ -47,13 +80,14 @@ func New() Model {
 }
 
 // NewWithDeps creates the root model with optional dependencies for overlay
-// panels. ring and mgr may be nil (e.g. in tests); the corresponding overlay
-// will simply not open.
-func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager) Model {
+// panels and pipeline execution. ring, mgr, and setupFn may be nil (e.g. in
+// tests); the corresponding features will simply not activate.
+func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc) Model {
 	return Model{
-		chat:   chat.New(),
-		ring:   ring,
-		subMgr: mgr,
+		chat:          chat.New(),
+		ring:          ring,
+		subMgr:        mgr,
+		setupPipeline: setupFn,
 	}
 }
 
@@ -172,6 +206,19 @@ func placeOverlay(bg, fg string, width, height int) string {
 	return strings.Join(bgLines[:height], "\n")
 }
 
+// runPipelineCmd runs the broker event loop in a background goroutine.
+// The context allows the TUI to cancel the pipeline on quit.
+// Returns PipelineCompleteMsg or PipelineErrorMsg when done.
+func runPipelineCmd(ctx context.Context, run *PipelineRun) tea.Cmd {
+	return func() tea.Msg {
+		defer run.Cleanup()
+		if err := run.RunFunc(ctx); err != nil {
+			return PipelineErrorMsg{TicketID: run.TicketID, Err: err}
+		}
+		return PipelineCompleteMsg{TaskID: run.TaskID, TicketID: run.TicketID}
+	}
+}
+
 // recalcSizes sets child model sizes based on current dimensions and whether
 // the pipeline panel is visible.
 func (m *Model) recalcSizes() {
@@ -228,6 +275,63 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case chat.RunCommandMsg:
+		if m.setupPipeline == nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "pipeline not configured", Time: time.Now(),
+			})
+			return m, nil
+		}
+		// Use cancelRun to detect a running broker — pipeline panel may
+		// persist after completion but the broker goroutine is what matters.
+		if m.cancelRun != nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "pipeline already running", Time: time.Now(),
+			})
+			return m, nil
+		}
+		// Create the cancellable context before setup so both SetupPipeline
+		// and Broker.Run share the same cancellation path.
+		runCtx, cancel := context.WithCancel(context.Background())
+		run, err := m.setupPipeline(runCtx, msg.TicketID)
+		if err != nil {
+			cancel() // release context resources
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "pipeline setup failed: " + err.Error(), Time: time.Now(),
+			})
+			return m, nil
+		}
+		m.cancelRun = cancel
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role: "system", Content: "pipeline started: " + run.TaskID, Time: time.Now(),
+		})
+		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
+		m.pipeline = &p
+		m.focus = FocusPipeline
+		m.recalcSizes()
+		m.chat.Blur()
+		return m, tea.Batch(m.pipeline.Init(), runPipelineCmd(runCtx, run))
+
+	case PipelineCompleteMsg:
+		if m.cancelRun != nil {
+			m.cancelRun() // release context resources
+			m.cancelRun = nil
+		}
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role: "system", Content: "pipeline complete for " + msg.TicketID, Time: time.Now(),
+		})
+		return m, nil
+
+	case PipelineErrorMsg:
+		if m.cancelRun != nil {
+			m.cancelRun()
+			m.cancelRun = nil
+		}
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role: "system", Content: "pipeline failed: " + msg.Err.Error(), Time: time.Now(),
+		})
+		return m, nil
+
 	case pipeline.PipelineStartMsg:
 		p := pipeline.New(msg.Config, msg.RunID, msg.TicketID, msg.NNTPAddr, msg.Observer)
 		m.pipeline = &p
@@ -279,7 +383,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		// Ctrl+C always quits, regardless of overlay state.
+		// Cancel any running pipeline so the broker goroutine exits.
 		if msg.String() == "ctrl+c" {
+			if m.cancelRun != nil {
+				m.cancelRun()
+			}
 			return m, tea.Quit
 		}
 
