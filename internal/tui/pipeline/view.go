@@ -136,14 +136,19 @@ func (m Model) renderOverview() string {
 
 	body := strings.Join(lines, "\n")
 
-	innerHeight := m.height - borderH
-	if innerHeight < 1 {
-		innerHeight = 1
+	// lipgloss Width/Height include borders, so use full dimensions.
+	panelWidth := m.width
+	if panelWidth < 1 {
+		panelWidth = 1
+	}
+	panelHeight := m.height
+	if panelHeight < 1 {
+		panelHeight = 1
 	}
 
 	panel := style.PanelBorderStyle.
-		Width(innerWidth).
-		Height(innerHeight).
+		Width(panelWidth).
+		Height(panelHeight).
 		BorderTop(true).
 		BorderBottom(true).
 		BorderLeft(true).
@@ -155,24 +160,24 @@ func (m Model) renderOverview() string {
 
 // renderDetail renders the drill-in detail view for a single stage.
 func (m Model) renderDetail() string {
-	const borderH = 2
-	innerWidth := m.width - borderH
-	if innerWidth < 1 {
-		innerWidth = 1
-	}
-	innerHeight := m.height - borderH
-	if innerHeight < 1 {
-		innerHeight = 1
-	}
-
 	header := fmt.Sprintf(" %s ", m.detailStage)
 	hint := style.StagePendingStyle.Render("Esc to return")
 
 	body := header + "\n" + hint + "\n\n" + m.detail.View()
 
+	// lipgloss Width/Height include borders, so use full dimensions.
+	panelWidth := m.width
+	if panelWidth < 1 {
+		panelWidth = 1
+	}
+	panelHeight := m.height
+	if panelHeight < 1 {
+		panelHeight = 1
+	}
+
 	panel := style.PanelBorderStyle.
-		Width(innerWidth).
-		Height(innerHeight).
+		Width(panelWidth).
+		Height(panelHeight).
 		BorderTop(true).
 		BorderBottom(true).
 		BorderLeft(true).

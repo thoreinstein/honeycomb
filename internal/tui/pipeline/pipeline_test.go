@@ -294,7 +294,7 @@ func TestUpdate_EscInOverviewDismisses(t *testing.T) {
 	assert.IsType(t, PipelineDismissMsg{}, msg)
 }
 
-func TestUpdate_BrokerEventIgnoresDifferentRun(t *testing.T) {
+func TestUpdate_BrokerEventIgnoresDifferentTicket(t *testing.T) {
 	m := testModel() // ticketID = "ticket-1"
 
 	// Event from a different ticket should be ignored.
