@@ -177,10 +177,22 @@ func redirectIO(dest *os.File) (restore func(), err error) {
 	syscall.CloseOnExec(savedErr)
 
 	origStdout, origStderr := os.Stdout, os.Stderr
+	destFd := int(dest.Fd())
+
+	if err := syscall.Dup2(destFd, 1); err != nil {
+		syscall.Close(savedOut) //nolint:errcheck
+		syscall.Close(savedErr) //nolint:errcheck
+		return nil, fmt.Errorf("redirect stdout fd: %w", err)
+	}
+	if err := syscall.Dup2(destFd, 2); err != nil {
+		syscall.Dup2(savedOut, 1) //nolint:errcheck
+		syscall.Close(savedOut)   //nolint:errcheck
+		syscall.Close(savedErr)   //nolint:errcheck
+		return nil, fmt.Errorf("redirect stderr fd: %w", err)
+	}
+
 	os.Stdout = dest
 	os.Stderr = dest
-	syscall.Dup2(int(dest.Fd()), 1) //nolint:errcheck
-	syscall.Dup2(int(dest.Fd()), 2) //nolint:errcheck
 
 	restored := false
 	return func() {
@@ -188,11 +200,11 @@ func redirectIO(dest *os.File) (restore func(), err error) {
 			return
 		}
 		restored = true
-		os.Stdout = origStdout
-		os.Stderr = origStderr
 		syscall.Dup2(savedOut, 1) //nolint:errcheck
 		syscall.Dup2(savedErr, 2) //nolint:errcheck
-		syscall.Close(savedOut)   //nolint:errcheck
-		syscall.Close(savedErr)   //nolint:errcheck
+		os.Stdout = origStdout
+		os.Stderr = origStderr
+		syscall.Close(savedOut) //nolint:errcheck
+		syscall.Close(savedErr) //nolint:errcheck
 	}, nil
 }
