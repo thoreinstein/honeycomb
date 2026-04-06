@@ -138,13 +138,12 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				})
 				m.textarea.Reset()
 			}
-			return m, tea.Batch(cmds...)
+			return m, nil
 		}
 	}
 
 	var taCmd tea.Cmd
-	ta, taCmd := m.textarea.Update(msg)
-	m.textarea = &ta
+	*m.textarea, taCmd = m.textarea.Update(msg)
 	cmds = append(cmds, taCmd)
 
 	var vpCmd tea.Cmd

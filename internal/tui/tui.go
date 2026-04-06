@@ -60,12 +60,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // View renders the TUI. In bubbletea v2, View() returns a tea.View struct.
-// AltScreen is set declaratively here rather than via a program option.
+// AltScreen is set declaratively so the TUI always runs in the alternate
+// screen buffer, including the initial loading state.
 func (m Model) View() tea.View {
-	if !m.ready {
-		return tea.NewView("loading...")
+	content := "loading..."
+	if m.ready {
+		content = m.chat.View()
 	}
-	v := tea.NewView(m.chat.View())
+	v := tea.NewView(content)
 	v.AltScreen = true
 	return v
 }

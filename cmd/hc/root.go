@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 
@@ -103,6 +104,15 @@ func cmdTUI(ctx context.Context) error {
 	slog.SetDefault(logger)
 	ctx = hclog.NewContext(ctx, logger)
 
+	// Wire signal handling so SIGTERM from `hc down` triggers graceful
+	// shutdown (runs deferred mgr.Down) instead of immediate process death.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	mgr := substrate.NewManager(cfg)
 	weStarted := false
 
@@ -132,6 +142,17 @@ func cmdTUI(ctx context.Context) error {
 	restoreIO()
 
 	p := tea.NewProgram(tui.New())
+
+	// Translate SIGTERM into a graceful bubbletea quit so deferred
+	// cleanup (mgr.Down) runs.
+	go func() {
+		select {
+		case <-sigCh:
+			p.Quit()
+		case <-ctx.Done():
+		}
+	}()
+
 	_, err = p.Run()
 
 	_ = weStarted // will be used for status display in later tickets
@@ -146,11 +167,14 @@ func redirectIO(dest *os.File) (restore func(), err error) {
 	if err != nil {
 		return nil, fmt.Errorf("save stdout fd: %w", err)
 	}
+	syscall.CloseOnExec(savedOut)
+
 	savedErr, err := syscall.Dup(2)
 	if err != nil {
 		syscall.Close(savedOut) //nolint:errcheck
 		return nil, fmt.Errorf("save stderr fd: %w", err)
 	}
+	syscall.CloseOnExec(savedErr)
 
 	origStdout, origStderr := os.Stdout, os.Stderr
 	os.Stdout = dest
