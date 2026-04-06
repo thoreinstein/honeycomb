@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/substrate"
@@ -145,7 +146,30 @@ func cmdTUI(ctx context.Context) error {
 	// Child processes already spawned still hold the log file fd.
 	restoreIO()
 
-	p := tea.NewProgram(tui.NewWithDeps(ring, mgr))
+	setupFunc := func(ctx context.Context, ticketID string) (*tui.PipelineRun, error) {
+		setup, err := SetupPipeline(ctx, cfg, mgr)
+		if err != nil {
+			return nil, err
+		}
+		obs := broker.NewObserver(64)
+		setup.Broker = setup.Broker.WithObserver(obs)
+		taskID, err := setup.Broker.Submit(ctx, ticketID)
+		if err != nil {
+			setup.Cleanup()
+			return nil, err
+		}
+		return &tui.PipelineRun{
+			Config:   *setup.Config,
+			Observer: obs,
+			TaskID:   taskID,
+			TicketID: ticketID,
+			NNTPAddr: setup.NNTPAddr,
+			RunFunc:  func(ctx context.Context) error { return setup.Broker.Run(ctx) },
+			Cleanup:  setup.Cleanup,
+		}, nil
+	}
+
+	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc))
 
 	// Translate SIGTERM into a graceful bubbletea quit so deferred
 	// cleanup (mgr.Down) runs.
