@@ -13,21 +13,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/firebase/genkit/go/genkit"
-	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
 	_ "github.com/go-sql-driver/mysql"
-	"github.com/openai/openai-go/option"
 
 	"github.com/theappiary/honeycomb/internal/broker"
-	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/config"
-	"github.com/theappiary/honeycomb/internal/coordinator"
-	"github.com/theappiary/honeycomb/internal/engine"
-	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/nntp"
-	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
-	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 func main() {
@@ -336,101 +327,20 @@ func cmdRun(ctx context.Context, ticketID string) error {
 	}()
 	fmt.Println("substrate up")
 
-	// Connect to Dolt for pipeline state persistence.
-	var store broker.RunStore = &broker.NoopRunStore{}
-	db, err := sql.Open("mysql", mgr.DoltDSN())
-	if err == nil {
-		defer db.Close() //nolint:errcheck
-		store = broker.NewDoltStore(db)
-	}
-
-	// Resolve pipeline from .honeycomb/pipeline.toml or embedded default.
-	eng := engine.New(cfg)
-	workDir, err := os.Getwd()
+	setup, err := SetupPipeline(ctx, cfg, mgr)
 	if err != nil {
-		return fmt.Errorf("get working directory: %w", err)
-	}
-	pc, err := eng.Resolve(workDir)
-	if err != nil {
-		return fmt.Errorf("resolve pipeline: %w", err)
-	}
-
-	hclog.FromContext(ctx).InfoContext(ctx, "pipeline loaded",
-		"name", pc.Name,
-		"stages", len(pc.Stages),
-		"entry", string(pc.Entry),
-	)
-
-	repo := filepath.Base(workDir)
-	if err := validateRepoName(repo); err != nil {
 		return err
 	}
+	defer setup.Cleanup()
 
-	// Ensure NNTP newsgroups exist for every pipeline stage + knowledge.
-	var groups []string
-	for _, stage := range pc.Order {
-		groups = append(groups, protocol.Newsgroup(repo, stage))
-	}
-	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
-	if err := mgr.EnsureNewsgroups(groups); err != nil {
-		return fmt.Errorf("ensure newsgroups: %w", err)
-	}
-
-	wtMgr := worktree.NewManager(workDir)
-
-	// Substrate addresses for stage env vars.
-	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
-	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
-
-	procMgr := process.NewManager()
-	b := broker.NewBroker(procMgr, pc.Order).
-		WithEntry(pc.Entry).
-		WithSuccessors(eng.Successors(pc)).
-		WithRunStore(store).
-		WithStageCommand(eng.StageCommand(pc)).
-		WithRouteEvaluator(eng.RouteEvaluator(pc)).
-		WithGateCommand(eng.GateCommand(pc)).
-		WithWorktreeStages(eng.WorktreeStages(pc)).
-		WithWorktreeManager(wtMgr).
-		WithSubstrateAddrs(nntpAddr, ircAddr, protocol.IRCChannel, repo).
-		WithNNTPPoster(&brokerPoster{addr: nntpAddr}).
-		WithMaxRetries(eng.MaxRetries(pc)).
-		WithStageRunner(eng.StageRunner(pc)).
-		WithStagePrompt(eng.StagePrompt(pc)).
-		WithGatePrompt(eng.GatePrompt(pc))
-
-	// Initialize coordinator if configured.
-	if cfg.Coordinator.Model != "" {
-		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
-		if cfg.Coordinator.Endpoint != "" {
-			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
-		}
-
-		g := genkit.Init(ctx,
-			genkit.WithDefaultModel(cfg.Coordinator.Model),
-			genkit.WithPlugins(plugin),
-		)
-
-		timeoutSec := cfg.Coordinator.TimeoutSeconds
-		if timeoutSec <= 0 {
-			timeoutSec = 30
-		}
-		timeout := time.Duration(timeoutSec) * time.Second
-		coord := coordinator.NewGenkitCoordinator(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.SystemPromptPath)
-		b = b.WithCoordinator(coord)
-
-		hclog.FromContext(ctx).InfoContext(ctx, "coordinator enabled",
-			"model", cfg.Coordinator.Model)
-	}
-
-	taskID, err := b.Submit(ctx, ticketID)
+	taskID, err := setup.Broker.Submit(ctx, ticketID)
 	if err != nil {
 		return fmt.Errorf("submit: %w", err)
 	}
 	fmt.Printf("pipeline started: %s (ticket: %s)\n", taskID, ticketID)
 
 	// Run the event loop — returns when the task completes or fails.
-	runErr := b.Run(ctx)
+	runErr := setup.Broker.Run(ctx)
 
 	// Check cancellation first — Ctrl-C means the user aborted,
 	// not that the pipeline completed.

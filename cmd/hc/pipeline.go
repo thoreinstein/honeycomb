@@ -1,0 +1,150 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/firebase/genkit/go/genkit"
+	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
+	"github.com/openai/openai-go/option"
+
+	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/broker/process"
+	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/coordinator"
+	"github.com/theappiary/honeycomb/internal/engine"
+	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/substrate"
+	"github.com/theappiary/honeycomb/internal/worktree"
+)
+
+// PipelineSetup holds a fully wired broker ready for Submit + Run.
+type PipelineSetup struct {
+	Broker   *broker.Broker
+	Config   *engine.PipelineConfig
+	NNTPAddr string
+	Cleanup  func() // closes Dolt DB connection
+}
+
+// SetupPipeline resolves the pipeline config, connects to Dolt, creates the
+// broker with all wiring, and ensures NNTP newsgroups exist. The caller is
+// responsible for calling Cleanup when done.
+func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manager) (*PipelineSetup, error) {
+	// Connect to Dolt for pipeline state persistence.
+	var store broker.RunStore = &broker.NoopRunStore{}
+	var db *sql.DB
+	dbConn, err := sql.Open("mysql", mgr.DoltDSN())
+	if err == nil {
+		db = dbConn
+		store = broker.NewDoltStore(db)
+	}
+
+	// Resolve pipeline from .honeycomb/pipeline.toml or embedded default.
+	eng := engine.New(cfg)
+	workDir, err := os.Getwd()
+	if err != nil {
+		if db != nil {
+			db.Close() //nolint:errcheck
+		}
+		return nil, fmt.Errorf("get working directory: %w", err)
+	}
+	pc, err := eng.Resolve(workDir)
+	if err != nil {
+		if db != nil {
+			db.Close() //nolint:errcheck
+		}
+		return nil, fmt.Errorf("resolve pipeline: %w", err)
+	}
+
+	hclog.FromContext(ctx).InfoContext(ctx, "pipeline loaded",
+		"name", pc.Name,
+		"stages", len(pc.Stages),
+		"entry", string(pc.Entry),
+	)
+
+	repo := filepath.Base(workDir)
+	if err := validateRepoName(repo); err != nil {
+		if db != nil {
+			db.Close() //nolint:errcheck
+		}
+		return nil, err
+	}
+
+	// Ensure NNTP newsgroups exist for every pipeline stage + knowledge.
+	var groups []string
+	for _, stage := range pc.Order {
+		groups = append(groups, protocol.Newsgroup(repo, stage))
+	}
+	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
+	if err := mgr.EnsureNewsgroups(groups); err != nil {
+		if db != nil {
+			db.Close() //nolint:errcheck
+		}
+		return nil, fmt.Errorf("ensure newsgroups: %w", err)
+	}
+
+	wtMgr := worktree.NewManager(workDir)
+
+	// Substrate addresses for stage env vars.
+	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
+	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
+
+	procMgr := process.NewManager()
+	b := broker.NewBroker(procMgr, pc.Order).
+		WithEntry(pc.Entry).
+		WithSuccessors(eng.Successors(pc)).
+		WithRunStore(store).
+		WithStageCommand(eng.StageCommand(pc)).
+		WithRouteEvaluator(eng.RouteEvaluator(pc)).
+		WithGateCommand(eng.GateCommand(pc)).
+		WithWorktreeStages(eng.WorktreeStages(pc)).
+		WithWorktreeManager(wtMgr).
+		WithSubstrateAddrs(nntpAddr, ircAddr, protocol.IRCChannel, repo).
+		WithNNTPPoster(&brokerPoster{addr: nntpAddr}).
+		WithMaxRetries(eng.MaxRetries(pc)).
+		WithStageRunner(eng.StageRunner(pc)).
+		WithStagePrompt(eng.StagePrompt(pc)).
+		WithGatePrompt(eng.GatePrompt(pc))
+
+	// Initialize coordinator if configured.
+	if cfg.Coordinator.Model != "" {
+		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
+		if cfg.Coordinator.Endpoint != "" {
+			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
+		}
+
+		g := genkit.Init(ctx,
+			genkit.WithDefaultModel(cfg.Coordinator.Model),
+			genkit.WithPlugins(plugin),
+		)
+
+		timeoutSec := cfg.Coordinator.TimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = 30
+		}
+		timeout := time.Duration(timeoutSec) * time.Second
+		coord := coordinator.NewGenkitCoordinator(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.SystemPromptPath)
+		b = b.WithCoordinator(coord)
+
+		hclog.FromContext(ctx).InfoContext(ctx, "coordinator enabled",
+			"model", cfg.Coordinator.Model)
+	}
+
+	cleanup := func() {
+		if db != nil {
+			db.Close() //nolint:errcheck
+		}
+	}
+
+	return &PipelineSetup{
+		Broker:   b,
+		Config:   pc,
+		NNTPAddr: nntpAddr,
+		Cleanup:  cleanup,
+	}, nil
+}
