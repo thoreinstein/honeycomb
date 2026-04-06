@@ -40,8 +40,14 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 	var db *sql.DB
 	dbConn, err := sql.Open("mysql", mgr.DoltDSN())
 	if err == nil {
-		db = dbConn
-		store = broker.NewDoltStore(db)
+		if pingErr := dbConn.PingContext(ctx); pingErr == nil {
+			db = dbConn
+			store = broker.NewDoltStore(db)
+		} else {
+			dbConn.Close() //nolint:errcheck
+			hclog.FromContext(ctx).WarnContext(ctx, "Dolt unavailable, using in-memory store",
+				hclog.KeyError, pingErr)
+		}
 	}
 
 	// Resolve pipeline from .honeycomb/pipeline.toml or embedded default.

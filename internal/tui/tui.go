@@ -69,6 +69,7 @@ type Model struct {
 	ring          *log.RingHandler   // for log capture (may be nil in tests)
 	subMgr        *substrate.Manager // for status health checks (may be nil in tests)
 	setupPipeline PipelineSetupFunc  // creates pipeline from ticket ID (may be nil)
+	cancelRun     context.CancelFunc // cancels the running pipeline's context (nil when idle)
 }
 
 // New creates the root model.
@@ -206,11 +207,11 @@ func placeOverlay(bg, fg string, width, height int) string {
 }
 
 // runPipelineCmd runs the broker event loop in a background goroutine.
+// The context allows the TUI to cancel the pipeline on quit.
 // Returns PipelineCompleteMsg or PipelineErrorMsg when done.
-func runPipelineCmd(run *PipelineRun) tea.Cmd {
+func runPipelineCmd(ctx context.Context, run *PipelineRun) tea.Cmd {
 	return func() tea.Msg {
 		defer run.Cleanup()
-		ctx := context.Background()
 		if err := run.RunFunc(ctx); err != nil {
 			return PipelineErrorMsg{TicketID: run.TicketID, Err: err}
 		}
@@ -287,8 +288,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 			return m, nil
 		}
-		ctx := context.Background()
-		run, err := m.setupPipeline(ctx, msg.TicketID)
+		setupCtx := context.Background()
+		run, err := m.setupPipeline(setupCtx, msg.TicketID)
 		if err != nil {
 			m.chat = m.chat.AddMessage(chat.Message{
 				Role: "system", Content: "pipeline setup failed: " + err.Error(), Time: time.Now(),
@@ -298,20 +299,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline started: " + run.TaskID, Time: time.Now(),
 		})
+		// Create a cancellable context for the broker event loop so
+		// Ctrl+C can abort a running pipeline.
+		runCtx, cancel := context.WithCancel(context.Background())
+		m.cancelRun = cancel
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
 		m.pipeline = &p
 		m.focus = FocusPipeline
 		m.recalcSizes()
 		m.chat.Blur()
-		return m, tea.Batch(m.pipeline.Init(), runPipelineCmd(run))
+		return m, tea.Batch(m.pipeline.Init(), runPipelineCmd(runCtx, run))
 
 	case PipelineCompleteMsg:
+		m.cancelRun = nil
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline complete for " + msg.TicketID, Time: time.Now(),
 		})
 		return m, nil
 
 	case PipelineErrorMsg:
+		m.cancelRun = nil
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline failed: " + msg.Err.Error(), Time: time.Now(),
 		})
@@ -368,7 +375,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		// Ctrl+C always quits, regardless of overlay state.
+		// Cancel any running pipeline so the broker goroutine exits.
 		if msg.String() == "ctrl+c" {
+			if m.cancelRun != nil {
+				m.cancelRun()
+			}
 			return m, tea.Quit
 		}
 
