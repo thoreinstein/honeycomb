@@ -501,7 +501,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		event.ExitCode = -1
 		delete(b.gateResultIDs, t.ID)
 		t.Transition(task.EventGateRejected) //nolint:errcheck
-		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "rejected", ExitCode: event.ExitCode, Timestamp: time.Now()})
 		return
 	}
 
@@ -547,7 +547,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		event.ExitCode = -1
 		delete(b.gateResultIDs, t.ID)
 		t.Transition(task.EventGateRejected) //nolint:errcheck
-		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "rejected", ExitCode: event.ExitCode, Timestamp: time.Now()})
 		return
 	}
 
@@ -568,7 +568,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		event.ExitCode = -1
 		delete(b.gateResultIDs, t.ID)
 		t.Transition(task.EventGateRejected) //nolint:errcheck
-		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "rejected", ExitCode: event.ExitCode, Timestamp: time.Now()})
 	} else {
 		logger.InfoContext(ctx, "gate review started",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
@@ -718,13 +718,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			if resultID, ok := b.stageResultIDs[t.ID]; ok {
 				t.ParentMsgID = resultID
 			}
+			approvedStage := t.Stage
 			t.Transition(task.EventGateApproved) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "approved", Timestamp: time.Now()})
+			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateResult: "approved", Timestamp: time.Now()})
 			if t.State == task.StateCompleted {
-				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, Timestamp: time.Now()})
 			}
 			logger.InfoContext(ctx, "gate approved",
-				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage)
 		} else {
 			maxRetries := 0
 			if b.maxRetries != nil {
@@ -830,7 +831,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			logger.ErrorContext(ctx, "transition to routing failed",
 				hclog.KeyRunID, t.ID, hclog.KeyError, err)
 		} else {
-			b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
+			b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 			req := coordinator.RoutingRequest{
 				TaskID:      t.ID,
 				TicketID:    t.TicketID,
@@ -864,13 +865,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			if resultID, ok := b.stageResultIDs[t.ID]; ok {
 				t.ParentMsgID = resultID
 			}
+			approvedStage := t.Stage
 			t.Transition(task.EventGateApproved) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "auto-approved", Timestamp: time.Now()})
+			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateResult: "auto-approved", Timestamp: time.Now()})
 			if t.State == task.StateCompleted {
-				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, Timestamp: time.Now()})
 			}
 			logger.InfoContext(ctx, "gate auto-approved",
-				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage)
 		} else {
 			b.dispatchGate(ctx, t, cmd, cmdArgs, event, logger)
 		}
