@@ -7,7 +7,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
+	"github.com/theappiary/honeycomb/internal/tui/overlay"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
@@ -29,12 +32,26 @@ type Model struct {
 	width    int
 	height   int
 	ready    bool
+	overlay  any                // nil, *overlay.LogsModel, or *overlay.StatusModel
+	ring     *log.RingHandler   // for log capture (may be nil in tests)
+	subMgr   *substrate.Manager // for status health checks (may be nil in tests)
 }
 
 // New creates the root model.
 func New() Model {
 	return Model{
 		chat: chat.New(),
+	}
+}
+
+// NewWithDeps creates the root model with optional dependencies for overlay
+// panels. ring and mgr may be nil (e.g. in tests); the corresponding overlay
+// will simply not open.
+func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager) Model {
+	return Model{
+		chat:   chat.New(),
+		ring:   ring,
+		subMgr: mgr,
 	}
 }
 
@@ -49,6 +66,45 @@ func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 	chatWidth = m.width * 40 / 100
 	pipeWidth = m.width - chatWidth - 1
 	return
+}
+
+// overlayDimensions returns the width and height for overlay panels,
+// approximately 80% x 70% of the terminal, clamped to at least 1.
+func (m Model) overlayDimensions() (w, h int) {
+	w = m.width * 80 / 100
+	h = m.height * 70 / 100
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	return
+}
+
+// updateOverlay routes a message to the active overlay, dispatching to the
+// correct concrete type. Returns the updated overlay and any command.
+func updateOverlay(ov any, msg tea.Msg) (any, tea.Cmd) {
+	switch o := ov.(type) {
+	case *overlay.LogsModel:
+		updated, cmd := o.Update(msg)
+		return &updated, cmd
+	case *overlay.StatusModel:
+		updated, cmd := o.Update(msg)
+		return &updated, cmd
+	}
+	return ov, nil
+}
+
+// viewOverlay renders the active overlay. Returns empty string if ov is nil.
+func viewOverlay(ov any) string {
+	switch o := ov.(type) {
+	case *overlay.LogsModel:
+		return o.View()
+	case *overlay.StatusModel:
+		return o.View()
+	}
+	return ""
 }
 
 // recalcSizes sets child model sizes based on current dimensions and whether
@@ -67,6 +123,20 @@ func (m *Model) recalcSizes() {
 // Update handles messages.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+
+	// Overlay dismiss: close overlay and return focus to underlying panels.
+	case overlay.OverlayDismissMsg:
+		m.overlay = nil
+		return m, nil
+
+	// Status fetched: forward to overlay if active.
+	case overlay.StatusFetchedMsg:
+		if m.overlay != nil {
+			var cmd tea.Cmd
+			m.overlay, cmd = updateOverlay(m.overlay, msg)
+			return m, cmd
+		}
+		return m, nil
 
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -132,9 +202,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyPressMsg:
-		switch msg.String() {
-		case "ctrl+c":
+		// Ctrl+C always quits, regardless of overlay state.
+		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
+		}
+
+		// Ctrl+L opens/switches to logs overlay.
+		if msg.String() == "ctrl+l" {
+			if m.ring != nil {
+				w, h := m.overlayDimensions()
+				lm := overlay.NewLogs(m.ring, w, h)
+				m.overlay = &lm
+			}
+			return m, nil
+		}
+
+		// Ctrl+S opens/switches to status overlay.
+		if msg.String() == "ctrl+s" {
+			w, h := m.overlayDimensions()
+			sm := overlay.NewStatus(w, h)
+			m.overlay = &sm
+			if m.subMgr != nil {
+				return m, overlay.FetchStatusCmd(m.subMgr)
+			}
+			return m, nil
+		}
+
+		// When overlay is active, route all other keys to it.
+		if m.overlay != nil {
+			var cmd tea.Cmd
+			m.overlay, cmd = updateOverlay(m.overlay, msg)
+			return m, cmd
+		}
+
+		// Normal key handling (no overlay active).
+		switch msg.String() {
 		case "tab":
 			if m.pipeline != nil {
 				if m.focus == FocusChat {
@@ -186,6 +288,17 @@ func (m Model) View() tea.View {
 			content = m.chat.View()
 		}
 	}
+
+	// Composite overlay on top of base content when active.
+	if m.overlay != nil {
+		overlayContent := viewOverlay(m.overlay)
+		content = lipgloss.Place(
+			m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			overlayContent,
+		)
+	}
+
 	v := tea.NewView(content)
 	v.AltScreen = true
 	return v
