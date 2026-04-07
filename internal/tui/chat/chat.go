@@ -121,6 +121,24 @@ func (m Model) ReplaceLastMessage(msg Message) Model {
 	return m
 }
 
+// ReplaceMessageAt swaps the message at the given index. Returns the model
+// unchanged if idx is out of bounds. Used to replace the "..." placeholder
+// by tracked index, avoiding races with broker events that append messages.
+func (m Model) ReplaceMessageAt(idx int, msg Message) Model {
+	if idx < 0 || idx >= len(m.messages) {
+		return m
+	}
+	m.messages[idx] = msg
+	m.renderMessages()
+	m.viewport.GotoBottom()
+	return m
+}
+
+// MessageCount returns the number of messages in the chat history.
+func (m Model) MessageCount() int {
+	return len(m.messages)
+}
+
 // buildChatHistory extracts the last `limit` user and coordinator messages
 // for LLM context. System messages (pipeline status noise) are excluded.
 func buildChatHistory(msgs []Message, limit int) []ChatHistory {

@@ -1094,9 +1094,10 @@ func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
 }
 
 // RetryStage re-queues a failed task to retry its current stage.
-// The stage parameter is accepted for API consistency but the retry always
-// runs the current stage — to retry a different stage, use RerouteTask.
-func (b *Broker) RetryStage(ctx context.Context, taskID string, _ protocol.Stage) error {
+// The stage parameter is validated against the task's current stage to prevent
+// the UI from displaying a misleading confirmation. To retry a different
+// stage, use RerouteTask.
+func (b *Broker) RetryStage(ctx context.Context, taskID string, stage protocol.Stage) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -1106,6 +1107,9 @@ func (b *Broker) RetryStage(ctx context.Context, taskID string, _ protocol.Stage
 	}
 	if t.State != task.StateFailed {
 		return fmt.Errorf("task %s is %s, not failed", taskID, t.State)
+	}
+	if stage != "" && stage != t.Stage {
+		return fmt.Errorf("task %s failed on %s, not %s (use reroute to change stage)", taskID, t.Stage, stage)
 	}
 	if err := t.Transition(task.EventStageRetry); err != nil {
 		return fmt.Errorf("retry stage: %w", err)
@@ -1139,6 +1143,8 @@ func (b *Broker) RerouteTask(ctx context.Context, taskID string, targetStage pro
 		}
 	}
 	if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(targetStage)); err != nil {
+		// Roll back to failed so the task isn't wedged in routing.
+		t.Transition(task.EventStageFailed) //nolint:errcheck
 		return fmt.Errorf("reroute to %s: %w", targetStage, err)
 	}
 	b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID,

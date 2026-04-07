@@ -92,21 +92,22 @@ const (
 // Model is the root TUI model. It owns the chat sub-model and an optional
 // pipeline viewer panel, managing terminal dimensions and keyboard focus.
 type Model struct {
-	chat            chat.Model
-	pipeline        *pipeline.Model // nil when no pipeline visible
-	focus           Focus
-	width           int
-	height          int
-	ready           bool
-	overlay         any                       // nil, *overlay.LogsModel, or *overlay.StatusModel
-	ring            *log.RingHandler          // for log capture (may be nil in tests)
-	subMgr          *substrate.Manager        // for status health checks (may be nil in tests)
-	setupPipeline   PipelineSetupFunc         // creates pipeline from ticket ID (may be nil)
-	cancelRun       context.CancelFunc        // cancels the running pipeline's context (nil when idle)
-	chatter         coordinator.Chatter       // LLM chat (may be nil)
-	chatPending     bool                      // true while waiting for LLM response
-	pendingProposal *coordinator.ToolProposal // held during action confirmation
-	activeBroker    *pipelineActions          // action callbacks from current pipeline run
+	chat              chat.Model
+	pipeline          *pipeline.Model // nil when no pipeline visible
+	focus             Focus
+	width             int
+	height            int
+	ready             bool
+	overlay           any                       // nil, *overlay.LogsModel, or *overlay.StatusModel
+	ring              *log.RingHandler          // for log capture (may be nil in tests)
+	subMgr            *substrate.Manager        // for status health checks (may be nil in tests)
+	setupPipeline     PipelineSetupFunc         // creates pipeline from ticket ID (may be nil)
+	cancelRun         context.CancelFunc        // cancels the running pipeline's context (nil when idle)
+	chatter           coordinator.Chatter       // LLM chat (may be nil)
+	chatPending       bool                      // true while waiting for LLM response
+	chatPlaceholderAt int                       // index of "..." placeholder in chat messages (-1 = none)
+	pendingProposal   *coordinator.ToolProposal // held during action confirmation
+	activeBroker      *pipelineActions          // action callbacks from current pipeline run
 }
 
 // New creates the root model.
@@ -492,13 +493,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "coordinator", Content: "...", Time: time.Now(),
 		})
+		m.chatPlaceholderAt = m.chat.MessageCount() - 1
 		return m, chatCmd(m.chatter, msg, m.pipelineContext())
 
 	case ChatResponseMsg:
 		m.chatPending = false
-		m.chat = m.chat.ReplaceLastMessage(chat.Message{
+		m.chat = m.chat.ReplaceMessageAt(m.chatPlaceholderAt, chat.Message{
 			Role: "coordinator", Content: msg.Content, Time: time.Now(),
 		})
+		m.chatPlaceholderAt = -1
 		if msg.Proposal != nil {
 			m.pendingProposal = msg.Proposal
 			m.chat = m.chat.AddMessage(chat.Message{
@@ -511,9 +514,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ChatErrorMsg:
 		m.chatPending = false
-		m.chat = m.chat.ReplaceLastMessage(chat.Message{
+		m.chat = m.chat.ReplaceMessageAt(m.chatPlaceholderAt, chat.Message{
 			Role: "system", Content: "chat error: " + msg.Err.Error(), Time: time.Now(),
 		})
+		m.chatPlaceholderAt = -1
 		return m, nil
 
 	case ToolResultMsg:
