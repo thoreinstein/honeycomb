@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -30,6 +31,20 @@ type PipelineRun struct {
 	NNTPAddr string
 	RunFunc  func(ctx context.Context) error // blocks until pipeline completes
 	Cleanup  func()
+	// Action callbacks for coordinator-driven operations.
+	RetryFunc   func(ctx context.Context, stage string) error
+	RerouteFunc func(ctx context.Context, targetStage string) error
+	ApproveFunc func(ctx context.Context) error
+	RejectFunc  func(ctx context.Context) error
+}
+
+// pipelineActions holds broker action callbacks for the current pipeline run.
+type pipelineActions struct {
+	retry   func(ctx context.Context, stage string) error
+	reroute func(ctx context.Context, targetStage string) error
+	approve func(ctx context.Context) error
+	reject  func(ctx context.Context) error
+	taskID  string
 }
 
 // PipelineSetupFunc creates and starts a pipeline for a ticket ID.
@@ -60,6 +75,12 @@ type ChatErrorMsg struct {
 	Err error
 }
 
+// ToolResultMsg carries the result of executing a broker action.
+type ToolResultMsg struct {
+	Content string
+	Err     error
+}
+
 // Focus tracks which panel has keyboard focus.
 type Focus int
 
@@ -71,19 +92,21 @@ const (
 // Model is the root TUI model. It owns the chat sub-model and an optional
 // pipeline viewer panel, managing terminal dimensions and keyboard focus.
 type Model struct {
-	chat          chat.Model
-	pipeline      *pipeline.Model // nil when no pipeline visible
-	focus         Focus
-	width         int
-	height        int
-	ready         bool
-	overlay       any                 // nil, *overlay.LogsModel, or *overlay.StatusModel
-	ring          *log.RingHandler    // for log capture (may be nil in tests)
-	subMgr        *substrate.Manager  // for status health checks (may be nil in tests)
-	setupPipeline PipelineSetupFunc   // creates pipeline from ticket ID (may be nil)
-	cancelRun     context.CancelFunc  // cancels the running pipeline's context (nil when idle)
-	chatter       coordinator.Chatter // LLM chat (may be nil)
-	chatPending   bool                // true while waiting for LLM response
+	chat            chat.Model
+	pipeline        *pipeline.Model // nil when no pipeline visible
+	focus           Focus
+	width           int
+	height          int
+	ready           bool
+	overlay         any                       // nil, *overlay.LogsModel, or *overlay.StatusModel
+	ring            *log.RingHandler          // for log capture (may be nil in tests)
+	subMgr          *substrate.Manager        // for status health checks (may be nil in tests)
+	setupPipeline   PipelineSetupFunc         // creates pipeline from ticket ID (may be nil)
+	cancelRun       context.CancelFunc        // cancels the running pipeline's context (nil when idle)
+	chatter         coordinator.Chatter       // LLM chat (may be nil)
+	chatPending     bool                      // true while waiting for LLM response
+	pendingProposal *coordinator.ToolProposal // held during action confirmation
+	activeBroker    *pipelineActions          // action callbacks from current pipeline run
 }
 
 // New creates the root model.
@@ -399,6 +422,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		})
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
 		m.pipeline = &p
+		if run.RetryFunc != nil || run.RerouteFunc != nil || run.ApproveFunc != nil || run.RejectFunc != nil {
+			m.activeBroker = &pipelineActions{
+				retry:   run.RetryFunc,
+				reroute: run.RerouteFunc,
+				approve: run.ApproveFunc,
+				reject:  run.RejectFunc,
+				taskID:  run.TaskID,
+			}
+		}
 		m.focus = FocusPipeline
 		m.recalcSizes()
 		m.chat.Blur()
@@ -409,6 +441,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancelRun() // release context resources
 			m.cancelRun = nil
 		}
+		m.activeBroker = nil
+		m.pendingProposal = nil
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline complete for " + msg.TicketID, Time: time.Now(),
 		})
@@ -419,12 +453,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancelRun()
 			m.cancelRun = nil
 		}
+		m.activeBroker = nil
+		m.pendingProposal = nil
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline failed: " + msg.Err.Error(), Time: time.Now(),
 		})
 		return m, nil
 
 	case chat.ChatRequestMsg:
+		// Check for pending action confirmation.
+		if m.pendingProposal != nil {
+			proposal := m.pendingProposal
+			m.pendingProposal = nil
+			if strings.EqualFold(strings.TrimSpace(msg.Input), "yes") {
+				m.chat = m.chat.AddMessage(chat.Message{
+					Role: "system", Content: "executing: " + proposal.Description, Time: time.Now(),
+				})
+				return m, executeProposalCmd(m.activeBroker, proposal)
+			}
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "action cancelled", Time: time.Now(),
+			})
+			return m, nil
+		}
 		if m.chatPending {
 			m.chat = m.chat.AddMessage(chat.Message{
 				Role: "system", Content: "waiting for response...", Time: time.Now(),
@@ -448,6 +499,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.ReplaceLastMessage(chat.Message{
 			Role: "coordinator", Content: msg.Content, Time: time.Now(),
 		})
+		if msg.Proposal != nil {
+			m.pendingProposal = msg.Proposal
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role:    "system",
+				Content: fmt.Sprintf("Proposed: %s. Type yes to confirm.", msg.Proposal.Description),
+				Time:    time.Now(),
+			})
+		}
 		return m, nil
 
 	case ChatErrorMsg:
@@ -455,6 +514,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.ReplaceLastMessage(chat.Message{
 			Role: "system", Content: "chat error: " + msg.Err.Error(), Time: time.Now(),
 		})
+		return m, nil
+
+	case ToolResultMsg:
+		if msg.Err != nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "action failed: " + msg.Err.Error(), Time: time.Now(),
+			})
+		} else {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: msg.Content, Time: time.Now(),
+			})
+		}
 		return m, nil
 
 	case pipeline.PipelineStartMsg:
@@ -585,6 +656,60 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.chat, cmd = m.chat.Update(msg)
 	return m, cmd
+}
+
+// executeProposalCmd runs a confirmed tool proposal against the broker.
+func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProposal) tea.Cmd {
+	return func() tea.Msg {
+		if actions == nil {
+			return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}
+		}
+		ctx := context.Background()
+		var err error
+		switch proposal.Action {
+		case "retry_stage":
+			stage := proposal.Params["stage"]
+			if stage == "" {
+				err = fmt.Errorf("retry_stage: missing stage param")
+			} else if actions.retry != nil {
+				err = actions.retry(ctx, stage)
+			} else {
+				err = fmt.Errorf("retry not available")
+			}
+		case "reroute":
+			stage := proposal.Params["stage"]
+			if stage == "" {
+				err = fmt.Errorf("reroute: missing stage param")
+			} else if actions.reroute != nil {
+				err = actions.reroute(ctx, stage)
+			} else {
+				err = fmt.Errorf("reroute not available")
+			}
+		case "approve_gate":
+			if actions.approve != nil {
+				err = actions.approve(ctx)
+			} else {
+				err = fmt.Errorf("approve not available")
+			}
+		case "reject_gate":
+			if actions.reject != nil {
+				err = actions.reject(ctx)
+			} else {
+				err = fmt.Errorf("reject not available")
+			}
+		case "cancel_pipeline":
+			return ToolResultMsg{Content: "use Ctrl+C to cancel the pipeline"}
+		case "start_pipeline":
+			ticketID := proposal.Params["ticket_id"]
+			return ToolResultMsg{Content: fmt.Sprintf("use /run %s to start a pipeline", ticketID)}
+		default:
+			err = fmt.Errorf("unknown action: %s", proposal.Action)
+		}
+		if err != nil {
+			return ToolResultMsg{Err: err}
+		}
+		return ToolResultMsg{Content: proposal.Description + " — done"}
+	}
 }
 
 // View renders the TUI. In bubbletea v2, View() returns a tea.View struct.

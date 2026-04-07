@@ -21,6 +21,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui"
 )
@@ -195,6 +196,18 @@ func cmdTUI(ctx context.Context) error {
 			NNTPAddr: setup.NNTPAddr,
 			RunFunc:  func(ctx context.Context) error { return setup.Broker.Run(ctx) },
 			Cleanup:  setup.Cleanup,
+			RetryFunc: func(ctx context.Context, stage string) error {
+				return setup.Broker.RetryStage(ctx, taskID, protocol.Stage(stage))
+			},
+			RerouteFunc: func(ctx context.Context, targetStage string) error {
+				return setup.Broker.RerouteTask(ctx, taskID, protocol.Stage(targetStage))
+			},
+			ApproveFunc: func(ctx context.Context) error {
+				return setup.Broker.ApproveGate(ctx, taskID)
+			},
+			RejectFunc: func(ctx context.Context) error {
+				return setup.Broker.RejectGate(ctx, taskID)
+			},
 		}, nil
 	}
 
