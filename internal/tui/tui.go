@@ -11,6 +11,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/substrate"
@@ -48,6 +49,17 @@ type PipelineErrorMsg struct {
 	Err      error
 }
 
+// ChatResponseMsg carries the coordinator's reply.
+type ChatResponseMsg struct {
+	Content  string
+	Proposal *coordinator.ToolProposal
+}
+
+// ChatErrorMsg carries an error from the coordinator.
+type ChatErrorMsg struct {
+	Err error
+}
+
 // Focus tracks which panel has keyboard focus.
 type Focus int
 
@@ -65,11 +77,13 @@ type Model struct {
 	width         int
 	height        int
 	ready         bool
-	overlay       any                // nil, *overlay.LogsModel, or *overlay.StatusModel
-	ring          *log.RingHandler   // for log capture (may be nil in tests)
-	subMgr        *substrate.Manager // for status health checks (may be nil in tests)
-	setupPipeline PipelineSetupFunc  // creates pipeline from ticket ID (may be nil)
-	cancelRun     context.CancelFunc // cancels the running pipeline's context (nil when idle)
+	overlay       any                 // nil, *overlay.LogsModel, or *overlay.StatusModel
+	ring          *log.RingHandler    // for log capture (may be nil in tests)
+	subMgr        *substrate.Manager  // for status health checks (may be nil in tests)
+	setupPipeline PipelineSetupFunc   // creates pipeline from ticket ID (may be nil)
+	cancelRun     context.CancelFunc  // cancels the running pipeline's context (nil when idle)
+	chatter       coordinator.Chatter // LLM chat (may be nil)
+	chatPending   bool                // true while waiting for LLM response
 }
 
 // New creates the root model.
@@ -80,14 +94,15 @@ func New() Model {
 }
 
 // NewWithDeps creates the root model with optional dependencies for overlay
-// panels and pipeline execution. ring, mgr, and setupFn may be nil (e.g. in
-// tests); the corresponding features will simply not activate.
-func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc) Model {
+// panels and pipeline execution. ring, mgr, setupFn, and chatter may be nil
+// (e.g. in tests); the corresponding features will simply not activate.
+func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter) Model {
 	return Model{
 		chat:          chat.New(),
 		ring:          ring,
 		subMgr:        mgr,
 		setupPipeline: setupFn,
+		chatter:       chatter,
 	}
 }
 
@@ -216,6 +231,25 @@ func runPipelineCmd(ctx context.Context, run *PipelineRun) tea.Cmd {
 			return PipelineErrorMsg{TicketID: run.TicketID, Err: err}
 		}
 		return PipelineCompleteMsg{TaskID: run.TaskID, TicketID: run.TicketID}
+	}
+}
+
+// chatCmd calls the Chatter in a background goroutine and returns the response
+// as a ChatResponseMsg or ChatErrorMsg.
+func chatCmd(c coordinator.Chatter, req chat.ChatRequestMsg) tea.Cmd {
+	return func() tea.Msg {
+		var msgs []coordinator.ChatMessage
+		for _, h := range req.History {
+			msgs = append(msgs, coordinator.ChatMessage{Role: h.Role, Content: h.Content})
+		}
+		// Append the current input as the last user message.
+		msgs = append(msgs, coordinator.ChatMessage{Role: "user", Content: req.Input})
+
+		resp, err := c.Chat(context.Background(), coordinator.ChatRequest{Messages: msgs})
+		if err != nil {
+			return ChatErrorMsg{Err: err}
+		}
+		return ChatResponseMsg{Content: resp.Content, Proposal: resp.ToolProposal}
 	}
 }
 
@@ -354,6 +388,39 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline failed: " + msg.Err.Error(), Time: time.Now(),
+		})
+		return m, nil
+
+	case chat.ChatRequestMsg:
+		if m.chatPending {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "waiting for response...", Time: time.Now(),
+			})
+			return m, nil
+		}
+		if m.chatter == nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "chat not configured (set coordinator model in config)", Time: time.Now(),
+			})
+			return m, nil
+		}
+		m.chatPending = true
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role: "coordinator", Content: "...", Time: time.Now(),
+		})
+		return m, chatCmd(m.chatter, msg)
+
+	case ChatResponseMsg:
+		m.chatPending = false
+		m.chat = m.chat.ReplaceLastMessage(chat.Message{
+			Role: "coordinator", Content: msg.Content, Time: time.Now(),
+		})
+		return m, nil
+
+	case ChatErrorMsg:
+		m.chatPending = false
+		m.chat = m.chat.ReplaceLastMessage(chat.Message{
+			Role: "system", Content: "chat error: " + msg.Err.Error(), Time: time.Now(),
 		})
 		return m, nil
 
