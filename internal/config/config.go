@@ -16,6 +16,7 @@ type CoordinatorConfig struct {
 	APIKey           string
 	TimeoutSeconds   int
 	SystemPromptPath string
+	ChatPromptPath   string
 }
 
 // Config holds all settings for honeycomb services.

@@ -30,6 +30,7 @@ type tomlCoordinator struct {
 	Endpoint         *string `toml:"endpoint"`
 	TimeoutSeconds   *int    `toml:"timeout_seconds"`
 	SystemPromptPath *string `toml:"system_prompt_path"`
+	ChatPromptPath   *string `toml:"chat_prompt_path"`
 }
 
 // mergeFromTOML reads a TOML file and merges non-nil fields into cfg.
@@ -86,6 +87,9 @@ func mergeFromTOML(cfg *Config, path string) error {
 		}
 		if c.SystemPromptPath != nil {
 			cfg.Coordinator.SystemPromptPath = *c.SystemPromptPath
+		}
+		if c.ChatPromptPath != nil {
+			cfg.Coordinator.ChatPromptPath = *c.ChatPromptPath
 		}
 	}
 
