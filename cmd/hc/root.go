@@ -8,12 +8,18 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/firebase/genkit/go/genkit"
+	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
+	"github.com/openai/openai-go/option"
+
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/coordinator"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui"
@@ -146,6 +152,29 @@ func cmdTUI(ctx context.Context) error {
 	// Child processes already spawned still hold the log file fd.
 	restoreIO()
 
+	// Initialize chat coordinator if configured.
+	var chatter coordinator.Chatter
+	if cfg.Coordinator.Model != "" {
+		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
+		if cfg.Coordinator.Endpoint != "" {
+			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
+		}
+
+		g := genkit.Init(ctx,
+			genkit.WithDefaultModel(cfg.Coordinator.Model),
+			genkit.WithPlugins(plugin),
+		)
+
+		timeoutSec := cfg.Coordinator.TimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = 30
+		}
+		timeout := time.Duration(timeoutSec) * time.Second
+		chatter = coordinator.NewGenkitChatter(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.ChatPromptPath)
+
+		logger.InfoContext(ctx, "chat coordinator enabled", "model", cfg.Coordinator.Model)
+	}
+
 	setupFunc := func(ctx context.Context, ticketID string) (*tui.PipelineRun, error) {
 		setup, err := SetupPipeline(ctx, cfg, mgr, logFile)
 		if err != nil {
@@ -169,7 +198,7 @@ func cmdTUI(ctx context.Context) error {
 		}, nil
 	}
 
-	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, nil))
+	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter))
 
 	// Translate SIGTERM into a graceful bubbletea quit so deferred
 	// cleanup (mgr.Down) runs.
