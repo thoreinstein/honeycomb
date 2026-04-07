@@ -17,6 +17,19 @@ type RunCommandMsg struct {
 	TicketID string
 }
 
+// ChatRequestMsg is emitted when the user sends a normal (non-slash-command) message.
+// The TUI root handles this by dispatching to the coordinator LLM.
+type ChatRequestMsg struct {
+	Input   string
+	History []ChatHistory
+}
+
+// ChatHistory is a stripped-down message for LLM context.
+type ChatHistory struct {
+	Role    string
+	Content string
+}
+
 // Message represents a single chat message with a role, content, and timestamp.
 type Message struct {
 	Role    string // "user", "system", or "coordinator"
@@ -96,6 +109,33 @@ func (m Model) AddMessage(msg Message) Model {
 	return m
 }
 
+// ReplaceLastMessage swaps the last message in history. Used to replace
+// the "..." thinking indicator with the actual LLM response.
+func (m Model) ReplaceLastMessage(msg Message) Model {
+	if len(m.messages) == 0 {
+		return m
+	}
+	m.messages[len(m.messages)-1] = msg
+	m.renderMessages()
+	m.viewport.GotoBottom()
+	return m
+}
+
+// buildChatHistory extracts the last `limit` user and coordinator messages
+// for LLM context. System messages (pipeline status noise) are excluded.
+func buildChatHistory(msgs []Message, limit int) []ChatHistory {
+	var filtered []ChatHistory
+	for _, m := range msgs {
+		if m.Role == "user" || m.Role == "coordinator" {
+			filtered = append(filtered, ChatHistory{Role: m.Role, Content: m.Content})
+		}
+	}
+	if len(filtered) > limit {
+		filtered = filtered[len(filtered)-limit:]
+	}
+	return filtered
+}
+
 // renderMessages rebuilds the viewport content string from all messages,
 // applying the appropriate lipgloss style for each role.
 func (m *Model) renderMessages() {
@@ -162,10 +202,15 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				return m, nil
 			}
 
-			// Normal message
+			// Normal message — emit to coordinator.
+			// Capture history before appending the new message so the current
+			// input is not duplicated in the History slice.
+			history := buildChatHistory(m.messages, 20)
 			m = m.AddMessage(Message{Role: "user", Content: input, Time: time.Now()})
 			m.textarea.Reset()
-			return m, nil
+			return m, func() tea.Msg {
+				return ChatRequestMsg{Input: input, History: history}
+			}
 		}
 	}
 
