@@ -236,7 +236,8 @@ func runPipelineCmd(ctx context.Context, run *PipelineRun) tea.Cmd {
 
 // chatCmd calls the Chatter in a background goroutine and returns the response
 // as a ChatResponseMsg or ChatErrorMsg.
-func chatCmd(c coordinator.Chatter, req chat.ChatRequestMsg) tea.Cmd {
+// pipelineState may be nil if no pipeline is running.
+func chatCmd(c coordinator.Chatter, req chat.ChatRequestMsg, pipelineState *coordinator.PipelineContext) tea.Cmd {
 	return func() tea.Msg {
 		var msgs []coordinator.ChatMessage
 		for _, h := range req.History {
@@ -245,11 +246,43 @@ func chatCmd(c coordinator.Chatter, req chat.ChatRequestMsg) tea.Cmd {
 		// Append the current input as the last user message.
 		msgs = append(msgs, coordinator.ChatMessage{Role: "user", Content: req.Input})
 
-		resp, err := c.Chat(context.Background(), coordinator.ChatRequest{Messages: msgs})
+		resp, err := c.Chat(context.Background(), coordinator.ChatRequest{
+			Messages:      msgs,
+			PipelineState: pipelineState,
+		})
 		if err != nil {
 			return ChatErrorMsg{Err: err}
 		}
 		return ChatResponseMsg{Content: resp.Content, Proposal: resp.ToolProposal}
+	}
+}
+
+// pipelineContext returns the current pipeline state for the coordinator,
+// or nil if no pipeline is running.
+func (m *Model) pipelineContext() *coordinator.PipelineContext {
+	if m.pipeline == nil {
+		return nil
+	}
+	stages := m.pipeline.StageStatuses()
+	if len(stages) == 0 {
+		return nil
+	}
+	var cStages []coordinator.StageStatus
+	activeStage := ""
+	for _, s := range stages {
+		cStages = append(cStages, coordinator.StageStatus{
+			Name:  s.Name,
+			State: s.State,
+		})
+		if s.State == "running" {
+			activeStage = s.Name
+		}
+	}
+	return &coordinator.PipelineContext{
+		TaskID:      m.pipeline.TaskID(),
+		TicketID:    m.pipeline.TicketID(),
+		Stages:      cStages,
+		ActiveStage: activeStage,
 	}
 }
 
@@ -408,7 +441,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "coordinator", Content: "...", Time: time.Now(),
 		})
-		return m, chatCmd(m.chatter, msg)
+		return m, chatCmd(m.chatter, msg, m.pipelineContext())
 
 	case ChatResponseMsg:
 		m.chatPending = false
