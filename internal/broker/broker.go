@@ -1084,6 +1084,12 @@ func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
 	}
 	b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
 		State: t.State, Stage: t.Stage, GateResult: "rejected", Timestamp: time.Now()})
+
+	// Signal event loop to prune the failed task.
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
