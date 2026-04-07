@@ -1041,3 +1041,106 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 	default:
 	}
 }
+
+// ApproveGate approves the gate for the given task, advancing it to the next stage.
+func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	if t.State != task.StateGated {
+		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
+	}
+	if err := t.Transition(task.EventGateApproved); err != nil {
+		return fmt.Errorf("approve gate: %w", err)
+	}
+	b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID,
+		State: t.State, Stage: t.Stage, GateResult: "approved", Timestamp: time.Now()})
+
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// RejectGate rejects the gate for the given task, failing it.
+func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	if t.State != task.StateGated {
+		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
+	}
+	if err := t.Transition(task.EventGateRejected); err != nil {
+		return fmt.Errorf("reject gate: %w", err)
+	}
+	b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
+		State: t.State, Stage: t.Stage, GateResult: "rejected", Timestamp: time.Now()})
+	return nil
+}
+
+// RetryStage re-queues a failed task to retry its current stage.
+// The stage parameter is accepted for API consistency but the retry always
+// runs the current stage — to retry a different stage, use RerouteTask.
+func (b *Broker) RetryStage(ctx context.Context, taskID string, _ protocol.Stage) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	if t.State != task.StateFailed {
+		return fmt.Errorf("task %s is %s, not failed", taskID, t.State)
+	}
+	if err := t.Transition(task.EventStageRetry); err != nil {
+		return fmt.Errorf("retry stage: %w", err)
+	}
+	b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID,
+		State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// RerouteTask transitions a failed task to a different stage.
+func (b *Broker) RerouteTask(ctx context.Context, taskID string, targetStage protocol.Stage) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	if t.State != task.StateFailed && t.State != task.StateRouting {
+		return fmt.Errorf("task %s is %s, must be failed or routing", taskID, t.State)
+	}
+	// If failed, transition to routing first.
+	if t.State == task.StateFailed {
+		if err := t.Transition(task.EventRouteDecision); err != nil {
+			return fmt.Errorf("reroute enter routing: %w", err)
+		}
+	}
+	if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(targetStage)); err != nil {
+		return fmt.Errorf("reroute to %s: %w", targetStage, err)
+	}
+	b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID,
+		State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
