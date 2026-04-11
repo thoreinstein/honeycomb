@@ -115,7 +115,8 @@ type Model struct {
 // New creates the root model.
 func New() Model {
 	return Model{
-		chat: chat.New(),
+		chat:              chat.New(),
+		chatPlaceholderAt: -1,
 	}
 }
 
@@ -124,11 +125,12 @@ func New() Model {
 // (e.g. in tests); the corresponding features will simply not activate.
 func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter) Model {
 	return Model{
-		chat:          chat.New(),
-		ring:          ring,
-		subMgr:        mgr,
-		setupPipeline: setupFn,
-		chatter:       chatter,
+		chat:              chat.New(),
+		ring:              ring,
+		subMgr:            mgr,
+		setupPipeline:     setupFn,
+		chatter:           chatter,
+		chatPlaceholderAt: -1,
 	}
 }
 
@@ -283,6 +285,23 @@ func chatCmd(ctx context.Context, c coordinator.Chatter, req chat.ChatRequestMsg
 	}
 }
 
+// snapshotPipelineState returns a deep copy of the pipeline state, safe to
+// pass to a background goroutine without racing the UI goroutine's mutations.
+// Returns nil if ps is nil.
+func snapshotPipelineState(ps *coordinator.PipelineContext) *coordinator.PipelineContext {
+	if ps == nil {
+		return nil
+	}
+	stages := make([]coordinator.StageStatus, len(ps.Stages))
+	copy(stages, ps.Stages)
+	return &coordinator.PipelineContext{
+		TaskID:      ps.TaskID,
+		TicketID:    ps.TicketID,
+		Stages:      stages,
+		ActiveStage: ps.ActiveStage,
+	}
+}
+
 // updatePipelineState updates the coordinator's pipeline state from a broker
 // event. This keeps pipeline state independent of the UI panel so the
 // coordinator receives state even if the pipeline panel is dismissed.
@@ -299,8 +318,12 @@ func (m *Model) updatePipelineState(e broker.BrokerEvent) {
 		state = "completed"
 	case broker.EventStageFailed:
 		state = "failed"
-	case broker.EventGateApproved, broker.EventGateRejected:
+	case broker.EventGateStarted:
 		state = "gated"
+	case broker.EventGateApproved:
+		state = "completed"
+	case broker.EventGateRejected:
+		state = "failed"
 	default:
 		return
 	}
@@ -519,10 +542,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Role: "coordinator", Content: "...", Time: time.Now(),
 		})
 		m.chatPlaceholderAt = m.chat.MessageCount() - 1
-		return m, chatCmd(chatCtx, m.chatter, msg, m.pipelineState)
+		return m, chatCmd(chatCtx, m.chatter, msg, snapshotPipelineState(m.pipelineState))
 
 	case ChatResponseMsg:
 		m.chatPending = false
+		m.cancelChat = nil
 		m.chat = m.chat.ReplaceMessageAt(m.chatPlaceholderAt, chat.Message{
 			Role: "coordinator", Content: msg.Content, Time: time.Now(),
 		})
@@ -539,6 +563,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ChatErrorMsg:
 		m.chatPending = false
+		m.cancelChat = nil
 		m.chat = m.chat.ReplaceMessageAt(m.chatPlaceholderAt, chat.Message{
 			Role: "system", Content: "chat error: " + msg.Err.Error(), Time: time.Now(),
 		})
