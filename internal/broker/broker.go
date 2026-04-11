@@ -96,7 +96,6 @@ type Broker struct {
 	substrateConfig SubstrateConfig             // substrate connection addresses for stage env vars
 	poster          NNTPPoster                  // optional NNTP poster for initial task articles
 	ticketFetcher   TicketFetcher               // optional ticket metadata fetcher
-	ticketBodies    map[string]string           // ticketID → formatted body (cached at Submit time)
 	maxRetries      func(protocol.Stage) int    // optional: max gate retries per stage
 	gateResultIDs   map[string]string           // taskID → pre-generated result message-ID for current gate
 	stageResultIDs  map[string]string           // taskID → pre-generated result message-ID for current stage
@@ -125,7 +124,6 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		worktrees:      make(map[string]string),
 		gateResultIDs:  make(map[string]string),
 		stageResultIDs: make(map[string]string),
-		ticketBodies:   make(map[string]string),
 	}
 }
 
@@ -286,15 +284,17 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 
 	// Fetch ticket content BEFORE acquiring the mutex — this may shell out
 	// to a CLI tool and we don't want to block the event loop.
+	ticketBody := fmt.Sprintf("# Task\n\nTicket: %s\n", ticketID)
 	if b.ticketFetcher != nil {
 		content, err := b.ticketFetcher.Fetch(ctx, ticketID)
 		if err != nil {
 			logger.WarnContext(ctx, "failed to fetch ticket content",
 				hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID, hclog.KeyError, err)
 		} else {
-			b.ticketBodies[ticketID] = formatTicketContent(content)
+			ticketBody = formatTicketContent(content)
 		}
 	}
+	t.TicketBody = ticketBody
 
 	// Post initial NNTP article for the first stage.
 	if b.poster != nil && b.substrateConfig.Repo != "" {
@@ -310,7 +310,7 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 			TicketID:   ticketID,
 			Status:     protocol.StatusAssigned,
 			Repo:       b.substrateConfig.Repo,
-			Body:       b.ticketBodies[ticketID],
+			Body:       ticketBody,
 		}
 
 		formatted, err := protocol.FormatArticle(article)
@@ -446,7 +446,7 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		branch = wt
 	}
 
-	body := b.ticketBodies[t.TicketID] // cached from Submit
+	body := t.TicketBody // set during Submit, before task enters broker maps
 
 	article := protocol.Article{
 		From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),

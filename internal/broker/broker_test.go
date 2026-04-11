@@ -805,7 +805,7 @@ func TestSubmit_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {
 	assert.NotContains(t, poster.posted, "# Fix login bug")
 }
 
-func TestPostAssignment_UsesCachedTicketBody(t *testing.T) {
+func TestPostAssignment_UsesTaskTicketBody(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
@@ -814,14 +814,27 @@ func TestPostAssignment_UsesCachedTicketBody(t *testing.T) {
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
 		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
 
-	// Pre-populate cache as Submit would.
-	b.ticketBodies["ticket-42"] = "# Cached Title\n\n## Description\n\nCached body.\n"
-
+	// Set body on task as Submit would.
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+	tsk.TicketBody = "# Cached Title\n\n## Description\n\nCached body.\n"
 
 	_, err := b.postAssignment(context.Background(), tsk)
 	require.NoError(t, err)
 
 	assert.Contains(t, poster.posted, "# Cached Title")
 	assert.Contains(t, poster.posted, "Cached body.")
+}
+
+func TestSubmit_NoFetcher_FallbackBody(t *testing.T) {
+	poster := &mockPoster{}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster)
+
+	_, err := b.Submit(context.Background(), "ticket-99")
+	require.NoError(t, err)
+
+	// Should contain fallback body with ticket ID.
+	assert.Contains(t, poster.posted, "Ticket: ticket-99")
 }
