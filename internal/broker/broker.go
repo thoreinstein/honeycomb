@@ -550,7 +550,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	}
 
 	// Validate: hc-agent gates require both runner and prompt.
-	if cmd == "hc-agent" && (gateRunner == "" || gatePromptPath == "") {
+	if strings.HasSuffix(cmd, "hc-agent") && (gateRunner == "" || gatePromptPath == "") {
 		logger.ErrorContext(ctx, "gate missing runner or prompt",
 			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage,
 			"runner", gateRunner, "prompt", gatePromptPath)
@@ -597,7 +597,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	}
 
 	// If gate uses hc-agent and assignment posting failed, reject.
-	if cmd == "hc-agent" && gateAssignMsgID == "" {
+	if strings.HasSuffix(cmd, "hc-agent") && gateAssignMsgID == "" {
 		logger.ErrorContext(ctx, "gate assignment unavailable, rejecting gate",
 			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 		event.ExitCode = -1
@@ -664,7 +664,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 	// For hc-agent stages, post assignment article and pass message-ID as arg.
 	// For explicit command stages, pass through configured args unchanged.
 	var agentArgs []string
-	if cmd == "hc-agent" && t.State == task.StateRunning {
+	if strings.HasSuffix(cmd, "hc-agent") && t.State == task.StateRunning {
 		assignMsgID, assignErr := b.postAssignment(ctx, t)
 		if assignErr != nil {
 			logger.ErrorContext(ctx, "assignment posting failed",
@@ -681,7 +681,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 			return
 		}
 		agentArgs = []string{assignMsgID}
-	} else if cmd != "hc-agent" {
+	} else if !strings.HasSuffix(cmd, "hc-agent") {
 		agentArgs = cmdArgs
 	}
 
@@ -772,6 +772,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		return
 	}
 
+	maxRetries := 0
+	if b.maxRetries != nil {
+		maxRetries = b.maxRetries(t.Stage)
+	}
+
 	// Gate process exit: task is in StateGated, process is the gate reviewer.
 	gateRejected := false
 	if t.State == task.StateGated {
@@ -792,10 +797,29 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			logger.InfoContext(ctx, "gate approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage)
 		} else {
-			maxRetries := 0
-			if b.maxRetries != nil {
-				maxRetries = b.maxRetries(t.Stage)
+			// Deterministic routing rules: check on gate failure before retry-in-place.
+			if t.RetryCount < maxRetries && b.evaluator != nil {
+				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
+				if matched {
+					// Route to target stage (e.g., back to implement).
+					if resultID, ok := b.gateResultIDs[t.ID]; ok {
+						t.ParentMsgID = resultID
+					}
+					delete(b.gateResultIDs, t.ID)
+					fromStage := t.Stage
+					if err := t.Transition(task.EventRouteDecision); err == nil {
+						b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+						if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(target)); err == nil {
+							b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
+							logger.InfoContext(ctx, "gate routing rule matched",
+								hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
+								"from_stage", string(fromStage), "to_stage", string(target), "reason", reason)
+							goto GateHandled
+						}
+					}
+				}
 			}
+
 			if t.RetryCount < maxRetries {
 				// Set ParentMsgID to gate's feedback article so stage reads feedback on retry.
 				if resultID, ok := b.gateResultIDs[t.ID]; ok {
@@ -818,6 +842,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		}
 		// Any gate path that ended in StateFailed should skip routing.
 		gateRejected = t.State == task.StateFailed
+	GateHandled:
 		// Fall through to dispatch/prune logic below.
 		// Store upsert happens at the common path after stage transitions.
 	}
@@ -847,7 +872,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Deterministic routing rules: try before coordinator LLM.
 	// Skip routing for gate rejections — a rejected gate means stop, not reroute.
-	if t.State == task.StateFailed && !gateRejected && b.evaluator != nil {
+	if t.State == task.StateFailed && !gateRejected && t.RetryCount < maxRetries && b.evaluator != nil {
 		target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
 		if matched {
 			fromStage := t.Stage // capture before transitions mutate it
@@ -890,7 +915,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// transition to StateRouting (prevents pruning) then offload the LLM
 	// call to a goroutine so the event loop keeps draining process exits.
 	// Skip for gate rejections — gates are terminal decisions.
-	if t.State == task.StateFailed && !gateRejected && b.coord != nil {
+	if t.State == task.StateFailed && !gateRejected && t.RetryCount < maxRetries && b.coord != nil {
 		fromStage := t.Stage
 		if err := t.Transition(task.EventRouteDecision); err != nil {
 			logger.ErrorContext(ctx, "transition to routing failed",
