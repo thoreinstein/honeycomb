@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"fmt"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -68,9 +69,81 @@ func TestUpdate_NormalInput(t *testing.T) {
 
 	m, cmd := m.Update(enterKey())
 
-	assert.Nil(t, cmd, "normal input should not produce a command")
+	require.NotNil(t, cmd, "normal input should produce a ChatRequestMsg command")
+	msg := cmd()
+	chatMsg, ok := msg.(ChatRequestMsg)
+	require.True(t, ok, "cmd should produce a ChatRequestMsg, got %T", msg)
+	assert.Equal(t, "hello world", chatMsg.Input)
 
 	require.Len(t, m.messages, 1)
 	assert.Equal(t, "user", m.messages[0].Role)
 	assert.Equal(t, "hello world", m.messages[0].Content)
+}
+
+func TestUpdate_NormalInputWithHistory(t *testing.T) {
+	m := New()
+	m = m.AddMessage(Message{Role: "user", Content: "first"})
+	m = m.AddMessage(Message{Role: "coordinator", Content: "response"})
+	m = m.AddMessage(Message{Role: "system", Content: "stage started: refine"})
+	m.textarea.SetValue("second question")
+
+	m, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd)
+	msg := cmd()
+	chatMsg, ok := msg.(ChatRequestMsg)
+	require.True(t, ok)
+	assert.Equal(t, "second question", chatMsg.Input)
+
+	// History should include user and coordinator messages, not system.
+	require.Len(t, chatMsg.History, 2)
+	assert.Equal(t, "user", chatMsg.History[0].Role)
+	assert.Equal(t, "first", chatMsg.History[0].Content)
+	assert.Equal(t, "coordinator", chatMsg.History[1].Role)
+	assert.Equal(t, "response", chatMsg.History[1].Content)
+}
+
+func TestReplaceLastMessage(t *testing.T) {
+	m := New()
+	m = m.SetSize(80, 24)
+	m = m.AddMessage(Message{Role: "user", Content: "hello"})
+	m = m.AddMessage(Message{Role: "coordinator", Content: "..."})
+
+	m = m.ReplaceLastMessage(Message{Role: "coordinator", Content: "actual response"})
+
+	require.Len(t, m.messages, 2)
+	assert.Equal(t, "actual response", m.messages[1].Content)
+}
+
+func TestReplaceLastMessage_Empty(t *testing.T) {
+	m := New()
+	m = m.ReplaceLastMessage(Message{Role: "coordinator", Content: "noop"})
+	assert.Empty(t, m.messages, "replace on empty messages should be no-op")
+}
+
+func TestBuildChatHistory(t *testing.T) {
+	msgs := []Message{
+		{Role: "system", Content: "welcome"},
+		{Role: "user", Content: "hello"},
+		{Role: "coordinator", Content: "hi there"},
+		{Role: "system", Content: "stage started"},
+		{Role: "user", Content: "what happened"},
+	}
+	history := buildChatHistory(msgs, 20)
+
+	require.Len(t, history, 3, "should exclude system messages")
+	assert.Equal(t, "hello", history[0].Content)
+	assert.Equal(t, "hi there", history[1].Content)
+	assert.Equal(t, "what happened", history[2].Content)
+}
+
+func TestBuildChatHistory_Limit(t *testing.T) {
+	var msgs []Message
+	for i := 0; i < 30; i++ {
+		msgs = append(msgs, Message{Role: "user", Content: fmt.Sprintf("msg-%d", i)})
+	}
+	history := buildChatHistory(msgs, 5)
+
+	require.Len(t, history, 5)
+	assert.Equal(t, "msg-25", history[0].Content, "should take the last 5")
 }

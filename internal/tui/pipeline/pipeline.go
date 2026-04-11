@@ -277,3 +277,27 @@ func (m Model) View() string {
 		return m.renderOverview()
 	}
 }
+
+// PipelineStageStatus is a snapshot of a stage's state for external consumers.
+type PipelineStageStatus struct {
+	Name  string
+	State string
+}
+
+// StageStatuses returns the current state of all pipeline stages.
+func (m *Model) StageStatuses() []PipelineStageStatus {
+	result := make([]PipelineStageStatus, 0, len(m.stages))
+	for _, s := range m.stages {
+		result = append(result, PipelineStageStatus{
+			Name:  string(s.Name),
+			State: string(s.State),
+		})
+	}
+	return result
+}
+
+// TaskID returns the pipeline's task/run ID.
+func (m *Model) TaskID() string { return m.runID }
+
+// TicketID returns the pipeline's ticket ID.
+func (m *Model) TicketID() string { return m.ticketID }

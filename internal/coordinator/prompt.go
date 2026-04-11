@@ -13,6 +13,9 @@ import (
 //go:embed prompts/system.prompt
 var defaultPromptFS embed.FS
 
+//go:embed prompts/chat.prompt
+var chatPromptFS embed.FS
+
 // PromptData holds the values rendered into the coordinator prompt template.
 type PromptData struct {
 	TaskID      string
@@ -57,4 +60,26 @@ func RenderPrompt(tmplText string, data PromptData) (string, error) {
 		return "", fmt.Errorf("render prompt: %w", err)
 	}
 	return buf.String(), nil
+}
+
+// DefaultChatPromptTemplate returns the embedded default chat system prompt.
+func DefaultChatPromptTemplate() string {
+	data, err := chatPromptFS.ReadFile("prompts/chat.prompt")
+	if err != nil {
+		panic(fmt.Sprintf("coordinator: read embedded chat prompt: %v", err))
+	}
+	return string(data)
+}
+
+// LoadChatPrompt returns the chat prompt text from path. If path is empty,
+// the embedded default is returned.
+func LoadChatPrompt(path string) (string, error) {
+	if path == "" {
+		return DefaultChatPromptTemplate(), nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("load chat prompt %s: %w", path, err)
+	}
+	return string(data), nil
 }

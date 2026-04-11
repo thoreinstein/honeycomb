@@ -196,6 +196,22 @@ model = "ollama/llama3"
 	assert.Empty(t, cfg.Coordinator.Endpoint)
 }
 
+func TestMergeFromTOML_CoordinatorChatPromptPath(t *testing.T) {
+	content := `
+[coordinator]
+model = "openai/gpt-4o-mini"
+chat_prompt_path = "/custom/chat.prompt"
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	cfg := &Config{Coordinator: CoordinatorConfig{TimeoutSeconds: 30}}
+	require.NoError(t, mergeFromTOML(cfg, path))
+
+	assert.Equal(t, "openai/gpt-4o-mini", cfg.Coordinator.Model)
+	assert.Equal(t, "/custom/chat.prompt", cfg.Coordinator.ChatPromptPath)
+}
+
 func TestResolve_EnvOverridesEverything(t *testing.T) {
 	home := t.TempDir()
 	configDir := filepath.Join(home, ".config", "honeycomb")
