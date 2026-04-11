@@ -46,6 +46,7 @@ var transitions = map[transitionKey]State{
 	{StateGated, EventGateApproved}:    StateQueued, // or StateCompleted on final stage
 	{StateGated, EventGateRejected}:    StateFailed,
 	{StateGated, EventStageRetry}:      StateQueued, // gate rejected, retry same stage
+	{StateGated, EventRouteDecision}:   StateRouting,
 	{StateFailed, EventRouteDecision}:  StateRouting,
 	{StateFailed, EventStageRetry}:     StateQueued, // retry in place, no routing
 	{StateRouting, EventRouteDecision}: StateQueued,

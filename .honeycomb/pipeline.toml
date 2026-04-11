@@ -38,6 +38,11 @@ runner = "codex"
 on_success = "compound"
 worktree = true
 
+[[stages.review.routing]]
+condition = "exit:nonzero"
+target = "implement"
+reason = "review gate rejected, returning to implement to address feedback"
+
 [stages.review.gate]
 prompt = ".honeycomb/prompts/review-gate.md"
 description = "Validate review covers all dimensions and verdict is well-formed"

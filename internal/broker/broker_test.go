@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -239,6 +240,7 @@ func TestRun_FailedStage_WithCoordinator_Routes(t *testing.T) {
 	callCount := 0
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
+		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithCoordinator(&mockCoordinator{
 			decision: coordinator.RoutingDecision{
 				TargetStage: protocol.StageRefine,
@@ -267,6 +269,7 @@ func TestRun_FailedStage_WithCoordinator_Error_StaysFailed(t *testing.T) {
 	mock := &mockCoordinator{err: fmt.Errorf("llm unavailable")}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
+		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithCoordinator(mock).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "false", nil
@@ -314,6 +317,7 @@ func TestRun_FailedStage_WithEvaluator_Routes(t *testing.T) {
 	callCount := 0
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
+		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithRouteEvaluator(&mockEvaluator{
 			target:  protocol.StageRefine,
 			reason:  "rule matched",
@@ -347,6 +351,7 @@ func TestRun_FailedStage_EvaluatorNoMatch_FallsToCoordinator(t *testing.T) {
 	}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
+		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithRouteEvaluator(&mockEvaluator{matched: false}).
 		WithCoordinator(mock).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
@@ -602,15 +607,18 @@ func TestPostAssignment_NoPoster_ReturnsError(t *testing.T) {
 }
 
 type mockPoster struct {
-	posted string
-	called bool
+	posted  string
+	called  bool
+	history []string
 }
 
 func (m *mockPoster) Post(_ context.Context, article string) (string, error) {
 	m.posted = article
 	m.called = true
+	m.history = append(m.history, article)
 	// Extract message-ID from the article.
-	for _, line := range strings.Split(article, "\r\n") {
+	for _, line := range strings.Split(article, "\n") {
+		line = strings.TrimSpace(line)
 		if strings.HasPrefix(strings.ToLower(line), "message-id:") {
 			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), nil
 		}
@@ -837,4 +845,99 @@ func TestSubmit_NoFetcher_FallbackBody(t *testing.T) {
 
 	// Should contain fallback body with ticket ID.
 	assert.Contains(t, poster.posted, "Ticket: ticket-99")
+}
+
+func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
+	tmpDir := t.TempDir()
+	agentPath := filepath.Join(tmpDir, "hc-agent")
+
+	// This agent script will succeed as a stage agent, but fail as a gate agent.
+	agentScript := "#!/bin/bash\nif [[ \"$*\" == *\"--gate\"* ]]; then\n  echo \"VERDICT: FAIL\"\n  exit 1\nfi\nexit 0\n"
+	err := os.WriteFile(agentPath, []byte(agentScript), 0755)
+	require.NoError(t, err)
+
+	procMgr := process.NewManager()
+	poster := &mockPoster{}
+	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement, protocol.StageReview}).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return agentPath, nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageReview {
+				return agentPath, []string{"--gate"}
+			}
+			return "", nil
+		}).
+		WithRouteEvaluator(&mockEvaluator{
+			target:  protocol.StageImplement,
+			reason:  "review failed, loop back to implement",
+			matched: true,
+		}).
+		WithMaxRetries(func(stage protocol.Stage) int {
+			if stage == protocol.StageReview {
+				return 1 // Allow 1 loop
+			}
+			return 0
+		}).
+		WithGatePrompt(func(stage protocol.Stage) string {
+			return "review-gate.md"
+		}).
+		WithStagePrompt(func(stage protocol.Stage) string {
+			return "stage-prompt.md"
+		}).
+		WithStageRunner(func(stage protocol.Stage) string {
+			return "claude"
+		})
+
+	_, err = b.Submit(context.Background(), "ticket-123")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	// We expect failure after retries are exhausted (1 loop = 2 attempts).
+	assert.Error(t, err)
+
+	// Verify assignments:
+	// 1. Implement (1st)
+	// 2. Review Gate (1st) -> Rejected
+	// 3. Implement (2nd) -> Loops back
+	// 4. Review Gate (2nd) -> Rejected (Retries exhausted)
+
+	implementAssignments := 0
+	var firstGateResultID string
+	var secondImplementParent string
+
+	for _, article := range poster.history {
+		if strings.Contains(article, "[implement]") && strings.Contains(article, "Status: assigned") {
+			implementAssignments++
+			if implementAssignments == 2 {
+				// Extract Parent from second implement assignment
+				for _, line := range strings.Split(article, "\n") {
+					line = strings.TrimSpace(line)
+					if strings.HasPrefix(strings.ToLower(line), "x-honeycomb-parent:") {
+						secondImplementParent = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+					}
+				}
+			}
+		}
+		if strings.Contains(article, "gate-review") {
+			// Extract Result-ID (which becomes the parent for the loopback)
+			for _, line := range strings.Split(article, "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(strings.ToLower(line), "x-honeycomb-result-id:") {
+					if firstGateResultID == "" {
+						firstGateResultID = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+					}
+				}
+			}
+		}
+	}
+
+	assert.Equal(t, 2, implementAssignments, "Implement should be assigned twice")
+	assert.NotEmpty(t, firstGateResultID, "Should have a gate result ID")
+	assert.Equal(t, firstGateResultID, secondImplementParent, "Second implement assignment should point back to gate feedback")
 }

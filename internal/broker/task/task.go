@@ -120,10 +120,10 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 	case event == EventGateApproved && next == StateQueued:
 		t.advanceStage()
 	case t.State == StateRouting && next == StateQueued:
+		t.RetryCount++
 		if tc.hasTarget {
 			t.Stage = tc.targetStage
 		}
-		t.RetryCount++
 	case event == EventStageRetry && next == StateQueued:
 		// Retry in place — same stage, increment count.
 		t.RetryCount++
