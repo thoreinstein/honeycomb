@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
 	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
 	"github.com/openai/openai-go/option"
@@ -156,7 +158,16 @@ func cmdTUI(ctx context.Context) error {
 	// Initialize chat coordinator if configured.
 	var chatter coordinator.Chatter
 	if cfg.Coordinator.Model != "" {
-		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
+		apiKey := cfg.Coordinator.APIKey
+		if apiKey == "" && cfg.Coordinator.Endpoint != "" {
+			// Local OpenAI-compat endpoints (Ollama, etc.) don't check the
+			// key, but Genkit's plugin requires a non-empty value.
+			apiKey = "unused"
+		}
+		if apiKey == "" {
+			return fmt.Errorf("coordinator model %q requires HONEYCOMB_COORDINATOR_API_KEY (or set endpoint for local models)", cfg.Coordinator.Model)
+		}
+		plugin := &oai.OpenAI{APIKey: apiKey}
 		if cfg.Coordinator.Endpoint != "" {
 			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
 		}
@@ -166,12 +177,21 @@ func cmdTUI(ctx context.Context) error {
 			genkit.WithPlugins(plugin),
 		)
 
+		// Genkit registers models under "openai/<name>". Ensure the model
+		// name has the provider prefix so Genkit can resolve it, and use
+		// the same resolved name for both DefineModel and the coordinator.
+		modelName := cfg.Coordinator.Model
+		if !strings.Contains(modelName, "/") {
+			modelName = "openai/" + modelName
+		}
+		plugin.DefineModel(modelName, ai.ModelOptions{})
+
 		timeoutSec := cfg.Coordinator.TimeoutSeconds
 		if timeoutSec <= 0 {
 			timeoutSec = 30
 		}
 		timeout := time.Duration(timeoutSec) * time.Second
-		chatter = coordinator.NewGenkitChatter(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.ChatPromptPath)
+		chatter = coordinator.NewGenkitChatter(g, modelName, timeout, cfg.Coordinator.ChatPromptPath)
 
 		logger.InfoContext(ctx, "chat coordinator enabled", "model", cfg.Coordinator.Model)
 	}

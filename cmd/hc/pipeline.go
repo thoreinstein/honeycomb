@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
 	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
 	"github.com/openai/openai-go/option"
@@ -123,7 +125,14 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {
-		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
+		apiKey := cfg.Coordinator.APIKey
+		if apiKey == "" && cfg.Coordinator.Endpoint != "" {
+			apiKey = "unused"
+		}
+		if apiKey == "" {
+			return nil, fmt.Errorf("coordinator model %q requires HONEYCOMB_COORDINATOR_API_KEY (or set endpoint for local models)", cfg.Coordinator.Model)
+		}
+		plugin := &oai.OpenAI{APIKey: apiKey}
 		if cfg.Coordinator.Endpoint != "" {
 			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
 		}
@@ -133,12 +142,21 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 			genkit.WithPlugins(plugin),
 		)
 
+		// Genkit registers models under "openai/<name>". Ensure the model
+		// name has the provider prefix so Genkit can resolve it, and use
+		// the same resolved name for both DefineModel and the coordinator.
+		modelName := cfg.Coordinator.Model
+		if !strings.Contains(modelName, "/") {
+			modelName = "openai/" + modelName
+		}
+		plugin.DefineModel(modelName, ai.ModelOptions{})
+
 		timeoutSec := cfg.Coordinator.TimeoutSeconds
 		if timeoutSec <= 0 {
 			timeoutSec = 30
 		}
 		timeout := time.Duration(timeoutSec) * time.Second
-		coord := coordinator.NewGenkitCoordinator(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.SystemPromptPath)
+		coord := coordinator.NewGenkitCoordinator(g, modelName, timeout, cfg.Coordinator.SystemPromptPath)
 		b = b.WithCoordinator(coord)
 
 		hclog.FromContext(ctx).InfoContext(ctx, "coordinator enabled",
