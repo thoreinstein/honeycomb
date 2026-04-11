@@ -38,11 +38,13 @@
           ];
           buildInputs = with pkgs; [
             codex
+            dolt
+            gemini-cli
             irssi
-            ngircd
             leafnode  # local NNTP for dev/testing (production uses INN2 on chicago)
-            ollama
             lz4
+            ngircd
+            ollama
             openssl.dev
             openssl.out
             zlib

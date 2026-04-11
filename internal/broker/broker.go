@@ -584,6 +584,71 @@ func gateParentMsgID(stageResult, taskParent string) string {
 	return taskParent
 }
 
+// dispatchStage encapsulates the shared logic for starting a pipeline stage.
+// It handles state transitions, worktree preparation, assignment posting,
+// and process execution. Must be called with b.mu held.
+func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
+	logger := hclog.FromContext(ctx)
+
+	name := processName(t.ID, t.Stage)
+	cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
+
+	if err := t.Transition(task.EventStageStarted); err != nil {
+		return
+	}
+	b.emit(BrokerEvent{Type: EventStageStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+
+	// Create/reuse worktree BEFORE posting assignment so the
+	// branch name is available for the X-Honeycomb-Branch header.
+	dir, wtOK := b.ensureWorktree(ctx, t)
+	if !wtOK {
+		return
+	}
+
+	// For hc-agent stages, post assignment article and pass message-ID as arg.
+	// For explicit command stages, pass through configured args unchanged.
+	var agentArgs []string
+	if cmd == "hc-agent" && t.State == task.StateRunning {
+		assignMsgID, assignErr := b.postAssignment(ctx, t)
+		if assignErr != nil {
+			logger.ErrorContext(ctx, "assignment posting failed",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			return
+		}
+		if assignMsgID == "" {
+			logger.ErrorContext(ctx, "assignment posting returned empty message-id",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			return
+		}
+		agentArgs = []string{assignMsgID}
+	} else if cmd != "hc-agent" {
+		agentArgs = cmdArgs
+	}
+
+	if t.State == task.StateRunning {
+		if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
+			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+			t.Transition(task.EventStageFailed) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			// Clean up worktree on process start failure to prevent leaks.
+			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
+				if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
+					logger.WarnContext(ctx, "worktree cleanup failed",
+						hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
+				}
+				delete(b.worktrees, t.ID)
+			}
+		} else {
+			logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+			b.procs[name] = t.ID
+		}
+	}
+}
+
 // dispatchQueued starts processes for all tasks in QUEUED state.
 func (b *Broker) dispatchQueued(ctx context.Context) {
 	b.mu.Lock()
@@ -596,63 +661,7 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 			continue
 		}
 
-		name := processName(t.ID, t.Stage)
-		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
-
-		if err := t.Transition(task.EventStageStarted); err != nil {
-			continue
-		}
-		b.emit(BrokerEvent{Type: EventStageStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
-
-		// Create/reuse worktree BEFORE posting assignment so the
-		// branch name is available for the X-Honeycomb-Branch header.
-		dir, wtOK := b.ensureWorktree(ctx, t)
-		if !wtOK {
-			continue
-		}
-
-		// For hc-agent stages, post assignment article and pass message-ID as arg.
-		// For explicit command stages, pass through configured args unchanged.
-		var agentArgs []string
-		if cmd == "hc-agent" && t.State == task.StateRunning {
-			assignMsgID, assignErr := b.postAssignment(ctx, t)
-			if assignErr != nil {
-				logger.ErrorContext(ctx, "assignment posting failed",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-				continue
-			}
-			if assignMsgID == "" {
-				logger.ErrorContext(ctx, "assignment posting returned empty message-id",
-					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-				continue
-			}
-			agentArgs = []string{assignMsgID}
-		} else if cmd != "hc-agent" {
-			agentArgs = cmdArgs
-		}
-
-		if t.State == task.StateRunning {
-			if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
-				logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-				t.Transition(task.EventStageFailed) //nolint:errcheck
-				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-				// Clean up worktree on process start failure to prevent leaks.
-				if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-					if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
-						logger.WarnContext(ctx, "worktree cleanup failed",
-							hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
-					}
-					delete(b.worktrees, t.ID)
-				}
-			} else {
-				logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-				b.procs[name] = t.ID
-			}
-		}
+		b.dispatchStage(ctx, t)
 
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 			RunID:      t.ID,
@@ -890,56 +899,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// If task is now QUEUED at next stage, dispatch it.
 	if t.State == task.StateQueued {
-		name := processName(t.ID, t.Stage)
-		cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
-
-		if err := t.Transition(task.EventStageStarted); err == nil {
-			b.emit(BrokerEvent{Type: EventStageStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
-			// Create/reuse worktree BEFORE posting assignment.
-			dir, wtOK := b.ensureWorktree(ctx, t)
-			_ = wtOK // if failed, t.State is already FAILED and dispatch is skipped below
-
-			// For hc-agent stages, post assignment article and pass message-ID as arg.
-			// For explicit command stages, pass through configured args unchanged.
-			var agentArgs []string
-			if cmd == "hc-agent" && t.State == task.StateRunning {
-				assignMsgID, assignErr := b.postAssignment(ctx, t)
-				if assignErr != nil {
-					logger.ErrorContext(ctx, "assignment posting failed",
-						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
-					t.Transition(task.EventStageFailed) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-				} else if assignMsgID == "" {
-					logger.ErrorContext(ctx, "assignment posting returned empty message-id",
-						hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
-					t.Transition(task.EventStageFailed) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-				} else {
-					agentArgs = []string{assignMsgID}
-				}
-			} else if cmd != "hc-agent" {
-				agentArgs = cmdArgs
-			}
-
-			if t.State == task.StateRunning {
-				if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
-					logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
-					t.Transition(task.EventStageFailed) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-					// Clean up worktree on process start failure to prevent leaks.
-					if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-						if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
-							logger.WarnContext(ctx, "worktree cleanup failed",
-								hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
-						}
-						delete(b.worktrees, t.ID)
-					}
-				} else {
-					logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-					b.procs[name] = t.ID
-				}
-			}
-		}
+		b.dispatchStage(ctx, t)
 
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 			RunID:      t.ID,
