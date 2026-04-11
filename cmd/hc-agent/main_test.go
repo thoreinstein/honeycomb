@@ -83,10 +83,16 @@ func TestVerdictFailed(t *testing.T) {
 		{"pass verdict", "VERDICT: PASS\n", false},
 		{"fail verdict", "VERDICT: FAIL\nCATEGORIES: security_issues\n", true},
 		{"fail with surrounding text", "## Verdict\n\nVERDICT: FAIL\nCATEGORIES: spec_issues\n", true},
-		{"empty output", "", false},
-		{"verdict in middle of line", "the VERDICT: FAIL was found", false},
+		{"empty output", "", true}, // Empty output is a failure in gate mode
+		{"verdict in middle of line", "the VERDICT: FAIL was found", true},
 		{"pass with whitespace", "  VERDICT: PASS  \n", false},
 		{"fail with whitespace", "  VERDICT: FAIL  \n", true},
+		{"fail case-insensitive", "verdict: fail", true},
+		{"failed verdict", "VERDICT: FAILED", true},
+		{"reject verdict", "VERDICT: REJECT", true},
+		{"rejected verdict", "VERDICT: REJECTED", true},
+		{"missing verdict", "Just some commentary without a verdict line.", true},
+		{"mixed case pass", "Verdict: Pass", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

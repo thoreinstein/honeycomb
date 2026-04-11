@@ -100,28 +100,62 @@ func run(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 	output := string(out)
 
-	// 6. Post success result.
-	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, output, protocol.StatusComplete); err != nil {
+	// 6. In gate mode, parse the output for a verdict before posting.
+	status := protocol.StatusComplete
+	if gate {
+		if verdictFailed(output) {
+			status = protocol.StatusFailed
+		}
+	}
+
+	// 7. Post result.
+	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, output, status); err != nil {
 		return fmt.Errorf("post result: %w", err)
 	}
 
-	// 7. In gate mode, parse the output for VERDICT: FAIL and exit non-zero
-	// so the broker treats this as a gate rejection.
-	if gate && verdictFailed(output) {
+	if status == protocol.StatusFailed {
 		return errGateRejected
 	}
 
 	return nil
 }
 
-// verdictFailed scans the output for a VERDICT: FAIL line.
+// verdictFailed scans the output for a VERDICT line.
+// In gate mode, a missing verdict or a negative verdict (FAIL, FAILED, REJECT, REJECTED)
+// is treated as a failure.
 func verdictFailed(output string) bool {
-	for _, line := range strings.Split(output, "\n") {
-		if strings.TrimSpace(line) == "VERDICT: FAIL" {
+	lines := strings.Split(output, "\n")
+	foundVerdict := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		upper := strings.ToUpper(trimmed)
+
+		// Look for the "VERDICT:" marker anywhere in the line.
+		idx := strings.Index(upper, "VERDICT:")
+		if idx == -1 {
+			continue
+		}
+
+		// If found, extract everything after "VERDICT:".
+		verdictPart := strings.TrimSpace(upper[idx+len("VERDICT:"):])
+		if verdictPart == "" {
+			continue
+		}
+
+		// A verdict line must be found to potentially pass.
+		foundVerdict = true
+
+		// Use the first word as the verdict.
+		verdict := strings.Fields(verdictPart)[0]
+		switch verdict {
+		case "FAIL", "FAILED", "REJECT", "REJECTED":
 			return true
+		case "PASS", "PASSED", "APPROVED":
+			return false
 		}
 	}
-	return false
+	// If no verdict was found at all, it's a failure in gate mode.
+	return !foundVerdict
 }
 
 // buildCommand constructs an exec.Cmd for the given runner with the prompt
