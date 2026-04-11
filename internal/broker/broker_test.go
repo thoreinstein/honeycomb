@@ -756,7 +756,7 @@ func (m *mockTicketFetcher) Fetch(_ context.Context, _ string) (TicketContent, e
 	return m.content, m.err
 }
 
-func TestPostAssignment_WithTicketFetcher(t *testing.T) {
+func TestSubmit_WithTicketFetcher(t *testing.T) {
 	poster := &mockPoster{}
 	fetcher := &mockTicketFetcher{
 		content: TicketContent{
@@ -770,24 +770,23 @@ func TestPostAssignment_WithTicketFetcher(t *testing.T) {
 	b := NewBroker(procMgr, defaultStages).
 		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
 		WithNNTPPoster(poster).
-		WithTicketFetcher(fetcher).
-		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
-		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
+		WithTicketFetcher(fetcher)
 
-	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
-
-	_, err := b.postAssignment(context.Background(), tsk)
+	_, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
 
-	assert.True(t, fetcher.called, "should call ticket fetcher")
+	assert.True(t, fetcher.called, "should call ticket fetcher during Submit")
+	// Seed article should contain the fetched ticket content.
 	assert.Contains(t, poster.posted, "# Fix login bug")
 	assert.Contains(t, poster.posted, "## Description")
 	assert.Contains(t, poster.posted, "Users cannot login with valid credentials.")
 	assert.Contains(t, poster.posted, "## Acceptance Criteria")
 	assert.Contains(t, poster.posted, "- Login works")
+	// Seed article should use StatusAssigned, not StatusComplete.
+	assert.Contains(t, poster.posted, "X-Honeycomb-Status: assigned")
 }
 
-func TestPostAssignment_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {
+func TestSubmit_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {
 	poster := &mockPoster{}
 	fetcher := &mockTicketFetcher{
 		err: fmt.Errorf("fetcher failed"),
@@ -796,16 +795,33 @@ func TestPostAssignment_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.
 	b := NewBroker(procMgr, defaultStages).
 		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
 		WithNNTPPoster(poster).
-		WithTicketFetcher(fetcher).
+		WithTicketFetcher(fetcher)
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err, "should not fail if fetcher fails")
+
+	assert.True(t, fetcher.called, "should call ticket fetcher")
+	// Body should be empty (or at least not contain ticket content).
+	assert.NotContains(t, poster.posted, "# Fix login bug")
+}
+
+func TestPostAssignment_UsesCachedTicketBody(t *testing.T) {
+	poster := &mockPoster{}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
 		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
+
+	// Pre-populate cache as Submit would.
+	b.ticketBodies["ticket-42"] = "# Cached Title\n\n## Description\n\nCached body.\n"
 
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
 
 	_, err := b.postAssignment(context.Background(), tsk)
-	require.NoError(t, err, "should not fail if fetcher fails")
+	require.NoError(t, err)
 
-	assert.True(t, fetcher.called, "should call ticket fetcher")
-	// Body should be empty (or at least not contain ticket content)
-	assert.NotContains(t, poster.posted, "# Fix login bug")
+	assert.Contains(t, poster.posted, "# Cached Title")
+	assert.Contains(t, poster.posted, "Cached body.")
 }

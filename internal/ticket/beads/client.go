@@ -44,15 +44,17 @@ func NewClient(runner CommandRunner) *Client {
 
 // beadsTicket represents the JSON structure of a ticket from bd show --json.
 type beadsTicket struct {
-	ID                 string `json:"id"`
-	Title              string `json:"title"`
-	Description        string `json:"description"`
-	AcceptanceCriteria string `json:"acceptance_criteria"`
+	ID                 string   `json:"id"`
+	Title              string   `json:"title"`
+	Description        string   `json:"description"`
+	AcceptanceCriteria string   `json:"acceptance_criteria"`
+	Context            string   `json:"context"`
+	Labels             []string `json:"labels"`
 }
 
 // Fetch retrieves a ticket by its ID using the bd CLI.
 func (c *Client) Fetch(ctx context.Context, ticketID string) (broker.TicketContent, error) {
-	out, err := c.runner(ctx, "bd", "show", ticketID, "--json")
+	out, err := c.runner(ctx, "bd", "show", "--json", "--", ticketID)
 	if err != nil {
 		return broker.TicketContent{}, fmt.Errorf("beads fetch ticket %s: %w", ticketID, err)
 	}
@@ -73,5 +75,7 @@ func (c *Client) Fetch(ctx context.Context, ticketID string) (broker.TicketConte
 		Title:              ticket.Title,
 		Description:        ticket.Description,
 		AcceptanceCriteria: ticket.AcceptanceCriteria,
+		Context:            ticket.Context,
+		Labels:             ticket.Labels,
 	}, nil
 }

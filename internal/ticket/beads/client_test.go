@@ -3,9 +3,9 @@ package beads
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/theappiary/honeycomb/internal/broker"
 )
 
@@ -21,13 +21,15 @@ func TestClient_Fetch(t *testing.T) {
 			name:     "success",
 			ticketID: "123",
 			runner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				return []byte(`[{"id":"123","title":"Test Ticket","description":"Test Description","acceptance_criteria":"Test AC"}]`), nil
+				return []byte(`[{"id":"123","title":"Test Ticket","description":"Test Description","acceptance_criteria":"Test AC","context":"some context","labels":["bug","P1"]}]`), nil
 			},
 			want: broker.TicketContent{
 				ID:                 "123",
 				Title:              "Test Ticket",
 				Description:        "Test Description",
 				AcceptanceCriteria: "Test AC",
+				Context:            "some context",
+				Labels:             []string{"bug", "P1"},
 			},
 			wantErr: false,
 		},
@@ -64,13 +66,12 @@ func TestClient_Fetch(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewClient(tt.runner)
 			got, err := c.Fetch(context.Background(), tt.ticketID)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Client.Fetch() error = %v, wantErr %v", err, tt.wantErr)
+			if tt.wantErr {
+				assert.Error(t, err)
 				return
 			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("Client.Fetch() = %v, want %v", got, tt.want)
-			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

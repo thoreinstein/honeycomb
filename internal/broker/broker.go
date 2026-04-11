@@ -30,6 +30,8 @@ type TicketContent struct {
 	Title              string
 	Description        string
 	AcceptanceCriteria string
+	Context            string
+	Labels             []string
 }
 
 // TicketFetcher retrieves ticket metadata for task assignment bodies.
@@ -94,6 +96,7 @@ type Broker struct {
 	substrateConfig SubstrateConfig             // substrate connection addresses for stage env vars
 	poster          NNTPPoster                  // optional NNTP poster for initial task articles
 	ticketFetcher   TicketFetcher               // optional ticket metadata fetcher
+	ticketBodies    map[string]string           // ticketID → formatted body (cached at Submit time)
 	maxRetries      func(protocol.Stage) int    // optional: max gate retries per stage
 	gateResultIDs   map[string]string           // taskID → pre-generated result message-ID for current gate
 	stageResultIDs  map[string]string           // taskID → pre-generated result message-ID for current stage
@@ -122,6 +125,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		worktrees:      make(map[string]string),
 		gateResultIDs:  make(map[string]string),
 		stageResultIDs: make(map[string]string),
+		ticketBodies:   make(map[string]string),
 	}
 }
 
@@ -280,6 +284,18 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 	logger := hclog.FromContext(ctx)
 	logger.InfoContext(ctx, "task submitted", hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID)
 
+	// Fetch ticket content BEFORE acquiring the mutex — this may shell out
+	// to a CLI tool and we don't want to block the event loop.
+	if b.ticketFetcher != nil {
+		content, err := b.ticketFetcher.Fetch(ctx, ticketID)
+		if err != nil {
+			logger.WarnContext(ctx, "failed to fetch ticket content",
+				hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID, hclog.KeyError, err)
+		} else {
+			b.ticketBodies[ticketID] = formatTicketContent(content)
+		}
+	}
+
 	// Post initial NNTP article for the first stage.
 	if b.poster != nil && b.substrateConfig.Repo != "" {
 		msgID := protocol.NewMessageID()
@@ -292,9 +308,9 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 			Stage:      b.entry,
 			RunID:      taskID,
 			TicketID:   ticketID,
-			Status:     protocol.StatusComplete,
+			Status:     protocol.StatusAssigned,
 			Repo:       b.substrateConfig.Repo,
-			Body:       fmt.Sprintf("# Task\n\nTicket: %s\n", ticketID),
+			Body:       b.ticketBodies[ticketID],
 		}
 
 		formatted, err := protocol.FormatArticle(article)
@@ -430,16 +446,7 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		branch = wt
 	}
 
-	body := ""
-	if b.ticketFetcher != nil {
-		content, err := b.ticketFetcher.Fetch(ctx, t.TicketID)
-		if err != nil {
-			hclog.FromContext(ctx).WarnContext(ctx, "failed to fetch ticket content",
-				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyError, err)
-		} else {
-			body = b.formatTicketContent(content)
-		}
-	}
+	body := b.ticketBodies[t.TicketID] // cached from Submit
 
 	article := protocol.Article{
 		From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
@@ -474,12 +481,18 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 }
 
 // formatTicketContent generates a human-readable Markdown body from ticket metadata.
-func (b *Broker) formatTicketContent(c TicketContent) string {
+func formatTicketContent(c TicketContent) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# %s\n\n", c.Title)
 	fmt.Fprintf(&sb, "## Description\n\n%s\n", c.Description)
 	if c.AcceptanceCriteria != "" {
 		fmt.Fprintf(&sb, "\n## Acceptance Criteria\n\n%s\n", c.AcceptanceCriteria)
+	}
+	if c.Context != "" {
+		fmt.Fprintf(&sb, "\n## Context\n\n%s\n", c.Context)
+	}
+	if len(c.Labels) > 0 {
+		fmt.Fprintf(&sb, "\n## Labels\n\n%s\n", strings.Join(c.Labels, ", "))
 	}
 	return sb.String()
 }
