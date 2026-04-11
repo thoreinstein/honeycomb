@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
 	oai "github.com/firebase/genkit/go/plugins/compat_oai/openai"
 	"github.com/openai/openai-go/option"
@@ -156,7 +158,13 @@ func cmdTUI(ctx context.Context) error {
 	// Initialize chat coordinator if configured.
 	var chatter coordinator.Chatter
 	if cfg.Coordinator.Model != "" {
-		plugin := &oai.OpenAI{APIKey: cfg.Coordinator.APIKey}
+		apiKey := cfg.Coordinator.APIKey
+		if apiKey == "" {
+			// Genkit's OpenAI plugin requires a non-empty API key even for
+			// local endpoints (Ollama, etc.) that don't check it.
+			apiKey = "unused"
+		}
+		plugin := &oai.OpenAI{APIKey: apiKey}
 		if cfg.Coordinator.Endpoint != "" {
 			plugin.Opts = []option.RequestOption{option.WithBaseURL(cfg.Coordinator.Endpoint)}
 		}
@@ -166,12 +174,23 @@ func cmdTUI(ctx context.Context) error {
 			genkit.WithPlugins(plugin),
 		)
 
+		// Genkit registers models under "openai/<name>". Ensure the model
+		// name has the provider prefix so Genkit can resolve it.
+		modelName := cfg.Coordinator.Model
+		if !strings.Contains(modelName, "/") {
+			modelName = "openai/" + modelName
+		}
+
+		// Register the configured model so Genkit can resolve it. Required
+		// for non-OpenAI models (e.g. Ollama) served via the compat API.
+		plugin.DefineModel(cfg.Coordinator.Model, ai.ModelOptions{})
+
 		timeoutSec := cfg.Coordinator.TimeoutSeconds
 		if timeoutSec <= 0 {
 			timeoutSec = 30
 		}
 		timeout := time.Duration(timeoutSec) * time.Second
-		chatter = coordinator.NewGenkitChatter(g, cfg.Coordinator.Model, timeout, cfg.Coordinator.ChatPromptPath)
+		chatter = coordinator.NewGenkitChatter(g, modelName, timeout, cfg.Coordinator.ChatPromptPath)
 
 		logger.InfoContext(ctx, "chat coordinator enabled", "model", cfg.Coordinator.Model)
 	}

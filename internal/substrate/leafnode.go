@@ -43,6 +43,7 @@ func (l *Leafnode) generateConfig() (string, error) {
 
 hostname = honeycomb.local
 expire = 365
+create_all_links = 1
 run_as_user = %s
 `, l.cfg.User)
 	return content, nil
