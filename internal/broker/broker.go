@@ -803,19 +803,19 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			if t.RetryCount < maxRetries && b.evaluator != nil {
 				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
 				if matched {
-					// Route to target stage (e.g., back to implement).
 					if resultID, ok := b.gateResultIDs[t.ID]; ok {
 						t.ParentMsgID = resultID
 					}
-					delete(b.gateResultIDs, t.ID)
 					fromStage := t.Stage
 					if err := t.Transition(task.EventRouteDecision); err == nil {
+						b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: fromStage, ExitCode: event.ExitCode, GateResult: "rejected", RetryCount: t.RetryCount, Timestamp: time.Now()})
 						b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 						if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(target)); err == nil {
 							b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 							logger.InfoContext(ctx, "gate routing rule matched",
 								hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
 								"from_stage", string(fromStage), "to_stage", string(target), "reason", reason)
+							delete(b.gateResultIDs, t.ID)
 							routed = true
 						}
 					}
