@@ -1054,11 +1054,12 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
 	if t.State != task.StateGated {
 		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
 	}
+	gatedStage := t.Stage
 	if err := t.Transition(task.EventGateApproved); err != nil {
 		return fmt.Errorf("approve gate: %w", err)
 	}
 	b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID,
-		State: t.State, Stage: t.Stage, GateResult: "approved", Timestamp: time.Now()})
+		State: t.State, Stage: gatedStage, GateResult: "approved", Timestamp: time.Now()})
 
 	select {
 	case b.submitCh <- struct{}{}:
@@ -1111,11 +1112,12 @@ func (b *Broker) RetryStage(ctx context.Context, taskID string, stage protocol.S
 	if stage != "" && stage != t.Stage {
 		return fmt.Errorf("task %s failed on %s, not %s (use reroute to change stage)", taskID, t.Stage, stage)
 	}
+	failedStage := t.Stage
 	if err := t.Transition(task.EventStageRetry); err != nil {
 		return fmt.Errorf("retry stage: %w", err)
 	}
 	b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID,
-		State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+		State: t.State, Stage: t.Stage, FromStage: failedStage, Timestamp: time.Now()})
 
 	select {
 	case b.submitCh <- struct{}{}:
@@ -1136,6 +1138,7 @@ func (b *Broker) RerouteTask(ctx context.Context, taskID string, targetStage pro
 	if t.State != task.StateFailed && t.State != task.StateRouting {
 		return fmt.Errorf("task %s is %s, must be failed or routing", taskID, t.State)
 	}
+	fromStage := t.Stage
 	// If failed, transition to routing first.
 	if t.State == task.StateFailed {
 		if err := t.Transition(task.EventRouteDecision); err != nil {
@@ -1148,7 +1151,7 @@ func (b *Broker) RerouteTask(ctx context.Context, taskID string, targetStage pro
 		return fmt.Errorf("reroute to %s: %w", targetStage, err)
 	}
 	b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID,
-		State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+		State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 
 	select {
 	case b.submitCh <- struct{}{}:

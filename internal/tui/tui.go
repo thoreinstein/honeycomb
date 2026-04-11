@@ -98,16 +98,18 @@ type Model struct {
 	width             int
 	height            int
 	ready             bool
-	overlay           any                       // nil, *overlay.LogsModel, or *overlay.StatusModel
-	ring              *log.RingHandler          // for log capture (may be nil in tests)
-	subMgr            *substrate.Manager        // for status health checks (may be nil in tests)
-	setupPipeline     PipelineSetupFunc         // creates pipeline from ticket ID (may be nil)
-	cancelRun         context.CancelFunc        // cancels the running pipeline's context (nil when idle)
-	chatter           coordinator.Chatter       // LLM chat (may be nil)
-	chatPending       bool                      // true while waiting for LLM response
-	chatPlaceholderAt int                       // index of "..." placeholder in chat messages (-1 = none)
-	pendingProposal   *coordinator.ToolProposal // held during action confirmation
-	activeBroker      *pipelineActions          // action callbacks from current pipeline run
+	overlay           any                          // nil, *overlay.LogsModel, or *overlay.StatusModel
+	ring              *log.RingHandler             // for log capture (may be nil in tests)
+	subMgr            *substrate.Manager           // for status health checks (may be nil in tests)
+	setupPipeline     PipelineSetupFunc            // creates pipeline from ticket ID (may be nil)
+	cancelRun         context.CancelFunc           // cancels the running pipeline's context (nil when idle)
+	cancelChat        context.CancelFunc           // cancels the in-flight LLM chat request (nil when idle)
+	chatter           coordinator.Chatter          // LLM chat (may be nil)
+	chatPending       bool                         // true while waiting for LLM response
+	chatPlaceholderAt int                          // index of "..." placeholder in chat messages (-1 = none)
+	pendingProposal   *coordinator.ToolProposal    // held during action confirmation
+	activeBroker      *pipelineActions             // action callbacks from current pipeline run
+	pipelineState     *coordinator.PipelineContext // pipeline state for coordinator, independent of UI panel
 }
 
 // New creates the root model.
@@ -259,9 +261,9 @@ func runPipelineCmd(ctx context.Context, run *PipelineRun) tea.Cmd {
 }
 
 // chatCmd calls the Chatter in a background goroutine and returns the response
-// as a ChatResponseMsg or ChatErrorMsg.
-// pipelineState may be nil if no pipeline is running.
-func chatCmd(c coordinator.Chatter, req chat.ChatRequestMsg, pipelineState *coordinator.PipelineContext) tea.Cmd {
+// as a ChatResponseMsg or ChatErrorMsg. The context allows the TUI to cancel
+// the LLM request on quit or when a new chat is started.
+func chatCmd(ctx context.Context, c coordinator.Chatter, req chat.ChatRequestMsg, pipelineState *coordinator.PipelineContext) tea.Cmd {
 	return func() tea.Msg {
 		var msgs []coordinator.ChatMessage
 		for _, h := range req.History {
@@ -270,7 +272,7 @@ func chatCmd(c coordinator.Chatter, req chat.ChatRequestMsg, pipelineState *coor
 		// Append the current input as the last user message.
 		msgs = append(msgs, coordinator.ChatMessage{Role: "user", Content: req.Input})
 
-		resp, err := c.Chat(context.Background(), coordinator.ChatRequest{
+		resp, err := c.Chat(ctx, coordinator.ChatRequest{
 			Messages:      msgs,
 			PipelineState: pipelineState,
 		})
@@ -281,32 +283,37 @@ func chatCmd(c coordinator.Chatter, req chat.ChatRequestMsg, pipelineState *coor
 	}
 }
 
-// pipelineContext returns the current pipeline state for the coordinator,
-// or nil if no pipeline is running.
-func (m *Model) pipelineContext() *coordinator.PipelineContext {
-	if m.pipeline == nil {
-		return nil
+// updatePipelineState updates the coordinator's pipeline state from a broker
+// event. This keeps pipeline state independent of the UI panel so the
+// coordinator receives state even if the pipeline panel is dismissed.
+func (m *Model) updatePipelineState(e broker.BrokerEvent) {
+	if m.pipelineState == nil {
+		return
 	}
-	stages := m.pipeline.StageStatuses()
-	if len(stages) == 0 {
-		return nil
+	stage := string(e.Stage)
+	var state string
+	switch e.Type {
+	case broker.EventStageStarted:
+		state = "running"
+	case broker.EventStageCompleted:
+		state = "completed"
+	case broker.EventStageFailed:
+		state = "failed"
+	case broker.EventGateApproved, broker.EventGateRejected:
+		state = "gated"
+	default:
+		return
 	}
-	var cStages []coordinator.StageStatus
-	activeStage := ""
-	for _, s := range stages {
-		cStages = append(cStages, coordinator.StageStatus{
-			Name:  s.Name,
-			State: s.State,
-		})
-		if s.State == "running" {
-			activeStage = s.Name
+	for i, s := range m.pipelineState.Stages {
+		if s.Name == stage {
+			m.pipelineState.Stages[i].State = state
+			break
 		}
 	}
-	return &coordinator.PipelineContext{
-		TaskID:      m.pipeline.TaskID(),
-		TicketID:    m.pipeline.TicketID(),
-		Stages:      cStages,
-		ActiveStage: activeStage,
+	if state == "running" {
+		m.pipelineState.ActiveStage = stage
+	} else if m.pipelineState.ActiveStage == stage {
+		m.pipelineState.ActiveStage = ""
 	}
 }
 
@@ -423,6 +430,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		})
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
 		m.pipeline = &p
+		// Initialize pipeline state for coordinator, independent of UI panel.
+		var initStages []coordinator.StageStatus
+		for _, stage := range run.Config.Order {
+			initStages = append(initStages, coordinator.StageStatus{Name: string(stage), State: "pending"})
+		}
+		m.pipelineState = &coordinator.PipelineContext{
+			TaskID:   run.TaskID,
+			TicketID: run.TicketID,
+			Stages:   initStages,
+		}
 		if run.RetryFunc != nil || run.RerouteFunc != nil || run.ApproveFunc != nil || run.RejectFunc != nil {
 			m.activeBroker = &pipelineActions{
 				retry:   run.RetryFunc,
@@ -444,6 +461,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.activeBroker = nil
 		m.pendingProposal = nil
+		m.pipelineState = nil
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline complete for " + msg.TicketID, Time: time.Now(),
 		})
@@ -456,6 +474,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.activeBroker = nil
 		m.pendingProposal = nil
+		m.pipelineState = nil
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline failed: " + msg.Err.Error(), Time: time.Now(),
 		})
@@ -489,12 +508,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 			return m, nil
 		}
+		// Cancel any previous in-flight chat request.
+		if m.cancelChat != nil {
+			m.cancelChat()
+		}
+		chatCtx, cancelChat := context.WithCancel(context.Background())
+		m.cancelChat = cancelChat
 		m.chatPending = true
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "coordinator", Content: "...", Time: time.Now(),
 		})
 		m.chatPlaceholderAt = m.chat.MessageCount() - 1
-		return m, chatCmd(m.chatter, msg, m.pipelineContext())
+		return m, chatCmd(chatCtx, m.chatter, msg, m.pipelineState)
 
 	case ChatResponseMsg:
 		m.chatPending = false
@@ -558,6 +583,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				Role: "system", Content: statusMsg, Time: time.Now(),
 			})
 		}
+		// Update pipeline state for coordinator (independent of UI panel).
+		m.updatePipelineState(msg.Event)
 		if m.pipeline != nil {
 			var cmd tea.Cmd
 			p := *m.pipeline
@@ -591,6 +618,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Ctrl+C always quits, regardless of overlay state.
 		// Cancel any running pipeline so the broker goroutine exits.
 		if msg.String() == "ctrl+c" {
+			if m.cancelChat != nil {
+				m.cancelChat()
+			}
 			if m.cancelRun != nil {
 				m.cancelRun()
 			}
@@ -665,13 +695,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // executeProposalCmd runs a confirmed tool proposal against the broker.
 func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProposal) tea.Cmd {
 	return func() tea.Msg {
-		if actions == nil {
-			return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}
-		}
 		ctx := context.Background()
 		var err error
 		switch proposal.Action {
+		case "cancel_pipeline":
+			return ToolResultMsg{Content: "use Ctrl+C to cancel the pipeline"}
+		case "start_pipeline":
+			ticketID := proposal.Params["ticket_id"]
+			return ToolResultMsg{Content: fmt.Sprintf("use /run %s to start a pipeline", ticketID)}
 		case "retry_stage":
+			if actions == nil {
+				return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}
+			}
 			stage := proposal.Params["stage"]
 			if stage == "" {
 				err = fmt.Errorf("retry_stage: missing stage param")
@@ -681,6 +716,9 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 				err = fmt.Errorf("retry not available")
 			}
 		case "reroute":
+			if actions == nil {
+				return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}
+			}
 			stage := proposal.Params["stage"]
 			if stage == "" {
 				err = fmt.Errorf("reroute: missing stage param")
@@ -690,22 +728,23 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 				err = fmt.Errorf("reroute not available")
 			}
 		case "approve_gate":
+			if actions == nil {
+				return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}
+			}
 			if actions.approve != nil {
 				err = actions.approve(ctx)
 			} else {
 				err = fmt.Errorf("approve not available")
 			}
 		case "reject_gate":
+			if actions == nil {
+				return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}
+			}
 			if actions.reject != nil {
 				err = actions.reject(ctx)
 			} else {
 				err = fmt.Errorf("reject not available")
 			}
-		case "cancel_pipeline":
-			return ToolResultMsg{Content: "use Ctrl+C to cancel the pipeline"}
-		case "start_pipeline":
-			ticketID := proposal.Params["ticket_id"]
-			return ToolResultMsg{Content: fmt.Sprintf("use /run %s to start a pipeline", ticketID)}
 		default:
 			err = fmt.Errorf("unknown action: %s", proposal.Action)
 		}
