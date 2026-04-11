@@ -17,6 +17,10 @@ type RunCommandMsg struct {
 	TicketID string
 }
 
+// PipelineCommandMsg is emitted when the user types /pipeline to reopen the
+// pipeline panel.
+type PipelineCommandMsg struct{}
+
 // ChatRequestMsg is emitted when the user sends a normal (non-slash-command) message.
 // The TUI root handles this by dispatching to the coordinator LLM.
 type ChatRequestMsg struct {
@@ -212,6 +216,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 						return m, nil
 					}
 					return m, func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
+				case "/pipeline":
+					return m, func() tea.Msg { return PipelineCommandMsg{} }
 				default:
 					m = m.AddMessage(Message{
 						Role: "system", Content: "unknown command: " + parts[0], Time: time.Now(),
