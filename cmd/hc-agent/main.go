@@ -125,7 +125,7 @@ func run(ctx context.Context, assignmentMsgID string, gate bool) error {
 // is treated as a failure.
 func verdictFailed(output string) bool {
 	lines := strings.Split(output, "\n")
-	foundVerdict := false
+	foundPass := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		upper := strings.ToUpper(trimmed)
@@ -139,23 +139,27 @@ func verdictFailed(output string) bool {
 		// If found, extract everything after "VERDICT:".
 		verdictPart := strings.TrimSpace(upper[idx+len("VERDICT:"):])
 		if verdictPart == "" {
-			continue
+			// A marker with no content is an unknown state, thus a failure.
+			return true
 		}
-
-		// A verdict line must be found to potentially pass.
-		foundVerdict = true
 
 		// Use the first word as the verdict.
 		verdict := strings.Fields(verdictPart)[0]
 		switch verdict {
-		case "FAIL", "FAILED", "REJECT", "REJECTED":
-			return true
 		case "PASS", "PASSED", "APPROVED":
-			return false
+			foundPass = true
+		case "FAIL", "FAILED", "REJECT", "REJECTED":
+			// Any explicit failure results in immediate rejection.
+			return true
+		default:
+			// Any unrecognized verdict is a fail-secure rejection.
+			return true
 		}
 	}
-	// If no verdict was found at all, it's a failure in gate mode.
-	return !foundVerdict
+
+	// Only pass if we found at least one recognized success word
+	// and no failures (which would have returned true above).
+	return !foundPass
 }
 
 // buildCommand constructs an exec.Cmd for the given runner with the prompt
