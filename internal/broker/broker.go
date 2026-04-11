@@ -23,6 +23,19 @@ type NNTPPoster interface {
 	Post(ctx context.Context, article string) (string, error)
 }
 
+// TicketContent holds the structured metadata for a ticket.
+type TicketContent struct {
+	ID                 string
+	Title              string
+	Description        string
+	AcceptanceCriteria string
+}
+
+// TicketFetcher retrieves ticket metadata for task assignment bodies.
+type TicketFetcher interface {
+	Fetch(ctx context.Context, ticketID string) (TicketContent, error)
+}
+
 // StageCommand returns the command and args to run for a given stage and task.
 // The default returns ["echo", "<stage>-<taskID>"] for testing.
 type StageCommand func(stage protocol.Stage, taskID string) (string, []string)
@@ -79,6 +92,7 @@ type Broker struct {
 	worktrees       map[string]string           // taskID → worktree branch (for cleanup)
 	substrateConfig SubstrateConfig             // substrate connection addresses for stage env vars
 	poster          NNTPPoster                  // optional NNTP poster for initial task articles
+	ticketFetcher   TicketFetcher               // optional ticket metadata fetcher
 	maxRetries      func(protocol.Stage) int    // optional: max gate retries per stage
 	gateResultIDs   map[string]string           // taskID → pre-generated result message-ID for current gate
 	stageResultIDs  map[string]string           // taskID → pre-generated result message-ID for current stage
@@ -202,6 +216,12 @@ func (b *Broker) WithSubstrateAddrs(nntpAddr, ircAddr, ircChannel, repo string) 
 // WithNNTPPoster sets the NNTP poster used to post initial task articles.
 func (b *Broker) WithNNTPPoster(p NNTPPoster) *Broker {
 	b.poster = p
+	return b
+}
+
+// WithTicketFetcher sets the ticket fetcher used to populate task assignment bodies.
+func (b *Broker) WithTicketFetcher(f TicketFetcher) *Broker {
+	b.ticketFetcher = f
 	return b
 }
 
