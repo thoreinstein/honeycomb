@@ -744,3 +744,68 @@ func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed")
 	assert.False(t, mock.called, "coordinator should not be called on gate rejection")
 }
+
+type mockTicketFetcher struct {
+	content TicketContent
+	err     error
+	called  bool
+}
+
+func (m *mockTicketFetcher) Fetch(_ context.Context, _ string) (TicketContent, error) {
+	m.called = true
+	return m.content, m.err
+}
+
+func TestPostAssignment_WithTicketFetcher(t *testing.T) {
+	poster := &mockPoster{}
+	fetcher := &mockTicketFetcher{
+		content: TicketContent{
+			ID:                 "ticket-42",
+			Title:              "Fix login bug",
+			Description:        "Users cannot login with valid credentials.",
+			AcceptanceCriteria: "- Login works\n- Test passes",
+		},
+	}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster).
+		WithTicketFetcher(fetcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
+
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.True(t, fetcher.called, "should call ticket fetcher")
+	assert.Contains(t, poster.posted, "# Fix login bug")
+	assert.Contains(t, poster.posted, "## Description")
+	assert.Contains(t, poster.posted, "Users cannot login with valid credentials.")
+	assert.Contains(t, poster.posted, "## Acceptance Criteria")
+	assert.Contains(t, poster.posted, "- Login works")
+}
+
+func TestPostAssignment_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {
+	poster := &mockPoster{}
+	fetcher := &mockTicketFetcher{
+		err: fmt.Errorf("fetcher failed"),
+	}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster).
+		WithTicketFetcher(fetcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
+
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err, "should not fail if fetcher fails")
+
+	assert.True(t, fetcher.called, "should call ticket fetcher")
+	// Body should be empty (or at least not contain ticket content)
+	assert.NotContains(t, poster.posted, "# Fix login bug")
+}

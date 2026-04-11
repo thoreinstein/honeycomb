@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -429,6 +430,17 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		branch = wt
 	}
 
+	body := ""
+	if b.ticketFetcher != nil {
+		content, err := b.ticketFetcher.Fetch(ctx, t.TicketID)
+		if err != nil {
+			hclog.FromContext(ctx).WarnContext(ctx, "failed to fetch ticket content",
+				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyError, err)
+		} else {
+			body = b.formatTicketContent(content)
+		}
+	}
+
 	article := protocol.Article{
 		From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
@@ -445,7 +457,7 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		ResultID:   resultID,
 		Runner:     runner,
 		Branch:     branch,
-		Body:       "",
+		Body:       body,
 	}
 
 	formatted, err := protocol.FormatArticle(article)
@@ -459,6 +471,17 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	}
 
 	return assignmentMsgID, nil
+}
+
+// formatTicketContent generates a human-readable Markdown body from ticket metadata.
+func (b *Broker) formatTicketContent(c TicketContent) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# %s\n\n", c.Title)
+	fmt.Fprintf(&sb, "## Description\n\n%s\n", c.Description)
+	if c.AcceptanceCriteria != "" {
+		fmt.Fprintf(&sb, "\n## Acceptance Criteria\n\n%s\n", c.AcceptanceCriteria)
+	}
+	return sb.String()
 }
 
 // ensureWorktree creates or reuses a worktree for the given task.
