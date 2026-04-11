@@ -93,6 +93,7 @@ func TestVerdictFailed(t *testing.T) {
 		{"rejected verdict", "VERDICT: REJECTED", true},
 		{"missing verdict", "Just some commentary without a verdict line.", true},
 		{"mixed case pass", "Verdict: Pass", false},
+		{"empty verdict after colon", "VERDICT: ", true},
 		{"unrecognized verdict", "VERDICT: MAYBE", true},
 		{"malformed marker", "**VERDICT:** FAIL", true},
 		{"conflicting markers", "VERDICT: FAIL\nVERDICT: PASS", true},

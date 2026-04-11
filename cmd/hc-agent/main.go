@@ -17,7 +17,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-var gateMode = flag.Bool("gate", false, "run as a gate: exit non-zero when output contains VERDICT: FAIL")
+var gateMode = flag.Bool("gate", false, "run as a gate: exit non-zero unless output contains an explicit VERDICT: PASS/APPROVED")
 
 func main() {
 	flag.Parse()
@@ -37,8 +37,9 @@ func main() {
 	}
 }
 
-// errGateRejected is returned when the gate output contains VERDICT: FAIL.
-var errGateRejected = fmt.Errorf("gate verdict: FAIL")
+// errGateRejected is returned when the gate output does not contain an explicit
+// VERDICT: PASS/APPROVED, including missing, empty, or unrecognized verdicts.
+var errGateRejected = fmt.Errorf("gate verdict: rejected")
 
 func run(ctx context.Context, assignmentMsgID string, gate bool) error {
 	// Resolve substrate addresses from config cascade.
@@ -120,9 +121,10 @@ func run(ctx context.Context, assignmentMsgID string, gate bool) error {
 	return nil
 }
 
-// verdictFailed scans the output for a VERDICT line.
-// In gate mode, a missing verdict or a negative verdict (FAIL, FAILED, REJECT, REJECTED)
-// is treated as a failure.
+// verdictFailed scans the output for a VERDICT line. Fail-secure: returns true
+// (failed) unless at least one explicit PASS/PASSED/APPROVED is found with no
+// failures. Missing verdict, empty verdict after colon, and unrecognized verdict
+// words are all treated as failures.
 func verdictFailed(output string) bool {
 	lines := strings.Split(output, "\n")
 	foundPass := false
