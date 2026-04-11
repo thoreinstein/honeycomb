@@ -270,15 +270,19 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	return m, nil
 }
 
-// Finished returns true if no pipeline stages are currently in the Running
-// or Gated states.
+// Finished returns true if the pipeline has started (at least one stage
+// moved past pending) and no stages are currently Running or Gated.
 func (m Model) Finished() bool {
+	started := false
 	for _, s := range m.stages {
 		if s.State == StateRunning || s.State == StateGated {
 			return false
 		}
+		if s.State != StatePending {
+			started = true
+		}
 	}
-	return true
+	return started
 }
 
 // View renders the pipeline viewer, delegating to the overview or detail

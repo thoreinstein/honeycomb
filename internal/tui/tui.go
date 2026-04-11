@@ -452,6 +452,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline started: " + run.TaskID, Time: time.Now(),
 		})
+		// Close old pipeline listener before replacing to prevent goroutine leak.
+		if m.pipeline != nil {
+			m.pipeline.Close()
+		}
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
 		m.pipeline = &p
 		m.pipeVisible = true
@@ -598,6 +602,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case pipeline.PipelineStartMsg:
+		if m.pipeline != nil {
+			m.pipeline.Close()
+		}
 		p := pipeline.New(msg.Config, msg.RunID, msg.TicketID, msg.NNTPAddr, msg.Observer)
 		m.pipeline = &p
 		m.pipeVisible = true
