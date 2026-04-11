@@ -159,10 +159,13 @@ func cmdTUI(ctx context.Context) error {
 	var chatter coordinator.Chatter
 	if cfg.Coordinator.Model != "" {
 		apiKey := cfg.Coordinator.APIKey
-		if apiKey == "" {
-			// Genkit's OpenAI plugin requires a non-empty API key even for
-			// local endpoints (Ollama, etc.) that don't check it.
+		if apiKey == "" && cfg.Coordinator.Endpoint != "" {
+			// Local OpenAI-compat endpoints (Ollama, etc.) don't check the
+			// key, but Genkit's plugin requires a non-empty value.
 			apiKey = "unused"
+		}
+		if apiKey == "" {
+			return fmt.Errorf("coordinator model %q requires HONEYCOMB_COORDINATOR_API_KEY (or set endpoint for local models)", cfg.Coordinator.Model)
 		}
 		plugin := &oai.OpenAI{APIKey: apiKey}
 		if cfg.Coordinator.Endpoint != "" {
@@ -175,15 +178,13 @@ func cmdTUI(ctx context.Context) error {
 		)
 
 		// Genkit registers models under "openai/<name>". Ensure the model
-		// name has the provider prefix so Genkit can resolve it.
+		// name has the provider prefix so Genkit can resolve it, and use
+		// the same resolved name for both DefineModel and the coordinator.
 		modelName := cfg.Coordinator.Model
 		if !strings.Contains(modelName, "/") {
 			modelName = "openai/" + modelName
 		}
-
-		// Register the configured model so Genkit can resolve it. Required
-		// for non-OpenAI models (e.g. Ollama) served via the compat API.
-		plugin.DefineModel(cfg.Coordinator.Model, ai.ModelOptions{})
+		plugin.DefineModel(modelName, ai.ModelOptions{})
 
 		timeoutSec := cfg.Coordinator.TimeoutSeconds
 		if timeoutSec <= 0 {
