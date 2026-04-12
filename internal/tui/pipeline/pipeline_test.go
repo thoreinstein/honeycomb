@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -491,6 +492,324 @@ func TestUpdate_BrokerEventTracksGateMessageID(t *testing.T) {
 		Timestamp:     time.Now(),
 	}})
 	assert.Equal(t, "<gate-approved@honeycomb.local>", m.stages[0].GateMessageID)
+}
+
+func TestBuildRows_MatchesPipelineConfig(t *testing.T) {
+	m := testModel()
+
+	// testConfig: refine(gated), analyze(gated), implement(ungated)
+	// Expected: stage, gate, stage, gate, stage = 5 rows.
+	require.Len(t, m.rows, 5)
+
+	// Verify row structure maps correctly to stages.
+	expected := []struct {
+		kind       RowKind
+		stageIndex int
+		stageName  protocol.Stage
+	}{
+		{RowStage, 0, protocol.StageRefine},
+		{RowGate, 0, protocol.StageRefine},
+		{RowStage, 1, protocol.StageAnalyze},
+		{RowGate, 1, protocol.StageAnalyze},
+		{RowStage, 2, protocol.StageImplement},
+	}
+
+	for i, exp := range expected {
+		assert.Equal(t, exp.kind, m.rows[i].Kind, "row %d kind", i)
+		assert.Equal(t, exp.stageIndex, m.rows[i].StageIndex, "row %d stage index", i)
+		assert.Equal(t, exp.stageName, m.stages[m.rows[i].StageIndex].Name, "row %d stage name", i)
+	}
+}
+
+func TestBuildRows_UngatedOnlyPipeline(t *testing.T) {
+	cfg := engine.PipelineConfig{
+		Name:  "no-gates",
+		Entry: protocol.StageRefine,
+		Order: []protocol.Stage{
+			protocol.StageRefine,
+			protocol.StageImplement,
+		},
+		Stages: map[protocol.Stage]engine.StageConfig{
+			protocol.StageRefine:    {Description: "Refine"},
+			protocol.StageImplement: {Description: "Implement"},
+		},
+	}
+	obs := broker.NewObserver(64)
+	m := New(cfg, "run-1", "ticket-1", "localhost:119", obs)
+
+	// No gates → one row per stage.
+	require.Len(t, m.rows, 2)
+	assert.Equal(t, RowStage, m.rows[0].Kind)
+	assert.Equal(t, RowStage, m.rows[1].Kind)
+}
+
+func TestEnterDetail_GatedStageFetchesBothArticles(t *testing.T) {
+	m := testModel()
+
+	// Set refine completed with both stage and gate articles.
+	m.stages[0].State = StateCompleted
+	m.stages[0].MessageID = "<stage@honeycomb.local>"
+	m.stages[0].GateMessageID = "<gate@honeycomb.local>"
+	m.stages[0].GateState = GateApproved
+
+	// Enter on stage row (row 0).
+	m, cmd := m.Update(specialKey(tea.KeyEnter))
+
+	require.Equal(t, ViewDetail, m.mode)
+	assert.Equal(t, FocusStage, m.detailFocus)
+	assert.Equal(t, "Loading\u2026", m.stageContent, "stage pane should show loading")
+	assert.Equal(t, "Loading\u2026", m.gateContent, "gate pane should also show loading")
+	assert.NotNil(t, cmd, "should produce batched fetch commands for both articles")
+}
+
+func TestEnterDetail_GatedStageNoArticlesShowsWaitingState(t *testing.T) {
+	m := testModel()
+
+	// Gated stage with no articles at all.
+	m.stages[0].State = StateGated
+	m.stages[0].GateState = GateWaiting
+	// No MessageID, no GateMessageID.
+
+	// Enter on stage row.
+	m, cmd := m.Update(specialKey(tea.KeyEnter))
+
+	assert.Equal(t, ViewDetail, m.mode)
+	assert.Equal(t, FocusStage, m.detailFocus)
+	assert.Equal(t, "", m.stageContent, "no stage content yet")
+	assert.Equal(t, "No gate output yet", m.gateContent, "gate shows waiting message")
+	assert.Nil(t, cmd, "no articles to fetch")
+}
+
+func TestEnterDetail_UngatedPendingStageBlocked(t *testing.T) {
+	m := testModel()
+
+	// Move cursor to implement (ungated, pending, no MessageID).
+	m.cursor = 4 // row 4 = implement stage
+	assert.Equal(t, RowStage, m.rows[4].Kind)
+
+	m, cmd := m.Update(specialKey(tea.KeyEnter))
+
+	assert.Equal(t, ViewOverview, m.mode, "should not enter detail for pending ungated stage")
+	assert.Nil(t, cmd)
+}
+
+func TestArticleFetched_StaleForDifferentStage(t *testing.T) {
+	m := testModel()
+
+	// Set up detail mode for refine.
+	m.mode = ViewDetail
+	m.detailStage = protocol.StageRefine
+	m.detailFocus = FocusStage
+	m.stageContent = "Loading\u2026"
+
+	// Article arrives for a different stage (analyze).
+	m, cmd := m.Update(ArticleFetchedMsg{
+		Stage:   protocol.StageAnalyze,
+		Article: protocol.Article{Body: "wrong stage body"},
+		IsGate:  false,
+	})
+
+	assert.Equal(t, "Loading\u2026", m.stageContent, "stale fetch should be ignored")
+	assert.Nil(t, cmd)
+}
+
+func TestArticleFetched_IgnoredInOverviewMode(t *testing.T) {
+	m := testModel()
+
+	// Not in detail mode.
+	assert.Equal(t, ViewOverview, m.mode)
+
+	m, cmd := m.Update(ArticleFetchedMsg{
+		Stage:   protocol.StageRefine,
+		Article: protocol.Article{Body: "some body"},
+		IsGate:  false,
+	})
+
+	// Should be silently ignored.
+	assert.Equal(t, "", m.stageContent)
+	assert.Nil(t, cmd)
+}
+
+func TestArticleFetched_UpdatesNonFocusedPane(t *testing.T) {
+	m := testModel()
+
+	// Detail mode focused on stage pane.
+	m.mode = ViewDetail
+	m.detailStage = protocol.StageRefine
+	m.detailFocus = FocusStage
+	m.stageContent = "Loading\u2026"
+	m.gateContent = "Loading\u2026"
+
+	// Gate article arrives while focused on stage.
+	m, _ = m.Update(ArticleFetchedMsg{
+		Stage:   protocol.StageRefine,
+		Article: protocol.Article{Body: "gate review body"},
+		IsGate:  true,
+	})
+
+	assert.Equal(t, "gate review body", m.gateContent, "gate content should be stored")
+	// Viewport should NOT be updated since we're focused on stage.
+	// (We can't easily assert viewport content, but we verify the content is stored
+	// for when the user tabs.)
+
+	// Now stage article arrives.
+	m, _ = m.Update(ArticleFetchedMsg{
+		Stage:   protocol.StageRefine,
+		Article: protocol.Article{Body: "stage output body"},
+		IsGate:  false,
+	})
+
+	assert.Equal(t, "stage output body", m.stageContent, "stage content should be stored")
+	// Since we're focused on stage, viewport SHOULD be updated.
+}
+
+func TestArticleFetched_ErrorSetsErrorContent(t *testing.T) {
+	m := testModel()
+
+	m.mode = ViewDetail
+	m.detailStage = protocol.StageRefine
+	m.detailFocus = FocusStage
+
+	// Stage fetch fails.
+	m, _ = m.Update(ArticleFetchedMsg{
+		Stage:  protocol.StageRefine,
+		Err:    fmt.Errorf("connection refused"),
+		IsGate: false,
+	})
+	assert.Equal(t, "Error: connection refused", m.stageContent)
+
+	// Gate fetch fails.
+	m.detailFocus = FocusGate
+	m, _ = m.Update(ArticleFetchedMsg{
+		Stage:  protocol.StageRefine,
+		Err:    fmt.Errorf("timeout"),
+		IsGate: true,
+	})
+	assert.Equal(t, "Error: timeout", m.gateContent)
+}
+
+func TestTabToggle_ContentPersistence(t *testing.T) {
+	m := testModel()
+
+	// Set up detail with both panes populated.
+	m.mode = ViewDetail
+	m.detailStage = protocol.StageRefine
+	m.detailFocus = FocusStage
+	m.stageContent = "stage body"
+	m.gateContent = "gate body"
+
+	// Tab to gate.
+	m, _ = m.Update(specialKey(tea.KeyTab))
+	assert.Equal(t, FocusGate, m.detailFocus)
+	assert.Equal(t, "stage body", m.stageContent, "stage content should persist")
+	assert.Equal(t, "gate body", m.gateContent, "gate content should persist")
+
+	// Tab back to stage.
+	m, _ = m.Update(specialKey(tea.KeyTab))
+	assert.Equal(t, FocusStage, m.detailFocus)
+	assert.Equal(t, "stage body", m.stageContent, "stage content should still persist")
+	assert.Equal(t, "gate body", m.gateContent, "gate content should still persist")
+}
+
+func TestDetailFocus_DoesNotLeakBetweenStages(t *testing.T) {
+	m := testModel()
+
+	// Enter a gated stage's gate row.
+	m.stages[0].State = StateCompleted
+	m.stages[0].MessageID = "<stage@honeycomb.local>"
+	m.stages[0].GateMessageID = "<gate@honeycomb.local>"
+	m.stages[0].GateState = GateApproved
+
+	m.cursor = 1 // gate row for refine
+	m, _ = m.Update(specialKey(tea.KeyEnter))
+	assert.Equal(t, FocusGate, m.detailFocus)
+
+	// Esc back to overview.
+	m, _ = m.Update(specialKey(tea.KeyEscape))
+	assert.Equal(t, ViewOverview, m.mode)
+
+	// Enter a different stage (analyze, stage row) that also has a gate.
+	m.stages[1].State = StateCompleted
+	m.stages[1].MessageID = "<analyze@honeycomb.local>"
+	m.stages[1].GateMessageID = "<analyze-gate@honeycomb.local>"
+	m.stages[1].GateState = GateApproved
+
+	m.cursor = 2 // analyze stage row
+	m, _ = m.Update(specialKey(tea.KeyEnter))
+	assert.Equal(t, ViewDetail, m.mode)
+	assert.Equal(t, protocol.StageAnalyze, m.detailStage)
+	assert.Equal(t, FocusStage, m.detailFocus, "focus should reset to stage, not leak gate focus from previous detail")
+}
+
+func TestEnterDetail_OnlyStageArticle(t *testing.T) {
+	m := testModel()
+
+	// Gated stage with only a stage article (gate hasn't produced output yet).
+	m.stages[0].State = StateCompleted
+	m.stages[0].MessageID = "<stage@honeycomb.local>"
+	// No GateMessageID.
+
+	m, cmd := m.Update(specialKey(tea.KeyEnter))
+
+	assert.Equal(t, ViewDetail, m.mode)
+	assert.Equal(t, "Loading\u2026", m.stageContent)
+	assert.Equal(t, "No gate output yet", m.gateContent, "gate with no article shows waiting")
+	assert.NotNil(t, cmd, "should fetch stage article")
+}
+
+func TestEnterDetail_OnlyGateArticle(t *testing.T) {
+	m := testModel()
+
+	// Gated stage with only a gate article (stage article missing).
+	m.stages[0].State = StateGated
+	m.stages[0].GateState = GateWaiting
+	m.stages[0].GateMessageID = "<gate@honeycomb.local>"
+	// No MessageID.
+
+	// Enter on gate row.
+	m.cursor = 1
+	m, cmd := m.Update(specialKey(tea.KeyEnter))
+
+	assert.Equal(t, ViewDetail, m.mode)
+	assert.Equal(t, FocusGate, m.detailFocus)
+	assert.Equal(t, "", m.stageContent, "no stage article available")
+	assert.Equal(t, "Loading\u2026", m.gateContent, "gate article should be fetching")
+	assert.NotNil(t, cmd, "should fetch gate article")
+}
+
+func TestGateMessageID_UpdatedOnRetry(t *testing.T) {
+	m := testModel()
+
+	// Gate starts with initial article.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-1",
+		GateMessageID: "<gate-v1@honeycomb.local>",
+		Timestamp:     time.Now(),
+	}})
+	assert.Equal(t, "<gate-v1@honeycomb.local>", m.stages[0].GateMessageID)
+
+	// Gate rejected.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateRejected,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-1",
+		GateMessageID: "<gate-v1-rejected@honeycomb.local>",
+		Timestamp:     time.Now(),
+	}})
+	assert.Equal(t, "<gate-v1-rejected@honeycomb.local>", m.stages[0].GateMessageID)
+
+	// Stage retried, new gate started with new article.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-1",
+		GateMessageID: "<gate-v2@honeycomb.local>",
+		Timestamp:     time.Now(),
+	}})
+	assert.Equal(t, "<gate-v2@honeycomb.local>", m.stages[0].GateMessageID,
+		"GateMessageID should update on retry")
 }
 
 func TestFormatDuration(t *testing.T) {
