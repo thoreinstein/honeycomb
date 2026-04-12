@@ -38,24 +38,25 @@ func tickCmd() tea.Cmd {
 }
 
 // fetchArticleCmd returns a tea.Cmd that fetches an NNTP article by Message-ID.
-func fetchArticleCmd(addr, messageID string, stage protocol.Stage) tea.Cmd {
+// When isGate is true the resulting ArticleFetchedMsg is tagged as gate output.
+func fetchArticleCmd(addr, messageID string, stage protocol.Stage, isGate bool) tea.Cmd {
 	return func() tea.Msg {
 		client, err := nntp.Dial(addr)
 		if err != nil {
-			return ArticleFetchedMsg{Stage: stage, Err: fmt.Errorf("dial: %w", err)}
+			return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Err: fmt.Errorf("dial: %w", err)}
 		}
 		defer client.Close() //nolint:errcheck // best-effort cleanup
 
 		raw, err := client.ArticleByID(messageID)
 		if err != nil {
-			return ArticleFetchedMsg{Stage: stage, Err: fmt.Errorf("fetch: %w", err)}
+			return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Err: fmt.Errorf("fetch: %w", err)}
 		}
 
 		article, err := protocol.ParseArticle(raw)
 		if err != nil {
-			return ArticleFetchedMsg{Stage: stage, Err: fmt.Errorf("parse: %w", err)}
+			return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Err: fmt.Errorf("parse: %w", err)}
 		}
 
-		return ArticleFetchedMsg{Stage: stage, Article: article}
+		return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Article: article}
 	}
 }

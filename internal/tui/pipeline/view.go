@@ -83,55 +83,61 @@ func (m Model) renderOverview() string {
 	lines = append(lines, fmt.Sprintf(" Pipeline: %s", m.ticketID))
 	lines = append(lines, "")
 
-	for i, si := range m.stages {
-		name := string(si.Name)
-		icon := stageIcon(si.State)
-		status := stageStatus(si.State)
-		elapsed := formatDuration(si.Elapsed)
+	for ri, row := range m.rows {
+		si := m.stages[row.StageIndex]
 
-		// Build the right side: status + space + elapsed (or just status).
-		var right string
-		if elapsed != "" {
-			right = status + "  " + elapsed
-		} else if si.State != StatePending {
-			right = status
-		}
+		if row.Kind == RowStage {
+			name := string(si.Name)
+			icon := stageIcon(si.State)
+			status := stageStatus(si.State)
+			elapsed := formatDuration(si.Elapsed)
 
-		// Calculate dot leader length.
-		// "  {icon} {name} " = 2 + iconWidth(~1) + 1 + len(name) + 1
-		// We use lipgloss.Width for the icon since it may contain ANSI codes.
-		cursor := "  "
-		if i == m.cursor {
-			cursor = "> "
-		}
-		prefix := cursor + icon + " "
-		prefixWidth := lipgloss.Width(prefix) + len(name) + 1
-		rightWidth := lipgloss.Width(right)
+			// Build the right side: status + space + elapsed (or just status).
+			var right string
+			if elapsed != "" {
+				right = status + "  " + elapsed
+			} else if si.State != StatePending {
+				right = status
+			}
 
-		dotsLen := innerWidth - prefixWidth - rightWidth - 1
-		if dotsLen < 1 {
-			dotsLen = 1
-		}
+			// Calculate dot leader length.
+			cursor := "  "
+			if ri == m.cursor {
+				cursor = "> "
+			}
+			prefix := cursor + icon + " "
+			prefixWidth := lipgloss.Width(prefix) + len(name) + 1
+			rightWidth := lipgloss.Width(right)
 
-		dots := style.StagePendingStyle.Render(strings.Repeat("\u00b7", dotsLen))
+			dotsLen := innerWidth - prefixWidth - rightWidth - 1
+			if dotsLen < 1 {
+				dotsLen = 1
+			}
 
-		var line string
-		if right != "" {
-			line = prefix + name + " " + dots + " " + right
+			dots := style.StagePendingStyle.Render(strings.Repeat("\u00b7", dotsLen))
+
+			var line string
+			if right != "" {
+				line = prefix + name + " " + dots + " " + right
+			} else {
+				line = prefix + name
+			}
+
+			if ri == m.cursor {
+				line = style.StageSelectedStyle.Render(line)
+			}
+
+			lines = append(lines, line)
 		} else {
-			line = prefix + name
-		}
-
-		// Apply selected style if this is the cursor position.
-		if i == m.cursor {
-			line = style.StageSelectedStyle.Render(line)
-		}
-
-		lines = append(lines, line)
-
-		// Gate line, if applicable.
-		if si.HasGate {
-			gateText := fmt.Sprintf("    \u251c\u2500 gate: %s %s", si.GateState, gateIcon(si.GateState))
+			// Gate row.
+			cursor := "  "
+			if ri == m.cursor {
+				cursor = "> "
+			}
+			gateText := fmt.Sprintf("%s  \u251c\u2500 gate: %s %s", cursor, si.GateState, gateIcon(si.GateState))
+			if ri == m.cursor {
+				gateText = style.StageSelectedStyle.Render(gateText)
+			}
 			lines = append(lines, gateText)
 		}
 	}
@@ -165,7 +171,21 @@ func (m Model) renderOverview() string {
 // renderDetail renders the drill-in detail view for a single stage.
 func (m Model) renderDetail() string {
 	header := fmt.Sprintf(" %s ", m.detailStage)
+
+	// For gated stages, show tab-like focus indicators.
 	hint := style.StagePendingStyle.Render("Esc to return")
+	idx, hasStage := m.stageIdx[m.detailStage]
+	if hasStage && m.stages[idx].HasGate {
+		var stageTab, gateTab string
+		if m.detailFocus == FocusStage {
+			stageTab = style.StageSelectedStyle.Render("[Stage]")
+			gateTab = style.StagePendingStyle.Render(" Gate ")
+		} else {
+			stageTab = style.StagePendingStyle.Render(" Stage ")
+			gateTab = style.StageSelectedStyle.Render("[Gate]")
+		}
+		hint = stageTab + "  " + gateTab + "  " + style.StagePendingStyle.Render("Tab to switch \u00b7 Esc to return")
+	}
 
 	body := header + "\n" + hint + "\n\n" + m.detail.View()
 

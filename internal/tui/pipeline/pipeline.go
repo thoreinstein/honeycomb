@@ -43,36 +43,63 @@ const (
 	ViewDetail
 )
 
+// DetailFocus indicates which pane is active in the detail view.
+type DetailFocus int
+
+const (
+	FocusStage DetailFocus = iota
+	FocusGate
+)
+
+// RowKind distinguishes stage rows from gate rows in the overview.
+type RowKind int
+
+const (
+	RowStage RowKind = iota
+	RowGate
+)
+
+// Row represents a selectable item in the overview list.
+type Row struct {
+	Kind       RowKind
+	StageIndex int // index into Model.stages
+}
+
 // StageInfo holds the runtime state of a single pipeline stage.
 type StageInfo struct {
-	Name        protocol.Stage
-	Description string
-	State       StageState
-	HasGate     bool
-	GateState   GateState
-	StartedAt   time.Time
-	FinishedAt  time.Time
-	Elapsed     time.Duration
-	MessageID   string
-	TaskID      string
+	Name          protocol.Stage
+	Description   string
+	State         StageState
+	HasGate       bool
+	GateState     GateState
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	Elapsed       time.Duration
+	MessageID     string
+	GateMessageID string
+	TaskID        string
 }
 
 // Model is the Bubble Tea model for the pipeline viewer panel.
 type Model struct {
-	config      engine.PipelineConfig
-	stages      []StageInfo
-	stageIdx    map[protocol.Stage]int
-	mode        ViewMode
-	cursor      int
-	detail      viewport.Model
-	detailStage protocol.Stage
-	runID       string
-	ticketID    string
-	nntpAddr    string
-	observer    *broker.Observer
-	done        chan struct{} // closed on dismiss to unblock StartListening
-	width       int
-	height      int
+	config       engine.PipelineConfig
+	stages       []StageInfo
+	stageIdx     map[protocol.Stage]int
+	rows         []Row // selectable items in overview
+	mode         ViewMode
+	cursor       int
+	detail       viewport.Model
+	detailStage  protocol.Stage
+	detailFocus  DetailFocus
+	stageContent string // fetched or status text for stage pane
+	gateContent  string // fetched or status text for gate pane
+	runID        string
+	ticketID     string
+	nntpAddr     string
+	observer     *broker.Observer
+	done         chan struct{} // closed on dismiss to unblock StartListening
+	width        int
+	height       int
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -98,7 +125,7 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 	vp := viewport.New()
 	vp.SoftWrap = true
 
-	return Model{
+	m := Model{
 		config:   cfg,
 		stages:   stages,
 		stageIdx: idx,
@@ -111,6 +138,22 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 		observer: obs,
 		done:     make(chan struct{}),
 	}
+	m.rows = m.buildRows()
+	return m
+}
+
+// buildRows computes the selectable row list from the current stages.
+// Each stage produces a RowStage entry, and gated stages also produce
+// a RowGate entry immediately after.
+func (m Model) buildRows() []Row {
+	rows := make([]Row, 0, len(m.stages)*2)
+	for i, s := range m.stages {
+		rows = append(rows, Row{Kind: RowStage, StageIndex: i})
+		if s.HasGate {
+			rows = append(rows, Row{Kind: RowGate, StageIndex: i})
+		}
+	}
+	return rows
 }
 
 // Close signals the listener goroutine to stop. Safe to call multiple times.
@@ -190,11 +233,20 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		case broker.EventGateStarted:
 			s.State = StateGated
 			s.GateState = GateWaiting
+			if msg.Event.GateMessageID != "" {
+				s.GateMessageID = msg.Event.GateMessageID
+			}
 		case broker.EventGateApproved:
 			s.State = StateCompleted
 			s.GateState = GateApproved
+			if msg.Event.GateMessageID != "" {
+				s.GateMessageID = msg.Event.GateMessageID
+			}
 		case broker.EventGateRejected:
 			s.GateState = GateRejected
+			if msg.Event.GateMessageID != "" {
+				s.GateMessageID = msg.Event.GateMessageID
+			}
 		case broker.EventTaskCompleted, broker.EventTaskFailed,
 			broker.EventRouting, broker.EventRouteDecided:
 			// No stage state change needed.
@@ -216,12 +268,27 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		if m.mode != ViewDetail || msg.Stage != m.detailStage {
 			return m, nil
 		}
+
+		var content string
 		if msg.Err != nil {
-			m.detail.SetContent(fmt.Sprintf("Error: %v", msg.Err))
+			content = fmt.Sprintf("Error: %v", msg.Err)
 		} else {
-			m.detail.SetContent(msg.Article.Body)
+			content = msg.Article.Body
 		}
-		m.detail.GotoTop()
+
+		if msg.IsGate {
+			m.gateContent = content
+			if m.detailFocus == FocusGate {
+				m.detail.SetContent(content)
+				m.detail.GotoTop()
+			}
+		} else {
+			m.stageContent = content
+			if m.detailFocus == FocusStage {
+				m.detail.SetContent(content)
+				m.detail.GotoTop()
+			}
+		}
 		return m, nil
 
 	case tea.KeyPressMsg:
@@ -229,7 +296,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		case ViewOverview:
 			switch msg.String() {
 			case "j", "down":
-				if m.cursor < len(m.stages)-1 {
+				if m.cursor < len(m.rows)-1 {
 					m.cursor++
 				}
 			case "k", "up":
@@ -237,12 +304,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					m.cursor--
 				}
 			case "enter":
-				if m.cursor < len(m.stages) && m.stages[m.cursor].MessageID != "" {
-					m.mode = ViewDetail
-					m.detailStage = m.stages[m.cursor].Name
-					m.detail.SetContent("Loading\u2026")
-					m.detail.GotoTop()
-					return m, fetchArticleCmd(m.nntpAddr, m.stages[m.cursor].MessageID, m.stages[m.cursor].Name)
+				if m.cursor < len(m.rows) {
+					row := m.rows[m.cursor]
+					s := m.stages[row.StageIndex]
+					return m.enterDetail(row, s)
 				}
 			case "esc":
 				if !m.Finished() {
@@ -256,6 +321,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			case "esc":
 				m.mode = ViewOverview
 				return m, nil
+			case "tab":
+				return m.switchDetailFocus()
 			case "j", "down", "k", "up":
 				var cmd tea.Cmd
 				m.detail, cmd = m.detail.Update(msg)
@@ -268,6 +335,97 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
+	return m, nil
+}
+
+// enterDetail transitions from overview into the detail view for the given row.
+// It fetches both stage and gate articles when available.
+func (m Model) enterDetail(row Row, s StageInfo) (Model, tea.Cmd) {
+	m.detailStage = s.Name
+
+	// Determine initial content and focus.
+	m.stageContent = ""
+	m.gateContent = ""
+
+	var cmds []tea.Cmd
+
+	if s.MessageID != "" {
+		m.stageContent = "Loading\u2026"
+		cmds = append(cmds, fetchArticleCmd(m.nntpAddr, s.MessageID, s.Name, false))
+	}
+
+	if s.HasGate && s.GateMessageID != "" {
+		m.gateContent = "Loading\u2026"
+		cmds = append(cmds, fetchArticleCmd(m.nntpAddr, s.GateMessageID, s.Name, true))
+	} else if s.HasGate {
+		m.gateContent = "No gate output yet"
+	}
+
+	// Set focus based on which row was selected.
+	if row.Kind == RowGate {
+		m.detailFocus = FocusGate
+	} else {
+		m.detailFocus = FocusStage
+	}
+
+	// Determine what to show initially in the viewport.
+	switch m.detailFocus {
+	case FocusGate:
+		if m.gateContent != "" {
+			m.detail.SetContent(m.gateContent)
+		} else {
+			m.detail.SetContent("No gate output yet")
+		}
+	default:
+		if m.stageContent != "" {
+			m.detail.SetContent(m.stageContent)
+		} else {
+			m.detail.SetContent("No stage output yet")
+		}
+	}
+
+	// Don't enter detail if there's nothing to show at all.
+	if s.MessageID == "" && (s.GateMessageID == "" && !s.HasGate) {
+		return m, nil
+	}
+
+	m.mode = ViewDetail
+	m.detail.GotoTop()
+
+	if len(cmds) == 0 {
+		return m, nil
+	}
+	return m, tea.Batch(cmds...)
+}
+
+// switchDetailFocus toggles between stage and gate panes in the detail view.
+// Only applicable for gated stages.
+func (m Model) switchDetailFocus() (Model, tea.Cmd) {
+	idx, ok := m.stageIdx[m.detailStage]
+	if !ok {
+		return m, nil
+	}
+	s := m.stages[idx]
+	if !s.HasGate {
+		return m, nil
+	}
+
+	if m.detailFocus == FocusStage {
+		m.detailFocus = FocusGate
+		if m.gateContent != "" {
+			m.detail.SetContent(m.gateContent)
+		} else {
+			m.detail.SetContent("No gate output yet")
+		}
+	} else {
+		m.detailFocus = FocusStage
+		if m.stageContent != "" {
+			m.detail.SetContent(m.stageContent)
+		} else {
+			m.detail.SetContent("No stage output yet")
+		}
+	}
+	m.detail.GotoTop()
 	return m, nil
 }
 

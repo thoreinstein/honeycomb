@@ -23,6 +23,7 @@ type ArticleFetchedMsg struct {
 	Stage   protocol.Stage
 	Article protocol.Article
 	Err     error
+	IsGate  bool // true when this fetch is for a gate review article
 }
 
 // PipelineStartMsg tells the root model to show the pipeline panel.
