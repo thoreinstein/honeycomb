@@ -5,6 +5,7 @@ package pipeline
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/viewport"
@@ -271,7 +272,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 		var content string
 		if msg.Err != nil {
-			content = fmt.Sprintf("Error: %v", msg.Err)
+			// NNTP 430 = "no such article" — gate article may not exist
+			// yet (pre-generated ID before reviewer posts output).
+			if msg.IsGate && strings.Contains(msg.Err.Error(), "430") {
+				content = "No gate output yet"
+			} else {
+				content = fmt.Sprintf("Error: %v", msg.Err)
+			}
 		} else {
 			content = msg.Article.Body
 		}
