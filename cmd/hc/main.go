@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -202,34 +203,33 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 }
 
 func (p *brokerPoster) Fetch(ctx context.Context, msgID string) (protocol.Article, error) {
-	type result struct {
-		art protocol.Article
-		err error
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(30 * time.Second)
 	}
-	ch := make(chan result, 1)
-	go func() {
-		nc, err := nntp.Dial(p.addr)
-		if err != nil {
-			ch <- result{err: err}
-			return
-		}
-		defer nc.Close() //nolint:errcheck
-
-		body, err := nc.ArticleByID(msgID)
-		if err != nil {
-			ch <- result{err: err}
-			return
-		}
-		art, err := protocol.ParseArticle(body)
-		ch <- result{art: art, err: err}
-	}()
-
-	select {
-	case r := <-ch:
-		return r.art, r.err
-	case <-ctx.Done():
+	timeout := time.Until(deadline)
+	if timeout <= 0 {
 		return protocol.Article{}, ctx.Err()
 	}
+
+	conn, err := net.DialTimeout("tcp", p.addr, timeout)
+	if err != nil {
+		return protocol.Article{}, fmt.Errorf("nntp dial: %w", err)
+	}
+	conn.SetDeadline(deadline) //nolint:errcheck
+
+	nc, err := nntp.NewClient(conn)
+	if err != nil {
+		conn.Close() //nolint:errcheck
+		return protocol.Article{}, err
+	}
+	defer nc.Close() //nolint:errcheck
+
+	body, err := nc.ArticleByID(msgID)
+	if err != nil {
+		return protocol.Article{}, err
+	}
+	return protocol.ParseArticle(body)
 }
 
 func extractMessageID(article string) string {

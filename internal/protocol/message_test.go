@@ -93,6 +93,9 @@ func TestArticleVerdict(t *testing.T) {
 		{"conflicting pass then fail", "VERDICT: PASS\nVERDICT: FAIL", "FAIL"},
 		{"multiple passes", "VERDICT: PASS\nVERDICT: APPROVED", "PASS"},
 		{"pass with whitespace", "  VERDICT: PASS  \n", "PASS"},
+		{"verdict mid-line ignored", "the VERDICT: FAIL was found", ""},
+		{"not a verdict prefix", "NOTAVERDICT: PASS", ""},
+		{"malformed markdown bold", "**VERDICT:** FAIL", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

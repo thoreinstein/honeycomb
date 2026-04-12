@@ -94,22 +94,23 @@ type Article struct {
 }
 
 // Verdict scans the article body for a VERDICT line and returns "PASS",
-// "FAIL", or "" (empty, no verdict found). Recognizes PASS/PASSED/APPROVED
-// as passing and FAIL/FAILED/REJECT/REJECTED as failing, case-insensitive.
-// An explicit failure anywhere trumps any pass. Unknown verdict words are
-// treated as failures. An empty or missing verdict returns "".
+// "FAIL", or "" (empty, no verdict found). Only lines starting with
+// "VERDICT:" (case-insensitive, after trimming) are recognized.
+// Recognizes PASS/PASSED/APPROVED as passing and FAIL/FAILED/REJECT/REJECTED
+// as failing. An explicit failure anywhere trumps any pass. Unknown verdict
+// words and empty verdict values are treated as failures. No verdict line
+// at all returns "".
 func (a Article) Verdict() string {
 	lines := strings.Split(a.Body, "\n")
 	foundPass := false
 	for _, line := range lines {
 		upper := strings.ToUpper(strings.TrimSpace(line))
 
-		idx := strings.Index(upper, "VERDICT:")
-		if idx == -1 {
+		if !strings.HasPrefix(upper, "VERDICT:") {
 			continue
 		}
 
-		verdictPart := strings.TrimSpace(upper[idx+len("VERDICT:"):])
+		verdictPart := strings.TrimSpace(upper[len("VERDICT:"):])
 		if verdictPart == "" {
 			return "FAIL"
 		}
