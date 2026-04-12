@@ -191,6 +191,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			s.State = StateGated
 			s.GateState = GateWaiting
 		case broker.EventGateApproved:
+			s.State = StateCompleted
 			s.GateState = GateApproved
 		case broker.EventGateRejected:
 			s.GateState = GateRejected

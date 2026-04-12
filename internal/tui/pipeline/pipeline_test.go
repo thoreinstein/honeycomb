@@ -161,7 +161,7 @@ func TestUpdate_BrokerEventUpdatesStageState(t *testing.T) {
 			wantGate:  GateWaiting,
 		},
 		{
-			name: "EventGateApproved sets GateApproved",
+			name: "EventGateApproved sets GateApproved and StateCompleted",
 			setup: func(m *Model) {
 				m.stages[0].State = StateGated
 				m.stages[0].GateState = GateWaiting
@@ -171,7 +171,7 @@ func TestUpdate_BrokerEventUpdatesStageState(t *testing.T) {
 				Stage:     protocol.StageRefine,
 				Timestamp: now,
 			},
-			wantState: StateGated,
+			wantState: StateCompleted,
 			wantGate:  GateApproved,
 		},
 		{
