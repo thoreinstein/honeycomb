@@ -916,10 +916,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 						// Transition to failed first, then try routing inline
 						// (matching the gate-rejection pattern) so the bottom
-						// routing path doesn't double-fire.
+						// evaluator routing path doesn't double-fire.
 						t.Transition(task.EventStageFailed) //nolint:errcheck
 						b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, ExitCode: event.ExitCode, Timestamp: time.Now()})
 
+						verdictRouted := false
 						if t.RetryCount < maxRetries && b.evaluator != nil {
 							target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
 							if matched {
@@ -931,12 +932,18 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 										logger.InfoContext(ctx, "verdict routing rule matched",
 											hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
 											"from_stage", string(fromStage), "to_stage", string(target), "reason", reason)
+										verdictRouted = true
 									}
+								} else {
+									logger.ErrorContext(ctx, "verdict routing transition failed",
+										hclog.KeyRunID, t.ID, hclog.KeyError, err)
 								}
 							}
 						}
 						verdictFail = true
-						gateRejected = true // prevent bottom routing from double-firing
+						// Only suppress bottom routing if we already routed inline.
+						// If no evaluator matched, let the coordinator have a chance.
+						gateRejected = verdictRouted
 					}
 				}
 			}

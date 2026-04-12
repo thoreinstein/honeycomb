@@ -18,7 +18,7 @@ type mockFetcher struct {
 
 func (m *mockFetcher) Fetch(ctx context.Context, messageID string) (protocol.Article, error) {
 	if m.articles == nil {
-		// Default: return a FAIL verdict for any fetch (used by parent threading test).
+		// nil articles map = always return FAIL verdict (used by retry cap test).
 		return protocol.Article{Body: "VERDICT: FAIL\nSomething is wrong."}, nil
 	}
 	art, ok := m.articles[messageID]
@@ -96,9 +96,11 @@ func TestVerdictRouting_SetsGateRejected(t *testing.T) {
 
 	err = b.Run(ctx)
 	assert.Error(t, err, "should fail after retries exhausted")
-	// With maxRetries=2: initial attempt + 2 retries = 3 implement dispatches max.
-	assert.LessOrEqual(t, implementCount, 3,
-		"verdict routing should respect maxRetries (expected <= 3 implement runs, got %d)", implementCount)
+	// Entry is review, so implement is only reached via verdict re-routing.
+	// With maxRetries=2, we get exactly 2 re-routes to implement before exhaustion.
+	assert.Greater(t, implementCount, 0, "verdict routing should dispatch implement at least once")
+	assert.Equal(t, 2, implementCount,
+		"verdict routing should respect maxRetries (expected exactly 2 implement re-routes, got %d)", implementCount)
 }
 
 func TestVerdictAwareRouting(t *testing.T) {
