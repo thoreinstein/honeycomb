@@ -125,6 +125,35 @@ done:
 	assert.Equal(t, len(defaultStages), completed, "expected one StageCompleted per stage")
 }
 
+func TestBroker_GateMessageIDPropagates(t *testing.T) {
+	procMgr := process.NewManager()
+	o := NewObserver(64)
+	b := NewBroker(procMgr, defaultStages).WithObserver(o)
+
+	const taskID = "task-gate-1"
+	const wantGateID = "<gate-123@honeycomb.local>"
+	b.gateResultIDs[taskID] = wantGateID
+
+	b.emit(BrokerEvent{
+		Type:          EventGateApproved,
+		TaskID:        taskID,
+		TicketID:      "ticket-99",
+		State:         task.StateCompleted,
+		Stage:         protocol.StageReview,
+		GateResult:    "approved",
+		GateMessageID: b.gateResultIDs[taskID],
+		Timestamp:     time.Now(),
+	})
+
+	select {
+	case got := <-o.Events():
+		assert.Equal(t, EventGateApproved, got.Type)
+		assert.Equal(t, wantGateID, got.GateMessageID, "GateMessageID should propagate through observer")
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for observer event")
+	}
+}
+
 func TestBroker_MessageIDPropagates(t *testing.T) {
 	procMgr := process.NewManager()
 	o := NewObserver(64)

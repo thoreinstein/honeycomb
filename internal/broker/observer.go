@@ -25,18 +25,19 @@ const (
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.
 type BrokerEvent struct {
-	Type       BrokerEventType
-	TaskID     string
-	TicketID   string
-	State      task.State
-	Stage      protocol.Stage
-	FromStage  protocol.Stage // set on routing events
-	ExitCode   int
-	RetryCount int
-	GateMode   string // "manual" or empty (default)
-	GateResult string // "approved", "rejected", "auto-approved"
-	MessageID  string // NNTP message-ID of the stage result article
-	Timestamp  time.Time
+	Type          BrokerEventType
+	TaskID        string
+	TicketID      string
+	State         task.State
+	Stage         protocol.Stage
+	FromStage     protocol.Stage // set on routing events
+	ExitCode      int
+	RetryCount    int
+	GateMode      string // "manual" or empty (default)
+	GateResult    string // "approved", "rejected", "auto-approved"
+	MessageID     string // NNTP message-ID of the stage result article
+	GateMessageID string // NNTP message-ID of the gate review article
+	Timestamp     time.Time
 }
 
 // Observer receives BrokerEvent notifications via a buffered channel.

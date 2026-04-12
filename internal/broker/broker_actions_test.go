@@ -27,6 +27,7 @@ func TestApproveGate(t *testing.T) {
 	tsk := b.tasks[taskID]
 	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
 	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	b.gateResultIDs[taskID] = "<gate-approve@honeycomb.local>"
 	b.mu.Unlock()
 
 	err = b.ApproveGate(ctx, taskID)
@@ -34,8 +35,25 @@ func TestApproveGate(t *testing.T) {
 
 	b.mu.RLock()
 	state := b.tasks[taskID].State
+	// Gate result ID should survive approval (cleaned up at terminal prune).
+	_, gateIDExists := b.gateResultIDs[taskID]
 	b.mu.RUnlock()
 	assert.Equal(t, task.StateQueued, state)
+	assert.True(t, gateIDExists, "gate result ID should survive approval")
+
+	// Drain events and verify GateMessageID on the approve event.
+	for {
+		select {
+		case ev := <-obs.Events():
+			if ev.Type == EventGateApproved {
+				assert.Equal(t, "<gate-approve@honeycomb.local>", ev.GateMessageID,
+					"approve event should carry gate message ID")
+				return
+			}
+		default:
+			t.Fatal("expected EventGateApproved in observer events")
+		}
+	}
 }
 
 func TestApproveGate_NotGated(t *testing.T) {
@@ -75,6 +93,7 @@ func TestRejectGate(t *testing.T) {
 	tsk := b.tasks[taskID]
 	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
 	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	b.gateResultIDs[taskID] = "<gate-reject@honeycomb.local>"
 	b.mu.Unlock()
 
 	err = b.RejectGate(ctx, taskID)
@@ -83,8 +102,25 @@ func TestRejectGate(t *testing.T) {
 	b.mu.RLock()
 	tsk = b.tasks[taskID]
 	state := tsk.State
+	// Gate result ID should survive rejection (cleaned up at terminal prune).
+	_, gateIDExists := b.gateResultIDs[taskID]
 	b.mu.RUnlock()
 	assert.Equal(t, task.StateFailed, state)
+	assert.True(t, gateIDExists, "gate result ID should survive rejection")
+
+	// Drain events and verify GateMessageID on the reject event.
+	for {
+		select {
+		case ev := <-obs.Events():
+			if ev.Type == EventGateRejected {
+				assert.Equal(t, "<gate-reject@honeycomb.local>", ev.GateMessageID,
+					"reject event should carry gate message ID")
+				return
+			}
+		default:
+			t.Fatal("expected EventGateRejected in observer events")
+		}
+	}
 }
 
 func TestRejectGate_NotGated(t *testing.T) {

@@ -585,13 +585,14 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		logger.InfoContext(ctx, "manual gate started, waiting for operator",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		b.emit(BrokerEvent{
-			Type:      EventGateStarted,
-			TaskID:    t.ID,
-			TicketID:  t.TicketID,
-			State:     t.State,
-			Stage:     t.Stage,
-			GateMode:  "manual",
-			Timestamp: time.Now(),
+			Type:          EventGateStarted,
+			TaskID:        t.ID,
+			TicketID:      t.TicketID,
+			State:         t.State,
+			Stage:         t.Stage,
+			GateMode:      "manual",
+			GateMessageID: resultID,
+			Timestamp:     time.Now(),
 		})
 		return
 	}
@@ -692,7 +693,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		logger.InfoContext(ctx, "gate review started",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 		b.procs[name] = t.ID
-		b.emit(BrokerEvent{Type: EventGateStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+		b.emit(BrokerEvent{Type: EventGateStarted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateMessageID: resultID, Timestamp: time.Now()})
 	}
 }
 
@@ -884,8 +885,6 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	gateRejected := false
 	if t.State == task.StateGated {
 		if event.ExitCode == 0 {
-			delete(b.gateResultIDs, t.ID)
-
 			// Verdict Interceptor: if a gate approved a result marked as FAIL,
 			// treat it as a stage failure for routing purposes. The fetch is
 			// done outside the lock to avoid blocking the event loop on NNTP I/O.
@@ -927,12 +926,13 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				}
 				approvedStage := t.Stage
 				t.Transition(task.EventGateApproved) //nolint:errcheck
-				b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateResult: "approved", Timestamp: time.Now()})
+				b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateResult: "approved", GateMessageID: b.gateResultIDs[t.ID], Timestamp: time.Now()})
 				logger.InfoContext(ctx, "gate approved",
 					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage)
 			}
 		} else {
 			routed := false
+			gateID := b.gateResultIDs[t.ID]
 			// Deterministic routing rules: check on gate failure before retry-in-place.
 			if t.RetryCount < maxRetries && b.evaluator != nil {
 				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
@@ -942,14 +942,13 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					}
 					fromStage := t.Stage
 					if err := t.Transition(task.EventRouteDecision); err == nil {
-						b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: fromStage, ExitCode: event.ExitCode, GateResult: "rejected", RetryCount: t.RetryCount, Timestamp: time.Now()})
+						b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: fromStage, ExitCode: event.ExitCode, GateResult: "rejected", GateMessageID: gateID, RetryCount: t.RetryCount, Timestamp: time.Now()})
 						b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 						if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(target)); err == nil {
 							b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 							logger.InfoContext(ctx, "gate routing rule matched",
 								hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
 								"from_stage", string(fromStage), "to_stage", string(target), "reason", reason)
-							delete(b.gateResultIDs, t.ID)
 							routed = true
 						}
 					}
@@ -962,16 +961,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					if resultID, ok := b.gateResultIDs[t.ID]; ok {
 						t.ParentMsgID = resultID
 					}
-					delete(b.gateResultIDs, t.ID)
 					t.Transition(task.EventStageRetry) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, GateResult: "rejected", RetryCount: t.RetryCount, Timestamp: time.Now()})
+					b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, GateResult: "rejected", GateMessageID: gateID, RetryCount: t.RetryCount, Timestamp: time.Now()})
 					logger.InfoContext(ctx, "gate rejected, retrying",
 						hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 						"retry_count", t.RetryCount, "max_retries", maxRetries)
 				} else {
-					delete(b.gateResultIDs, t.ID)
 					t.Transition(task.EventGateRejected) //nolint:errcheck
-					b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, GateResult: "rejected", RetryCount: t.RetryCount, Timestamp: time.Now()})
+					b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, GateResult: "rejected", GateMessageID: gateID, RetryCount: t.RetryCount, Timestamp: time.Now()})
 					logger.ErrorContext(ctx, "gate rejected, retries exhausted",
 						hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 						hclog.KeyExitCode, event.ExitCode, "retry_count", t.RetryCount)
@@ -1207,7 +1204,7 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
 		return fmt.Errorf("approve gate: %w", err)
 	}
 	b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID,
-		State: t.State, Stage: gatedStage, GateResult: "approved", Timestamp: time.Now()})
+		State: t.State, Stage: gatedStage, GateResult: "approved", GateMessageID: b.gateResultIDs[t.ID], Timestamp: time.Now()})
 
 	select {
 	case b.submitCh <- struct{}{}:
@@ -1232,7 +1229,7 @@ func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
 		return fmt.Errorf("reject gate: %w", err)
 	}
 	b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
-		State: t.State, Stage: t.Stage, GateResult: "rejected", Timestamp: time.Now()})
+		State: t.State, Stage: t.Stage, GateResult: "rejected", GateMessageID: b.gateResultIDs[t.ID], Timestamp: time.Now()})
 
 	// Signal event loop to prune the failed task.
 	select {
