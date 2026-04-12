@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/theappiary/honeycomb/internal/protocol"
@@ -15,7 +16,7 @@ func TestFinished(t *testing.T) {
 		{
 			name:   "all pending",
 			stages: []StageState{StatePending, StatePending},
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "one running",
@@ -46,7 +47,7 @@ func TestFinished(t *testing.T) {
 			}
 			for i, state := range tt.stages {
 				m.stages[i] = StageInfo{
-					Name:  protocol.Stage(string(rune(i))),
+					Name:  protocol.Stage(fmt.Sprintf("stage-%d", i)),
 					State: state,
 				}
 			}
