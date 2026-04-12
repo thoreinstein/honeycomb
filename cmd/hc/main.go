@@ -18,6 +18,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/nntp"
+	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 )
 
@@ -198,6 +199,20 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 		return "", err
 	}
 	return msgID, nil
+}
+
+func (p *brokerPoster) Fetch(_ context.Context, msgID string) (protocol.Article, error) {
+	nc, err := nntp.Dial(p.addr)
+	if err != nil {
+		return protocol.Article{}, err
+	}
+	defer nc.Close() //nolint:errcheck
+
+	body, err := nc.ArticleByID(msgID)
+	if err != nil {
+		return protocol.Article{}, err
+	}
+	return protocol.ParseArticle(body)
 }
 
 func extractMessageID(article string) string {

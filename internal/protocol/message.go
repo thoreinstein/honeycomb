@@ -93,6 +93,21 @@ type Article struct {
 	Body string
 }
 
+// Verdict returns "FAIL" if the article body contains "VERDICT: FAIL" as a
+// standalone line or at the end of the body. Otherwise, it returns "PASS".
+func (a Article) Verdict() string {
+	lines := strings.Split(a.Body, "\n")
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "VERDICT: FAIL" {
+			return "FAIL"
+		}
+	}
+	if strings.HasSuffix(strings.TrimSpace(a.Body), "VERDICT: FAIL") {
+		return "FAIL"
+	}
+	return "PASS"
+}
+
 // Newsgroup returns the newsgroup name for a repo and pipeline stage.
 func Newsgroup(repo string, stage Stage) string {
 	return fmt.Sprintf("honeycomb.%s.pipeline.%s", repo, stage)

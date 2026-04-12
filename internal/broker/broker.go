@@ -26,6 +26,11 @@ type NNTPPoster interface {
 	Post(ctx context.Context, article string) (string, error)
 }
 
+// NNTPFetcher retrieves articles from the NNTP substrate.
+type NNTPFetcher interface {
+	Fetch(ctx context.Context, messageID string) (protocol.Article, error)
+}
+
 // TicketContent holds the structured metadata for a ticket.
 type TicketContent struct {
 	ID                 string
@@ -97,6 +102,7 @@ type Broker struct {
 	worktrees       map[string]string           // taskID → worktree branch (for cleanup)
 	substrateConfig SubstrateConfig             // substrate connection addresses for stage env vars
 	poster          NNTPPoster                  // optional NNTP poster for initial task articles
+	fetcher         NNTPFetcher                 // optional NNTP fetcher for verdict-aware routing
 	ticketFetcher   TicketFetcher               // optional ticket metadata fetcher
 	maxRetries      func(protocol.Stage) int    // optional: max gate retries per stage
 	gateResultIDs   map[string]string           // taskID → pre-generated result message-ID for current gate
@@ -221,6 +227,12 @@ func (b *Broker) WithSubstrateAddrs(nntpAddr, ircAddr, ircChannel, repo string) 
 // WithNNTPPoster sets the NNTP poster used to post initial task articles.
 func (b *Broker) WithNNTPPoster(p NNTPPoster) *Broker {
 	b.poster = p
+	return b
+}
+
+// WithNNTPFetcher sets the NNTP fetcher used to retrieve articles for verdict checking.
+func (b *Broker) WithNNTPFetcher(f NNTPFetcher) *Broker {
+	b.fetcher = f
 	return b
 }
 
@@ -535,6 +547,13 @@ func gateProcessName(taskID string, stage protocol.Stage) string {
 // gateParentMsgID returns the stage's result message-ID for the gate's parent.
 // Falls back to the task's current parent if no stage result was recorded
 // (e.g., the stage used an explicit command instead of hc-agent).
+func gateParentMsgID(stageResult, taskParent string) string {
+	if stageResult != "" {
+		return stageResult
+	}
+	return taskParent
+}
+
 // dispatchGate handles the gate dispatch logic: validates runner/prompt,
 // posts assignment article, and starts the gate process.
 func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmdArgs []string, event process.Event, logger *slog.Logger) {
@@ -651,13 +670,6 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	}
 }
 
-func gateParentMsgID(stageResult, taskParent string) string {
-	if stageResult != "" {
-		return stageResult
-	}
-	return taskParent
-}
-
 // dispatchStage encapsulates the shared logic for starting a pipeline stage.
 // It handles state transitions, worktree preparation, assignment posting,
 // and process execution. Must be called with b.mu held.
@@ -703,6 +715,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, assignErr)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			b.cleanupWorktree(ctx, t.ID)
 			return
 		}
 		if assignMsgID == "" {
@@ -710,6 +723,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			b.cleanupWorktree(ctx, t.ID)
 			return
 		}
 
@@ -719,6 +733,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 				logger.ErrorContext(ctx, "resolve executable", hclog.KeyError, err)
 				t.Transition(task.EventStageFailed) //nolint:errcheck
 				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+				b.cleanupWorktree(ctx, t.ID)
 				return
 			}
 			cmd = exe
@@ -736,13 +751,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 			// Clean up worktree on process start failure to prevent leaks.
-			if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-				if rmErr := b.worktreeMgr.Remove(ctx, branch); rmErr != nil {
-					logger.WarnContext(ctx, "worktree cleanup failed",
-						hclog.KeyRunID, t.ID, hclog.KeyError, rmErr)
-				}
-				delete(b.worktrees, t.ID)
-			}
+			b.cleanupWorktree(ctx, t.ID)
 		} else {
 			logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 			b.procs[name] = t.ID
@@ -750,12 +759,62 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 	}
 }
 
+// cleanupWorktree removes the worktree for the given task ID if it exists.
+// Must be called with b.mu held.
+func (b *Broker) cleanupWorktree(ctx context.Context, taskID string) {
+	if branch, ok := b.worktrees[taskID]; ok && b.worktreeMgr != nil {
+		if err := b.worktreeMgr.Remove(ctx, branch); err != nil {
+			hclog.FromContext(ctx).WarnContext(ctx, "worktree cleanup failed",
+				hclog.KeyRunID, taskID, hclog.KeyError, err)
+		}
+		delete(b.worktrees, taskID)
+	}
+}
+
+// pruneTask checks if a task is terminal (COMPLETED or FAILED) and performs
+// final cleanup: persisting state, emitting events, and removing the task
+// and its associated metadata from the broker. Must be called with b.mu held.
+func (b *Broker) pruneTask(ctx context.Context, taskID string) {
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return
+	}
+
+	logger := hclog.FromContext(ctx)
+
+	if t.State == task.StateFailed {
+		logger.ErrorContext(ctx, "task failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+		b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+		b.failed++
+	}
+	if t.State == task.StateCompleted {
+		logger.InfoContext(ctx, "pipeline completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
+		b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
+	}
+
+	if t.State == task.StateCompleted || t.State == task.StateFailed {
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
+		delete(b.tasks, taskID)
+		delete(b.stageResultIDs, taskID)
+		delete(b.gateResultIDs, taskID)
+		// NOTE: we DO NOT call cleanupWorktree here because project convention
+		// is to persist worktrees for terminal tasks so users can inspect them.
+		// Worktrees are only cleaned up on process start failure in dispatchStage.
+	}
+}
+
 // dispatchQueued starts processes for all tasks in QUEUED state.
 func (b *Broker) dispatchQueued(ctx context.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	logger := hclog.FromContext(ctx)
 
 	for _, t := range b.tasks {
 		if t.State != task.StateQueued {
@@ -766,26 +825,8 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 	}
 
 	// Prune any tasks that reached a terminal state during dispatch.
-	for id, t := range b.tasks {
-		if t.State == task.StateFailed {
-			logger.ErrorContext(ctx, "task failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-			b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
-			b.failed++
-		}
-		if t.State == task.StateCompleted || t.State == task.StateFailed {
-			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-				RunID:      t.ID,
-				TicketID:   t.TicketID,
-				State:      t.State,
-				Stage:      t.Stage,
-				RetryCount: t.RetryCount,
-				CreatedAt:  t.CreatedAt,
-				UpdatedAt:  time.Now(),
-			})
-			delete(b.tasks, id)
-			delete(b.stageResultIDs, id)
-			delete(b.gateResultIDs, id)
-		}
+	for id := range b.tasks {
+		b.pruneTask(ctx, id)
 	}
 }
 
@@ -817,20 +858,36 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	if t.State == task.StateGated {
 		if event.ExitCode == 0 {
 			delete(b.gateResultIDs, t.ID)
-			// Thread the Parent chain: set ParentMsgID to the completed
-			// stage's result so the next stage's assignment points back
-			// through the full pipeline history.
-			if resultID, ok := b.stageResultIDs[t.ID]; ok {
-				t.ParentMsgID = resultID
+
+			// Verdict Interceptor: if a gate approved a result marked as FAIL,
+			// treat it as a stage failure for routing purposes.
+			verdictFail := false
+			if b.fetcher != nil {
+				if resultID, ok := b.stageResultIDs[t.ID]; ok {
+					art, err := b.fetcher.Fetch(ctx, resultID)
+					if err == nil && art.Verdict() == "FAIL" {
+						logger.InfoContext(ctx, "gate approved a FAIL verdict, triggering failure routing",
+							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+						t.Transition(task.EventStageFailed) //nolint:errcheck
+						b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, Timestamp: time.Now()})
+						verdictFail = true
+					}
+				}
 			}
-			approvedStage := t.Stage
-			t.Transition(task.EventGateApproved) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateResult: "approved", Timestamp: time.Now()})
-			if t.State == task.StateCompleted {
-				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, Timestamp: time.Now()})
+
+			if !verdictFail {
+				// Thread the Parent chain: set ParentMsgID to the completed
+				// stage's result so the next stage's assignment points back
+				// through the full pipeline history.
+				if resultID, ok := b.stageResultIDs[t.ID]; ok {
+					t.ParentMsgID = resultID
+				}
+				approvedStage := t.Stage
+				t.Transition(task.EventGateApproved) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateResult: "approved", Timestamp: time.Now()})
+				logger.InfoContext(ctx, "gate approved",
+					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage)
 			}
-			logger.InfoContext(ctx, "gate approved",
-				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage)
 		} else {
 			routed := false
 			// Deterministic routing rules: check on gate failure before retry-in-place.
@@ -877,9 +934,9 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 						hclog.KeyExitCode, event.ExitCode, "retry_count", t.RetryCount)
 				}
 			}
+			// Any gate path that ended in StateFailed should skip routing.
+			gateRejected = t.State == task.StateFailed
 		}
-		// Any gate path that ended in StateFailed should skip routing.
-		gateRejected = t.State == task.StateFailed
 		// Fall through to dispatch/prune logic below.
 		// Store upsert happens at the common path after stage transitions.
 	}
@@ -995,9 +1052,6 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			approvedStage := t.Stage
 			t.Transition(task.EventGateApproved) //nolint:errcheck
 			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateResult: "auto-approved", Timestamp: time.Now()})
-			if t.State == task.StateCompleted {
-				b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, Timestamp: time.Now()})
-			}
 			logger.InfoContext(ctx, "gate auto-approved",
 				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage)
 		} else {
@@ -1022,29 +1076,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Prune terminal tasks from the active map to prevent unbounded growth.
 	// This runs unconditionally so no early-return path can skip cleanup.
-	if t.State == task.StateFailed {
-		logger.ErrorContext(ctx, "task failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
-		b.emit(BrokerEvent{Type: EventTaskFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
-		b.failed++
-	}
-	if t.State == task.StateCompleted {
-		logger.InfoContext(ctx, "pipeline completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
-	}
-	if t.State == task.StateCompleted || t.State == task.StateFailed {
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
-		delete(b.tasks, taskID)
-		delete(b.stageResultIDs, taskID)
-		delete(b.gateResultIDs, taskID)
-		delete(b.worktrees, taskID)
-	}
+	b.pruneTask(ctx, taskID)
 }
 
 // routeAsync calls the coordinator outside the broker lock, then applies

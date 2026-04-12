@@ -984,3 +984,54 @@ func TestRun_WorktreeStage_CleanupOnStartFailure(t *testing.T) {
 	assert.True(t, created, "worktree should have been created")
 	assert.True(t, removed, "worktree should have been removed on process start failure")
 }
+
+type errPoster struct{}
+
+func (p *errPoster) Post(ctx context.Context, article string) (string, error) {
+	return "", fmt.Errorf("assignment post failure")
+}
+
+func TestDispatchStage_WorktreeCleanup_AssignmentFailure(t *testing.T) {
+	var created, removed bool
+	tmpDir := t.TempDir()
+	mockMgr := worktree.NewManager(tmpDir, worktree.WithRunner(
+		func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			for i, a := range args {
+				if a == "add" {
+					created = true
+					if i+1 < len(args) {
+						_ = os.MkdirAll(args[i+1], 0o755)
+					}
+				}
+				if a == "remove" {
+					removed = true
+				}
+			}
+			return nil, nil
+		},
+	))
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "@hc-agent", nil
+		}).
+		WithWorktreeStages(map[protocol.Stage]bool{
+			protocol.StageRefine: true,
+		}).
+		WithWorktreeManager(mockMgr).
+		WithNNTPPoster(&errPoster{}).
+		WithSubstrateAddrs("nntp:119", "irc:6667", "#channel", "repo")
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Task will fail during dispatchStage because poster fails.
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.True(t, created, "worktree should have been created")
+	assert.True(t, removed, "worktree should have been removed on assignment failure")
+}

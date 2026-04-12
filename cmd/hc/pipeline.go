@@ -107,6 +107,7 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 	if logFile != nil {
 		procMgr = procMgr.WithOutput(logFile)
 	}
+	poster := &brokerPoster{addr: nntpAddr}
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
 		WithSuccessors(eng.Successors(pc)).
@@ -117,7 +118,8 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 		WithWorktreeStages(eng.WorktreeStages(pc)).
 		WithWorktreeManager(wtMgr).
 		WithSubstrateAddrs(nntpAddr, ircAddr, protocol.IRCChannel, repo).
-		WithNNTPPoster(&brokerPoster{addr: nntpAddr}).
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(poster).
 		WithMaxRetries(eng.MaxRetries(pc)).
 		WithStageRunner(eng.StageRunner(pc)).
 		WithStagePrompt(eng.StagePrompt(pc)).
