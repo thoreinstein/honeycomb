@@ -57,6 +57,7 @@ type stageTOML struct {
 
 // gateTOML describes an optional review gate attached to a stage.
 type gateTOML struct {
+	Mode        string `toml:"mode"`
 	Prompt      string `toml:"prompt"`
 	Description string `toml:"description"`
 }

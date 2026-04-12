@@ -110,6 +110,7 @@ type Broker struct {
 	stageRunner     func(protocol.Stage) string // resolves runner name per stage
 	stagePrompt     func(protocol.Stage) string // resolves prompt path per stage
 	gatePrompt      func(protocol.Stage) string // resolves gate prompt path per stage
+	gateMode        func(protocol.Stage) string // resolves gate mode per stage
 	observers       []*Observer                 // optional event observers for TUI
 }
 
@@ -263,6 +264,12 @@ func (b *Broker) WithStagePrompt(fn func(protocol.Stage) string) *Broker {
 // WithGatePrompt sets the function that resolves the gate prompt path per stage.
 func (b *Broker) WithGatePrompt(fn func(protocol.Stage) string) *Broker {
 	b.gatePrompt = fn
+	return b
+}
+
+// WithGateMode sets the function that resolves the gate mode per stage.
+func (b *Broker) WithGateMode(fn func(protocol.Stage) string) *Broker {
+	b.gateMode = fn
 	return b
 }
 
@@ -568,6 +575,25 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	gatePromptPath := ""
 	if b.gatePrompt != nil {
 		gatePromptPath = b.gatePrompt(t.Stage)
+	}
+	gateMode := ""
+	if b.gateMode != nil {
+		gateMode = b.gateMode(t.Stage)
+	}
+
+	if gateMode == "manual" {
+		logger.InfoContext(ctx, "manual gate started, waiting for operator",
+			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
+		b.emit(BrokerEvent{
+			Type:      EventGateStarted,
+			TaskID:    t.ID,
+			TicketID:  t.TicketID,
+			State:     t.State,
+			Stage:     t.Stage,
+			GateMode:  "manual",
+			Timestamp: time.Now(),
+		})
+		return
 	}
 
 	isAgent := cmd == "@hc-agent" || filepath.Base(cmd) == "hc-agent"
@@ -1172,6 +1198,11 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
 		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
 	}
 	gatedStage := t.Stage
+	// Thread the parent chain so the next stage's assignment points back
+	// through the full pipeline history, matching the auto-approve path.
+	if resultID, ok := b.stageResultIDs[t.ID]; ok {
+		t.ParentMsgID = resultID
+	}
 	if err := t.Transition(task.EventGateApproved); err != nil {
 		return fmt.Errorf("approve gate: %w", err)
 	}

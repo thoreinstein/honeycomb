@@ -41,6 +41,7 @@ type StageConfig struct {
 // When present, the gate prompt is dispatched after stage completion.
 // Exit 0 = approved, non-zero = rejected.
 type GateConfig struct {
+	Mode        string
 	Prompt      string
 	Description string
 }

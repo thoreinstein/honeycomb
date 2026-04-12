@@ -180,11 +180,15 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		// Convert gate config.
 		var gate *GateConfig
 		if st.Gate != nil {
+			if st.Gate.Mode != "" && st.Gate.Mode != "manual" {
+				return nil, fmt.Errorf("stage %q: invalid gate.mode %q (must be \"manual\" or omitted)", name, st.Gate.Mode)
+			}
 			gatePrompt := st.Gate.Prompt
 			if gatePrompt != "" && !filepath.IsAbs(gatePrompt) {
 				gatePrompt = filepath.Join(rootDir, gatePrompt)
 			}
 			gate = &GateConfig{
+				Mode:        st.Gate.Mode,
 				Prompt:      gatePrompt,
 				Description: st.Gate.Description,
 			}
@@ -340,6 +344,18 @@ func (e *Engine) GatePrompt(pc *PipelineConfig) func(protocol.Stage) string {
 			return ""
 		}
 		return sc.Gate.Prompt
+	}
+}
+
+// GateMode returns a function that maps a stage to its gate mode.
+// Returns empty string for ungated stages.
+func (e *Engine) GateMode(pc *PipelineConfig) func(protocol.Stage) string {
+	return func(stage protocol.Stage) string {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Gate == nil {
+			return ""
+		}
+		return sc.Gate.Mode
 	}
 }
 

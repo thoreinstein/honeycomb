@@ -33,6 +33,7 @@ type BrokerEvent struct {
 	FromStage  protocol.Stage // set on routing events
 	ExitCode   int
 	RetryCount int
+	GateMode   string // "manual" or empty (default)
 	GateResult string // "approved", "rejected", "auto-approved"
 	MessageID  string // NNTP message-ID of the stage result article
 	Timestamp  time.Time
