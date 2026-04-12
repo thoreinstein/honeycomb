@@ -941,3 +941,46 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 	assert.NotEmpty(t, firstGateResultID, "Should have a gate result ID")
 	assert.Equal(t, firstGateResultID, secondImplementParent, "Second implement assignment should point back to gate feedback")
 }
+
+func TestRun_WorktreeStage_CleanupOnStartFailure(t *testing.T) {
+	var created, removed bool
+	tmpDir := t.TempDir()
+	mockMgr := worktree.NewManager(tmpDir, worktree.WithRunner(
+		func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			for i, a := range args {
+				if a == "add" {
+					created = true
+					if i+1 < len(args) {
+						_ = os.MkdirAll(args[i+1], 0o755)
+					}
+				}
+				if a == "remove" {
+					removed = true
+				}
+			}
+			return nil, nil
+		},
+	))
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			// Return a non-existent binary to trigger Start failure.
+			return "/non/existent/binary/path/that/should/fail", nil
+		}).
+		WithWorktreeStages(map[protocol.Stage]bool{
+			protocol.StageRefine: true,
+		}).
+		WithWorktreeManager(mockMgr)
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err)
+	assert.True(t, created, "worktree should have been created")
+	assert.True(t, removed, "worktree should have been removed on process start failure")
+}
