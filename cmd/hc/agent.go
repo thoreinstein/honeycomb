@@ -2,46 +2,43 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/irc"
 	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-var gateMode = flag.Bool("gate", false, "run as a gate: exit non-zero unless output contains an explicit VERDICT: PASS/APPROVED")
+var (
+	agentGate bool
+)
 
-func main() {
-	flag.Parse()
+var agentCmd = &cobra.Command{
+	Use:    "agent <assignment-message-id>",
+	Short:  "Execute a pipeline stage or gate assignment",
+	Hidden: true, // Internal use by the broker
+	Args:   cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runAgent(cmd.Context(), args[0], agentGate)
+	},
+}
 
-	if flag.NArg() < 1 {
-		fmt.Fprintf(os.Stderr, "Usage: hc-agent [--gate] <assignment-message-id>\n")
-		os.Exit(1)
-	}
-	assignmentMsgID := flag.Arg(0)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := run(ctx, assignmentMsgID, *gateMode); err != nil {
-		fmt.Fprintf(os.Stderr, "hc-agent: %v\n", err)
-		os.Exit(1)
-	}
+func init() {
+	agentCmd.Flags().BoolVar(&agentGate, "gate", false, "run as a gate: exit non-zero unless output contains an explicit VERDICT: PASS/APPROVED")
+	rootCmd.AddCommand(agentCmd)
 }
 
 // errGateRejected is returned when the gate output does not contain an explicit
 // VERDICT: PASS/APPROVED, including missing, empty, or unrecognized verdicts.
 var errGateRejected = fmt.Errorf("gate verdict: rejected")
 
-func run(ctx context.Context, assignmentMsgID string, gate bool) error {
+func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	// Resolve substrate addresses from config cascade.
 	cfg, err := config.Resolve()
 	if err != nil {
@@ -90,7 +87,7 @@ func run(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 
 	// 5. Call runner.
-	cmd, err := buildCommand(ctx, runner, promptPath, input)
+	cmd, err := buildAgentCommand(ctx, runner, promptPath, input)
 	if err != nil {
 		return fmt.Errorf("build command: %w", err)
 	}
@@ -164,9 +161,9 @@ func verdictFailed(output string) bool {
 	return !foundPass
 }
 
-// buildCommand constructs an exec.Cmd for the given runner with the prompt
+// buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
 // and input wired appropriately. Each runner has its own invocation pattern.
-func buildCommand(ctx context.Context, runner, promptPath, input string) (*exec.Cmd, error) {
+func buildAgentCommand(ctx context.Context, runner, promptPath, input string) (*exec.Cmd, error) {
 	switch runner {
 	case "claude":
 		// Claude reads the prompt file itself via --system-prompt-file.
@@ -287,7 +284,7 @@ func signalIRC(ircAddr, runID, ticketID string, stage protocol.Stage, msgID stri
 		MessageID: msgID,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "hc-agent: format signal: %v\n", err)
+		fmt.Fprintf(os.Stderr, "hc agent: format signal: %v\n", err)
 		return
 	}
 
@@ -300,12 +297,12 @@ func signalIRC(ircAddr, runID, ticketID string, stage protocol.Stage, msgID stri
 
 	ic, err := irc.Dial(ircAddr, nick)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "hc-agent: irc connect: %v\n", err)
+		fmt.Fprintf(os.Stderr, "hc agent: irc connect: %v\n", err)
 		return
 	}
 	defer ic.Close() //nolint:errcheck
 
 	if err := ic.Privmsg(protocol.IRCChannel, payload); err != nil {
-		fmt.Fprintf(os.Stderr, "hc-agent: irc privmsg: %v\n", err)
+		fmt.Fprintf(os.Stderr, "hc agent: irc privmsg: %v\n", err)
 	}
 }

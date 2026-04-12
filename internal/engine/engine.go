@@ -231,14 +231,14 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 }
 
 // StageCommand returns a broker.StageCommand function.
-// Always returns ("hc-agent", nil) -- the agent gets everything from its
+// Always returns ("@hc-agent", nil) -- the agent gets everything from its
 // assignment article. Stages with an explicit command override bypass
-// hc-agent entirely.
+// @hc-agent entirely.
 func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 	return func(stage protocol.Stage, taskID string) (string, []string) {
 		sc, ok := pc.Stages[stage]
 		if !ok {
-			return "hc-agent", nil
+			return "@hc-agent", nil
 		}
 
 		// Priority 1: explicit command override (non-agent stages).
@@ -246,8 +246,8 @@ func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 			return sc.Command, sc.Args
 		}
 
-		// Default: hc-agent reads assignment from NNTP.
-		return "hc-agent", nil
+		// Default: @hc-agent reads assignment from NNTP.
+		return "@hc-agent", nil
 	}
 }
 
@@ -265,9 +265,9 @@ func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
 			return "/dev/null", nil
 		}
 
-		// Gate uses hc-agent with --gate flag so VERDICT: FAIL
+		// Gate uses @hc-agent with --gate flag so VERDICT: FAIL
 		// produces a non-zero exit code for the broker.
-		return "hc-agent", []string{"--gate"}
+		return "@hc-agent", []string{"--gate"}
 	}
 }
 

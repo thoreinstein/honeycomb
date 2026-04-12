@@ -174,7 +174,7 @@ func TestStageCommand_HcAgent(t *testing.T) {
 
 	fn := e.StageCommand(pc)
 	cmd, args := fn("refine", "task-123")
-	assert.Equal(t, "hc-agent", cmd)
+	assert.Equal(t, "@hc-agent", cmd)
 	assert.Nil(t, args)
 }
 
@@ -206,7 +206,7 @@ func TestStageCommand_PromptStage_ReturnsHcAgent(t *testing.T) {
 
 	cmd := e.StageCommand(pc)
 	name, args := cmd("refine", "run-abc")
-	assert.Equal(t, "hc-agent", name)
+	assert.Equal(t, "@hc-agent", name)
 	assert.Nil(t, args)
 }
 
@@ -233,7 +233,7 @@ func TestStageCommand_UnknownStage_ReturnsHcAgent(t *testing.T) {
 
 	cmd := e.StageCommand(pc)
 	name, args := cmd("unknown", "run-abc")
-	assert.Equal(t, "hc-agent", name)
+	assert.Equal(t, "@hc-agent", name)
 	assert.Nil(t, args)
 }
 
@@ -259,7 +259,7 @@ func TestEngine_GateCommand(t *testing.T) {
 
 	// Gated stage returns hc-agent with --gate flag.
 	cmd, args := gateCmd("refine", "run-123")
-	assert.Equal(t, "hc-agent", cmd)
+	assert.Equal(t, "@hc-agent", cmd)
 	assert.Equal(t, []string{"--gate"}, args)
 
 	// Ungated stage returns empty (auto-approve).
@@ -523,7 +523,7 @@ func TestStageCommand_WithResolvedPrompt_ReturnsHcAgent(t *testing.T) {
 
 	cmd := e.StageCommand(pc)
 	name, args := cmd("refine", "run-abc")
-	assert.Equal(t, "hc-agent", name)
+	assert.Equal(t, "@hc-agent", name)
 	assert.Nil(t, args)
 }
 

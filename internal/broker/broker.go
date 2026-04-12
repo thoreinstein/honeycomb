@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -550,8 +551,10 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		gatePromptPath = b.gatePrompt(t.Stage)
 	}
 
+	isAgent := cmd == "@hc-agent" || filepath.Base(cmd) == "hc-agent"
+
 	// Validate: hc-agent gates require both runner and prompt.
-	if filepath.Base(cmd) == "hc-agent" && (gateRunner == "" || gatePromptPath == "") {
+	if isAgent && (gateRunner == "" || gatePromptPath == "") {
 		logger.ErrorContext(ctx, "gate missing runner or prompt",
 			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage,
 			"runner", gateRunner, "prompt", gatePromptPath)
@@ -598,7 +601,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	}
 
 	// If gate uses hc-agent and assignment posting failed, reject.
-	if filepath.Base(cmd) == "hc-agent" && gateAssignMsgID == "" {
+	if isAgent && gateAssignMsgID == "" {
 		logger.ErrorContext(ctx, "gate assignment unavailable, rejecting gate",
 			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 		event.ExitCode = -1
@@ -608,8 +611,22 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		return
 	}
 
-	// Prepend GateCommand args (e.g. --gate) before the assignment message ID.
+	// For @hc-agent, resolve the path to the current binary and use the agent subcommand.
 	gateArgs := append([]string{}, cmdArgs...)
+	if cmd == "@hc-agent" {
+		exe, err := os.Executable()
+		if err != nil {
+			logger.ErrorContext(ctx, "resolve executable", hclog.KeyError, err)
+			event.ExitCode = -1
+			delete(b.gateResultIDs, t.ID)
+			t.Transition(task.EventGateRejected) //nolint:errcheck
+			b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateResult: "rejected", ExitCode: event.ExitCode, Timestamp: time.Now()})
+			return
+		}
+		cmd = exe
+		gateArgs = append([]string{"agent"}, gateArgs...)
+	}
+
 	if gateAssignMsgID != "" {
 		gateArgs = append(gateArgs, gateAssignMsgID)
 	}
@@ -665,7 +682,8 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 	// For hc-agent stages, post assignment article and pass message-ID as arg.
 	// For explicit command stages, pass through configured args unchanged.
 	var agentArgs []string
-	if filepath.Base(cmd) == "hc-agent" && t.State == task.StateRunning {
+	isAgent := cmd == "@hc-agent" || filepath.Base(cmd) == "hc-agent"
+	if isAgent && t.State == task.StateRunning {
 		assignMsgID, assignErr := b.postAssignment(ctx, t)
 		if assignErr != nil {
 			logger.ErrorContext(ctx, "assignment posting failed",
@@ -681,8 +699,21 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 			return
 		}
-		agentArgs = []string{assignMsgID}
-	} else if filepath.Base(cmd) != "hc-agent" {
+
+		if cmd == "@hc-agent" {
+			exe, err := os.Executable()
+			if err != nil {
+				logger.ErrorContext(ctx, "resolve executable", hclog.KeyError, err)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+				return
+			}
+			cmd = exe
+			agentArgs = []string{"agent", assignMsgID}
+		} else {
+			agentArgs = []string{assignMsgID}
+		}
+	} else if !isAgent {
 		agentArgs = cmdArgs
 	}
 
