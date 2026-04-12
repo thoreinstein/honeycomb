@@ -908,11 +908,35 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					if fetchErr == nil && art.Verdict() == "FAIL" {
 						logger.InfoContext(ctx, "gate approved a FAIL verdict, triggering failure routing",
 							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+						// Set parent to the review's actual result so the
+						// re-routed implement stage receives the code review
+						// with FAIL findings, not the gate meta-review.
 						t.ParentMsgID = resultID
+						event.ExitCode = 1 // synthetic non-zero for routing rule consistency
+
+						// Transition to failed first, then try routing inline
+						// (matching the gate-rejection pattern) so the bottom
+						// routing path doesn't double-fire.
 						t.Transition(task.EventStageFailed) //nolint:errcheck
-						event.ExitCode = 1                  // synthetic non-zero for routing rule consistency
 						b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, ExitCode: event.ExitCode, Timestamp: time.Now()})
+
+						if t.RetryCount < maxRetries && b.evaluator != nil {
+							target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
+							if matched {
+								fromStage := t.Stage
+								if err := t.Transition(task.EventRouteDecision); err == nil {
+									b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
+									if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(target)); err == nil {
+										b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
+										logger.InfoContext(ctx, "verdict routing rule matched",
+											hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
+											"from_stage", string(fromStage), "to_stage", string(target), "reason", reason)
+									}
+								}
+							}
+						}
 						verdictFail = true
+						gateRejected = true // prevent bottom routing from double-firing
 					}
 				}
 			}

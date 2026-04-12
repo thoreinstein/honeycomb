@@ -17,6 +17,10 @@ type mockFetcher struct {
 }
 
 func (m *mockFetcher) Fetch(ctx context.Context, messageID string) (protocol.Article, error) {
+	if m.articles == nil {
+		// Default: return a FAIL verdict for any fetch (used by parent threading test).
+		return protocol.Article{Body: "VERDICT: FAIL\nSomething is wrong."}, nil
+	}
 	art, ok := m.articles[messageID]
 	if !ok {
 		return protocol.Article{}, fmt.Errorf("article not found")
@@ -34,6 +38,67 @@ func (e *verdictMockEvaluator) Evaluate(stage protocol.Stage, exitCode int) (pro
 		return protocol.StageAnalyze, "next", true
 	}
 	return "", "", false
+}
+
+func TestVerdictRouting_SetsGateRejected(t *testing.T) {
+	// Verifies that the verdict interceptor sets gateRejected = true,
+	// preventing the bottom routing path from double-firing, and that
+	// the retry count is enforced.
+	stages := []protocol.Stage{
+		protocol.StageRefine,
+		protocol.StageAnalyze,
+		protocol.StageImplement,
+		protocol.StageReview,
+		protocol.StageCompound,
+	}
+	successors := map[protocol.Stage]protocol.Stage{
+		protocol.StageRefine:    protocol.StageAnalyze,
+		protocol.StageAnalyze:   protocol.StageImplement,
+		protocol.StageImplement: protocol.StageReview,
+		protocol.StageReview:    protocol.StageCompound,
+	}
+
+	procMgr := process.NewManager()
+	fetcher := &mockFetcher{} // nil articles = always returns FAIL verdict
+	evaluator := &verdictMockEvaluator{}
+
+	implementCount := 0
+	b := NewBroker(procMgr, stages).
+		WithSuccessors(successors).
+		WithRouteEvaluator(evaluator).
+		WithNNTPFetcher(fetcher).
+		WithMaxRetries(func(s protocol.Stage) int { return 2 }).
+		WithEntry(protocol.StageReview).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageImplement {
+				implementCount++
+			}
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageReview {
+				return "true", nil // gate approves but verdict will be FAIL
+			}
+			return "", nil
+		})
+
+	taskID, err := b.Submit(context.Background(), "ticket-retry-cap")
+	require.NoError(t, err)
+
+	// Pre-set the stageResultIDs so the verdict interceptor has something to fetch.
+	resID := protocol.NewMessageID()
+	b.mu.Lock()
+	b.stageResultIDs[taskID] = resID
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err, "should fail after retries exhausted")
+	// With maxRetries=2: initial attempt + 2 retries = 3 implement dispatches max.
+	assert.LessOrEqual(t, implementCount, 3,
+		"verdict routing should respect maxRetries (expected <= 3 implement runs, got %d)", implementCount)
 }
 
 func TestVerdictAwareRouting(t *testing.T) {
