@@ -38,8 +38,10 @@ type StageConfig struct {
 }
 
 // GateConfig defines an optional review gate for a stage.
-// When present, the gate prompt is dispatched after stage completion.
-// Exit 0 = approved, non-zero = rejected.
+// In the default (automated) mode, a gate reviewer process is dispatched
+// after stage completion; exit 0 = approved, non-zero = rejected.
+// When Mode is "manual", no process is launched — the broker waits for
+// an operator to call ApproveGate/RejectGate.
 type GateConfig struct {
 	Mode        string
 	Prompt      string

@@ -1037,3 +1037,123 @@ func TestDispatchStage_WorktreeCleanup_AssignmentFailure(t *testing.T) {
 	assert.True(t, created, "worktree should have been created")
 	assert.True(t, removed, "worktree should have been removed on assignment failure")
 }
+
+func TestManualGate_ApproveAndReject(t *testing.T) {
+	t.Run("approve advances to next stage", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).
+			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+				return "true", nil
+			}).
+			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+				return "true", nil
+			}).
+			WithGateMode(func(stage protocol.Stage) string {
+				if stage == protocol.StageRefine {
+					return "manual"
+				}
+				return ""
+			})
+
+		obs := NewObserver(32)
+		b.WithObserver(obs)
+
+		taskID, err := b.Submit(context.Background(), "ticket-manual")
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() { done <- b.Run(ctx) }()
+
+		// Wait for gate started event.
+		for {
+			select {
+			case ev := <-obs.Events():
+				if ev.Type == EventGateStarted && ev.GateMode == "manual" {
+					goto gateStarted
+				}
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for manual gate started")
+			}
+		}
+	gateStarted:
+
+		// Approve the gate.
+		require.NoError(t, b.ApproveGate(ctx, taskID))
+
+		// Wait for the task to complete (all remaining stages auto-gate).
+		for {
+			select {
+			case ev := <-obs.Events():
+				if ev.Type == EventTaskCompleted {
+					cancel()
+					<-done
+					return
+				}
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for task completion after manual approve")
+			}
+		}
+	})
+
+	t.Run("reject fails the task", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).
+			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+				return "true", nil
+			}).
+			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+				return "true", nil
+			}).
+			WithGateMode(func(stage protocol.Stage) string {
+				if stage == protocol.StageRefine {
+					return "manual"
+				}
+				return ""
+			})
+
+		obs := NewObserver(32)
+		b.WithObserver(obs)
+
+		taskID, err := b.Submit(context.Background(), "ticket-manual-reject")
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() { done <- b.Run(ctx) }()
+
+		// Wait for gate started event.
+		for {
+			select {
+			case ev := <-obs.Events():
+				if ev.Type == EventGateStarted && ev.GateMode == "manual" {
+					goto gateStarted
+				}
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for manual gate started")
+			}
+		}
+	gateStarted:
+
+		// Reject the gate.
+		require.NoError(t, b.RejectGate(ctx, taskID))
+
+		// Wait for task failed event.
+		for {
+			select {
+			case ev := <-obs.Events():
+				if ev.Type == EventTaskFailed {
+					cancel()
+					<-done
+					return
+				}
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for task failure after manual reject")
+			}
+		}
+	})
+}
