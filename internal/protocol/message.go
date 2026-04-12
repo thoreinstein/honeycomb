@@ -93,19 +93,42 @@ type Article struct {
 	Body string
 }
 
-// Verdict returns "FAIL" if the article body contains "VERDICT: FAIL" as a
-// standalone line or at the end of the body. Otherwise, it returns "PASS".
+// Verdict scans the article body for a VERDICT line and returns "PASS",
+// "FAIL", or "" (empty, no verdict found). Recognizes PASS/PASSED/APPROVED
+// as passing and FAIL/FAILED/REJECT/REJECTED as failing, case-insensitive.
+// An explicit failure anywhere trumps any pass. Unknown verdict words are
+// treated as failures. An empty or missing verdict returns "".
 func (a Article) Verdict() string {
 	lines := strings.Split(a.Body, "\n")
+	foundPass := false
 	for _, line := range lines {
-		if strings.TrimSpace(line) == "VERDICT: FAIL" {
+		upper := strings.ToUpper(strings.TrimSpace(line))
+
+		idx := strings.Index(upper, "VERDICT:")
+		if idx == -1 {
+			continue
+		}
+
+		verdictPart := strings.TrimSpace(upper[idx+len("VERDICT:"):])
+		if verdictPart == "" {
+			return "FAIL"
+		}
+
+		verdict := strings.Fields(verdictPart)[0]
+		switch verdict {
+		case "PASS", "PASSED", "APPROVED":
+			foundPass = true
+		case "FAIL", "FAILED", "REJECT", "REJECTED":
+			return "FAIL"
+		default:
 			return "FAIL"
 		}
 	}
-	if strings.HasSuffix(strings.TrimSpace(a.Body), "VERDICT: FAIL") {
-		return "FAIL"
+
+	if foundPass {
+		return "PASS"
 	}
-	return "PASS"
+	return ""
 }
 
 // Newsgroup returns the newsgroup name for a repo and pipeline stage.

@@ -68,6 +68,40 @@ func TestNewMessageID(t *testing.T) {
 	assert.NotEqual(t, id, id2)
 }
 
+func TestArticleVerdict(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"pass verdict", "VERDICT: PASS\n", "PASS"},
+		{"fail verdict", "VERDICT: FAIL\n", "FAIL"},
+		{"failed verdict", "VERDICT: FAILED", "FAIL"},
+		{"reject verdict", "VERDICT: REJECT", "FAIL"},
+		{"rejected verdict", "VERDICT: REJECTED", "FAIL"},
+		{"approved verdict", "VERDICT: APPROVED", "PASS"},
+		{"case insensitive pass", "verdict: pass", "PASS"},
+		{"case insensitive fail", "verdict: fail", "FAIL"},
+		{"mixed case", "Verdict: Pass", "PASS"},
+		{"empty output", "", ""},
+		{"no verdict line", "Just some commentary.", ""},
+		{"empty verdict after colon", "VERDICT: ", "FAIL"},
+		{"unrecognized verdict", "VERDICT: MAYBE", "FAIL"},
+		{"pass with surrounding text", "Some review.\nVERDICT: PASS\nMore text.", "PASS"},
+		{"fail with surrounding text", "Some review.\nVERDICT: FAIL\nMore text.", "FAIL"},
+		{"conflicting fail then pass", "VERDICT: FAIL\nVERDICT: PASS", "FAIL"},
+		{"conflicting pass then fail", "VERDICT: PASS\nVERDICT: FAIL", "FAIL"},
+		{"multiple passes", "VERDICT: PASS\nVERDICT: APPROVED", "PASS"},
+		{"pass with whitespace", "  VERDICT: PASS  \n", "PASS"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := Article{Body: tt.body}
+			assert.Equal(t, tt.want, a.Verdict())
+		})
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	tests := []struct {
 		name  string
