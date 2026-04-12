@@ -73,28 +73,17 @@ func TestVerdictAwareRouting(t *testing.T) {
 		taskID, err := b.Submit(context.Background(), "ticket-1")
 		require.NoError(t, err)
 
-		// Manually set the result ID since we aren't using @hc-agent in this test.
 		resID := protocol.NewMessageID()
 		b.mu.Lock()
 		b.stageResultIDs[taskID] = resID
 		b.mu.Unlock()
 
-		// Set up the result article with FAIL verdict.
 		fetcher.articles[resID] = protocol.Article{
 			Body: "Something is wrong.\nVERDICT: FAIL",
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-
-		// Run the broker. It should start review, complete it, run gate,
-		// see FAIL verdict, and route back to implement.
-		// Since implement also returns true, it should then go back to review.
-		// To stop the test, we'll change the command for implement to stop or just timeout.
-
-		// Actually, let's just run enough to see the transition.
-		// We can't easily "run partially" with b.Run().
-		// We'll use a channel to signal when it reaches implement.
 
 		reachedImplement := make(chan struct{})
 		b.WithStageCommand(func(stage protocol.Stage, id string) (string, []string) {
@@ -105,11 +94,13 @@ func TestVerdictAwareRouting(t *testing.T) {
 			return "true", nil
 		})
 
-		go b.Run(ctx) //nolint:errcheck
+		done := make(chan error, 1)
+		go func() { done <- b.Run(ctx) }()
 
 		select {
 		case <-reachedImplement:
-			// Success!
+			cancel()
+			<-done
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for routing to implement")
 		}
@@ -133,7 +124,6 @@ func TestVerdictAwareRouting(t *testing.T) {
 		taskID, err := b.Submit(context.Background(), "ticket-2")
 		require.NoError(t, err)
 
-		// Manually set the result ID.
 		resID := protocol.NewMessageID()
 		b.mu.Lock()
 		b.stageResultIDs[taskID] = resID
@@ -154,11 +144,13 @@ func TestVerdictAwareRouting(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		go b.Run(ctx) //nolint:errcheck
+		done := make(chan error, 1)
+		go func() { done <- b.Run(ctx) }()
 
 		select {
 		case <-reachedCompound:
-			// Success!
+			cancel()
+			<-done
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for advancement to compound")
 		}
@@ -182,7 +174,6 @@ func TestVerdictAwareRouting(t *testing.T) {
 		taskID, err := b.Submit(context.Background(), "ticket-3")
 		require.NoError(t, err)
 
-		// Manually set the result ID.
 		resID := protocol.NewMessageID()
 		b.mu.Lock()
 		b.stageResultIDs[taskID] = resID
@@ -203,11 +194,13 @@ func TestVerdictAwareRouting(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		go b.Run(ctx) //nolint:errcheck
+		done := make(chan error, 1)
+		go func() { done <- b.Run(ctx) }()
 
 		select {
 		case <-reachedAnalyze:
-			// Success!
+			cancel()
+			<-done
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for advancement to analyze")
 		}

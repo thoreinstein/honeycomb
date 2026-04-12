@@ -201,18 +201,35 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 	return msgID, nil
 }
 
-func (p *brokerPoster) Fetch(_ context.Context, msgID string) (protocol.Article, error) {
-	nc, err := nntp.Dial(p.addr)
-	if err != nil {
-		return protocol.Article{}, err
+func (p *brokerPoster) Fetch(ctx context.Context, msgID string) (protocol.Article, error) {
+	type result struct {
+		art protocol.Article
+		err error
 	}
-	defer nc.Close() //nolint:errcheck
+	ch := make(chan result, 1)
+	go func() {
+		nc, err := nntp.Dial(p.addr)
+		if err != nil {
+			ch <- result{err: err}
+			return
+		}
+		defer nc.Close() //nolint:errcheck
 
-	body, err := nc.ArticleByID(msgID)
-	if err != nil {
-		return protocol.Article{}, err
+		body, err := nc.ArticleByID(msgID)
+		if err != nil {
+			ch <- result{err: err}
+			return
+		}
+		art, err := protocol.ParseArticle(body)
+		ch <- result{art: art, err: err}
+	}()
+
+	select {
+	case r := <-ch:
+		return r.art, r.err
+	case <-ctx.Done():
+		return protocol.Article{}, ctx.Err()
 	}
-	return protocol.ParseArticle(body)
 }
 
 func extractMessageID(article string) string {

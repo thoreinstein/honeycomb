@@ -1021,6 +1021,8 @@ func TestDispatchStage_WorktreeCleanup_AssignmentFailure(t *testing.T) {
 		}).
 		WithWorktreeManager(mockMgr).
 		WithNNTPPoster(&errPoster{}).
+		WithStageRunner(func(stage protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(stage protocol.Stage) string { return "/tmp/prompt.md" }).
 		WithSubstrateAddrs("nntp:119", "irc:6667", "#channel", "repo")
 
 	_, err := b.Submit(context.Background(), "ticket-42")
@@ -1029,7 +1031,7 @@ func TestDispatchStage_WorktreeCleanup_AssignmentFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Task will fail during dispatchStage because poster fails.
+	// Task will fail during dispatchStage because NNTP poster returns an error.
 	err = b.Run(ctx)
 	assert.Error(t, err)
 	assert.True(t, created, "worktree should have been created")

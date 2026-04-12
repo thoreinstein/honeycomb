@@ -861,16 +861,32 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			delete(b.gateResultIDs, t.ID)
 
 			// Verdict Interceptor: if a gate approved a result marked as FAIL,
-			// treat it as a stage failure for routing purposes.
+			// treat it as a stage failure for routing purposes. The fetch is
+			// done outside the lock to avoid blocking the event loop on NNTP I/O.
 			verdictFail := false
 			if b.fetcher != nil {
 				if resultID, ok := b.stageResultIDs[t.ID]; ok {
-					art, err := b.fetcher.Fetch(ctx, resultID)
-					if err == nil && art.Verdict() == "FAIL" {
+					taskID := t.ID
+					b.mu.Unlock()
+					fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					art, fetchErr := b.fetcher.Fetch(fetchCtx, resultID)
+					cancel()
+					b.mu.Lock()
+
+					// Re-check task state after re-acquiring lock.
+					currentTask, stillExists := b.tasks[taskID]
+					if !stillExists || currentTask.State != task.StateGated {
+						return
+					}
+					t = currentTask
+
+					if fetchErr == nil && art.Verdict() == "FAIL" {
 						logger.InfoContext(ctx, "gate approved a FAIL verdict, triggering failure routing",
 							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+						t.ParentMsgID = resultID
 						t.Transition(task.EventStageFailed) //nolint:errcheck
-						b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, Timestamp: time.Now()})
+						event.ExitCode = 1                  // synthetic non-zero for routing rule consistency
+						b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, ExitCode: event.ExitCode, Timestamp: time.Now()})
 						verdictFail = true
 					}
 				}
