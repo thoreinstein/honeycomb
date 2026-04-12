@@ -805,6 +805,7 @@ func (b *Broker) pruneTask(ctx context.Context, taskID string) {
 		delete(b.tasks, taskID)
 		delete(b.stageResultIDs, taskID)
 		delete(b.gateResultIDs, taskID)
+		delete(b.worktrees, taskID)
 		// NOTE: we DO NOT call cleanupWorktree here because project convention
 		// is to persist worktrees for terminal tasks so users can inspect them.
 		// Worktrees are only cleaned up on process start failure in dispatchStage.
