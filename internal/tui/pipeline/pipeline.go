@@ -244,6 +244,9 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					return m, fetchArticleCmd(m.nntpAddr, m.stages[m.cursor].MessageID, m.stages[m.cursor].Name)
 				}
 			case "esc":
+				if !m.Finished() {
+					return m, nil
+				}
 				return m, func() tea.Msg { return PipelineDismissMsg{} }
 			}
 
@@ -265,6 +268,21 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+// Finished returns true if the pipeline has started (at least one stage
+// moved past pending) and no stages are currently Running or Gated.
+func (m Model) Finished() bool {
+	started := false
+	for _, s := range m.stages {
+		if s.State == StateRunning || s.State == StateGated {
+			return false
+		}
+		if s.State != StatePending {
+			started = true
+		}
+	}
+	return started
 }
 
 // View renders the pipeline viewer, delegating to the overview or detail

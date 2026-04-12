@@ -285,6 +285,8 @@ func TestUpdate_EscInDetailReturnsToOverview(t *testing.T) {
 
 func TestUpdate_EscInOverviewDismisses(t *testing.T) {
 	m := testModel()
+	// Mark first stage completed so Finished() returns true.
+	m.stages[0].State = StateCompleted
 	assert.Equal(t, ViewOverview, m.mode)
 
 	_, cmd := m.Update(specialKey(tea.KeyEscape))
@@ -292,6 +294,15 @@ func TestUpdate_EscInOverviewDismisses(t *testing.T) {
 	require.NotNil(t, cmd, "esc in overview should produce a dismiss command")
 	msg := cmd()
 	assert.IsType(t, PipelineDismissMsg{}, msg)
+}
+
+func TestUpdate_EscBlockedWhileRunning(t *testing.T) {
+	m := testModel()
+	// All stages pending — pipeline hasn't started, Esc should be blocked.
+	assert.Equal(t, ViewOverview, m.mode)
+
+	_, cmd := m.Update(specialKey(tea.KeyEscape))
+	assert.Nil(t, cmd, "esc should be blocked when pipeline has not started")
 }
 
 func TestUpdate_BrokerEventIgnoresDifferentTicket(t *testing.T) {

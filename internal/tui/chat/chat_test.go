@@ -48,6 +48,23 @@ func TestUpdate_RunCommandNoArgs(t *testing.T) {
 	assert.Contains(t, m.messages[1].Content, "usage: /run")
 }
 
+func TestUpdate_PipelineCommand(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/pipeline")
+
+	m, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd, "should return a command for /pipeline")
+	msg := cmd()
+	_, ok := msg.(PipelineCommandMsg)
+	require.True(t, ok, "cmd should produce a PipelineCommandMsg, got %T", msg)
+
+	// The user's input should appear in messages.
+	require.NotEmpty(t, m.messages)
+	assert.Equal(t, "/pipeline", m.messages[0].Content)
+	assert.Equal(t, "user", m.messages[0].Role)
+}
+
 func TestUpdate_UnknownCommand(t *testing.T) {
 	m := New()
 	m.textarea.SetValue("/foo")

@@ -93,7 +93,8 @@ const (
 // pipeline viewer panel, managing terminal dimensions and keyboard focus.
 type Model struct {
 	chat              chat.Model
-	pipeline          *pipeline.Model // nil when no pipeline visible
+	pipeline          *pipeline.Model // pipeline state, retained even when dismissed
+	pipeVisible       bool            // true if the pipeline panel is shown in View
 	focus             Focus
 	width             int
 	height            int
@@ -368,7 +369,7 @@ func brokerEventChatMessage(msg pipeline.BrokerEventMsg) string {
 // recalcSizes sets child model sizes based on current dimensions and whether
 // the pipeline panel is visible.
 func (m *Model) recalcSizes() {
-	if m.pipeline != nil {
+	if m.pipeVisible && m.pipeline != nil {
 		cw, pw := m.splitWidths()
 		m.chat = m.chat.SetSize(cw, m.height)
 		p := m.pipeline.SetSize(pw, m.height)
@@ -451,8 +452,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline started: " + run.TaskID, Time: time.Now(),
 		})
+		// Close old pipeline listener before replacing to prevent goroutine leak.
+		if m.pipeline != nil {
+			m.pipeline.Close()
+		}
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
 		m.pipeline = &p
+		m.pipeVisible = true
 		// Initialize pipeline state for coordinator, independent of UI panel.
 		var initStages []coordinator.StageStatus
 		for _, stage := range run.Config.Order {
@@ -476,6 +482,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.recalcSizes()
 		m.chat.Blur()
 		return m, tea.Batch(m.pipeline.Init(), runPipelineCmd(runCtx, run))
+
+	case chat.PipelineCommandMsg:
+		if m.pipeline == nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "no pipeline active", Time: time.Now(),
+			})
+			return m, nil
+		}
+		m.pipeVisible = true
+		m.focus = FocusPipeline
+		m.recalcSizes()
+		m.chat.Blur()
+		return m, nil
 
 	case PipelineCompleteMsg:
 		if m.cancelRun != nil {
@@ -583,8 +602,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case pipeline.PipelineStartMsg:
+		if m.pipeline != nil {
+			m.pipeline.Close()
+		}
 		p := pipeline.New(msg.Config, msg.RunID, msg.TicketID, msg.NNTPAddr, msg.Observer)
 		m.pipeline = &p
+		m.pipeVisible = true
 		m.focus = FocusPipeline
 		m.recalcSizes()
 		m.chat.Blur()
@@ -592,10 +615,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case pipeline.PipelineDismissMsg:
-		if m.pipeline != nil {
-			m.pipeline.Close()
-		}
-		m.pipeline = nil
+		m.pipeVisible = false
 		m.focus = FocusChat
 		m.recalcSizes()
 		cmd := m.chat.Focus()
@@ -690,7 +710,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Normal key handling (no overlay active).
 		switch msg.String() {
 		case "tab":
-			if m.pipeline != nil {
+			if m.pipeVisible && m.pipeline != nil {
 				if m.focus == FocusChat {
 					m.focus = FocusPipeline
 					m.chat.Blur()
@@ -703,7 +723,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Route to focused model.
-		if m.focus == FocusPipeline && m.pipeline != nil {
+		if m.focus == FocusPipeline && m.pipeVisible && m.pipeline != nil {
 			var cmd tea.Cmd
 			p := *m.pipeline
 			p, cmd = p.Update(msg)
@@ -786,7 +806,7 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 func (m Model) View() tea.View {
 	content := "loading..."
 	if m.ready {
-		if m.pipeline != nil {
+		if m.pipeVisible && m.pipeline != nil {
 			cw, pw := m.splitWidths()
 			chatBlock := lipgloss.NewStyle().Width(cw).Height(m.height).Render(m.chat.View())
 
