@@ -664,6 +664,19 @@ func gateParentMsgID(stageResult, taskParent string) string {
 func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 	logger := hclog.FromContext(ctx)
 
+	// Persist state changes on every exit from this method.
+	defer func() {
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
+	}()
+
 	name := processName(t.ID, t.Stage)
 	cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
 
@@ -750,16 +763,6 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 		}
 
 		b.dispatchStage(ctx, t)
-
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
 	}
 
 	// Prune any tasks that reached a terminal state during dispatch.
@@ -1015,16 +1018,6 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// If task is now QUEUED at next stage, dispatch it.
 	if t.State == task.StateQueued {
 		b.dispatchStage(ctx, t)
-
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
 	}
 
 	// Prune terminal tasks from the active map to prevent unbounded growth.
