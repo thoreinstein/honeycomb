@@ -161,6 +161,16 @@ func TestStripHookNoise(t *testing.T) {
 			"content\n<hook_context>\nsome instructions\nmore instructions\n</hook_context>\nmore content",
 			"content\nmore content",
 		},
+		{
+			"gemini soul preamble and bootloader",
+			"I will begin by loading my dispositional state from my soul.\nChecking coordination for new messages...\n[bootloader] Initializing...\n\n## Goal\nSomething to build.",
+			"## Goal\nSomething to build.",
+		},
+		{
+			"hook context and logs at bottom",
+			"## Goal\nContent\n\n<hook_context>\nprivate stuff\n</hook_context>\nCreated execution plan for SessionEnd\nHook execution for SessionEnd successful.",
+			"## Goal\nContent",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

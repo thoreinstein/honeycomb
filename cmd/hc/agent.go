@@ -196,6 +196,18 @@ var hookNoisePrefixes = []string{
 	"Created execution plan for ",
 	"Expanding hook command: ",
 	"Hook execution for ",
+	"Hook error: ",
+	"Executing hook: ",
+	"Loading hook context...",
+	"Finished hook execution",
+	"[HOOK]",
+	"[bootloader]",
+	"I will begin by loading my dispositional state from my soul",
+	"Checking coordination for new messages",
+	"Reading private topic index",
+	"No new coordination messages",
+	"No private threads with this counterpart",
+	"Loaded private topic index",
 }
 
 // stripHookNoise removes runner hook diagnostic lines and <hook_context> XML
@@ -232,7 +244,7 @@ func stripHookNoise(output string) string {
 		}
 	}
 
-	return strings.TrimRight(strings.Join(clean, "\n"), "\n")
+	return strings.TrimSpace(strings.Join(clean, "\n"))
 }
 
 // buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
