@@ -596,9 +596,13 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	b.gateResultIDs[t.ID] = resultID
 
 	// Resolve gate runner and prompt.
-	gateRunner := "claude" // default
+	// Fall back to the stage runner when no explicit gate runner is configured.
+	gateRunner := ""
 	if b.gateRunner != nil {
 		gateRunner = b.gateRunner(t.Stage)
+	}
+	if gateRunner == "" && b.stageRunner != nil {
+		gateRunner = b.stageRunner(t.Stage)
 	}
 	gateModel := ""
 	if b.gateModel != nil {

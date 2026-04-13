@@ -18,7 +18,12 @@ func TestBuildAgentCommand_Claude(t *testing.T) {
 		cmd, err := buildAgentCommand(context.Background(), "claude", "", promptPath, "spec input")
 		require.NoError(t, err)
 		assert.Contains(t, cmd.Args, "claude")
+		assert.Contains(t, cmd.Args, "-p")
+		assert.Contains(t, cmd.Args, "--system-prompt-file")
+		assert.Contains(t, cmd.Args, promptPath)
+		assert.Contains(t, cmd.Args, "--dangerously-skip-permissions")
 		assert.NotContains(t, cmd.Args, "--model")
+		assert.NotNil(t, cmd.Stdin, "claude should receive input on stdin")
 	})
 
 	t.Run("with model", func(t *testing.T) {
@@ -38,7 +43,9 @@ func TestBuildAgentCommand_Gemini(t *testing.T) {
 		cmd, err := buildAgentCommand(context.Background(), "gemini", "", promptPath, "spec input")
 		require.NoError(t, err)
 		assert.Contains(t, cmd.Args, "gemini")
+		assert.Contains(t, cmd.Args, "--yolo")
 		assert.NotContains(t, cmd.Args, "--model")
+		assert.NotNil(t, cmd.Stdin, "gemini should receive combined input on stdin")
 	})
 
 	t.Run("with model", func(t *testing.T) {
@@ -58,7 +65,9 @@ func TestBuildAgentCommand_Codex(t *testing.T) {
 		cmd, err := buildAgentCommand(context.Background(), "codex", "", promptPath, "spec input")
 		require.NoError(t, err)
 		assert.Contains(t, cmd.Args, "codex")
+		assert.Contains(t, cmd.Args, "exec")
 		assert.NotContains(t, cmd.Args, "--model")
+		assert.NotNil(t, cmd.Stdin, "codex should receive combined input on stdin")
 	})
 
 	t.Run("with model", func(t *testing.T) {

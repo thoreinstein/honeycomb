@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -611,6 +612,26 @@ func TestPostAssignment_WithModel(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, poster.posted, "X-Honeycomb-Model: opus")
+}
+
+func TestDispatchGate_FallsBackToStageRunner(t *testing.T) {
+	poster := &mockPoster{}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster).
+		WithStageRunner(func(_ protocol.Stage) string { return "codex" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" }).
+		WithGatePrompt(func(_ protocol.Stage) string { return "/path/to/gate.md" })
+	// No WithGateRunner — should fall back to stage runner.
+
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageReview, defaultStages, nil)
+	tsk.State = task.StateRunning
+
+	b.dispatchGate(context.Background(), tsk, "hc", []string{"agent"}, process.Event{}, slog.Default())
+
+	assert.Contains(t, poster.posted, "X-Honeycomb-Runner: codex",
+		"gate should inherit stage runner when no gate runner configured")
 }
 
 func TestPostAssignment_NoPoster_ReturnsError(t *testing.T) {

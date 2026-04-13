@@ -88,7 +88,7 @@ type Article struct {
 	Prompt   string // prompt file path (assignment articles only)
 	ResultID string // pre-generated message-ID for the result article (assignment articles only)
 	Runner   string // runner name (assignment articles only)
-	Model    string // model name override (assignment articles only)
+	Model    string // model name override (assignment and result articles)
 	Branch   string // worktree branch for the run, when applicable
 
 	// Body is the markdown content.
