@@ -16,6 +16,7 @@ const (
 	StateFailed    State = "failed"
 	StateRouting   State = "routing"
 	StateCompleted State = "completed"
+	StateCancelled State = "cancelled"
 )
 
 // Event triggers a state transition.
@@ -29,6 +30,7 @@ const (
 	EventGateRejected  Event = "gate_rejected"
 	EventRouteDecision Event = "route_decision"
 	EventStageRetry    Event = "stage_retry"
+	EventCancel        Event = "cancel"
 )
 
 // transitionKey identifies a valid state+event pair.
@@ -52,6 +54,12 @@ var transitions = map[transitionKey]State{
 	{StateFailed, EventStageRetry}:     StateQueued, // retry in place, no routing
 	{StateRouting, EventRouteDecision}: StateQueued,
 	{StateRouting, EventStageFailed}:   StateFailed, // rollback if routing fails
+
+	// Cancellation transitions from any non-terminal state
+	{StateQueued, EventCancel}:  StateCancelled,
+	{StateRunning, EventCancel}: StateCancelled,
+	{StateGated, EventCancel}:   StateCancelled,
+	{StateRouting, EventCancel}: StateCancelled,
 }
 
 // Transition records a state change in the task history.

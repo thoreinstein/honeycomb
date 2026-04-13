@@ -252,3 +252,57 @@ func TestTransition_HappyPath_FullPipeline(t *testing.T) {
 	assert.Equal(t, StateCompleted, task.State)
 	assert.Len(t, task.History, 15) // 3 transitions x 5 stages
 }
+
+func TestTransition_Cancel(t *testing.T) {
+	tests := []struct {
+		name      string
+		initState func(*Task)
+		fromState State
+	}{
+		{
+			name:      "cancel from queued",
+			initState: func(tk *Task) {},
+			fromState: StateQueued,
+		},
+		{
+			name: "cancel from running",
+			initState: func(tk *Task) {
+				require.NoError(t, tk.Transition(EventStageStarted))
+			},
+			fromState: StateRunning,
+		},
+		{
+			name: "cancel from gated",
+			initState: func(tk *Task) {
+				require.NoError(t, tk.Transition(EventStageStarted))
+				require.NoError(t, tk.Transition(EventStageComplete))
+			},
+			fromState: StateGated,
+		},
+		{
+			name: "cancel from routing",
+			initState: func(tk *Task) {
+				require.NoError(t, tk.Transition(EventStageStarted))
+				require.NoError(t, tk.Transition(EventStageFailed))
+				require.NoError(t, tk.Transition(EventRouteDecision))
+			},
+			fromState: StateRouting,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
+			tt.initState(task)
+
+			err := task.Transition(EventCancel)
+			require.NoError(t, err)
+			assert.Equal(t, StateCancelled, task.State)
+
+			// Verify terminal state: no further transitions allowed
+			err = task.Transition(EventStageStarted)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid transition")
+		})
+	}
+}

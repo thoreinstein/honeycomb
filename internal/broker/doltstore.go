@@ -50,7 +50,7 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 // ordered by most recently updated first.
 func (s *DoltStore) Active(ctx context.Context) ([]RunRecord, error) {
 	query := `SELECT run_id, ticket_id, state, stage, retry_count, created_at, updated_at
-FROM pipeline_runs WHERE state NOT IN ('completed', 'failed')
+FROM pipeline_runs WHERE state NOT IN ('completed', 'failed', 'cancelled')
 ORDER BY updated_at DESC`
 
 	rows, err := s.db.QueryContext(ctx, query)
