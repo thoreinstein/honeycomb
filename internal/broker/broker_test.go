@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1195,4 +1196,57 @@ func TestManualGate_ApproveAndReject(t *testing.T) {
 			}
 		}
 	})
+}
+
+type mockRunStore struct {
+	mu      sync.Mutex
+	records map[string]RunRecord
+}
+
+func (m *mockRunStore) Upsert(_ context.Context, r RunRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.records == nil {
+		m.records = make(map[string]RunRecord)
+	}
+	m.records[r.RunID] = r
+	return nil
+}
+
+func (m *mockRunStore) Active(_ context.Context) ([]RunRecord, error) {
+	return nil, nil
+}
+
+func TestRun_ContextCancellation_PersistsCancelledState(t *testing.T) {
+	procMgr := process.NewManager()
+	store := &mockRunStore{}
+	b := NewBroker(procMgr, defaultStages).
+		WithRunStore(store).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "sleep", []string{"10"}
+		})
+
+	taskID, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Start Run in a goroutine
+	done := make(chan error, 1)
+	go func() {
+		done <- b.Run(ctx)
+	}()
+
+	// Give it a moment to start the task
+	time.Sleep(100 * time.Millisecond)
+
+	cancel()
+	err = <-done
+	assert.NoError(t, err)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	record, ok := store.records[taskID]
+	assert.True(t, ok)
+	assert.Equal(t, task.StateCancelled, record.State, "task should be persisted as cancelled")
 }

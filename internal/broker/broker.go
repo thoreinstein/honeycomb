@@ -448,6 +448,36 @@ func (b *Broker) Run(ctx context.Context) error {
 			b.dispatchQueued(ctx)
 		case <-ctx.Done():
 			stopErr := b.procMgr.StopAll()
+
+			b.mu.Lock()
+			// Use a background context for cleanup to ensure it completes even
+			// though the main context is cancelled.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			for id, t := range b.tasks {
+				if err := t.Transition(task.EventCancel); err == nil {
+					b.emit(BrokerEvent{
+						Type:      EventTaskCancelled,
+						TaskID:    t.ID,
+						TicketID:  t.TicketID,
+						State:     t.State,
+						Stage:     t.Stage,
+						Timestamp: time.Now(),
+					})
+					b.cleanupWorktree(cleanupCtx, id)
+					b.store.Upsert(cleanupCtx, RunRecord{ //nolint:errcheck
+						RunID:      t.ID,
+						TicketID:   t.TicketID,
+						State:      t.State,
+						Stage:      t.Stage,
+						RetryCount: t.RetryCount,
+						CreatedAt:  t.CreatedAt,
+						UpdatedAt:  time.Now(),
+					})
+				}
+			}
+			b.mu.Unlock()
 			return stopErr
 		}
 	}

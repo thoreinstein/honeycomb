@@ -19,6 +19,7 @@ const (
 	EventGateRejected   BrokerEventType = "gate_rejected"
 	EventTaskCompleted  BrokerEventType = "task_completed"
 	EventTaskFailed     BrokerEventType = "task_failed"
+	EventTaskCancelled  BrokerEventType = "task_cancelled"
 	EventRouting        BrokerEventType = "routing"
 	EventRouteDecided   BrokerEventType = "route_decided"
 )
