@@ -232,7 +232,7 @@ func stripHookNoise(output string) string {
 		}
 	}
 
-	return strings.TrimRight(strings.Join(clean, "\n"), "\n\t ")
+	return strings.TrimRight(strings.Join(clean, "\n"), "\n")
 }
 
 // buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
