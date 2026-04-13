@@ -132,9 +132,9 @@ func TestVerdictFailed(t *testing.T) {
 
 func TestStripHookNoise(t *testing.T) {
 	tests := []struct {
-		name   string
-		input  string
-		want   string
+		name  string
+		input string
+		want  string
 	}{
 		{
 			"no noise",
