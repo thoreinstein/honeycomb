@@ -372,30 +372,32 @@ func (e *Engine) GatePrompt(pc *PipelineConfig) func(protocol.Stage) string {
 // GateRunner returns a function that maps a stage to its resolved gate runner.
 // Falls back to the stage runner if no gate runner is explicitly configured.
 func (e *Engine) GateRunner(pc *PipelineConfig) func(protocol.Stage) string {
+	stageRunner := e.StageRunner(pc)
 	return func(stage protocol.Stage) string {
 		sc, ok := pc.Stages[stage]
 		if !ok || sc.Gate == nil {
-			return e.StageRunner(pc)(stage)
+			return stageRunner(stage)
 		}
 		if sc.Gate.Runner != "" {
 			return sc.Gate.Runner
 		}
-		return e.StageRunner(pc)(stage)
+		return stageRunner(stage)
 	}
 }
 
 // GateModel returns a function that maps a stage to its resolved gate model.
 // Falls back to the stage model if no gate model is explicitly configured.
 func (e *Engine) GateModel(pc *PipelineConfig) func(protocol.Stage) string {
+	stageModel := e.StageModel(pc)
 	return func(stage protocol.Stage) string {
 		sc, ok := pc.Stages[stage]
 		if !ok || sc.Gate == nil {
-			return e.StageModel(pc)(stage)
+			return stageModel(stage)
 		}
 		if sc.Gate.Model != "" {
 			return sc.Gate.Model
 		}
-		return e.StageModel(pc)(stage)
+		return stageModel(stage)
 	}
 }
 

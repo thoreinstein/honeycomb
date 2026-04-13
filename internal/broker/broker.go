@@ -608,6 +608,9 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	if b.gateModel != nil {
 		gateModel = b.gateModel(t.Stage)
 	}
+	if gateModel == "" && b.stageModel != nil {
+		gateModel = b.stageModel(t.Stage)
+	}
 	gatePromptPath := ""
 	if b.gatePrompt != nil {
 		gatePromptPath = b.gatePrompt(t.Stage)
