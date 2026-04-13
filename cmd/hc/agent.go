@@ -152,8 +152,9 @@ func verdictFailed(output string) bool {
 			return true
 		}
 
-		// Use the first word as the verdict.
-		verdict := strings.Fields(verdictPart)[0]
+		// Use the first word as the verdict, stripping any surrounding
+		// punctuation (backticks, asterisks, etc.) from markdown formatting.
+		verdict := stripPunctuation(strings.Fields(verdictPart)[0])
 		switch verdict {
 		case "PASS", "PASSED", "APPROVED":
 			foundPass = true
@@ -169,6 +170,24 @@ func verdictFailed(output string) bool {
 	// Only pass if we found at least one recognized success word
 	// and no failures (which would have returned true above).
 	return !foundPass
+}
+
+// stripPunctuation removes leading/trailing non-letter characters from a word.
+// Handles markdown formatting like backticks, asterisks, and brackets around
+// verdict words (e.g. "`PASS`" → "PASS", "**FAIL**" → "FAIL").
+func stripPunctuation(s string) string {
+	start, end := 0, len(s)
+	for start < end && !isLetter(s[start]) {
+		start++
+	}
+	for end > start && !isLetter(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+func isLetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
 // buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
