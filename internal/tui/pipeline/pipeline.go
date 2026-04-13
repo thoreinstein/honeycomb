@@ -25,6 +25,7 @@ const (
 	StateGated     StageState = "gated"
 	StateCompleted StageState = "completed"
 	StateFailed    StageState = "failed"
+	StateAborted   StageState = "aborted"
 )
 
 // GateState represents the approval state of a review gate.
@@ -247,6 +248,12 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			s.GateState = GateRejected
 			if msg.Event.GateMessageID != "" {
 				s.GateMessageID = msg.Event.GateMessageID
+			}
+		case broker.EventTaskCancelled:
+			s.State = StateAborted
+			s.FinishedAt = msg.Event.Timestamp
+			if !s.StartedAt.IsZero() {
+				s.Elapsed = s.FinishedAt.Sub(s.StartedAt)
 			}
 		case broker.EventTaskCompleted, broker.EventTaskFailed,
 			broker.EventRouting, broker.EventRouteDecided:
