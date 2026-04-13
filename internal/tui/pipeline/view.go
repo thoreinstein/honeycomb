@@ -20,7 +20,7 @@ func stageIcon(state StageState) string {
 	case StateFailed:
 		return style.StageFailedStyle.Render("\u2717")
 	case StateAborted:
-		return style.StageAbortedStyle.Render("\u20e0") // circled slash or similar
+		return style.StageAbortedStyle.Render("\u2298") // circled slash or similar
 	case StateGated:
 		return style.StageGatedStyle.Render("\u23f8")
 	default:
@@ -36,7 +36,7 @@ func stageStatus(state StageState) string {
 	case StateFailed:
 		return style.StageFailedStyle.Render("\u2717")
 	case StateAborted:
-		return style.StageAbortedStyle.Render("\u20e0")
+		return style.StageAbortedStyle.Render("\u2298")
 	case StateRunning:
 		return style.StageRunningStyle.Render("\u23f1")
 	default:

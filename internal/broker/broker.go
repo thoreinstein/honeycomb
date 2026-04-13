@@ -449,39 +449,62 @@ func (b *Broker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			stopErr := b.procMgr.StopAll()
 
-			b.mu.Lock()
-			// Use a background context for cleanup to ensure it completes even
-			// though the main context is cancelled.
+			// Collect cancelled tasks under lock, then release for I/O.
+			type cancelledTask struct {
+				id         string
+				ticketID   string
+				state      task.State
+				stage      protocol.Stage
+				retryCount int
+				createdAt  time.Time
+			}
+
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
+			var cancelled []cancelledTask
+			b.mu.Lock()
 			for id, t := range b.tasks {
 				if err := t.Transition(task.EventCancel); err == nil {
-					b.emit(BrokerEvent{
-						Type:      EventTaskCancelled,
-						TaskID:    t.ID,
-						TicketID:  t.TicketID,
-						State:     t.State,
-						Stage:     t.Stage,
-						Timestamp: time.Now(),
-					})
-					b.cleanupWorktree(cleanupCtx, id)
-					b.store.Upsert(cleanupCtx, RunRecord{ //nolint:errcheck
-						RunID:      t.ID,
-						TicketID:   t.TicketID,
-						State:      t.State,
-						Stage:      t.Stage,
-						RetryCount: t.RetryCount,
-						CreatedAt:  t.CreatedAt,
-						UpdatedAt:  time.Now(),
+					cancelled = append(cancelled, cancelledTask{
+						id:         id,
+						ticketID:   t.TicketID,
+						state:      t.State,
+						stage:      t.Stage,
+						retryCount: t.RetryCount,
+						createdAt:  t.CreatedAt,
 					})
 					delete(b.tasks, id)
 					delete(b.stageResultIDs, id)
 					delete(b.gateResultIDs, id)
-					delete(b.worktrees, id)
 				}
 			}
 			b.mu.Unlock()
+
+			for _, ct := range cancelled {
+				now := time.Now()
+				b.emit(BrokerEvent{
+					Type:      EventTaskCancelled,
+					TaskID:    ct.id,
+					TicketID:  ct.ticketID,
+					State:     ct.state,
+					Stage:     ct.stage,
+					Timestamp: now,
+				})
+				b.cleanupWorktree(cleanupCtx, ct.id)
+				b.store.Upsert(cleanupCtx, RunRecord{ //nolint:errcheck
+					RunID:      ct.id,
+					TicketID:   ct.ticketID,
+					State:      ct.state,
+					Stage:      ct.stage,
+					RetryCount: ct.retryCount,
+					CreatedAt:  ct.createdAt,
+					UpdatedAt:  now,
+				})
+				b.mu.Lock()
+				delete(b.worktrees, ct.id)
+				b.mu.Unlock()
+			}
 			return stopErr
 		}
 	}
