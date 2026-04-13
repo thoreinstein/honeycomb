@@ -621,3 +621,46 @@ func TestEngine_WorktreeStages(t *testing.T) {
 	assert.True(t, stages["review"])
 	assert.False(t, stages["refine"])
 }
+
+func TestConvertPipeline_Model(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{
+			Runner: "claude",
+			Model:  "gpt-4",
+		},
+		Stages: map[string]stageTOML{
+			"a": {
+				Prompt: "a.md",
+			},
+			"b": {
+				Prompt: "b.md",
+				Model:  "claude-3",
+			},
+		},
+	}
+
+	pc, err := convertPipeline(pt, t.TempDir())
+	require.NoError(t, err)
+
+	// Stage a inherits default model.
+	assert.Equal(t, "gpt-4", pc.Stages["a"].Model)
+	// Stage b overrides it.
+	assert.Equal(t, "claude-3", pc.Stages["b"].Model)
+}
+
+func TestStageModel(t *testing.T) {
+	pc := &PipelineConfig{
+		DefaultModel: "gpt-4",
+		Stages: map[protocol.Stage]StageConfig{
+			"a": {Model: ""}, // should fall back
+			"b": {Model: "claude-3"},
+		},
+	}
+
+	eng := New(nil)
+	stageModel := eng.StageModel(pc)
+	assert.Equal(t, "gpt-4", stageModel(protocol.Stage("a")))
+	assert.Equal(t, "claude-3", stageModel(protocol.Stage("b")))
+	assert.Equal(t, "gpt-4", stageModel(protocol.Stage("nonexistent")))
+}

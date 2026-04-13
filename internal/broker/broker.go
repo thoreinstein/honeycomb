@@ -108,6 +108,7 @@ type Broker struct {
 	gateResultIDs   map[string]string           // taskID → pre-generated result message-ID for current gate
 	stageResultIDs  map[string]string           // taskID → pre-generated result message-ID for current stage
 	stageRunner     func(protocol.Stage) string // resolves runner name per stage
+	stageModel      func(protocol.Stage) string // resolves model name per stage
 	stagePrompt     func(protocol.Stage) string // resolves prompt path per stage
 	gatePrompt      func(protocol.Stage) string // resolves gate prompt path per stage
 	gateMode        func(protocol.Stage) string // resolves gate mode per stage
@@ -252,6 +253,12 @@ func (b *Broker) WithMaxRetries(fn func(protocol.Stage) int) *Broker {
 // WithStageRunner sets the function that resolves the runner name per stage.
 func (b *Broker) WithStageRunner(fn func(protocol.Stage) string) *Broker {
 	b.stageRunner = fn
+	return b
+}
+
+// WithStageModel sets the function that resolves the model name per stage.
+func (b *Broker) WithStageModel(fn func(protocol.Stage) string) *Broker {
+	b.stageModel = fn
 	return b
 }
 
@@ -454,6 +461,12 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	if runner == "" {
 		return "", fmt.Errorf("no runner configured for stage %s", t.Stage)
 	}
+
+	model := ""
+	if b.stageModel != nil {
+		model = b.stageModel(t.Stage)
+	}
+
 	prompt := ""
 	if b.stagePrompt != nil {
 		prompt = b.stagePrompt(t.Stage)
@@ -484,6 +497,7 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		Prompt:     prompt,
 		ResultID:   resultID,
 		Runner:     runner,
+		Model:      model,
 		Branch:     branch,
 		Body:       body,
 	}
@@ -572,6 +586,10 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	if b.stageRunner != nil {
 		gateRunner = b.stageRunner(t.Stage)
 	}
+	gateModel := ""
+	if b.stageModel != nil {
+		gateModel = b.stageModel(t.Stage)
+	}
 	gatePromptPath := ""
 	if b.gatePrompt != nil {
 		gatePromptPath = b.gatePrompt(t.Stage)
@@ -629,6 +647,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 			Prompt:     gatePromptPath,
 			ResultID:   resultID,
 			Runner:     gateRunner,
+			Model:      gateModel,
 			Body:       "",
 		}
 

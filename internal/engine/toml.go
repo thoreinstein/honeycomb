@@ -36,6 +36,7 @@ type defaultsSection struct {
 	Timeout    durationString `toml:"timeout"`
 	MaxRetries int            `toml:"max_retries"`
 	Runner     string         `toml:"runner"`
+	Model      string         `toml:"model"`
 }
 
 // stageTOML describes one stage of the pipeline.
@@ -43,6 +44,7 @@ type stageTOML struct {
 	Description string            `toml:"description"`
 	Prompt      string            `toml:"prompt"`
 	Runner      string            `toml:"runner"`
+	Model       string            `toml:"model"`
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
 	OnSuccess   stringOrStrings   `toml:"on_success"`
@@ -78,12 +80,14 @@ type shadowDefaults struct {
 	Timeout    string `toml:"timeout"`
 	MaxRetries int    `toml:"max_retries"`
 	Runner     string `toml:"runner"`
+	Model      string `toml:"model"`
 }
 
 type shadowStage struct {
 	Description string            `toml:"description"`
 	Prompt      string            `toml:"prompt"`
 	Runner      string            `toml:"runner"`
+	Model       string            `toml:"model"`
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
 	OnSuccess   interface{}       `toml:"on_success"`
@@ -123,6 +127,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Timeout:    defaultsTimeout,
 			MaxRetries: shadow.Defaults.MaxRetries,
 			Runner:     shadow.Defaults.Runner,
+			Model:      shadow.Defaults.Model,
 		},
 		Stages: make(map[string]stageTOML, len(shadow.Stages)),
 	}
@@ -147,6 +152,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Description: ss.Description,
 			Prompt:      ss.Prompt,
 			Runner:      ss.Runner,
+			Model:       ss.Model,
 			Command:     ss.Command,
 			Args:        ss.Args,
 			OnSuccess:   onSuccess,

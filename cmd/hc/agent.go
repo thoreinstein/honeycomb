@@ -61,6 +61,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	promptPath := assignment.Prompt
 	resultID := assignment.ResultID
 	branch := assignment.Branch
+	model := assignment.Model
 
 	if resultID == "" {
 		resultID = protocol.NewMessageID()
@@ -87,13 +88,13 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 
 	// 5. Call runner.
-	cmd, err := buildAgentCommand(ctx, runner, promptPath, input)
+	cmd, err := buildAgentCommand(ctx, runner, model, promptPath, input)
 	if err != nil {
 		return fmt.Errorf("build command: %w", err)
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
+		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
 		return fmt.Errorf("runner %s: %w", runner, err)
 	}
 	output := string(out)
@@ -107,7 +108,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 
 	// 7. Post result.
-	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, output, status); err != nil {
+	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, output, status); err != nil {
 		return fmt.Errorf("post result: %w", err)
 	}
 
@@ -163,15 +164,19 @@ func verdictFailed(output string) bool {
 
 // buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
 // and input wired appropriately. Each runner has its own invocation pattern.
-func buildAgentCommand(ctx context.Context, runner, promptPath, input string) (*exec.Cmd, error) {
+func buildAgentCommand(ctx context.Context, runner, model, promptPath, input string) (*exec.Cmd, error) {
 	switch runner {
 	case "claude":
 		// Claude reads the prompt file itself via --system-prompt-file.
-		cmd := exec.CommandContext(ctx, "claude",
+		args := []string{
 			"-p",
 			"--system-prompt-file", promptPath,
 			"--dangerously-skip-permissions",
-		)
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		cmd := exec.CommandContext(ctx, "claude", args...)
 		cmd.Stdin = strings.NewReader(input)
 		cmd.Stderr = os.Stderr
 		return cmd, nil
@@ -182,9 +187,11 @@ func buildAgentCommand(ctx context.Context, runner, promptPath, input string) (*
 			return nil, fmt.Errorf("read prompt for gemini: %w", err)
 		}
 		combined := string(prompt) + "\n\n" + input
-		cmd := exec.CommandContext(ctx, "gemini",
-			"--yolo",
-		)
+		args := []string{"--yolo"}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		cmd := exec.CommandContext(ctx, "gemini", args...)
 		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
 		return cmd, nil
@@ -195,7 +202,11 @@ func buildAgentCommand(ctx context.Context, runner, promptPath, input string) (*
 			return nil, fmt.Errorf("read prompt for codex: %w", err)
 		}
 		combined := string(prompt) + "\n\n" + input
-		cmd := exec.CommandContext(ctx, "codex", "exec")
+		args := []string{"exec"}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		cmd := exec.CommandContext(ctx, "codex", args...)
 		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
 		return cmd, nil
@@ -233,7 +244,7 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 	return article.Body, nil
 }
 
-func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, body string, status protocol.Status) error {
+func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, model, body string, status protocol.Status) error {
 	article := protocol.Article{
 		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(repo, stage),
@@ -247,6 +258,7 @@ func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol
 		Parent:     parentMsgID,
 		Repo:       repo,
 		Branch:     branch,
+		Model:      model,
 		Body:       body,
 	}
 

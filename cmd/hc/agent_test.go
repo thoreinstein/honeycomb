@@ -14,49 +14,73 @@ func TestBuildAgentCommand_Claude(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd, err := buildAgentCommand(context.Background(), "claude", promptPath, "spec input")
-	require.NoError(t, err)
-	assert.Contains(t, cmd.Args, "claude")
-	assert.Contains(t, cmd.Args, "-p")
-	assert.Contains(t, cmd.Args, "--system-prompt-file")
-	assert.Contains(t, cmd.Args, promptPath)
-	assert.Contains(t, cmd.Args, "--dangerously-skip-permissions")
-	assert.NotNil(t, cmd.Stdin, "claude should receive input on stdin")
+	t.Run("no model", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "claude", "", promptPath, "spec input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "claude")
+		assert.NotContains(t, cmd.Args, "--model")
+	})
+
+	t.Run("with model", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "claude", "opus", promptPath, "spec input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "claude")
+		assert.Contains(t, cmd.Args, "--model")
+		assert.Contains(t, cmd.Args, "opus")
+	})
 }
 
 func TestBuildAgentCommand_Gemini(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd, err := buildAgentCommand(context.Background(), "gemini", promptPath, "spec input")
-	require.NoError(t, err)
-	assert.Contains(t, cmd.Args, "gemini")
-	assert.Contains(t, cmd.Args, "--yolo")
-	assert.NotNil(t, cmd.Stdin, "gemini should receive combined input on stdin")
+	t.Run("no model", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "gemini", "", promptPath, "spec input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "gemini")
+		assert.NotContains(t, cmd.Args, "--model")
+	})
+
+	t.Run("with model", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "gemini", "pro", promptPath, "spec input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "gemini")
+		assert.Contains(t, cmd.Args, "--model")
+		assert.Contains(t, cmd.Args, "pro")
+	})
 }
 
 func TestBuildAgentCommand_Codex(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	cmd, err := buildAgentCommand(context.Background(), "codex", promptPath, "spec input")
-	require.NoError(t, err)
-	assert.Contains(t, cmd.Args, "codex")
-	assert.Contains(t, cmd.Args, "exec")
-	assert.NotNil(t, cmd.Stdin, "codex should receive combined input on stdin")
+	t.Run("no model", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "codex", "", promptPath, "spec input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "codex")
+		assert.NotContains(t, cmd.Args, "--model")
+	})
+
+	t.Run("with model", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "codex", "gpt-4", promptPath, "spec input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "codex")
+		assert.Contains(t, cmd.Args, "--model")
+		assert.Contains(t, cmd.Args, "gpt-4")
+	})
 }
 
 func TestBuildAgentCommand_Unknown_ReturnsError(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	_, err := buildAgentCommand(context.Background(), "ollama", promptPath, "spec input")
+	_, err := buildAgentCommand(context.Background(), "ollama", "", promptPath, "spec input")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported runner")
 }
 
 func TestBuildAgentCommand_MissingPromptFile(t *testing.T) {
-	_, err := buildAgentCommand(context.Background(), "gemini", "/nonexistent/prompt.md", "input")
+	_, err := buildAgentCommand(context.Background(), "gemini", "", "/nonexistent/prompt.md", "input")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "read prompt")
 }

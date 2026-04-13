@@ -595,6 +595,24 @@ func TestPostAssignment_WithPoster(t *testing.T) {
 	assert.NotEmpty(t, b.stageResultIDs["run-123"])
 }
 
+func TestPostAssignment_WithModel(t *testing.T) {
+	poster := &mockPoster{}
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithNNTPPoster(poster).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStageModel(func(_ protocol.Stage) string { return "opus" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
+
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.Contains(t, poster.posted, "X-Honeycomb-Model: opus")
+}
+
 func TestPostAssignment_NoPoster_ReturnsError(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages)

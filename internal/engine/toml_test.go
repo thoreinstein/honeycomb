@@ -397,3 +397,25 @@ func TestDecodeStringOrStrings(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePipelineFile_Model(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "a"
+
+[defaults]
+model = "gpt-4"
+
+[stages.a]
+prompt = "p.md"
+
+[stages.b]
+prompt = "p.md"
+model = "claude-3"
+`)
+	pt, err := parsePipelineFile(data)
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-4", pt.Defaults.Model)
+	assert.Equal(t, "", pt.Stages["a"].Model)
+	assert.Equal(t, "claude-3", pt.Stages["b"].Model)
+}

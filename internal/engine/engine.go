@@ -171,6 +171,12 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			runner = st.Runner
 		}
 
+		// Model: stage-level overrides default.
+		model := pt.Defaults.Model
+		if st.Model != "" {
+			model = st.Model
+		}
+
 		// Resolve relative prompt paths against the pipeline root directory.
 		prompt := st.Prompt
 		if prompt != "" && !filepath.IsAbs(prompt) {
@@ -198,6 +204,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			Description: st.Description,
 			Prompt:      prompt,
 			Runner:      runner,
+			Model:       model,
 			Command:     st.Command,
 			Args:        st.Args,
 			OnSuccess:   onSuccess,
@@ -230,6 +237,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		Entry:             protocol.Stage(pt.Pipeline.Entry),
 		Stages:            stages,
 		DefaultRunner:     pt.Defaults.Runner,
+		DefaultModel:      pt.Defaults.Model,
 		DefaultMaxRetries: pt.Defaults.MaxRetries,
 	}, nil
 }
@@ -320,6 +328,18 @@ func (e *Engine) StageRunner(pc *PipelineConfig) func(protocol.Stage) string {
 			return pc.DefaultRunner
 		}
 		return sc.Runner
+	}
+}
+
+// StageModel returns a function that maps a stage to its resolved model name.
+// Falls back to the pipeline default for unknown stages.
+func (e *Engine) StageModel(pc *PipelineConfig) func(protocol.Stage) string {
+	return func(stage protocol.Stage) string {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Model == "" {
+			return pc.DefaultModel
+		}
+		return sc.Model
 	}
 }
 

@@ -477,6 +477,31 @@ func TestFormatParseArticle_BranchHeader(t *testing.T) {
 	assert.Equal(t, "honeycomb/run-abc123", parsed.Branch)
 }
 
+func TestFormatParseArticle_ModelHeader(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-model@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Model:      "gpt-4",
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Model: gpt-4")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-4", parsed.Model)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 	a := Article{
 		From:       "refine@honeycomb.local",
