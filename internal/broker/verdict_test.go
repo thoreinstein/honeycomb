@@ -273,6 +273,44 @@ func TestVerdictAwareRouting(t *testing.T) {
 		}
 	})
 
+	t.Run("EmptyStageOutput_FailsBeforeGate", func(t *testing.T) {
+		procMgr := process.NewManager()
+		fetcher := &mockFetcher{articles: make(map[string]protocol.Article)}
+
+		gateDispatched := false
+		b := NewBroker(procMgr, stages).
+			WithSuccessors(successors).
+			WithNNTPFetcher(fetcher).
+			WithEntry(protocol.StageRefine).
+			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+				return "true", nil
+			}).
+			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+				if stage == protocol.StageRefine {
+					gateDispatched = true
+				}
+				return "true", nil
+			})
+
+		taskID, err := b.Submit(context.Background(), "ticket-empty")
+		require.NoError(t, err)
+
+		resID := protocol.NewMessageID()
+		b.mu.Lock()
+		b.stageResultIDs[taskID] = resID
+		b.mu.Unlock()
+
+		// Stage result with empty body.
+		fetcher.articles[resID] = protocol.Article{Body: "   \n  \n"}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		err = b.Run(ctx)
+		assert.Error(t, err, "should fail when stage produces empty output")
+		assert.False(t, gateDispatched, "gate should not dispatch for empty stage output")
+	})
+
 	t.Run("GateFails_Retries", func(t *testing.T) {
 		procMgr := process.NewManager()
 

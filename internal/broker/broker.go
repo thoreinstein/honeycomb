@@ -945,14 +945,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					}
 					t = currentTask
 
-					if fetchErr == nil && strings.TrimSpace(art.Body) == "" {
-						logger.ErrorContext(ctx, "stage produced empty output, failing task",
-							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
-						t.Transition(task.EventStageFailed) //nolint:errcheck
-						b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, ExitCode: -1, Timestamp: time.Now()})
-						verdictFail = true
-						gateRejected = true // suppress further routing
-					} else if fetchErr == nil && art.Verdict() == "FAIL" {
+					if fetchErr == nil && art.Verdict() == "FAIL" {
 						logger.InfoContext(ctx, "gate approved a FAIL verdict, triggering failure routing",
 							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
 						// Set parent to the review's actual result so the
@@ -1159,6 +1152,21 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	}
 
 	// Gate handling: dispatch gate review or auto-approve.
+	// First, check if the stage produced empty output — fail immediately
+	// instead of wasting a gate cycle on nothing.
+	if t.State == task.StateGated && b.fetcher != nil {
+		if resultID, ok := b.stageResultIDs[t.ID]; ok {
+			fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			art, fetchErr := b.fetcher.Fetch(fetchCtx, resultID)
+			cancel()
+			if fetchErr == nil && strings.TrimSpace(art.Body) == "" {
+				logger.ErrorContext(ctx, "stage produced empty output, failing task",
+					hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+				t.Transition(task.EventStageFailed) //nolint:errcheck
+				b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, ExitCode: 1, Timestamp: time.Now()})
+			}
+		}
+	}
 	if t.State == task.StateGated {
 		cmd, cmdArgs := b.gateCmd(t.Stage, t.ID)
 		if cmd == "" {
