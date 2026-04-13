@@ -1249,4 +1249,10 @@ func TestRun_ContextCancellation_PersistsCancelledState(t *testing.T) {
 	record, ok := store.records[taskID]
 	assert.True(t, ok)
 	assert.Equal(t, task.StateCancelled, record.State, "task should be persisted as cancelled")
+
+	// Verify in-memory state is cleared
+	assert.Empty(t, b.tasks, "b.tasks should be empty")
+	assert.Empty(t, b.stageResultIDs, "b.stageResultIDs should be empty")
+	assert.Empty(t, b.gateResultIDs, "b.gateResultIDs should be empty")
+	assert.Empty(t, b.worktrees, "b.worktrees should be empty")
 }

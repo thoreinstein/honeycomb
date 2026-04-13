@@ -475,6 +475,10 @@ func (b *Broker) Run(ctx context.Context) error {
 						CreatedAt:  t.CreatedAt,
 						UpdatedAt:  time.Now(),
 					})
+					delete(b.tasks, id)
+					delete(b.stageResultIDs, id)
+					delete(b.gateResultIDs, id)
+					delete(b.worktrees, id)
 				}
 			}
 			b.mu.Unlock()
@@ -889,7 +893,7 @@ func (b *Broker) pruneTask(ctx context.Context, taskID string) {
 		b.emit(BrokerEvent{Type: EventTaskCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, Timestamp: time.Now()})
 	}
 
-	if t.State == task.StateCompleted || t.State == task.StateFailed {
+	if t.State == task.StateCompleted || t.State == task.StateFailed || t.State == task.StateCancelled {
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 			RunID:      t.ID,
 			TicketID:   t.TicketID,

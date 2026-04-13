@@ -25,7 +25,7 @@ type RunStore interface {
 	// Upsert creates or updates a run record.
 	Upsert(ctx context.Context, record RunRecord) error
 
-	// Active returns all runs not in a terminal state (completed/failed).
+	// Active returns all runs not in a terminal state (completed/failed/cancelled).
 	Active(ctx context.Context) ([]RunRecord, error)
 }
 

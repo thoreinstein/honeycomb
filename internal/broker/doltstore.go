@@ -46,7 +46,7 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	return nil
 }
 
-// Active returns all runs not in a terminal state (completed or failed),
+// Active returns all runs not in a terminal state (completed, failed, or cancelled),
 // ordered by most recently updated first.
 func (s *DoltStore) Active(ctx context.Context) ([]RunRecord, error) {
 	query := `SELECT run_id, ticket_id, state, stage, retry_count, created_at, updated_at

@@ -189,6 +189,24 @@ func TestUpdate_BrokerEventUpdatesStageState(t *testing.T) {
 			wantState: StateGated,
 			wantGate:  GateRejected,
 		},
+		{
+			name: "EventTaskCancelled sets StateAborted",
+			setup: func(m *Model) {
+				m.stages[0].State = StateRunning
+				m.stages[0].StartedAt = started
+			},
+			event: broker.BrokerEvent{
+				Type:      broker.EventTaskCancelled,
+				Stage:     protocol.StageRefine,
+				Timestamp: now,
+			},
+			wantState: StateAborted,
+			wantGate:  GateWaiting,
+			checkExtra: func(t *testing.T, s StageInfo) {
+				assert.Equal(t, now, s.FinishedAt)
+				assert.InDelta(t, 10.0, s.Elapsed.Seconds(), 1.0, "elapsed should be ~10s")
+			},
+		},
 	}
 
 	for _, tt := range tests {
