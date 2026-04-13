@@ -73,6 +73,15 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		return fmt.Errorf("fetch input: %w", err)
 	}
 
+	// 2b. Fail fast if a parent exists but produced no content.
+	// An empty parent body means the prior stage completed without output,
+	// which would cause this stage to run blind.
+	if parentMsgID != "" && strings.TrimSpace(input) == "" {
+		msg := "prior stage produced empty output"
+		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+msg, protocol.StatusFailed) //nolint:errcheck
+		return fmt.Errorf("%s (parent %s)", msg, parentMsgID)
+	}
+
 	// 3. Verify prompt file exists.
 	if promptPath == "" {
 		return fmt.Errorf("assignment has no prompt path")
