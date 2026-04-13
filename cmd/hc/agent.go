@@ -106,7 +106,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
 		return fmt.Errorf("runner %s: %w", runner, err)
 	}
-	output := string(out)
+	output := stripHookNoise(string(out))
 
 	// 6. In gate mode, parse the output for a verdict before posting.
 	status := protocol.StatusComplete
@@ -188,6 +188,51 @@ func stripPunctuation(s string) string {
 
 func isLetter(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// hookNoisePrefixes are stdout lines emitted by runner hook systems (e.g.
+// Gemini's SessionEnd hooks) that should not appear in stage output articles.
+var hookNoisePrefixes = []string{
+	"Created execution plan for ",
+	"Expanding hook command: ",
+	"Hook execution for ",
+}
+
+// stripHookNoise removes runner hook diagnostic lines and <hook_context> XML
+// blocks from captured output. These are emitted to stdout by some runners
+// (notably Gemini) and corrupt stage article bodies.
+func stripHookNoise(output string) string {
+	lines := strings.Split(output, "\n")
+	clean := make([]string, 0, len(lines))
+	inHookContext := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		// Skip <hook_context>...</hook_context> blocks.
+		if strings.HasPrefix(trimmed, "<hook_context>") {
+			inHookContext = true
+		}
+		if inHookContext {
+			if strings.HasSuffix(trimmed, "</hook_context>") {
+				inHookContext = false
+			}
+			continue
+		}
+
+		// Skip lines matching known hook diagnostic prefixes.
+		skip := false
+		for _, prefix := range hookNoisePrefixes {
+			if strings.HasPrefix(trimmed, prefix) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			clean = append(clean, line)
+		}
+	}
+
+	return strings.TrimRight(strings.Join(clean, "\n"), "\n\t ")
 }
 
 // buildAgentCommand constructs an exec.Cmd for the given runner with the prompt

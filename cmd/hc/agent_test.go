@@ -129,3 +129,42 @@ func TestVerdictFailed(t *testing.T) {
 		})
 	}
 }
+
+func TestStripHookNoise(t *testing.T) {
+	tests := []struct {
+		name   string
+		input  string
+		want   string
+	}{
+		{
+			"no noise",
+			"## Summary\nVERDICT: PASS\n",
+			"## Summary\nVERDICT: PASS",
+		},
+		{
+			"trailing hook diagnostics",
+			"## Summary\nVERDICT: PASS\nCreated execution plan for SessionEnd: 1 hook(s) to execute in parallel\nExpanding hook command: bash /some/path/session-end.sh (cwd: /some/dir)\nHook execution for SessionEnd: 1 hooks executed successfully, total duration: 34ms\n",
+			"## Summary\nVERDICT: PASS",
+		},
+		{
+			"hook context block",
+			"## Summary\n<hook_context>Before ending the session, post a staging note.</hook_context>\nVERDICT: PASS\n",
+			"## Summary\nVERDICT: PASS",
+		},
+		{
+			"only hook noise",
+			"Created execution plan for SessionEnd: 1 hook(s) to execute in parallel\nExpanding hook command: bash /path/session-end.sh (cwd: /dir)\nHook execution for SessionEnd: 1 hooks executed successfully, total duration: 66ms\n",
+			"",
+		},
+		{
+			"multiline hook context",
+			"content\n<hook_context>\nsome instructions\nmore instructions\n</hook_context>\nmore content",
+			"content\nmore content",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, stripHookNoise(tt.input))
+		})
+	}
+}
