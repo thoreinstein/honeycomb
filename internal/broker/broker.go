@@ -109,6 +109,8 @@ type Broker struct {
 	stageResultIDs  map[string]string           // taskID → pre-generated result message-ID for current stage
 	stageRunner     func(protocol.Stage) string // resolves runner name per stage
 	stageModel      func(protocol.Stage) string // resolves model name per stage
+	gateRunner      func(protocol.Stage) string // resolves gate runner name per stage
+	gateModel       func(protocol.Stage) string // resolves gate model name per stage
 	stagePrompt     func(protocol.Stage) string // resolves prompt path per stage
 	gatePrompt      func(protocol.Stage) string // resolves gate prompt path per stage
 	gateMode        func(protocol.Stage) string // resolves gate mode per stage
@@ -259,6 +261,18 @@ func (b *Broker) WithStageRunner(fn func(protocol.Stage) string) *Broker {
 // WithStageModel sets the function that resolves the model name per stage.
 func (b *Broker) WithStageModel(fn func(protocol.Stage) string) *Broker {
 	b.stageModel = fn
+	return b
+}
+
+// WithGateRunner sets the function that resolves the gate runner name per stage.
+func (b *Broker) WithGateRunner(fn func(protocol.Stage) string) *Broker {
+	b.gateRunner = fn
+	return b
+}
+
+// WithGateModel sets the function that resolves the gate model name per stage.
+func (b *Broker) WithGateModel(fn func(protocol.Stage) string) *Broker {
+	b.gateModel = fn
 	return b
 }
 
@@ -582,13 +596,13 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	b.gateResultIDs[t.ID] = resultID
 
 	// Resolve gate runner and prompt.
-	gateRunner := ""
-	if b.stageRunner != nil {
-		gateRunner = b.stageRunner(t.Stage)
+	gateRunner := "claude" // default
+	if b.gateRunner != nil {
+		gateRunner = b.gateRunner(t.Stage)
 	}
 	gateModel := ""
-	if b.stageModel != nil {
-		gateModel = b.stageModel(t.Stage)
+	if b.gateModel != nil {
+		gateModel = b.gateModel(t.Stage)
 	}
 	gatePromptPath := ""
 	if b.gatePrompt != nil {

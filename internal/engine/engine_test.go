@@ -664,3 +664,44 @@ func TestStageModel(t *testing.T) {
 	assert.Equal(t, "claude-3", stageModel(protocol.Stage("b")))
 	assert.Equal(t, "gpt-4", stageModel(protocol.Stage("nonexistent")))
 }
+
+func TestGateOverrides(t *testing.T) {
+	pc := &PipelineConfig{
+		DefaultRunner: "claude",
+		DefaultModel:  "gpt-4",
+		Stages: map[protocol.Stage]StageConfig{
+			"a": {
+				Runner: "gemini",
+				Model:  "pro",
+				Gate: &GateConfig{
+					Prompt: "gp.md",
+				},
+			},
+			"b": {
+				Runner: "gemini",
+				Model:  "pro",
+				Gate: &GateConfig{
+					Prompt: "gp.md",
+					Runner: "codex",
+					Model:  "gpt-3.5",
+				},
+			},
+		},
+	}
+
+	eng := New(nil)
+	gateRunner := eng.GateRunner(pc)
+	gateModel := eng.GateModel(pc)
+
+	// Stage a gate falls back to stage runner/model.
+	assert.Equal(t, "gemini", gateRunner(protocol.Stage("a")))
+	assert.Equal(t, "pro", gateModel(protocol.Stage("a")))
+
+	// Stage b gate uses its own overrides.
+	assert.Equal(t, "codex", gateRunner(protocol.Stage("b")))
+	assert.Equal(t, "gpt-3.5", gateModel(protocol.Stage("b")))
+
+	// Non-existent stage falls back to defaults via StageRunner/StageModel.
+	assert.Equal(t, "claude", gateRunner(protocol.Stage("nonexistent")))
+	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("nonexistent")))
+}

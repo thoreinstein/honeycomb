@@ -341,6 +341,24 @@ func TestParsePipelineFile_InvalidTOML(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestParsePipelineFile_GateOverrides(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+prompt = "p.md"
+[stages.a.gate]
+prompt = "gp.md"
+runner = "gemini"
+model = "pro"
+`)
+	pt, err := parsePipelineFile(data)
+	require.NoError(t, err)
+	assert.Equal(t, "gemini", pt.Stages["a"].Gate.Runner)
+	assert.Equal(t, "pro", pt.Stages["a"].Gate.Model)
+}
+
 func TestDecodeStringOrStrings(t *testing.T) {
 	tests := []struct {
 		name    string

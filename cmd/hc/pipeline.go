@@ -123,6 +123,8 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 		WithMaxRetries(eng.MaxRetries(pc)).
 		WithStageRunner(eng.StageRunner(pc)).
 		WithStageModel(eng.StageModel(pc)).
+		WithGateRunner(eng.GateRunner(pc)).
+		WithGateModel(eng.GateModel(pc)).
 		WithStagePrompt(eng.StagePrompt(pc)).
 		WithGatePrompt(eng.GatePrompt(pc)).
 		WithGateMode(eng.GateMode(pc))

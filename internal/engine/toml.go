@@ -62,6 +62,8 @@ type gateTOML struct {
 	Mode        string `toml:"mode"`
 	Prompt      string `toml:"prompt"`
 	Description string `toml:"description"`
+	Runner      string `toml:"runner"`
+	Model       string `toml:"model"`
 }
 
 // routingTOML is a conditional transition rule evaluated by the workflow engine

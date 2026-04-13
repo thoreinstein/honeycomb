@@ -48,6 +48,8 @@ type GateConfig struct {
 	Mode        string
 	Prompt      string
 	Description string
+	Runner      string
+	Model       string
 }
 
 // RoutingRule defines a conditional routing edge from a stage.
