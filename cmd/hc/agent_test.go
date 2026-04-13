@@ -171,6 +171,11 @@ func TestStripHookNoise(t *testing.T) {
 			"## Goal\nContent\n\n<hook_context>\nprivate stuff\n</hook_context>\nCreated execution plan for SessionEnd\nHook execution for SessionEnd successful.",
 			"## Goal\nContent",
 		},
+		{
+			"unknown preamble with markdown header",
+			"This is some conversational preamble that is not in the prefix list.\n\n## Real Content\nThis is the content.",
+			"## Real Content\nThis is the content.",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

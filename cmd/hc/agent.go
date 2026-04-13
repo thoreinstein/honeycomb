@@ -210,17 +210,37 @@ var hookNoisePrefixes = []string{
 	"Loaded private topic index",
 }
 
-// stripHookNoise removes runner hook diagnostic lines and <hook_context> XML
-// blocks from captured output. These are emitted to stdout by some runners
-// (notably Gemini) and corrupt stage article bodies.
+// stripHookNoise removes runner hook diagnostic lines, conversational preambles,
+// and <hook_context> XML blocks from captured output. It identifies the start of
+// structured content (like a markdown header) and trims everything before it.
+// If no structured start is found, it falls back to removing known noisy prefixes.
 func stripHookNoise(output string) string {
 	lines := strings.Split(output, "\n")
-	clean := make([]string, 0, len(lines))
+
+	// Try to find the start of structured content (a markdown header).
+	contentStartIndex := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			contentStartIndex = i
+			break
+		}
+	}
+
+	var relevantLines []string
+	if contentStartIndex != -1 {
+		// If a header is found, start from there.
+		relevantLines = lines[contentStartIndex:]
+	} else {
+		// Otherwise, use all lines (fallback to old behavior).
+		relevantLines = lines
+	}
+
+	clean := make([]string, 0, len(relevantLines))
 	inHookContext := false
-	for _, line := range lines {
+	for _, line := range relevantLines {
 		trimmed := strings.TrimSpace(line)
 
-		// Skip <hook_context>...</hook_context> blocks.
+		// Always skip <hook_context> blocks.
 		if strings.HasPrefix(trimmed, "<hook_context>") {
 			inHookContext = true
 		}
@@ -231,7 +251,8 @@ func stripHookNoise(output string) string {
 			continue
 		}
 
-		// Skip lines matching known hook diagnostic prefixes.
+		// Strip known noisy prefixes. This is useful for trailing noise even
+		// when we've found the content start, and for the fallback case.
 		skip := false
 		for _, prefix := range hookNoisePrefixes {
 			if strings.HasPrefix(trimmed, prefix) {
@@ -239,6 +260,7 @@ func stripHookNoise(output string) string {
 				break
 			}
 		}
+
 		if !skip {
 			clean = append(clean, line)
 		}
