@@ -830,8 +830,8 @@ func TestSubmit_WithTicketFetcher(t *testing.T) {
 	assert.Contains(t, poster.posted, "Users cannot login with valid credentials.")
 	assert.Contains(t, poster.posted, "## Acceptance Criteria")
 	assert.Contains(t, poster.posted, "- Login works")
-	// Seed article should use StatusAssigned, not StatusComplete.
-	assert.Contains(t, poster.posted, "X-Honeycomb-Status: assigned")
+	// Seed article should use StatusSubmitted, not StatusComplete.
+	assert.Contains(t, poster.posted, "X-Honeycomb-Status: submitted")
 }
 
 func TestSubmit_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {

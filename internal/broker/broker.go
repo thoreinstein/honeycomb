@@ -352,7 +352,7 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 			Stage:      b.entry,
 			RunID:      taskID,
 			TicketID:   ticketID,
-			Status:     protocol.StatusAssigned,
+			Status:     protocol.StatusSubmitted,
 			Repo:       b.substrateConfig.Repo,
 			Body:       ticketBody,
 		}
