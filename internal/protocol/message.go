@@ -29,7 +29,7 @@ const (
 	StageCompound  Stage = "compound"
 )
 
-// Status represents the outcome of a stage execution.
+// Status represents the lifecycle state of a task or stage article.
 type Status string
 
 const (

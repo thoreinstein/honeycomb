@@ -399,6 +399,30 @@ func TestFormatArticle_AssignedStatus(t *testing.T) {
 	assert.Contains(t, formatted, "X-Honeycomb-Status: assigned")
 }
 
+func TestFormatParseArticle_SubmittedStatus(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Task run-abc123: ticket-42",
+		MessageID:  "<test-submitted@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusSubmitted,
+		Repo:       "test",
+		Body:       "# Task\n\nTicket: ticket-42\n",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Status: submitted")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Equal(t, StatusSubmitted, parsed.Status)
+}
+
 func TestFormatParseArticle_AssignmentHeaders(t *testing.T) {
 	a := Article{
 		From:       "broker@honeycomb.local",

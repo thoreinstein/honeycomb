@@ -340,7 +340,7 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 	}
 	t.TicketBody = ticketBody
 
-	// Post initial NNTP article for the first stage.
+	// Post seed article for task intake (distinct from stage assignments).
 	if b.poster != nil && b.substrateConfig.Repo != "" {
 		msgID := protocol.NewMessageID()
 		article := protocol.Article{
