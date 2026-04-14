@@ -33,9 +33,10 @@ const (
 type Status string
 
 const (
-	StatusComplete Status = "complete"
-	StatusFailed   Status = "failed"
-	StatusAssigned Status = "assigned"
+	StatusComplete  Status = "complete"
+	StatusFailed    Status = "failed"
+	StatusAssigned  Status = "assigned"
+	StatusSubmitted Status = "submitted"
 )
 
 // NNTP custom header names.

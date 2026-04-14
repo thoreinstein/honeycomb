@@ -7,9 +7,10 @@ import (
 
 // validStatuses maps status strings to their typed constant for validation.
 var validStatuses = map[string]Status{
-	string(StatusComplete): StatusComplete,
-	string(StatusFailed):   StatusFailed,
-	string(StatusAssigned): StatusAssigned,
+	string(StatusComplete):  StatusComplete,
+	string(StatusFailed):    StatusFailed,
+	string(StatusAssigned):  StatusAssigned,
+	string(StatusSubmitted): StatusSubmitted,
 }
 
 // FormatArticle formats an Article into an RFC 2822-compliant NNTP article.
