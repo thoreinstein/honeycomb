@@ -93,29 +93,29 @@ type Broker struct {
 	stageCmd        StageCommand
 	gateCmd         GateCommand
 	store           RunStore
-	coord           coordinator.Coordinator     // optional LLM routing on failure
-	evaluator       RouteEvaluator              // optional deterministic routing rules
-	submitCh        chan struct{}               // signals Run to dispatch newly queued tasks
-	failed          int                         // count of tasks that reached FAILED state
-	worktreeStages  map[protocol.Stage]bool     // stages with worktree = true
-	worktreeMgr     *worktree.Manager           // optional worktree manager
-	worktrees       map[string]string           // taskID → worktree branch (for cleanup)
-	substrateConfig SubstrateConfig             // substrate connection addresses for stage env vars
-	poster          NNTPPoster                  // optional NNTP poster for initial task articles
-	fetcher         NNTPFetcher                 // optional NNTP fetcher for verdict-aware routing
-	ticketFetcher   TicketFetcher               // optional ticket metadata fetcher
-	maxRetries      func(protocol.Stage) int    // optional: max gate retries per stage
-	gateResultIDs   map[string]string                          // taskID → pre-generated result message-ID for current gate
-	stageResultIDs  map[string]string                          // taskID → pre-generated result message-ID for current stage
-	stageInputIDs   map[string]map[protocol.Stage]string       // taskID → stage → parent msg-ID used as input (first dispatch only)
-	stageRunner     func(protocol.Stage) string // resolves runner name per stage
-	stageModel      func(protocol.Stage) string // resolves model name per stage
-	gateRunner      func(protocol.Stage) string // resolves gate runner name per stage
-	gateModel       func(protocol.Stage) string // resolves gate model name per stage
-	stagePrompt     func(protocol.Stage) string // resolves prompt path per stage
-	gatePrompt      func(protocol.Stage) string // resolves gate prompt path per stage
-	gateMode        func(protocol.Stage) string // resolves gate mode per stage
-	observers       []*Observer                 // optional event observers for TUI
+	coord           coordinator.Coordinator              // optional LLM routing on failure
+	evaluator       RouteEvaluator                       // optional deterministic routing rules
+	submitCh        chan struct{}                        // signals Run to dispatch newly queued tasks
+	failed          int                                  // count of tasks that reached FAILED state
+	worktreeStages  map[protocol.Stage]bool              // stages with worktree = true
+	worktreeMgr     *worktree.Manager                    // optional worktree manager
+	worktrees       map[string]string                    // taskID → worktree branch (for cleanup)
+	substrateConfig SubstrateConfig                      // substrate connection addresses for stage env vars
+	poster          NNTPPoster                           // optional NNTP poster for initial task articles
+	fetcher         NNTPFetcher                          // optional NNTP fetcher for verdict-aware routing
+	ticketFetcher   TicketFetcher                        // optional ticket metadata fetcher
+	maxRetries      func(protocol.Stage) int             // optional: max gate retries per stage
+	gateResultIDs   map[string]string                    // taskID → pre-generated result message-ID for current gate
+	stageResultIDs  map[string]string                    // taskID → pre-generated result message-ID for current stage
+	stageInputIDs   map[string]map[protocol.Stage]string // taskID → stage → parent msg-ID used as input (first dispatch only)
+	stageRunner     func(protocol.Stage) string          // resolves runner name per stage
+	stageModel      func(protocol.Stage) string          // resolves model name per stage
+	gateRunner      func(protocol.Stage) string          // resolves gate runner name per stage
+	gateModel       func(protocol.Stage) string          // resolves gate model name per stage
+	stagePrompt     func(protocol.Stage) string          // resolves prompt path per stage
+	gatePrompt      func(protocol.Stage) string          // resolves gate prompt path per stage
+	gateMode        func(protocol.Stage) string          // resolves gate mode per stage
+	observers       []*Observer                          // optional event observers for TUI
 }
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
