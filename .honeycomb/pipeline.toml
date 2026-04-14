@@ -12,6 +12,7 @@ max_retries = 2
 description = "Rough idea into well-formed spec"
 prompt = ".honeycomb/prompts/refine.md"
 runner = "gemini"
+model = "gemini-2.5-pro"
 on_success = "analyze"
 
 [stages.refine.gate]
@@ -22,12 +23,14 @@ description = "Validate spec completeness and clarity"
 description = "Deep analysis and task breakdown"
 prompt = ".honeycomb/prompts/analyze.md"
 runner = "gemini"
+model = "gemini-2.5-pro"
 on_success = "implement"
 
 [stages.implement]
 description = "Code implementation"
 prompt = ".honeycomb/prompts/implement.md"
 runner = "gemini"
+model = "gemini-2.5-pro"
 on_success = "review"
 worktree = true
 
