@@ -9,19 +9,19 @@ import (
 
 // Task tracks a pipeline run through its lifecycle states.
 type Task struct {
-	ID          string
-	TicketID    string
-	State       State
-	Stage       protocol.Stage
-	Stages      []protocol.Stage
-	Successors  map[protocol.Stage]protocol.Stage // on_success DAG edges
-	RetryCount  int
+	ID            string
+	TicketID      string
+	State         State
+	Stage         protocol.Stage
+	Stages        []protocol.Stage
+	Successors    map[protocol.Stage]protocol.Stage // on_success DAG edges
+	RetryCount    int
 	ParentMsgID   string
 	FeedbackMsgID string // review/gate feedback article (backward routing only)
 	TicketBody    string // formatted ticket content, set before dispatch
-	History     []Transition
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	History       []Transition
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // NewTask creates a task in QUEUED state at the first stage.

@@ -78,7 +78,9 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	feedbackMsgID := assignment.Feedback
 	if feedbackMsgID != "" {
 		feedback, fbErr := fetchInput(nntpAddr, feedbackMsgID)
-		if fbErr == nil && strings.TrimSpace(feedback) != "" {
+		if fbErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to fetch feedback %s: %v\n", feedbackMsgID, fbErr)
+		} else if strings.TrimSpace(feedback) != "" {
 			input = "## Review Feedback\n\nThe previous attempt was reviewed and rejected. Address the following feedback:\n\n" + feedback + "\n\n---\n\n" + input
 		}
 	}

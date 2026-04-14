@@ -586,9 +586,6 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		Body:       body,
 	}
 
-	// Clear single-use feedback after encoding into the article.
-	t.FeedbackMsgID = ""
-
 	formatted, err := protocol.FormatArticle(article)
 	if err != nil {
 		return "", fmt.Errorf("format assignment article: %w", err)
@@ -598,6 +595,9 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	if postErr != nil {
 		return "", fmt.Errorf("post assignment article: %w", postErr)
 	}
+
+	// Clear single-use feedback only after successful post.
+	t.FeedbackMsgID = ""
 
 	return assignmentMsgID, nil
 }
@@ -617,6 +617,7 @@ func (b *Broker) restoreStageInput(t *task.Task, target protocol.Stage, feedback
 	}
 	// No recorded input — first time this stage runs via routing.
 	t.ParentMsgID = feedbackID
+	t.FeedbackMsgID = ""
 }
 
 // formatTicketContent generates a human-readable Markdown body from ticket metadata.
