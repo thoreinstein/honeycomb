@@ -948,24 +948,32 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 	// 4. Review Gate (2nd) -> Rejected (Retries exhausted)
 
 	implementAssignments := 0
-	var firstGateResultID string
+	var firstImplementParent string
 	var secondImplementParent string
+	var secondImplementFeedback string
+	var firstGateResultID string
 
 	for _, article := range poster.history {
 		if strings.Contains(article, "[implement]") && strings.Contains(article, "Status: assigned") {
 			implementAssignments++
-			if implementAssignments == 2 {
-				// Extract Parent from second implement assignment
-				for _, line := range strings.Split(article, "\n") {
-					line = strings.TrimSpace(line)
-					if strings.HasPrefix(strings.ToLower(line), "x-honeycomb-parent:") {
-						secondImplementParent = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+			for _, line := range strings.Split(article, "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(strings.ToLower(line), "x-honeycomb-parent:") {
+					parent := strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+					if implementAssignments == 1 {
+						firstImplementParent = parent
+					} else {
+						secondImplementParent = parent
+					}
+				}
+				if strings.HasPrefix(strings.ToLower(line), "x-honeycomb-feedback:") {
+					if implementAssignments == 2 {
+						secondImplementFeedback = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 					}
 				}
 			}
 		}
 		if strings.Contains(article, "gate-review") {
-			// Extract Result-ID (which becomes the parent for the loopback)
 			for _, line := range strings.Split(article, "\n") {
 				line = strings.TrimSpace(line)
 				if strings.HasPrefix(strings.ToLower(line), "x-honeycomb-result-id:") {
@@ -978,8 +986,10 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 	}
 
 	assert.Equal(t, 2, implementAssignments, "Implement should be assigned twice")
+	assert.NotEmpty(t, firstImplementParent, "First implement should have a parent")
 	assert.NotEmpty(t, firstGateResultID, "Should have a gate result ID")
-	assert.Equal(t, firstGateResultID, secondImplementParent, "Second implement assignment should point back to gate feedback")
+	assert.Equal(t, firstImplementParent, secondImplementParent, "Second implement should get same original input as first")
+	assert.Equal(t, firstGateResultID, secondImplementFeedback, "Second implement should carry gate feedback in Feedback header")
 }
 
 func TestRun_WorktreeStage_CleanupOnStartFailure(t *testing.T) {

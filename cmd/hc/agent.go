@@ -73,6 +73,16 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		return fmt.Errorf("fetch input: %w", err)
 	}
 
+	// 2a. If there's feedback from a prior rejection (backward routing),
+	// fetch it and prepend to the input so the runner sees both.
+	feedbackMsgID := assignment.Feedback
+	if feedbackMsgID != "" {
+		feedback, fbErr := fetchInput(nntpAddr, feedbackMsgID)
+		if fbErr == nil && strings.TrimSpace(feedback) != "" {
+			input = "## Review Feedback\n\nThe previous attempt was reviewed and rejected. Address the following feedback:\n\n" + feedback + "\n\n---\n\n" + input
+		}
+	}
+
 	// 2b. Fail fast if a parent exists but produced no content.
 	// An empty parent body means the prior stage completed without output,
 	// which would cause this stage to run blind.

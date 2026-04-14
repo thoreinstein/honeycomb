@@ -16,8 +16,9 @@ type Task struct {
 	Stages      []protocol.Stage
 	Successors  map[protocol.Stage]protocol.Stage // on_success DAG edges
 	RetryCount  int
-	ParentMsgID string
-	TicketBody  string // formatted ticket content, set before dispatch
+	ParentMsgID   string
+	FeedbackMsgID string // review/gate feedback article (backward routing only)
+	TicketBody    string // formatted ticket content, set before dispatch
 	History     []Transition
 	CreatedAt   time.Time
 	UpdatedAt   time.Time

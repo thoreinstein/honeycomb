@@ -105,8 +105,9 @@ type Broker struct {
 	fetcher         NNTPFetcher                 // optional NNTP fetcher for verdict-aware routing
 	ticketFetcher   TicketFetcher               // optional ticket metadata fetcher
 	maxRetries      func(protocol.Stage) int    // optional: max gate retries per stage
-	gateResultIDs   map[string]string           // taskID → pre-generated result message-ID for current gate
-	stageResultIDs  map[string]string           // taskID → pre-generated result message-ID for current stage
+	gateResultIDs   map[string]string                          // taskID → pre-generated result message-ID for current gate
+	stageResultIDs  map[string]string                          // taskID → pre-generated result message-ID for current stage
+	stageInputIDs   map[string]map[protocol.Stage]string       // taskID → stage → parent msg-ID used as input (first dispatch only)
 	stageRunner     func(protocol.Stage) string // resolves runner name per stage
 	stageModel      func(protocol.Stage) string // resolves model name per stage
 	gateRunner      func(protocol.Stage) string // resolves gate runner name per stage
@@ -136,6 +137,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		worktrees:      make(map[string]string),
 		gateResultIDs:  make(map[string]string),
 		stageResultIDs: make(map[string]string),
+		stageInputIDs:  make(map[string]map[protocol.Stage]string),
 	}
 }
 
@@ -477,6 +479,7 @@ func (b *Broker) Run(ctx context.Context) error {
 					delete(b.tasks, id)
 					delete(b.stageResultIDs, id)
 					delete(b.gateResultIDs, id)
+					delete(b.stageInputIDs, id)
 				}
 			}
 			b.mu.Unlock()
@@ -553,6 +556,15 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 
 	body := t.TicketBody // set during Submit, before task enters broker maps
 
+	// Record what input this stage was first dispatched with, so backward
+	// routing can restore the original input instead of threading feedback.
+	if b.stageInputIDs[t.ID] == nil {
+		b.stageInputIDs[t.ID] = make(map[protocol.Stage]string)
+	}
+	if _, exists := b.stageInputIDs[t.ID][t.Stage]; !exists {
+		b.stageInputIDs[t.ID][t.Stage] = t.ParentMsgID
+	}
+
 	article := protocol.Article{
 		From:       fmt.Sprintf("broker@%s", protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(b.substrateConfig.Repo, t.Stage),
@@ -570,8 +582,12 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		Runner:     runner,
 		Model:      model,
 		Branch:     branch,
+		Feedback:   t.FeedbackMsgID,
 		Body:       body,
 	}
+
+	// Clear single-use feedback after encoding into the article.
+	t.FeedbackMsgID = ""
 
 	formatted, err := protocol.FormatArticle(article)
 	if err != nil {
@@ -584,6 +600,23 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	}
 
 	return assignmentMsgID, nil
+}
+
+// restoreStageInput sets the task's ParentMsgID to the target stage's original
+// input (from stageInputIDs) and carries the rejection/feedback article as
+// FeedbackMsgID. If no recorded input exists for the target stage, the feedback
+// article becomes the parent (first-time dispatch, no original to restore).
+// Must be called with b.mu held.
+func (b *Broker) restoreStageInput(t *task.Task, target protocol.Stage, feedbackID string) {
+	if inputs, ok := b.stageInputIDs[t.ID]; ok {
+		if origInput, ok := inputs[target]; ok {
+			t.ParentMsgID = origInput
+			t.FeedbackMsgID = feedbackID
+			return
+		}
+	}
+	// No recorded input — first time this stage runs via routing.
+	t.ParentMsgID = feedbackID
 }
 
 // formatTicketContent generates a human-readable Markdown body from ticket metadata.
@@ -929,6 +962,7 @@ func (b *Broker) pruneTask(ctx context.Context, taskID string) {
 		delete(b.tasks, taskID)
 		delete(b.stageResultIDs, taskID)
 		delete(b.gateResultIDs, taskID)
+		delete(b.stageInputIDs, taskID)
 		delete(b.worktrees, taskID)
 		// NOTE: we DO NOT call cleanupWorktree here because project convention
 		// is to persist worktrees for terminal tasks so users can inspect them.
@@ -1005,10 +1039,6 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					if fetchErr == nil && art.Verdict() == "FAIL" {
 						logger.InfoContext(ctx, "gate approved a FAIL verdict, triggering failure routing",
 							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
-						// Set parent to the review's actual result so the
-						// re-routed implement stage receives the code review
-						// with FAIL findings, not the gate meta-review.
-						t.ParentMsgID = resultID
 						event.ExitCode = 1 // synthetic non-zero for routing rule consistency
 
 						// Transition to failed first, then try routing inline
@@ -1025,6 +1055,9 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 								if err := t.Transition(task.EventRouteDecision); err == nil {
 									b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 									if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(target)); err == nil {
+										// Backward routing: restore target stage's
+										// original input and carry the review as feedback.
+										b.restoreStageInput(t, target, resultID)
 										b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 										logger.InfoContext(ctx, "verdict routing rule matched",
 											hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
@@ -1065,14 +1098,15 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			if t.RetryCount < maxRetries && b.evaluator != nil {
 				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
 				if matched {
-					if resultID, ok := b.gateResultIDs[t.ID]; ok {
-						t.ParentMsgID = resultID
-					}
+					feedbackID := b.gateResultIDs[t.ID]
 					fromStage := t.Stage
 					if err := t.Transition(task.EventRouteDecision); err == nil {
 						b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: fromStage, ExitCode: event.ExitCode, GateResult: "rejected", GateMessageID: gateID, RetryCount: t.RetryCount, Timestamp: time.Now()})
 						b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
 						if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(target)); err == nil {
+							// Backward routing: restore target stage's
+							// original input and carry the gate feedback.
+							b.restoreStageInput(t, target, feedbackID)
 							b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 							logger.InfoContext(ctx, "gate routing rule matched",
 								hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
@@ -1150,6 +1184,9 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					t.Transition(task.EventStageFailed) //nolint:errcheck
 					// EventTaskFailed emitted by terminal prune path.
 				} else {
+					// Backward routing: restore target stage's original input.
+					feedbackID := b.stageResultIDs[t.ID]
+					b.restoreStageInput(t, target, feedbackID)
 					b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
 					logger.InfoContext(ctx, "routing rule matched",
 						hclog.KeyRunID, t.ID,
@@ -1298,6 +1335,9 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 		t.Transition(task.EventStageFailed) //nolint:errcheck
 		// EventTaskFailed emitted by terminal prune path.
 	} else {
+		// Backward routing: restore target stage's original input.
+		feedbackID := b.stageResultIDs[t.ID]
+		b.restoreStageInput(t, decision.TargetStage, feedbackID)
 		b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: req.FailedStage, Timestamp: time.Now()})
 		logger.InfoContext(ctx, "coordinator routed task",
 			hclog.KeyRunID, t.ID,

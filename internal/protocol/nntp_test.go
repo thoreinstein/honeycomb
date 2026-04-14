@@ -502,6 +502,55 @@ func TestFormatParseArticle_ModelHeader(t *testing.T) {
 	assert.Equal(t, "gpt-4", parsed.Model)
 }
 
+func TestFormatParseArticle_FeedbackHeader(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.implement",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-feedback@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageImplement,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Feedback:   "<review-result@honeycomb.local>",
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Feedback: <review-result@honeycomb.local>")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Equal(t, "<review-result@honeycomb.local>", parsed.Feedback)
+}
+
+func TestFormatParseArticle_FeedbackHeader_OmittedWhenEmpty(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.implement",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-no-feedback@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageImplement,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.NotContains(t, formatted, "X-Honeycomb-Feedback")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Empty(t, parsed.Feedback)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 	a := Article{
 		From:       "refine@honeycomb.local",
