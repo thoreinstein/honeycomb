@@ -176,6 +176,11 @@ func TestStripHookNoise(t *testing.T) {
 			"This is some conversational preamble that is not in the prefix list.\n\n## Real Content\nThis is the content.",
 			"## Real Content\nThis is the content.",
 		},
+		{
+			"shebang is not a markdown header",
+			"#!/bin/bash\necho hello\n## Actual Header\nContent here.",
+			"## Actual Header\nContent here.",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

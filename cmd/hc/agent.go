@@ -210,6 +210,17 @@ var hookNoisePrefixes = []string{
 	"Loaded private topic index",
 }
 
+// isMarkdownHeader returns true if the line is a markdown heading (1-6 '#'
+// followed by a space). This avoids false positives on shebangs, #include, etc.
+func isMarkdownHeader(line string) bool {
+	for i := 0; i < len(line) && i < 6; i++ {
+		if line[i] != '#' {
+			return i > 0 && i < len(line) && line[i] == ' '
+		}
+	}
+	return false
+}
+
 // stripHookNoise removes runner hook diagnostic lines, conversational preambles,
 // and <hook_context> XML blocks from captured output. It identifies the start of
 // structured content (like a markdown header) and trims everything before it.
@@ -220,7 +231,7 @@ func stripHookNoise(output string) string {
 	// Try to find the start of structured content (a markdown header).
 	contentStartIndex := -1
 	for i, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+		if isMarkdownHeader(strings.TrimSpace(line)) {
 			contentStartIndex = i
 			break
 		}
@@ -266,7 +277,7 @@ func stripHookNoise(output string) string {
 		}
 	}
 
-	return strings.TrimSpace(strings.Join(clean, "\n"))
+	return strings.TrimRight(strings.Join(clean, "\n"), "\r\n")
 }
 
 // buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
