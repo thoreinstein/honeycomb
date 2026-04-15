@@ -247,17 +247,25 @@ func isMarkdownHeader(line string) bool {
 	return false
 }
 
+// isVerdictLine returns true if the line contains a VERDICT: marker.
+// These are pipeline control lines that must survive noise stripping.
+func isVerdictLine(line string) bool {
+	return strings.Contains(strings.ToUpper(strings.TrimSpace(line)), "VERDICT:")
+}
+
 // stripHookNoise removes runner hook diagnostic lines, conversational preambles,
 // and <hook_context> XML blocks from captured output. It identifies the start of
-// structured content (like a markdown header) and trims everything before it.
-// If no structured start is found, it falls back to removing known noisy prefixes.
+// structured content (like a markdown header or VERDICT line) and trims everything
+// before it. If no structured start is found, it falls back to removing known
+// noisy prefixes.
 func stripHookNoise(output string) string {
 	lines := strings.Split(output, "\n")
 
-	// Try to find the start of structured content (a markdown header).
+	// Try to find the start of structured content (a markdown header or verdict).
 	contentStartIndex := -1
 	for i, line := range lines {
-		if isMarkdownHeader(strings.TrimSpace(line)) {
+		trimmed := strings.TrimSpace(line)
+		if isMarkdownHeader(trimmed) || isVerdictLine(trimmed) {
 			contentStartIndex = i
 			break
 		}

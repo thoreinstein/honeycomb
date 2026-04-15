@@ -195,6 +195,16 @@ func TestStripHookNoise(t *testing.T) {
 			"## Goal\nContent",
 		},
 		{
+			"verdict before markdown header preserved",
+			"Some preamble\n\nVERDICT: FAIL\n\n## Deficiencies\nSomething is wrong.",
+			"VERDICT: FAIL\n\n## Deficiencies\nSomething is wrong.",
+		},
+		{
+			"verdict pass preserved",
+			"Let me review this.\n\nVERDICT: PASS\n\nLooks good.",
+			"VERDICT: PASS\n\nLooks good.",
+		},
+		{
 			"unknown preamble with markdown header",
 			"This is some conversational preamble that is not in the prefix list.\n\n## Real Content\nThis is the content.",
 			"## Real Content\nThis is the content.",
