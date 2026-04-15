@@ -615,24 +615,26 @@ func TestPostAssignment_WithModel(t *testing.T) {
 	assert.Contains(t, poster.posted, "X-Honeycomb-Model: opus")
 }
 
-func TestDispatchGate_FallsBackToStageRunner(t *testing.T) {
+func TestDispatchGate_DoesNotInheritStageRunner(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
 		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "codex" }).
+		WithGateRunner(func(_ protocol.Stage) string { return "claude" }).
 		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" }).
 		WithGatePrompt(func(_ protocol.Stage) string { return "/path/to/gate.md" })
-	// No WithGateRunner — should fall back to stage runner.
 
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageReview, defaultStages, nil)
 	tsk.State = task.StateRunning
 
 	b.dispatchGate(context.Background(), tsk, "hc", []string{"agent"}, process.Event{}, slog.Default())
 
-	assert.Contains(t, poster.posted, "X-Honeycomb-Runner: codex",
-		"gate should inherit stage runner when no gate runner configured")
+	assert.Contains(t, poster.posted, "X-Honeycomb-Runner: claude",
+		"gate must use its own runner, not the stage runner")
+	assert.NotContains(t, poster.posted, "X-Honeycomb-Runner: codex",
+		"gate must never inherit stage runner")
 }
 
 func TestPostAssignment_NoPoster_ReturnsError(t *testing.T) {
@@ -928,6 +930,9 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 			return "stage-prompt.md"
 		}).
 		WithStageRunner(func(stage protocol.Stage) string {
+			return "claude"
+		}).
+		WithGateRunner(func(stage protocol.Stage) string {
 			return "claude"
 		})
 

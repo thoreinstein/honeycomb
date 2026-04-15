@@ -706,28 +706,20 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	resultID := protocol.NewMessageID()
 	b.gateResultIDs[t.ID] = resultID
 
-	// Resolve gate runner and prompt.
-	// Fall back to the stage runner when no explicit gate runner is configured.
+	// Resolve gate runner, model, and endpoint.
+	// The engine's Gate* functions handle fallback to pipeline defaults —
+	// gates never inherit from the stage they review.
 	gateRunner := ""
 	if b.gateRunner != nil {
 		gateRunner = b.gateRunner(t.Stage)
-	}
-	if gateRunner == "" && b.stageRunner != nil {
-		gateRunner = b.stageRunner(t.Stage)
 	}
 	gateModel := ""
 	if b.gateModel != nil {
 		gateModel = b.gateModel(t.Stage)
 	}
-	if gateModel == "" && b.stageModel != nil {
-		gateModel = b.stageModel(t.Stage)
-	}
 	gateEndpoint := ""
 	if b.gateEndpoint != nil {
 		gateEndpoint = b.gateEndpoint(t.Stage)
-	}
-	if gateEndpoint == "" && b.stageEndpoint != nil {
-		gateEndpoint = b.stageEndpoint(t.Stage)
 	}
 	gatePromptPath := ""
 	if b.gatePrompt != nil {
