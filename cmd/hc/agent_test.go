@@ -236,13 +236,13 @@ func TestCallOpenAI(t *testing.T) {
 
 	var receivedBody map[string]interface{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/chat/completions", r.URL.Path)
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
 		assert.Equal(t, "POST", r.Method)
 
-		json.NewDecoder(r.Body).Decode(&receivedBody) //nolint:errcheck
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&receivedBody))
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]interface{}{
 			"id":      "chatcmpl-test",
 			"object":  "chat.completion",
 			"created": 1700000000,
@@ -257,11 +257,11 @@ func TestCallOpenAI(t *testing.T) {
 					"finish_reason": "stop",
 				},
 			},
-		}) //nolint:errcheck
+		}))
 	}))
 	defer server.Close()
 
-	result, err := callOpenAI(context.Background(), server.URL, "test-model", promptPath, "test input")
+	result, err := callOpenAI(context.Background(), server.URL+"/v1", "test-model", promptPath, "test input")
 	require.NoError(t, err)
 	assert.Equal(t, "## Result\n\nHere is the output.", result)
 

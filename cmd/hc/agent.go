@@ -119,7 +119,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+oerr.Error(), protocol.StatusFailed) //nolint:errcheck
 			return fmt.Errorf("runner %s: %w", runner, oerr)
 		}
-		output = result
+		output = stripHookNoise(result)
 	} else {
 		cmd, cerr := buildAgentCommand(ctx, runner, model, promptPath, input)
 		if cerr != nil {
