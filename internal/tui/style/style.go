@@ -1,36 +1,104 @@
 // Package style provides shared lipgloss styles for the Honeycomb TUI.
+// Colors are resolved at init time using LightDark to adapt to the
+// terminal's background color.
 package style
 
-import "charm.land/lipgloss/v2"
+import (
+	"image/color"
+	"os"
 
-var (
+	"charm.land/lipgloss/v2"
+)
+
+// Theme holds the semantic colors for the TUI.
+type Theme struct {
+	Primary   color.Color // user messages, focused borders
+	Accent    color.Color // success, coordinators, approved gates
+	Warning   color.Color // running stages, waiting gates
+	Danger    color.Color // failures, rejected gates
+	Muted     color.Color // system messages, separators, pending
+	Subtle    color.Color // aborted stages
+	Highlight color.Color // gated stages
+}
+
+var currentTheme Theme
+
+func init() {
+	hasDark := lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
+	ld := lipgloss.LightDark(hasDark)
+
+	currentTheme = Theme{
+		Primary:   ld(lipgloss.Color("#1A5FB4"), lipgloss.Color("#62A0EA")),
+		Accent:    ld(lipgloss.Color("#26A269"), lipgloss.Color("#57E389")),
+		Warning:   ld(lipgloss.Color("#C88800"), lipgloss.Color("#F8E45C")),
+		Danger:    ld(lipgloss.Color("#C01C28"), lipgloss.Color("#ED333B")),
+		Muted:     ld(lipgloss.Color("#77767B"), lipgloss.Color("#9A9996")),
+		Subtle:    ld(lipgloss.Color("#9A9996"), lipgloss.Color("#77767B")),
+		Highlight: ld(lipgloss.Color("#A347BA"), lipgloss.Color("#C061CB")),
+	}
+
+	initStyles()
+}
+
+// CurrentTheme returns the resolved theme for direct color access.
+func CurrentTheme() Theme { return currentTheme }
+
+func initStyles() {
 	// Message roles.
-	UserStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("12")) // blue
-	SystemStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))  // gray
-	CoordinatorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("10")) // green
+	UserStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
+	SystemStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
+	CoordinatorStyle = lipgloss.NewStyle().Foreground(currentTheme.Accent)
 
 	// Input area.
-	SeparatorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	SeparatorStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
 
 	// Pipeline stage states.
-	StagePendingStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))   // gray
-	StageRunningStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))  // yellow
-	StageCompletedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))  // green
-	StageFailedStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))   // red
-	StageAbortedStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("244")) // dimmed gray
-	StageGatedStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("13"))  // magenta
-	StageSelectedStyle  = lipgloss.NewStyle().Bold(true).Reverse(true)
+	StagePendingStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
+	StageRunningStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning)
+	StageCompletedStyle = lipgloss.NewStyle().Foreground(currentTheme.Accent)
+	StageFailedStyle = lipgloss.NewStyle().Foreground(currentTheme.Danger)
+	StageAbortedStyle = lipgloss.NewStyle().Foreground(currentTheme.Subtle)
+	StageGatedStyle = lipgloss.NewStyle().Foreground(currentTheme.Highlight)
+	StageSelectedStyle = lipgloss.NewStyle().Bold(true).Reverse(true)
 
 	// Gate indicators.
-	GateApprovedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("10")) // green
-	GateRejectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))  // red
-	GateWaitingStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("11")) // yellow
+	GateApprovedStyle = lipgloss.NewStyle().Foreground(currentTheme.Accent)
+	GateRejectedStyle = lipgloss.NewStyle().Foreground(currentTheme.Danger)
+	GateWaitingStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning)
 
 	// Panel borders.
 	PanelBorderStyle = lipgloss.NewStyle().
-				BorderStyle(lipgloss.RoundedBorder()).
-				BorderForeground(lipgloss.Color("8"))
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Muted)
 	PanelFocusedBorderStyle = lipgloss.NewStyle().
-				BorderStyle(lipgloss.RoundedBorder()).
-				BorderForeground(lipgloss.Color("12"))
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Primary)
+}
+
+var (
+	// Message roles.
+	UserStyle        lipgloss.Style
+	SystemStyle      lipgloss.Style
+	CoordinatorStyle lipgloss.Style
+
+	// Input area.
+	SeparatorStyle lipgloss.Style
+
+	// Pipeline stage states.
+	StagePendingStyle   lipgloss.Style
+	StageRunningStyle   lipgloss.Style
+	StageCompletedStyle lipgloss.Style
+	StageFailedStyle    lipgloss.Style
+	StageAbortedStyle   lipgloss.Style
+	StageGatedStyle     lipgloss.Style
+	StageSelectedStyle  lipgloss.Style
+
+	// Gate indicators.
+	GateApprovedStyle lipgloss.Style
+	GateRejectedStyle lipgloss.Style
+	GateWaitingStyle  lipgloss.Style
+
+	// Panel borders.
+	PanelBorderStyle        lipgloss.Style
+	PanelFocusedBorderStyle lipgloss.Style
 )
