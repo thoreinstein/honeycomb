@@ -123,6 +123,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	} else {
 		cmd, cerr := buildAgentCommand(ctx, runner, model, promptPath, input)
 		if cerr != nil {
+			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
 			return fmt.Errorf("build command: %w", cerr)
 		}
 		out, cerr := cmd.Output()
