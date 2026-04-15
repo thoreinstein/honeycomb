@@ -686,6 +686,14 @@ func TestGateOverrides(t *testing.T) {
 					Model:  "gpt-3.5",
 				},
 			},
+			"c": {
+				Runner: "openai",
+				Model:  "gemma-4-e4b",
+				Gate: &GateConfig{
+					Prompt: "gp.md",
+					Runner: "claude",
+				},
+			},
 		},
 	}
 
@@ -693,13 +701,18 @@ func TestGateOverrides(t *testing.T) {
 	gateRunner := eng.GateRunner(pc)
 	gateModel := eng.GateModel(pc)
 
-	// Stage a gate falls back to stage runner/model.
+	// Stage a gate: same runner, falls back to stage model.
 	assert.Equal(t, "gemini", gateRunner(protocol.Stage("a")))
 	assert.Equal(t, "pro", gateModel(protocol.Stage("a")))
 
-	// Stage b gate uses its own overrides.
+	// Stage b gate: explicit runner+model overrides.
 	assert.Equal(t, "codex", gateRunner(protocol.Stage("b")))
 	assert.Equal(t, "gpt-3.5", gateModel(protocol.Stage("b")))
+
+	// Stage c gate: different runner, no explicit model — falls back to
+	// pipeline default model, not the stage's openai model.
+	assert.Equal(t, "claude", gateRunner(protocol.Stage("c")))
+	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("c")))
 
 	// Non-existent stage falls back to defaults via StageRunner/StageModel.
 	assert.Equal(t, "claude", gateRunner(protocol.Stage("nonexistent")))
@@ -724,17 +737,28 @@ func TestStageEndpoint(t *testing.T) {
 
 func TestGateEndpoint(t *testing.T) {
 	pc := &PipelineConfig{
+		DefaultRunner:   "claude",
 		DefaultEndpoint: "http://localhost:1234/v1",
 		Stages: map[protocol.Stage]StageConfig{
 			"a": {
+				Runner:   "openai",
 				Endpoint: "http://localhost:11434/v1",
 				Gate:     &GateConfig{Prompt: "gp.md"},
 			},
 			"b": {
+				Runner:   "openai",
 				Endpoint: "http://localhost:11434/v1",
 				Gate: &GateConfig{
 					Prompt:   "gp.md",
 					Endpoint: "http://localhost:9999/v1",
+				},
+			},
+			"c": {
+				Runner:   "openai",
+				Endpoint: "http://localhost:11434/v1",
+				Gate: &GateConfig{
+					Prompt: "gp.md",
+					Runner: "claude",
 				},
 			},
 		},
@@ -743,10 +767,12 @@ func TestGateEndpoint(t *testing.T) {
 	eng := New(nil)
 	gateEndpoint := eng.GateEndpoint(pc)
 
-	// Stage a gate falls back to stage endpoint.
+	// Stage a gate: same runner, falls back to stage endpoint.
 	assert.Equal(t, "http://localhost:11434/v1", gateEndpoint(protocol.Stage("a")))
-	// Stage b gate uses its own override.
+	// Stage b gate: explicit endpoint override.
 	assert.Equal(t, "http://localhost:9999/v1", gateEndpoint(protocol.Stage("b")))
+	// Stage c gate: different runner, falls back to default endpoint (not stage's).
+	assert.Equal(t, "http://localhost:1234/v1", gateEndpoint(protocol.Stage("c")))
 	// Non-existent stage falls back to default.
 	assert.Equal(t, "http://localhost:1234/v1", gateEndpoint(protocol.Stage("nonexistent")))
 }

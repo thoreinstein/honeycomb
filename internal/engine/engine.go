@@ -407,9 +407,13 @@ func (e *Engine) GateRunner(pc *PipelineConfig) func(protocol.Stage) string {
 }
 
 // GateModel returns a function that maps a stage to its resolved gate model.
-// Falls back to the stage model if no gate model is explicitly configured.
+// If the gate has an explicit model, use it. If the gate has its own runner
+// (different from the stage), fall back to the pipeline default model rather
+// than the stage model (which belongs to a different runner). Otherwise fall
+// back to the stage model.
 func (e *Engine) GateModel(pc *PipelineConfig) func(protocol.Stage) string {
 	stageModel := e.StageModel(pc)
+	stageRunner := e.StageRunner(pc)
 	return func(stage protocol.Stage) string {
 		sc, ok := pc.Stages[stage]
 		if !ok || sc.Gate == nil {
@@ -418,14 +422,20 @@ func (e *Engine) GateModel(pc *PipelineConfig) func(protocol.Stage) string {
 		if sc.Gate.Model != "" {
 			return sc.Gate.Model
 		}
+		if sc.Gate.Runner != "" && sc.Gate.Runner != stageRunner(stage) {
+			return pc.DefaultModel
+		}
 		return stageModel(stage)
 	}
 }
 
 // GateEndpoint returns a function that maps a stage to its resolved gate API endpoint.
-// Falls back to the stage endpoint if no gate endpoint is explicitly configured.
+// If the gate has an explicit endpoint, use it. If the gate has its own runner
+// (different from the stage), fall back to the pipeline default endpoint rather
+// than the stage endpoint. Otherwise fall back to the stage endpoint.
 func (e *Engine) GateEndpoint(pc *PipelineConfig) func(protocol.Stage) string {
 	stageEndpoint := e.StageEndpoint(pc)
+	stageRunner := e.StageRunner(pc)
 	return func(stage protocol.Stage) string {
 		sc, ok := pc.Stages[stage]
 		if !ok || sc.Gate == nil {
@@ -433,6 +443,9 @@ func (e *Engine) GateEndpoint(pc *PipelineConfig) func(protocol.Stage) string {
 		}
 		if sc.Gate.Endpoint != "" {
 			return sc.Gate.Endpoint
+		}
+		if sc.Gate.Runner != "" && sc.Gate.Runner != stageRunner(stage) {
+			return pc.DefaultEndpoint
 		}
 		return stageEndpoint(stage)
 	}
