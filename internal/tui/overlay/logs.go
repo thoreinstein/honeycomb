@@ -149,10 +149,10 @@ func (m *LogsModel) rebuildContent() {
 
 	records := m.ring.Records(m.level)
 
-	debugStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")) // gray
-	infoStyle := lipgloss.NewStyle()                                  // default
-	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("11")) // yellow
-	errorStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9")) // red
+	debugStyle := style.LogDebugStyle
+	infoStyle := lipgloss.NewStyle() // default
+	warnStyle := style.LogWarnStyle
+	errorStyle := style.LogErrorStyle
 
 	lines := make([]string, 0, len(records))
 	for _, rec := range records {

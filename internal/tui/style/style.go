@@ -1,11 +1,12 @@
 // Package style provides shared lipgloss styles for the Honeycomb TUI.
-// Colors are resolved at init time using LightDark to adapt to the
-// terminal's background color.
+// Colors are resolved lazily on first access using LightDark to adapt
+// to the terminal's background color.
 package style
 
 import (
 	"image/color"
 	"os"
+	"sync"
 
 	"charm.land/lipgloss/v2"
 )
@@ -21,9 +22,12 @@ type Theme struct {
 	Highlight color.Color // gated stages
 }
 
-var currentTheme Theme
+var (
+	currentTheme Theme
+	themeOnce    sync.Once
+)
 
-func init() {
+func resolveTheme() {
 	hasDark := lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
 	ld := lipgloss.LightDark(hasDark)
 
@@ -37,13 +41,6 @@ func init() {
 		Highlight: ld(lipgloss.Color("#A347BA"), lipgloss.Color("#C061CB")),
 	}
 
-	initStyles()
-}
-
-// CurrentTheme returns the resolved theme for direct color access.
-func CurrentTheme() Theme { return currentTheme }
-
-func initStyles() {
 	// Message roles.
 	UserStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
 	SystemStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
@@ -66,6 +63,11 @@ func initStyles() {
 	GateRejectedStyle = lipgloss.NewStyle().Foreground(currentTheme.Danger)
 	GateWaitingStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning)
 
+	// Log levels.
+	LogDebugStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
+	LogWarnStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning)
+	LogErrorStyle = lipgloss.NewStyle().Foreground(currentTheme.Danger)
+
 	// Panel borders.
 	PanelBorderStyle = lipgloss.NewStyle().
 		BorderStyle(lipgloss.RoundedBorder()).
@@ -73,6 +75,16 @@ func initStyles() {
 	PanelFocusedBorderStyle = lipgloss.NewStyle().
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(currentTheme.Primary)
+}
+
+// Init triggers lazy theme resolution. Must be called before rendering
+// the TUI. Safe to call multiple times — only the first call has effect.
+func Init() { themeOnce.Do(resolveTheme) }
+
+// CurrentTheme returns the resolved theme for direct color access.
+func CurrentTheme() Theme {
+	themeOnce.Do(resolveTheme)
+	return currentTheme
 }
 
 var (
@@ -97,6 +109,11 @@ var (
 	GateApprovedStyle lipgloss.Style
 	GateRejectedStyle lipgloss.Style
 	GateWaitingStyle  lipgloss.Style
+
+	// Log levels.
+	LogDebugStyle lipgloss.Style
+	LogWarnStyle  lipgloss.Style
+	LogErrorStyle lipgloss.Style
 
 	// Panel borders.
 	PanelBorderStyle        lipgloss.Style

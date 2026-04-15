@@ -135,8 +135,9 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 	}
 }
 
-// Init initializes child models.
+// Init initializes child models and resolves the terminal theme.
 func (m Model) Init() tea.Cmd {
+	style.Init()
 	return m.chat.Init()
 }
 
