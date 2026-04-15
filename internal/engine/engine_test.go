@@ -705,3 +705,69 @@ func TestGateOverrides(t *testing.T) {
 	assert.Equal(t, "claude", gateRunner(protocol.Stage("nonexistent")))
 	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("nonexistent")))
 }
+
+func TestStageEndpoint(t *testing.T) {
+	pc := &PipelineConfig{
+		DefaultEndpoint: "http://localhost:1234/v1",
+		Stages: map[protocol.Stage]StageConfig{
+			"a": {Endpoint: ""},
+			"b": {Endpoint: "http://localhost:11434/v1"},
+		},
+	}
+
+	eng := New(nil)
+	stageEndpoint := eng.StageEndpoint(pc)
+	assert.Equal(t, "http://localhost:1234/v1", stageEndpoint(protocol.Stage("a")), "should fall back to default")
+	assert.Equal(t, "http://localhost:11434/v1", stageEndpoint(protocol.Stage("b")), "should use override")
+	assert.Equal(t, "http://localhost:1234/v1", stageEndpoint(protocol.Stage("nonexistent")), "unknown falls back to default")
+}
+
+func TestGateEndpoint(t *testing.T) {
+	pc := &PipelineConfig{
+		DefaultEndpoint: "http://localhost:1234/v1",
+		Stages: map[protocol.Stage]StageConfig{
+			"a": {
+				Endpoint: "http://localhost:11434/v1",
+				Gate:     &GateConfig{Prompt: "gp.md"},
+			},
+			"b": {
+				Endpoint: "http://localhost:11434/v1",
+				Gate: &GateConfig{
+					Prompt:   "gp.md",
+					Endpoint: "http://localhost:9999/v1",
+				},
+			},
+		},
+	}
+
+	eng := New(nil)
+	gateEndpoint := eng.GateEndpoint(pc)
+
+	// Stage a gate falls back to stage endpoint.
+	assert.Equal(t, "http://localhost:11434/v1", gateEndpoint(protocol.Stage("a")))
+	// Stage b gate uses its own override.
+	assert.Equal(t, "http://localhost:9999/v1", gateEndpoint(protocol.Stage("b")))
+	// Non-existent stage falls back to default.
+	assert.Equal(t, "http://localhost:1234/v1", gateEndpoint(protocol.Stage("nonexistent")))
+}
+
+func TestConvertPipeline_Endpoint(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{
+			Runner:   "openai",
+			Endpoint: "http://localhost:1234/v1",
+		},
+		Stages: map[string]stageTOML{
+			"a": {Prompt: "a.md"},
+			"b": {Prompt: "b.md", Endpoint: "http://localhost:11434/v1"},
+		},
+	}
+
+	pc, err := convertPipeline(pt, t.TempDir())
+	require.NoError(t, err)
+
+	assert.Equal(t, "http://localhost:1234/v1", pc.DefaultEndpoint)
+	assert.Equal(t, "http://localhost:1234/v1", pc.Stages["a"].Endpoint)
+	assert.Equal(t, "http://localhost:11434/v1", pc.Stages["b"].Endpoint)
+}

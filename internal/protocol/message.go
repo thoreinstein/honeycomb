@@ -55,6 +55,7 @@ const HeaderRunner = "X-Honeycomb-Runner"
 const HeaderModel = "X-Honeycomb-Model"
 const HeaderBranch = "X-Honeycomb-Branch"
 const HeaderFeedback = "X-Honeycomb-Feedback"
+const HeaderEndpoint = "X-Honeycomb-Endpoint"
 
 // MessageIDDomain is the domain used for locally-generated NNTP Message-IDs.
 const MessageIDDomain = "honeycomb.local"
@@ -91,6 +92,7 @@ type Article struct {
 	ResultID string // pre-generated message-ID for the result article (assignment articles only)
 	Runner   string // runner name (assignment articles only)
 	Model    string // model name override (assignment and result articles)
+	Endpoint string // API endpoint for openai-compatible runners (assignment articles only)
 	Branch   string // worktree branch for the run, when applicable
 	Feedback string // message-ID of feedback article (backward routing only)
 

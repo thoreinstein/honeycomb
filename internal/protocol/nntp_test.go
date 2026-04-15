@@ -575,6 +575,55 @@ func TestFormatParseArticle_FeedbackHeader_OmittedWhenEmpty(t *testing.T) {
 	assert.Empty(t, parsed.Feedback)
 }
 
+func TestFormatParseArticle_EndpointHeader(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-endpoint@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Endpoint:   "http://localhost:1234/v1",
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Endpoint: http://localhost:1234/v1")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Equal(t, "http://localhost:1234/v1", parsed.Endpoint)
+}
+
+func TestFormatParseArticle_EndpointHeader_OmittedWhenEmpty(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-no-endpoint@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.NotContains(t, formatted, "X-Honeycomb-Endpoint")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Empty(t, parsed.Endpoint)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 	a := Article{
 		From:       "refine@honeycomb.local",

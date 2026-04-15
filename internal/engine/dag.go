@@ -18,6 +18,7 @@ type PipelineConfig struct {
 	Order             []protocol.Stage // topological sort of on_success edges
 	DefaultRunner     string           // default runner for prompt stages
 	DefaultModel      string           // default model for prompt stages
+	DefaultEndpoint   string           // default API endpoint for openai runner
 	DefaultMaxRetries int              // pipeline-level default
 }
 
@@ -27,6 +28,7 @@ type StageConfig struct {
 	Prompt      string
 	Runner      string
 	Model       string
+	Endpoint    string
 	Command     string
 	Args        []string
 	OnSuccess   []protocol.Stage
@@ -50,6 +52,7 @@ type GateConfig struct {
 	Description string
 	Runner      string
 	Model       string
+	Endpoint    string
 }
 
 // RoutingRule defines a conditional routing edge from a stage.

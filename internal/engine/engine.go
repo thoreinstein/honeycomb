@@ -177,6 +177,12 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			model = st.Model
 		}
 
+		// Endpoint: stage-level overrides default.
+		endpoint := pt.Defaults.Endpoint
+		if st.Endpoint != "" {
+			endpoint = st.Endpoint
+		}
+
 		// Resolve relative prompt paths against the pipeline root directory.
 		prompt := st.Prompt
 		if prompt != "" && !filepath.IsAbs(prompt) {
@@ -199,6 +205,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 				Description: st.Gate.Description,
 				Runner:      st.Gate.Runner,
 				Model:       st.Gate.Model,
+				Endpoint:    st.Gate.Endpoint,
 			}
 		}
 
@@ -207,6 +214,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			Prompt:      prompt,
 			Runner:      runner,
 			Model:       model,
+			Endpoint:    endpoint,
 			Command:     st.Command,
 			Args:        st.Args,
 			OnSuccess:   onSuccess,
@@ -240,6 +248,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		Stages:            stages,
 		DefaultRunner:     pt.Defaults.Runner,
 		DefaultModel:      pt.Defaults.Model,
+		DefaultEndpoint:   pt.Defaults.Endpoint,
 		DefaultMaxRetries: pt.Defaults.MaxRetries,
 	}, nil
 }
@@ -345,6 +354,18 @@ func (e *Engine) StageModel(pc *PipelineConfig) func(protocol.Stage) string {
 	}
 }
 
+// StageEndpoint returns a function that maps a stage to its resolved API endpoint.
+// Falls back to the pipeline default for unknown stages.
+func (e *Engine) StageEndpoint(pc *PipelineConfig) func(protocol.Stage) string {
+	return func(stage protocol.Stage) string {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Endpoint == "" {
+			return pc.DefaultEndpoint
+		}
+		return sc.Endpoint
+	}
+}
+
 // StagePrompt returns a function that maps a stage to its prompt path.
 // Returns empty string for unknown stages or stages with no prompt.
 func (e *Engine) StagePrompt(pc *PipelineConfig) func(protocol.Stage) string {
@@ -398,6 +419,22 @@ func (e *Engine) GateModel(pc *PipelineConfig) func(protocol.Stage) string {
 			return sc.Gate.Model
 		}
 		return stageModel(stage)
+	}
+}
+
+// GateEndpoint returns a function that maps a stage to its resolved gate API endpoint.
+// Falls back to the stage endpoint if no gate endpoint is explicitly configured.
+func (e *Engine) GateEndpoint(pc *PipelineConfig) func(protocol.Stage) string {
+	stageEndpoint := e.StageEndpoint(pc)
+	return func(stage protocol.Stage) string {
+		sc, ok := pc.Stages[stage]
+		if !ok || sc.Gate == nil {
+			return stageEndpoint(stage)
+		}
+		if sc.Gate.Endpoint != "" {
+			return sc.Gate.Endpoint
+		}
+		return stageEndpoint(stage)
 	}
 }
 

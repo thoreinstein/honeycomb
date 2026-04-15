@@ -37,6 +37,7 @@ type defaultsSection struct {
 	MaxRetries int            `toml:"max_retries"`
 	Runner     string         `toml:"runner"`
 	Model      string         `toml:"model"`
+	Endpoint   string         `toml:"endpoint"`
 }
 
 // stageTOML describes one stage of the pipeline.
@@ -45,6 +46,7 @@ type stageTOML struct {
 	Prompt      string            `toml:"prompt"`
 	Runner      string            `toml:"runner"`
 	Model       string            `toml:"model"`
+	Endpoint    string            `toml:"endpoint"`
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
 	OnSuccess   stringOrStrings   `toml:"on_success"`
@@ -64,6 +66,7 @@ type gateTOML struct {
 	Description string `toml:"description"`
 	Runner      string `toml:"runner"`
 	Model       string `toml:"model"`
+	Endpoint    string `toml:"endpoint"`
 }
 
 // routingTOML is a conditional transition rule evaluated by the workflow engine
@@ -83,6 +86,7 @@ type shadowDefaults struct {
 	MaxRetries int    `toml:"max_retries"`
 	Runner     string `toml:"runner"`
 	Model      string `toml:"model"`
+	Endpoint   string `toml:"endpoint"`
 }
 
 type shadowStage struct {
@@ -90,6 +94,7 @@ type shadowStage struct {
 	Prompt      string            `toml:"prompt"`
 	Runner      string            `toml:"runner"`
 	Model       string            `toml:"model"`
+	Endpoint    string            `toml:"endpoint"`
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
 	OnSuccess   interface{}       `toml:"on_success"`
@@ -130,6 +135,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			MaxRetries: shadow.Defaults.MaxRetries,
 			Runner:     shadow.Defaults.Runner,
 			Model:      shadow.Defaults.Model,
+			Endpoint:   shadow.Defaults.Endpoint,
 		},
 		Stages: make(map[string]stageTOML, len(shadow.Stages)),
 	}
@@ -155,6 +161,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Prompt:      ss.Prompt,
 			Runner:      ss.Runner,
 			Model:       ss.Model,
+			Endpoint:    ss.Endpoint,
 			Command:     ss.Command,
 			Args:        ss.Args,
 			OnSuccess:   onSuccess,

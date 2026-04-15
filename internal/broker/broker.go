@@ -110,8 +110,10 @@ type Broker struct {
 	stageInputIDs   map[string]map[protocol.Stage]string // taskID → stage → parent msg-ID used as input (first dispatch only)
 	stageRunner     func(protocol.Stage) string          // resolves runner name per stage
 	stageModel      func(protocol.Stage) string          // resolves model name per stage
+	stageEndpoint   func(protocol.Stage) string          // resolves API endpoint per stage
 	gateRunner      func(protocol.Stage) string          // resolves gate runner name per stage
 	gateModel       func(protocol.Stage) string          // resolves gate model name per stage
+	gateEndpoint    func(protocol.Stage) string          // resolves gate API endpoint per stage
 	stagePrompt     func(protocol.Stage) string          // resolves prompt path per stage
 	gatePrompt      func(protocol.Stage) string          // resolves gate prompt path per stage
 	gateMode        func(protocol.Stage) string          // resolves gate mode per stage
@@ -275,6 +277,18 @@ func (b *Broker) WithGateRunner(fn func(protocol.Stage) string) *Broker {
 // WithGateModel sets the function that resolves the gate model name per stage.
 func (b *Broker) WithGateModel(fn func(protocol.Stage) string) *Broker {
 	b.gateModel = fn
+	return b
+}
+
+// WithStageEndpoint sets the function that resolves the API endpoint per stage.
+func (b *Broker) WithStageEndpoint(fn func(protocol.Stage) string) *Broker {
+	b.stageEndpoint = fn
+	return b
+}
+
+// WithGateEndpoint sets the function that resolves the gate API endpoint per stage.
+func (b *Broker) WithGateEndpoint(fn func(protocol.Stage) string) *Broker {
+	b.gateEndpoint = fn
 	return b
 }
 
@@ -541,6 +555,11 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		model = b.stageModel(t.Stage)
 	}
 
+	endpoint := ""
+	if b.stageEndpoint != nil {
+		endpoint = b.stageEndpoint(t.Stage)
+	}
+
 	prompt := ""
 	if b.stagePrompt != nil {
 		prompt = b.stagePrompt(t.Stage)
@@ -581,6 +600,7 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		ResultID:   resultID,
 		Runner:     runner,
 		Model:      model,
+		Endpoint:   endpoint,
 		Branch:     branch,
 		Feedback:   t.FeedbackMsgID,
 		Body:       body,
@@ -702,6 +722,13 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	if gateModel == "" && b.stageModel != nil {
 		gateModel = b.stageModel(t.Stage)
 	}
+	gateEndpoint := ""
+	if b.gateEndpoint != nil {
+		gateEndpoint = b.gateEndpoint(t.Stage)
+	}
+	if gateEndpoint == "" && b.stageEndpoint != nil {
+		gateEndpoint = b.stageEndpoint(t.Stage)
+	}
 	gatePromptPath := ""
 	if b.gatePrompt != nil {
 		gatePromptPath = b.gatePrompt(t.Stage)
@@ -760,6 +787,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 			ResultID:   resultID,
 			Runner:     gateRunner,
 			Model:      gateModel,
+			Endpoint:   gateEndpoint,
 			Body:       "",
 		}
 

@@ -75,6 +75,9 @@ func FormatArticle(a Article) (string, error) {
 	if strings.TrimSpace(a.Model) != "" {
 		writeHeader(&b, HeaderModel, a.Model)
 	}
+	if strings.TrimSpace(a.Endpoint) != "" {
+		writeHeader(&b, HeaderEndpoint, a.Endpoint)
+	}
 	if strings.TrimSpace(a.Branch) != "" {
 		writeHeader(&b, HeaderBranch, a.Branch)
 	}
@@ -199,6 +202,7 @@ func ParseArticle(raw string) (Article, error) {
 		ResultID:   h(HeaderResultID),
 		Runner:     h(HeaderRunner),
 		Model:      h(HeaderModel),
+		Endpoint:   h(HeaderEndpoint),
 		Branch:     h(HeaderBranch),
 		Feedback:   h(HeaderFeedback),
 		// Reverse CRLF canonicalization so callers get clean LF markdown.

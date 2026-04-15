@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -79,11 +82,31 @@ func TestBuildAgentCommand_Codex(t *testing.T) {
 	})
 }
 
+func TestBuildAgentCommand_Ollama(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
+
+	t.Run("with model", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "ollama", "llama3.1:8b", promptPath, "spec input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "ollama")
+		assert.Contains(t, cmd.Args, "run")
+		assert.Contains(t, cmd.Args, "llama3.1:8b")
+		assert.NotNil(t, cmd.Stdin, "ollama should receive combined input on stdin")
+	})
+
+	t.Run("no model returns error", func(t *testing.T) {
+		_, err := buildAgentCommand(context.Background(), "ollama", "", promptPath, "spec input")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "requires a model")
+	})
+}
+
 func TestBuildAgentCommand_Unknown_ReturnsError(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	_, err := buildAgentCommand(context.Background(), "ollama", "", promptPath, "spec input")
+	_, err := buildAgentCommand(context.Background(), "unknown-runner", "", promptPath, "spec input")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported runner")
 }
@@ -187,4 +210,64 @@ func TestStripHookNoise(t *testing.T) {
 			assert.Equal(t, tt.want, stripHookNoise(tt.input))
 		})
 	}
+}
+
+func TestCallOpenAI_MissingEndpoint(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
+
+	_, err := callOpenAI(context.Background(), "", "model", promptPath, "input")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "requires an endpoint")
+}
+
+func TestCallOpenAI_MissingModel(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
+
+	_, err := callOpenAI(context.Background(), "http://localhost:1234/v1", "", promptPath, "input")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "requires a model")
+}
+
+func TestCallOpenAI(t *testing.T) {
+	promptPath := filepath.Join(t.TempDir(), "test.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("You are a helpful assistant."), 0644))
+
+	var receivedBody map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/chat/completions", r.URL.Path)
+		assert.Equal(t, "POST", r.Method)
+
+		json.NewDecoder(r.Body).Decode(&receivedBody) //nolint:errcheck
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
+			"id":      "chatcmpl-test",
+			"object":  "chat.completion",
+			"created": 1700000000,
+			"model":   "test-model",
+			"choices": []map[string]interface{}{
+				{
+					"index": 0,
+					"message": map[string]interface{}{
+						"role":    "assistant",
+						"content": "## Result\n\nHere is the output.",
+					},
+					"finish_reason": "stop",
+				},
+			},
+		}) //nolint:errcheck
+	}))
+	defer server.Close()
+
+	result, err := callOpenAI(context.Background(), server.URL, "test-model", promptPath, "test input")
+	require.NoError(t, err)
+	assert.Equal(t, "## Result\n\nHere is the output.", result)
+
+	// Verify the request had correct model and messages.
+	assert.Equal(t, "test-model", receivedBody["model"])
+	messages, ok := receivedBody["messages"].([]interface{})
+	require.True(t, ok)
+	assert.Len(t, messages, 2)
 }

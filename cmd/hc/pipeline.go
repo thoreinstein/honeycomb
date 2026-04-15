@@ -22,6 +22,7 @@ import (
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
+	"github.com/theappiary/honeycomb/internal/ticket/beads"
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
@@ -108,10 +109,12 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 		procMgr = procMgr.WithOutput(logFile)
 	}
 	poster := &brokerPoster{addr: nntpAddr}
+	ticketFetcher := beads.NewClient(nil)
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
 		WithSuccessors(eng.Successors(pc)).
 		WithRunStore(store).
+		WithTicketFetcher(ticketFetcher).
 		WithStageCommand(eng.StageCommand(pc)).
 		WithRouteEvaluator(eng.RouteEvaluator(pc)).
 		WithGateCommand(eng.GateCommand(pc)).
@@ -125,6 +128,8 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 		WithStageModel(eng.StageModel(pc)).
 		WithGateRunner(eng.GateRunner(pc)).
 		WithGateModel(eng.GateModel(pc)).
+		WithStageEndpoint(eng.StageEndpoint(pc)).
+		WithGateEndpoint(eng.GateEndpoint(pc)).
 		WithStagePrompt(eng.StagePrompt(pc)).
 		WithGatePrompt(eng.GatePrompt(pc)).
 		WithGateMode(eng.GateMode(pc))

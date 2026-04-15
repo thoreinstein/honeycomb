@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	openai "github.com/openai/openai-go"
+	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/irc"
@@ -62,6 +64,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	resultID := assignment.ResultID
 	branch := assignment.Branch
 	model := assignment.Model
+	endpoint := assignment.Endpoint
 
 	if resultID == "" {
 		resultID = protocol.NewMessageID()
@@ -109,16 +112,26 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 
 	// 5. Call runner.
-	cmd, err := buildAgentCommand(ctx, runner, model, promptPath, input)
-	if err != nil {
-		return fmt.Errorf("build command: %w", err)
+	var output string
+	if runner == "openai" {
+		result, oerr := callOpenAI(ctx, endpoint, model, promptPath, input)
+		if oerr != nil {
+			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+oerr.Error(), protocol.StatusFailed) //nolint:errcheck
+			return fmt.Errorf("runner %s: %w", runner, oerr)
+		}
+		output = result
+	} else {
+		cmd, cerr := buildAgentCommand(ctx, runner, model, promptPath, input)
+		if cerr != nil {
+			return fmt.Errorf("build command: %w", cerr)
+		}
+		out, cerr := cmd.Output()
+		if cerr != nil {
+			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
+			return fmt.Errorf("runner %s: %w", runner, cerr)
+		}
+		output = stripHookNoise(string(out))
 	}
-	out, err := cmd.Output()
-	if err != nil {
-		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+err.Error(), protocol.StatusFailed) //nolint:errcheck
-		return fmt.Errorf("runner %s: %w", runner, err)
-	}
-	output := stripHookNoise(string(out))
 
 	// 6. In gate mode, parse the output for a verdict before posting.
 	status := protocol.StatusComplete
@@ -341,9 +354,67 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 		cmd.Stderr = os.Stderr
 		return cmd, nil
 
+	case "ollama":
+		prompt, err := os.ReadFile(promptPath)
+		if err != nil {
+			return nil, fmt.Errorf("read prompt for ollama: %w", err)
+		}
+		combined := string(prompt) + "\n\n" + input
+		if model == "" {
+			return nil, fmt.Errorf("ollama runner requires a model")
+		}
+		args := []string{"run", model}
+		cmd := exec.CommandContext(ctx, "ollama", args...)
+		cmd.Stdin = strings.NewReader(combined)
+		cmd.Stderr = os.Stderr
+		return cmd, nil
+
 	default:
 		return nil, fmt.Errorf("unsupported runner: %s", runner)
 	}
+}
+
+// callOpenAI sends a chat completion request to an OpenAI-compatible API endpoint.
+// This covers LM Studio, Ollama (API mode), vllm, and any other server that
+// implements the /v1/chat/completions endpoint.
+func callOpenAI(ctx context.Context, endpoint, model, promptPath, input string) (string, error) {
+	if endpoint == "" {
+		return "", fmt.Errorf("openai runner requires an endpoint (set endpoint in pipeline.toml)")
+	}
+	if model == "" {
+		return "", fmt.Errorf("openai runner requires a model")
+	}
+
+	prompt, err := os.ReadFile(promptPath)
+	if err != nil {
+		return "", fmt.Errorf("read prompt for openai: %w", err)
+	}
+
+	apiKey := os.Getenv("HONEYCOMB_OPENAI_API_KEY")
+	if apiKey == "" {
+		apiKey = "unused"
+	}
+
+	client := openai.NewClient(
+		option.WithAPIKey(apiKey),
+		option.WithBaseURL(endpoint),
+	)
+
+	completion, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
+		Model: model,
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(string(prompt)),
+			openai.UserMessage(input),
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("openai chat completion: %w", err)
+	}
+
+	if len(completion.Choices) == 0 {
+		return "", fmt.Errorf("openai returned no choices")
+	}
+	return completion.Choices[0].Message.Content, nil
 }
 
 func fetchArticle(nntpAddr, msgID string) (protocol.Article, error) {
