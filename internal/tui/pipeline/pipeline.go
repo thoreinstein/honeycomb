@@ -85,26 +85,27 @@ type StageInfo struct {
 
 // Model is the Bubble Tea model for the pipeline viewer panel.
 type Model struct {
-	config       engine.PipelineConfig
-	stages       []StageInfo
-	stageIdx     map[protocol.Stage]int
-	rows         []Row // selectable items in overview
-	mode         ViewMode
-	cursor       int
-	detail       viewport.Model
-	detailStage  protocol.Stage
-	detailFocus  DetailFocus
-	stageContent string // fetched or status text for stage pane
-	gateContent  string // fetched or status text for gate pane
-	runID        string
-	ticketID     string
-	nntpAddr     string
-	observer     *broker.Observer
-	done         chan struct{} // closed on dismiss to unblock StartListening
-	width        int
-	height       int
-	spinner      int            // current frame index into brailleFrames
-	renderer     *chat.Renderer // shared markdown renderer for detail content
+	config        engine.PipelineConfig
+	stages        []StageInfo
+	stageIdx      map[protocol.Stage]int
+	rows          []Row // selectable items in overview
+	mode          ViewMode
+	cursor        int
+	detail        viewport.Model
+	detailStage   protocol.Stage
+	detailFocus   DetailFocus
+	stageContent  string // fetched or status text for stage pane
+	gateContent   string // fetched or status text for gate pane
+	runID         string
+	ticketID      string
+	nntpAddr      string
+	observer      *broker.Observer
+	done          chan struct{} // closed on dismiss to unblock StartListening
+	width         int
+	height        int
+	spinner       int            // current frame index into brailleFrames
+	spinnerActive bool           // true when a spinner tick loop is in-flight
+	renderer      *chat.Renderer // shared markdown renderer for detail content
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -211,7 +212,10 @@ func (m Model) hasRunningStages() bool {
 // Init returns commands to start listening for broker events and ticking the
 // elapsed timers.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(StartListening(m.observer, m.done), tickCmd(), spinnerTickCmd())
+	// Only start the elapsed-timer tick and broker listener at init.
+	// The spinner tick is demand-driven: it starts when a stage enters
+	// StateRunning and stops when no stages are running.
+	return tea.Batch(StartListening(m.observer, m.done), tickCmd())
 }
 
 // Update processes incoming messages — broker events drive the stage state
@@ -278,8 +282,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		}
 
 		cmds := []tea.Cmd{StartListening(m.observer, m.done)}
-		// Kick spinner tick when a stage enters the running state.
-		if s.State == StateRunning {
+		// Start the spinner tick loop if a stage just entered running
+		// and no spinner loop is already in-flight.
+		if s.State == StateRunning && !m.spinnerActive {
+			m.spinnerActive = true
 			cmds = append(cmds, spinnerTickCmd())
 		}
 		return m, tea.Batch(cmds...)
@@ -289,7 +295,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			m.spinner = (m.spinner + 1) % len(brailleFrames)
 			return m, spinnerTickCmd()
 		}
-		// No running stages — stop the spinner tick to save CPU.
+		// No running stages — stop the spinner tick loop.
+		m.spinnerActive = false
 		return m, nil
 
 	case TickMsg:
@@ -298,13 +305,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				m.stages[i].Elapsed = msg.Time.Sub(m.stages[i].StartedAt)
 			}
 		}
-		// Re-start spinner tick if a stage just started running.
-		var cmds []tea.Cmd
-		cmds = append(cmds, tickCmd())
-		if m.hasRunningStages() {
-			cmds = append(cmds, spinnerTickCmd())
-		}
-		return m, tea.Batch(cmds...)
+		return m, tickCmd()
 
 	case ArticleFetchedMsg:
 		// Ignore stale fetch results if user navigated away or drilled into

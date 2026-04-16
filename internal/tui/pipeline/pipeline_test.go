@@ -841,14 +841,18 @@ func TestGateMessageID_UpdatedOnRetry(t *testing.T) {
 func TestUpdate_SpinnerTickAdvancesFrame(t *testing.T) {
 	m := testModel()
 
-	// No running stages — spinner tick should stop (return nil cmd).
+	// No running stages — spinner tick should stop (return nil cmd)
+	// and clear spinnerActive.
+	m.spinnerActive = true
 	m, cmd := m.Update(SpinnerTickMsg{Time: time.Now()})
 	assert.Nil(t, cmd, "spinner should stop when no stages are running")
 	assert.Equal(t, 0, m.spinner, "spinner should not advance when no stages are running")
+	assert.False(t, m.spinnerActive, "spinnerActive should be cleared when no stages are running")
 
 	// Set a stage to running — spinner should advance and re-dispatch.
 	m.stages[0].State = StateRunning
 	m.stages[0].StartedAt = time.Now()
+	m.spinnerActive = true // simulate that it was started by BrokerEvent
 
 	m, cmd = m.Update(SpinnerTickMsg{Time: time.Now()})
 	assert.NotNil(t, cmd, "spinner should re-dispatch when stages are running")
@@ -859,6 +863,56 @@ func TestUpdate_SpinnerTickAdvancesFrame(t *testing.T) {
 		m, _ = m.Update(SpinnerTickMsg{Time: time.Now()})
 		assert.Equal(t, i%len(brailleFrames), m.spinner, "spinner frame should wrap at %d", i)
 	}
+}
+
+func TestUpdate_SpinnerNoDuplicateTickLoops(t *testing.T) {
+	m := testModel()
+
+	// Simulate Init: should NOT start a spinner tick.
+	initCmd := m.Init()
+	assert.NotNil(t, initCmd, "Init should return commands")
+	assert.False(t, m.spinnerActive, "Init should not activate the spinner")
+
+	// Stage starts running via broker event.
+	m, cmd := m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		TaskID:    "task-1",
+		Timestamp: time.Now(),
+	}})
+	assert.True(t, m.spinnerActive, "spinnerActive should be set after EventStageStarted")
+	assert.NotNil(t, cmd, "should return commands including spinner tick")
+
+	// Another EventStageStarted for a different stage while spinner is already
+	// active should NOT add a second spinner tick loop.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageAnalyze,
+		TicketID:  "ticket-1",
+		TaskID:    "task-2",
+		Timestamp: time.Now(),
+	}})
+	assert.True(t, m.spinnerActive, "spinnerActive should remain true")
+
+	// TickMsg should NOT start a spinner tick (spinner manages itself).
+	prevSpinner := m.spinner
+	m, cmd = m.Update(TickMsg{Time: time.Now()})
+	// The tick command should only be the 1-second timer, not a spinner.
+	assert.NotNil(t, cmd)
+	assert.Equal(t, prevSpinner, m.spinner, "TickMsg should not advance spinner frame")
+
+	// SpinnerTickMsg with running stages: advances and reschedules.
+	m, cmd = m.Update(SpinnerTickMsg{Time: time.Now()})
+	assert.NotNil(t, cmd, "spinner should reschedule while stages run")
+	assert.Equal(t, prevSpinner+1, m.spinner, "spinner should advance by 1")
+
+	// All stages complete — spinner stops on next tick.
+	m.stages[0].State = StateCompleted
+	m.stages[1].State = StateCompleted
+	m, cmd = m.Update(SpinnerTickMsg{Time: time.Now()})
+	assert.Nil(t, cmd, "spinner should stop when no stages are running")
+	assert.False(t, m.spinnerActive, "spinnerActive should be cleared")
 }
 
 func TestView_OverviewSnapshot(t *testing.T) {
