@@ -26,6 +26,11 @@ type ArticleFetchedMsg struct {
 	IsGate  bool // true when this fetch is for a gate review article
 }
 
+// SpinnerTickMsg fires every 100ms to advance the Braille spinner on active stages.
+type SpinnerTickMsg struct {
+	Time time.Time
+}
+
 // PipelineStartMsg tells the root model to show the pipeline panel.
 type PipelineStartMsg struct {
 	Config   engine.PipelineConfig

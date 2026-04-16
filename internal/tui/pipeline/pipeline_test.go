@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
@@ -12,6 +13,13 @@ import (
 	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
+
+// ansiRegex strips ANSI escape sequences for test assertions against
+// rendered markdown content.
+var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// stripANSI removes ANSI escape codes from a string.
+func stripANSI(s string) string { return ansiRegex.ReplaceAllString(s, "") }
 
 // testConfig returns a 3-stage pipeline config (refine→analyze→implement)
 // with gates on refine and analyze.
@@ -445,7 +453,7 @@ func TestUpdate_ArticleFetchedUpdatesCorrectPane(t *testing.T) {
 		Article: protocol.Article{Body: "stage output body"},
 		IsGate:  false,
 	})
-	assert.Equal(t, "stage output body", m.stageContent)
+	assert.Contains(t, stripANSI(m.stageContent), "stage output body")
 
 	// Gate article fetch arrives.
 	m, _ = m.Update(ArticleFetchedMsg{
@@ -453,7 +461,7 @@ func TestUpdate_ArticleFetchedUpdatesCorrectPane(t *testing.T) {
 		Article: protocol.Article{Body: "gate review body"},
 		IsGate:  true,
 	})
-	assert.Equal(t, "gate review body", m.gateContent)
+	assert.Contains(t, stripANSI(m.gateContent), "gate review body")
 }
 
 func TestUpdate_TabSwitchesDetailFocus(t *testing.T) {
@@ -665,7 +673,7 @@ func TestArticleFetched_UpdatesNonFocusedPane(t *testing.T) {
 		IsGate:  true,
 	})
 
-	assert.Equal(t, "gate review body", m.gateContent, "gate content should be stored")
+	assert.Contains(t, stripANSI(m.gateContent), "gate review body", "gate content should be stored")
 	// Viewport should NOT be updated since we're focused on stage.
 	// (We can't easily assert viewport content, but we verify the content is stored
 	// for when the user tabs.)
@@ -677,7 +685,7 @@ func TestArticleFetched_UpdatesNonFocusedPane(t *testing.T) {
 		IsGate:  false,
 	})
 
-	assert.Equal(t, "stage output body", m.stageContent, "stage content should be stored")
+	assert.Contains(t, stripANSI(m.stageContent), "stage output body", "stage content should be stored")
 	// Since we're focused on stage, viewport SHOULD be updated.
 }
 

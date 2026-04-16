@@ -10,6 +10,9 @@ import (
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
+// brailleFrames contains the animation frames for the running-stage spinner.
+var brailleFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
 // stageIcon returns the display icon for a given stage state.
 func stageIcon(state StageState) string {
 	switch state {

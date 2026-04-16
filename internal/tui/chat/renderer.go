@@ -83,7 +83,7 @@ func (r *Renderer) rebuild() {
 	}
 
 	tr, err := glamour.NewTermRenderer(
-		glamour.WithStyles(markdownStyle()),
+		glamour.WithStyles(MarkdownStyle()),
 		glamour.WithWordWrap(wrapWidth),
 	)
 	if err != nil {
@@ -97,9 +97,10 @@ func (r *Renderer) rebuild() {
 	r.renderer = tr
 }
 
-// markdownStyle builds a glamour ansi.StyleConfig that uses the theme's
+// MarkdownStyle builds a glamour ansi.StyleConfig that uses the theme's
 // Accent color for primary text elements, consistent with CoordinatorStyle.
-func markdownStyle() ansi.StyleConfig {
+// Exported so other packages (e.g. pipeline) can reuse the same styling.
+func MarkdownStyle() ansi.StyleConfig {
 	theme := style.CurrentTheme()
 	accent := style.ColorToHex(theme.Accent)
 	muted := style.ColorToHex(theme.Muted)

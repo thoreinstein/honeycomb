@@ -37,6 +37,13 @@ func tickCmd() tea.Cmd {
 	})
 }
 
+// spinnerTickCmd returns a tea.Cmd that sends a SpinnerTickMsg every 100ms.
+func spinnerTickCmd() tea.Cmd {
+	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
+		return SpinnerTickMsg{Time: t}
+	})
+}
+
 // fetchArticleCmd returns a tea.Cmd that fetches an NNTP article by Message-ID.
 // When isGate is true the resulting ArticleFetchedMsg is tagged as gate output.
 func fetchArticleCmd(addr, messageID string, stage protocol.Stage, isGate bool) tea.Cmd {

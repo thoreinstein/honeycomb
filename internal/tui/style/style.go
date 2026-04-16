@@ -52,6 +52,9 @@ func resolveTheme() {
 	// Input area.
 	SeparatorStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
 
+	// Pipeline layout.
+	PipelineSeparatorStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
+
 	// Pipeline stage states.
 	StagePendingStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
 	StageRunningStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning)
@@ -59,7 +62,7 @@ func resolveTheme() {
 	StageFailedStyle = lipgloss.NewStyle().Foreground(currentTheme.Danger)
 	StageAbortedStyle = lipgloss.NewStyle().Foreground(currentTheme.Subtle)
 	StageGatedStyle = lipgloss.NewStyle().Foreground(currentTheme.Highlight)
-	StageSelectedStyle = lipgloss.NewStyle().Bold(true).Reverse(true)
+	StageSelectedStyle = lipgloss.NewStyle().Bold(true).Background(currentTheme.Accent).Foreground(lipgloss.Color("#000000"))
 
 	// Gate indicators.
 	GateApprovedStyle = lipgloss.NewStyle().Foreground(currentTheme.Accent)
@@ -131,6 +134,9 @@ var (
 	LogDebugStyle lipgloss.Style
 	LogWarnStyle  lipgloss.Style
 	LogErrorStyle lipgloss.Style
+
+	// Pipeline layout.
+	PipelineSeparatorStyle lipgloss.Style
 
 	// Panel borders.
 	PanelBorderStyle        lipgloss.Style

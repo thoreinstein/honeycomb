@@ -14,6 +14,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/tui/chat"
 )
 
 // StageState represents the current execution state of a pipeline stage.
@@ -102,6 +103,8 @@ type Model struct {
 	done         chan struct{} // closed on dismiss to unblock StartListening
 	width        int
 	height       int
+	spinner      int            // current frame index into brailleFrames
+	renderer     *chat.Renderer // shared markdown renderer for detail content
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -139,6 +142,7 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 		nntpAddr: nntpAddr,
 		observer: obs,
 		done:     make(chan struct{}),
+		renderer: chat.NewRenderer(80),
 	}
 	m.rows = m.buildRows()
 	return m
@@ -188,13 +192,26 @@ func (m Model) SetSize(w, h int) Model {
 		vpHeight = 1
 	}
 	m.detail.SetHeight(vpHeight)
+	if m.renderer != nil {
+		m.renderer.SetWidth(vpWidth)
+	}
 	return m
+}
+
+// hasRunningStages reports whether any stage is currently in the Running state.
+func (m Model) hasRunningStages() bool {
+	for _, s := range m.stages {
+		if s.State == StateRunning {
+			return true
+		}
+	}
+	return false
 }
 
 // Init returns commands to start listening for broker events and ticking the
 // elapsed timers.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(StartListening(m.observer, m.done), tickCmd())
+	return tea.Batch(StartListening(m.observer, m.done), tickCmd(), spinnerTickCmd())
 }
 
 // Update processes incoming messages — broker events drive the stage state
@@ -260,7 +277,20 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			// No stage state change needed.
 		}
 
-		return m, StartListening(m.observer, m.done)
+		cmds := []tea.Cmd{StartListening(m.observer, m.done)}
+		// Kick spinner tick when a stage enters the running state.
+		if s.State == StateRunning {
+			cmds = append(cmds, spinnerTickCmd())
+		}
+		return m, tea.Batch(cmds...)
+
+	case SpinnerTickMsg:
+		if m.hasRunningStages() {
+			m.spinner = (m.spinner + 1) % len(brailleFrames)
+			return m, spinnerTickCmd()
+		}
+		// No running stages — stop the spinner tick to save CPU.
+		return m, nil
 
 	case TickMsg:
 		for i := range m.stages {
@@ -268,7 +298,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				m.stages[i].Elapsed = msg.Time.Sub(m.stages[i].StartedAt)
 			}
 		}
-		return m, tickCmd()
+		// Re-start spinner tick if a stage just started running.
+		var cmds []tea.Cmd
+		cmds = append(cmds, tickCmd())
+		if m.hasRunningStages() {
+			cmds = append(cmds, spinnerTickCmd())
+		}
+		return m, tea.Batch(cmds...)
 
 	case ArticleFetchedMsg:
 		// Ignore stale fetch results if user navigated away or drilled into
@@ -287,7 +323,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				content = fmt.Sprintf("Error: %v", msg.Err)
 			}
 		} else {
-			content = msg.Article.Body
+			// Render article body as styled markdown for visual consistency
+			// with coordinator messages in the chat panel.
+			if m.renderer != nil {
+				content = m.renderer.RenderMarkdown(msg.Article.Body)
+			} else {
+				content = msg.Article.Body
+			}
 		}
 
 		if msg.IsGate {
