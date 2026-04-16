@@ -203,7 +203,7 @@ func (m Model) renderOverview() string {
 		panelHeight = 1
 	}
 
-	panel := style.PanelBorderStyle.
+	panel := m.borderStyle().
 		Width(panelWidth).
 		Height(panelHeight).
 		BorderTop(true).
@@ -213,6 +213,16 @@ func (m Model) renderOverview() string {
 		Render(body)
 
 	return panel
+}
+
+// borderStyle returns the focused border when this panel owns keyboard focus,
+// and the muted border otherwise. Centralised so overview and detail stay in
+// sync as the focus state flips.
+func (m Model) borderStyle() lipgloss.Style {
+	if m.focused {
+		return style.PanelFocusedBorderStyle
+	}
+	return style.PanelBorderStyle
 }
 
 // renderDetail renders the drill-in detail view for a single stage.
@@ -246,7 +256,7 @@ func (m Model) renderDetail() string {
 		panelHeight = 1
 	}
 
-	panel := style.PanelBorderStyle.
+	panel := m.borderStyle().
 		Width(panelWidth).
 		Height(panelHeight).
 		BorderTop(true).

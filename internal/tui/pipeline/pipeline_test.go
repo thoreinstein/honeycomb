@@ -948,6 +948,17 @@ func TestView_OverviewSnapshot(t *testing.T) {
 	assert.Contains(t, plain, "implement")
 }
 
+func TestSetFocus_TogglesFocusedState(t *testing.T) {
+	m := testModel()
+	assert.False(t, m.Focused(), "pipeline panel should start unfocused")
+
+	m = m.SetFocus(true)
+	assert.True(t, m.Focused(), "SetFocus(true) should set focused flag")
+
+	m = m.SetFocus(false)
+	assert.False(t, m.Focused(), "SetFocus(false) should clear focused flag")
+}
+
 func TestFormatDuration(t *testing.T) {
 	tests := []struct {
 		d    time.Duration

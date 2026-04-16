@@ -106,6 +106,7 @@ type Model struct {
 	spinner       int            // current frame index into brailleFrames
 	spinnerActive bool           // true when a spinner tick loop is in-flight
 	renderer      *chat.Renderer // shared markdown renderer for detail content
+	focused       bool           // true when this panel has the outer keyboard focus
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -535,3 +536,14 @@ func (m *Model) TaskID() string { return m.runID }
 
 // TicketID returns the pipeline's ticket ID.
 func (m *Model) TicketID() string { return m.ticketID }
+
+// SetFocus toggles the panel's focus state so the next View uses the focused
+// or muted border. Returns the updated model for call-site chaining.
+func (m Model) SetFocus(focused bool) Model {
+	m.focused = focused
+	return m
+}
+
+// Focused reports whether the panel currently owns the outer keyboard focus.
+// Exposed for tests and for the root TUI to reconcile focus transitions.
+func (m Model) Focused() bool { return m.focused }
