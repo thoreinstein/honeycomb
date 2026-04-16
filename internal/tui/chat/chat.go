@@ -259,6 +259,24 @@ func (m Model) ReplaceMessageAt(idx int, msg Message) Model {
 	return m
 }
 
+// UpdateLoadingTextAt mutates the LoadingText of a loading message in place.
+// The index must point at a message with IsLoading=true; stale indices or
+// non-loading targets yield an unchanged model so pipeline events can't
+// accidentally overwrite a finalised response. Used to surface pipeline
+// progress on the active coordinator placeholder without replacing it.
+func (m Model) UpdateLoadingTextAt(idx int, text string) Model {
+	if idx < 0 || idx >= len(m.messages) {
+		return m
+	}
+	if !m.messages[idx].IsLoading {
+		return m
+	}
+	m.messages[idx].LoadingText = text
+	m.renderMessages()
+	m.viewport.GotoBottom()
+	return m
+}
+
 // MessageCount returns the number of messages in the chat history.
 func (m Model) MessageCount() int {
 	return len(m.messages)

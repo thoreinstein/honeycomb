@@ -108,6 +108,7 @@ type Model struct {
 	chatter           coordinator.Chatter          // LLM chat (may be nil)
 	chatPending       bool                         // true while waiting for LLM response
 	chatPlaceholderAt int                          // index of "..." placeholder in chat messages (-1 = none)
+	toolPlaceholderAt int                          // index of tool-execution loading placeholder (-1 = none)
 	pendingProposal   *coordinator.ToolProposal    // held during action confirmation
 	activeBroker      *pipelineActions             // action callbacks from current pipeline run
 	pipelineState     *coordinator.PipelineContext // pipeline state for coordinator, independent of UI panel
@@ -118,6 +119,7 @@ func New() Model {
 	return Model{
 		chat:              chat.New(),
 		chatPlaceholderAt: -1,
+		toolPlaceholderAt: -1,
 	}
 }
 
@@ -132,6 +134,7 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		setupPipeline:     setupFn,
 		chatter:           chatter,
 		chatPlaceholderAt: -1,
+		toolPlaceholderAt: -1,
 	}
 }
 
@@ -396,6 +399,23 @@ func brokerEventChatMessage(msg pipeline.BrokerEventMsg) string {
 	}
 }
 
+// brokerEventLoadingText returns a progress-style status string suitable for
+// the animated loading placeholder. Returns empty for events that don't
+// represent forward progress worth surfacing in-place.
+func brokerEventLoadingText(e broker.BrokerEvent) string {
+	stage := string(e.Stage)
+	switch e.Type {
+	case broker.EventStageStarted:
+		return "Running stage: " + stage + "..."
+	case broker.EventStageCompleted:
+		return "Completed stage: " + stage + "..."
+	case broker.EventGateStarted:
+		return "Awaiting gate: " + stage + "..."
+	default:
+		return ""
+	}
+}
+
 // recalcSizes sets child model sizes based on current dimensions and whether
 // the pipeline panel is visible. Focus state is reconciled alongside sizing so
 // the borders stay consistent with m.focus after every window-size or
@@ -564,9 +584,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pendingProposal = nil
 			if strings.EqualFold(strings.TrimSpace(msg.Input), "yes") {
 				m.chat = m.chat.AddMessage(chat.Message{
-					Role: "system", Content: "executing: " + proposal.Description, Time: time.Now(),
+					Role:        "system",
+					Time:        time.Now(),
+					IsLoading:   true,
+					LoadingText: "Executing: " + proposal.Description + "...",
 				})
-				return m, executeProposalCmd(m.activeBroker, proposal)
+				m.toolPlaceholderAt = m.chat.MessageCount() - 1
+				return m, tea.Batch(
+					executeProposalCmd(m.activeBroker, proposal),
+					m.chat.SpinnerTick(),
+				)
 			}
 			m.chat = m.chat.AddMessage(chat.Message{
 				Role: "system", Content: "action cancelled", Time: time.Now(),
@@ -593,10 +620,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cancelChat = cancelChat
 		m.chatPending = true
 		m.chat = m.chat.AddMessage(chat.Message{
-			Role: "coordinator", Content: "...", Time: time.Now(),
+			Role:        "coordinator",
+			Time:        time.Now(),
+			IsLoading:   true,
+			LoadingText: "Thinking...",
 		})
 		m.chatPlaceholderAt = m.chat.MessageCount() - 1
-		return m, chatCmd(chatCtx, m.chatter, msg, snapshotPipelineState(m.pipelineState))
+		return m, tea.Batch(
+			chatCmd(chatCtx, m.chatter, msg, snapshotPipelineState(m.pipelineState)),
+			m.chat.SpinnerTick(),
+		)
 
 	case ChatResponseMsg:
 		m.chatPending = false
@@ -625,14 +658,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case ToolResultMsg:
+		final := chat.Message{Role: "system", Time: time.Now()}
 		if msg.Err != nil {
-			m.chat = m.chat.AddMessage(chat.Message{
-				Role: "system", Content: "action failed: " + msg.Err.Error(), Time: time.Now(),
-			})
+			final.Content = "action failed: " + msg.Err.Error()
 		} else {
-			m.chat = m.chat.AddMessage(chat.Message{
-				Role: "system", Content: msg.Content, Time: time.Now(),
-			})
+			final.Content = msg.Content
+		}
+		// Prefer replacing the loading placeholder so the executing line
+		// transitions in-place; fall back to appending if no placeholder
+		// was tracked (e.g. proposals routed before the loading indicator
+		// was wired through a given path).
+		if m.toolPlaceholderAt >= 0 {
+			m.chat = m.chat.ReplaceMessageAt(m.toolPlaceholderAt, final)
+			m.toolPlaceholderAt = -1
+		} else {
+			m.chat = m.chat.AddMessage(final)
 		}
 		return m, nil
 
@@ -662,6 +702,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.chat = m.chat.AddMessage(chat.Message{
 				Role: "system", Content: statusMsg, Time: time.Now(),
 			})
+		}
+		// If a coordinator request is in-flight, overlay the stage status
+		// onto the animated placeholder so the user sees forward progress
+		// in-place without losing the Thinking... cue. We re-verify the
+		// tracked index still points to a loading message before touching
+		// it, guarding against unexpected insertions that stale the index.
+		if progress := brokerEventLoadingText(msg.Event); progress != "" && m.chatPending {
+			m.chat = m.chat.UpdateLoadingTextAt(m.chatPlaceholderAt, progress)
 		}
 		// Update pipeline state for coordinator (independent of UI panel).
 		m.updatePipelineState(msg.Event)

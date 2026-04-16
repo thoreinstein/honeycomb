@@ -4,12 +4,15 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 )
 
@@ -136,4 +139,109 @@ func TestCanSplit_FallbackDisablesSideBySide(t *testing.T) {
 	assert.False(t, m.canSplit(), "canSplit should be false below minSplitWidth")
 	// Chat should own the full narrow width after recalcSizes.
 	assert.True(t, m.chat.Focused(), "chat should be focused when pipeline is hidden by narrow width")
+}
+
+// modelWithChatter returns a sized root model wired with NoopChatter so the
+// ChatRequestMsg handler follows the normal pending-request path (creating a
+// loading placeholder) without requiring an LLM.
+func modelWithChatter() Model {
+	m := New()
+	m.chatter = &coordinator.NoopChatter{}
+	return sizeModel(m)
+}
+
+func TestChatRequest_CreatesLoadingPlaceholder(t *testing.T) {
+	m := modelWithChatter()
+	before := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.ChatRequestMsg{Input: "hello"})
+	m = asModel(t, next)
+
+	require.NotNil(t, cmd,
+		"ChatRequestMsg should return a batched chat + spinner-tick command")
+	assert.True(t, m.chatPending,
+		"chatPending should be set while the request is in-flight")
+	assert.Equal(t, before+1, m.chat.MessageCount(),
+		"exactly one placeholder message should be appended for the pending reply")
+
+	// The placeholder index must point at a loading message so downstream
+	// progress updates (broker events) target the right slot.
+	require.GreaterOrEqual(t, m.chatPlaceholderAt, 0,
+		"chatPlaceholderAt must track the inserted placeholder")
+}
+
+func TestBrokerEvent_UpdatesActivePlaceholderLoadingText(t *testing.T) {
+	m := modelWithChatter()
+
+	// Start a chat request to create the loading placeholder.
+	next, _ := m.Update(chat.ChatRequestMsg{Input: "status?"})
+	m = asModel(t, next)
+	require.True(t, m.chatPending, "precondition: chat should be pending")
+
+	// Dispatch a broker event for a started stage while the placeholder
+	// is still loading. The placeholder's LoadingText should update to
+	// reflect the pipeline stage.
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:  broker.EventStageStarted,
+		Stage: protocol.StageRefine,
+	}})
+	m = asModel(t, next)
+
+	// Inspect the placeholder directly via the chat view — searching for the
+	// "Running stage: refine..." substring in the rendered output.
+	view := ansi.Strip(m.chat.View())
+	assert.Contains(t, view, "Running stage: refine",
+		"active loading placeholder should pick up pipeline progress text")
+}
+
+func TestBrokerEvent_NoLoadingUpdate_WhenChatIdle(t *testing.T) {
+	m := modelWithChatter()
+
+	// No chat request in flight — broker events must not invent a placeholder
+	// or touch an unrelated slot.
+	before := m.chat.MessageCount()
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:  broker.EventStageStarted,
+		Stage: protocol.StageRefine,
+	}})
+	m = asModel(t, next)
+
+	// brokerEventChatMessage still appends a "stage started: refine" system
+	// message — that's existing behaviour and unrelated to the loading
+	// indicator. We just assert chatPending stayed false and no loading
+	// placeholder was introduced.
+	assert.False(t, m.chatPending,
+		"broker events must not set chatPending when no request is in flight")
+	assert.Equal(t, -1, m.chatPlaceholderAt,
+		"no placeholder index should be tracked when chat is idle")
+	// The system message for stage started still lands in chat; we only
+	// want to ensure it's a new append, not a placeholder mutation.
+	assert.Equal(t, before+1, m.chat.MessageCount(),
+		"broker event should append exactly one system status line")
+}
+
+func TestChatResponse_ReplacesLoadingPlaceholder(t *testing.T) {
+	m := modelWithChatter()
+
+	next, _ := m.Update(chat.ChatRequestMsg{Input: "hi"})
+	m = asModel(t, next)
+	placeholderIdx := m.chatPlaceholderAt
+	require.GreaterOrEqual(t, placeholderIdx, 0)
+
+	next, _ = m.Update(ChatResponseMsg{Content: "hello back"})
+	m = asModel(t, next)
+
+	assert.False(t, m.chatPending,
+		"chatPending should clear once the response arrives")
+	assert.Equal(t, -1, m.chatPlaceholderAt,
+		"placeholder index should reset after replacement")
+	// The rendered chat must now contain the final response, not the
+	// Thinking... placeholder text. Glamour's markdown pipeline splits
+	// the coordinator content with ANSI color codes between runes, so
+	// strip ANSI before asserting on visible text.
+	view := ansi.Strip(m.chat.View())
+	assert.Contains(t, view, "hello back",
+		"final response should replace the loading placeholder in the viewport")
+	assert.NotContains(t, view, "Thinking...",
+		"loading text should no longer render after the response replaces it")
 }
