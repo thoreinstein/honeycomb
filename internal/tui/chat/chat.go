@@ -37,10 +37,19 @@ type ChatHistory struct {
 }
 
 // Message represents a single chat message with a role, content, and timestamp.
+//
+// When IsLoading is true, the message is rendered as an animated spinner
+// followed by LoadingText instead of Content. This is how the TUI shows
+// progress during LLM requests and long-running pipeline transitions — the
+// same message slot is later replaced with the final content via
+// ReplaceMessageAt once the work completes.
 type Message struct {
 	Role    string // "user", "system", or "coordinator"
 	Content string
 	Time    time.Time
+
+	IsLoading   bool   // render as spinner + LoadingText instead of Content
+	LoadingText string // status text shown next to the spinner (e.g. "Thinking...")
 }
 
 // Model is the Bubble Tea model for the chat UI. It holds a viewport for

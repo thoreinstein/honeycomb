@@ -23,6 +23,11 @@ type Theme struct {
 	Subtle              color.Color // aborted stages
 	Highlight           color.Color // gated stages
 	BackgroundSecondary color.Color // secondary surface — focused input background
+
+	// Spinner selects the animation used by loading indicators. Accepted
+	// values match SpinnerByName: "dot" (default), "pulse", "miniDot",
+	// "line", "points", "ellipsis". Unknown values fall back to "dot".
+	Spinner string
 }
 
 var (
@@ -48,7 +53,15 @@ func resolveTheme() {
 		// polar-night for dark mode — keeps the focused textarea readable
 		// on both without washing out on bright terminals.
 		BackgroundSecondary: ld(lipgloss.Color("#ECEFF4"), lipgloss.Color("#2E3440")),
+		// Default spinner animation. "dot" renders as braille dots which are
+		// legible on modern terminals; the fallback for non-UTF-8 locales is
+		// handled at render time in the chat component.
+		Spinner: "dot",
 	}
+
+	// Spinner foreground picks up the primary theme color so it visually
+	// anchors to user-focus cues without stealing attention from messages.
+	SpinnerStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
 
 	// Message roles.
 	UserStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
@@ -163,4 +176,7 @@ var (
 	// Panel borders.
 	PanelBorderStyle        lipgloss.Style
 	PanelFocusedBorderStyle lipgloss.Style
+
+	// Spinner.
+	SpinnerStyle lipgloss.Style
 )
