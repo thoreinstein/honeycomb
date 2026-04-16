@@ -92,3 +92,48 @@ func TestTab_NoOpWhenPipelineHidden(t *testing.T) {
 	assert.Equal(t, FocusChat, m.focus, "tab without a pipeline panel should not shift focus")
 	assert.True(t, m.chat.Focused(), "chat remains focused when pipeline is hidden")
 }
+
+func TestSplitWidths_FallbackOnNarrowTerminal(t *testing.T) {
+	tests := []struct {
+		name      string
+		width     int
+		wantSplit bool // true when both panels should get non-zero widths
+	}{
+		{"zero width", 0, false},
+		{"one column", 1, false},
+		{"just below minimum", minSplitWidth - 1, false},
+		{"at minimum", minSplitWidth, true},
+		{"normal", 120, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := New()
+			m = attachPipeline(m)
+			m.width = tt.width
+			m.height = 20
+
+			cw, pw := m.splitWidths()
+			if tt.wantSplit {
+				assert.GreaterOrEqual(t, cw, 1, "chat width must be at least 1 when splitting")
+				assert.GreaterOrEqual(t, pw, 1, "pipeline width must be at least 1 when splitting")
+				assert.Equal(t, tt.width, cw+pw, "panel widths must sum to terminal width")
+			} else {
+				assert.Equal(t, 0, cw, "narrow terminal should return zero chat width")
+				assert.Equal(t, 0, pw, "narrow terminal should return zero pipeline width")
+			}
+		})
+	}
+}
+
+func TestCanSplit_FallbackDisablesSideBySide(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	require.True(t, m.canSplit(), "canSplit should be true at normal width with pipeline attached")
+
+	// Shrink below the threshold — canSplit should flip.
+	narrow, _ := m.Update(tea.WindowSizeMsg{Width: minSplitWidth - 1, Height: 40})
+	m = asModel(t, narrow)
+	assert.False(t, m.canSplit(), "canSplit should be false below minSplitWidth")
+	// Chat should own the full narrow width after recalcSizes.
+	assert.True(t, m.chat.Focused(), "chat should be focused when pipeline is hidden by narrow width")
+}

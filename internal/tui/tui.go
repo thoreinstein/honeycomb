@@ -141,13 +141,40 @@ func (m Model) Init() tea.Cmd {
 	return m.chat.Init()
 }
 
+// minSplitWidth is the smallest total terminal width at which the side-by-side
+// chat + pipeline layout can render both panels legibly. Each panel needs at
+// least border overhead (2) plus a column of content (1), so 6 columns total
+// is the absolute floor. We pick a slightly larger value so narrow panels
+// don't render with one-column content areas.
+const minSplitWidth = 10
+
+// canSplit reports whether the current terminal is wide enough to render the
+// chat and pipeline panels side by side. When false, callers fall back to a
+// chat-only layout even if m.pipeVisible is true.
+func (m Model) canSplit() bool {
+	return m.pipeVisible && m.pipeline != nil && m.width >= minSplitWidth
+}
+
 // splitWidths returns the chat and pipeline panel widths when the pipeline is
 // visible. Both panels render their own borders — the seam between them is
 // formed by two adjacent border columns rather than a dedicated separator, so
 // the widths sum to the full terminal width.
+//
+// Returns (0, 0) when the terminal is too narrow for a legible side-by-side
+// layout; callers fall back to a single-panel layout in that case.
 func (m Model) splitWidths() (chatWidth, pipeWidth int) {
+	if m.width < minSplitWidth {
+		return 0, 0
+	}
 	chatWidth = m.width * 40 / 100
+	if chatWidth < 1 {
+		chatWidth = 1
+	}
 	pipeWidth = m.width - chatWidth
+	if pipeWidth < 1 {
+		pipeWidth = 1
+		chatWidth = m.width - pipeWidth
+	}
 	return
 }
 
@@ -374,14 +401,17 @@ func brokerEventChatMessage(msg pipeline.BrokerEventMsg) string {
 // the borders stay consistent with m.focus after every window-size or
 // visibility change.
 func (m *Model) recalcSizes() {
-	if m.pipeVisible && m.pipeline != nil {
-		cw, pw := m.splitWidths()
-		m.chat = m.chat.SetSize(cw, m.height).SetFocus(m.focus == FocusChat)
-		p := m.pipeline.SetSize(pw, m.height).SetFocus(m.focus == FocusPipeline)
-		m.pipeline = &p
-	} else {
+	if !m.canSplit() {
+		// Pipeline hidden, missing, or terminal too narrow — chat owns the
+		// full width. The pipeline model (if any) retains its own focus/size
+		// state so it can be re-shown later without reset.
 		m.chat = m.chat.SetSize(m.width, m.height).SetFocus(true)
+		return
 	}
+	cw, pw := m.splitWidths()
+	m.chat = m.chat.SetSize(cw, m.height).SetFocus(m.focus == FocusChat)
+	p := m.pipeline.SetSize(pw, m.height).SetFocus(m.focus == FocusPipeline)
+	m.pipeline = &p
 }
 
 // Update handles messages.
@@ -815,7 +845,7 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 func (m Model) View() tea.View {
 	content := "loading..."
 	if m.ready {
-		if m.pipeVisible && m.pipeline != nil {
+		if m.canSplit() {
 			// Each child renders its own rounded border — join directly and
 			// the adjacent border columns form the visual seam between panels.
 			content = lipgloss.JoinHorizontal(lipgloss.Top, m.chat.View(), m.pipeline.View())
