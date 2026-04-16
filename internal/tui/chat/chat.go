@@ -9,6 +9,8 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
@@ -52,22 +54,50 @@ type Model struct {
 	messages []Message
 	width    int
 	height   int
+	focused  bool    // true when this panel has the outer keyboard focus
 	focusCmd tea.Cmd // stored from Focus() in New(), returned by Init()
 }
 
 const (
 	separatorHeight = 1
 	textareaHeight  = 3
+	hintHeight      = 1
+	borderOverhead  = 2 // rounded border adds 1 row/col on each side
 )
+
+// promptGlyph returns the leading prompt for the textarea. A bold, high-contrast
+// chevron is preferred on modern UTF-8 terminals; ASCII ">" is the fallback so
+// the TUI stays legible under POSIX or minimal locales.
+func promptGlyph() string {
+	if style.SupportsUTF8() {
+		return "❯ "
+	}
+	return "> "
+}
+
+// hintText is the persistent command-discovery footer shown at the bottom of
+// the chat panel. Kept short so it survives narrow terminals; the root model
+// clips anything past the panel width.
+const hintText = "tab: switch panel · /run <ticket> · /pipeline · ctrl+l logs · ctrl+s status"
 
 // New creates a new chat Model with a focused textarea and empty viewport.
 func New() Model {
 	ta := textarea.New()
-	ta.Prompt = "> "
+	ta.Prompt = promptGlyph()
 	ta.Placeholder = "Type a message..."
 	ta.CharLimit = 0
 	ta.ShowLineNumbers = false
 	ta.SetHeight(textareaHeight)
+
+	// Style the prompt bold + primary in both states so the chevron remains
+	// a clear anchor when focus toggles to the pipeline panel. The textarea
+	// theme defaults only adjust foreground; we extend with bold for weight.
+	styles := ta.Styles()
+	theme := style.CurrentTheme()
+	promptStyle := lipgloss.NewStyle().Foreground(theme.Primary).Bold(true)
+	styles.Focused.Prompt = promptStyle
+	styles.Blurred.Prompt = promptStyle
+	ta.SetStyles(styles)
 
 	// Focus must be called on the pointer before the value is copied
 	// into the Model — Focus is a pointer receiver that sets internal state.
@@ -81,27 +111,42 @@ func New() Model {
 		textarea: &ta,
 		renderer: NewRenderer(80),
 		messages: []Message{},
+		focused:  true,
 		focusCmd: focusCmd,
 	}
 }
 
 // SetSize updates the model dimensions and recalculates child component sizes.
-// Textarea gets textareaHeight rows, the separator gets separatorHeight row,
-// and the viewport fills the remaining height.
+// width/height describe the full outer panel (including rounded border). The
+// panel layout from top to bottom is:
+//
+//	border (1) · viewport · separator (1) · textarea (textareaHeight) ·
+//	  hint footer (1) · border (1)
+//
+// The viewport absorbs whatever vertical space is left after the fixed rows.
 func (m Model) SetSize(width, height int) Model {
 	m.width = width
 	m.height = height
 
-	viewportHeight := height - separatorHeight - textareaHeight
+	innerWidth := width - borderOverhead
+	if innerWidth < 1 {
+		innerWidth = 1
+	}
+	innerHeight := height - borderOverhead
+	if innerHeight < 1 {
+		innerHeight = 1
+	}
+
+	viewportHeight := innerHeight - separatorHeight - textareaHeight - hintHeight
 	if viewportHeight < 0 {
 		viewportHeight = 0
 	}
 
-	m.viewport.SetWidth(width)
+	m.viewport.SetWidth(innerWidth)
 	m.viewport.SetHeight(viewportHeight)
-	m.textarea.SetWidth(width)
+	m.textarea.SetWidth(innerWidth)
 	m.textarea.SetHeight(textareaHeight)
-	m.renderer.SetWidth(width)
+	m.renderer.SetWidth(innerWidth)
 
 	m.renderMessages()
 	return m
@@ -258,19 +303,95 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// Focus gives keyboard focus to the chat input.
+// Focus gives keyboard focus to the chat input and marks the panel as focused
+// so View renders the highlighted border.
 func (m *Model) Focus() tea.Cmd {
+	m.focused = true
 	return m.textarea.Focus()
 }
 
-// Blur removes keyboard focus from the chat input.
+// Blur removes keyboard focus from the chat input and marks the panel as
+// unfocused so View renders the muted border.
 func (m *Model) Blur() {
+	m.focused = false
 	m.textarea.Blur()
 }
 
-// View renders the full chat UI: viewport on top, a separator line, then the
-// textarea. The textarea renders its own prompt (set in New()).
+// SetFocus toggles the panel's focus state without driving the textarea —
+// callers that manage textarea focus separately (e.g. tests) use this to
+// control border rendering only.
+func (m Model) SetFocus(focused bool) Model {
+	m.focused = focused
+	return m
+}
+
+// Focused reports whether the panel currently owns the outer keyboard focus.
+// Exposed for tests and for the root TUI to reconcile focus transitions.
+func (m Model) Focused() bool { return m.focused }
+
+// View renders the full chat UI inside a bordered panel. The layout stacks
+// the viewport, a separator, the textarea, and a persistent command hint so
+// users never need to remember slash commands.
 func (m Model) View() string {
-	separator := style.SeparatorStyle.Render(strings.Repeat("─", m.width))
-	return m.viewport.View() + "\n" + separator + "\n" + m.textarea.View()
+	innerWidth := m.width - borderOverhead
+	if innerWidth < 1 {
+		innerWidth = 1
+	}
+	separator := style.SeparatorStyle.Render(strings.Repeat("─", innerWidth))
+	hint := style.SystemStyle.
+		Width(innerWidth).
+		Render(ansiTrimToWidth(hintText, innerWidth))
+
+	body := strings.Join([]string{
+		m.viewport.View(),
+		separator,
+		m.textarea.View(),
+		hint,
+	}, "\n")
+
+	border := style.PanelBorderStyle
+	if m.focused {
+		border = style.PanelFocusedBorderStyle
+	}
+
+	panelWidth := m.width
+	if panelWidth < 1 {
+		panelWidth = 1
+	}
+	panelHeight := m.height
+	if panelHeight < 1 {
+		panelHeight = 1
+	}
+
+	// lipgloss v2's Width/Height on a bordered style describe the outer
+	// frame, so the inner content area is (panelWidth-2) x (panelHeight-2).
+	// The children were sized for that inner area inside SetSize.
+	return border.
+		Width(panelWidth).
+		Height(panelHeight).
+		BorderTop(true).
+		BorderBottom(true).
+		BorderLeft(true).
+		BorderRight(true).
+		Render(body)
+}
+
+// ansiTrimToWidth returns s truncated to at most w columns. Used so the hint
+// line never overflows the panel on narrow terminals.
+func ansiTrimToWidth(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= w {
+		return s
+	}
+	// lipgloss.Width works with runes, not bytes, so walk runes.
+	runes := []rune(s)
+	for i := len(runes); i > 0; i-- {
+		candidate := string(runes[:i])
+		if lipgloss.Width(candidate) <= w {
+			return candidate
+		}
+	}
+	return ""
 }

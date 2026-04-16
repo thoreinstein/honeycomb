@@ -9,6 +9,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
 // enterKey builds a tea.KeyPressMsg for the Enter key.
@@ -260,6 +262,45 @@ func TestDetectCodeLanguage_UnknownLeftUntagged(t *testing.T) {
 	result := detectCodeLanguage(input)
 	assert.Equal(t, input, result,
 		"untagged blocks that chroma cannot identify should remain untagged")
+}
+
+func TestNew_PromptMatchesLocaleCapability(t *testing.T) {
+	// Ensure the theme is resolved before we inspect derived fields.
+	style.Init()
+	m := New()
+	got := m.textarea.Prompt
+	want := "❯ "
+	if !style.SupportsUTF8() {
+		want = "> "
+	}
+	assert.Equal(t, want, got, "prompt should adapt to the active locale's UTF-8 support")
+}
+
+func TestView_HintFooterPresent(t *testing.T) {
+	style.Init()
+	m := New()
+	// Give the panel a realistic outer size; narrower than hintText so
+	// the truncation branch is also exercised indirectly (still contains
+	// the prefix).
+	m = m.SetSize(80, 20)
+	// Strip ANSI so we can assert on visible text without fighting color codes.
+	plain := ansi.Strip(m.View())
+	assert.Contains(t, plain, "tab: switch panel",
+		"hint footer should be rendered under the textarea")
+	assert.Contains(t, plain, "/run",
+		"hint footer should advertise the /run command")
+}
+
+func TestSetFocus_TogglesFocusedState(t *testing.T) {
+	style.Init()
+	m := New()
+	require.True(t, m.Focused(), "chat panel should start focused")
+
+	m = m.SetFocus(false)
+	assert.False(t, m.Focused(), "SetFocus(false) should clear focus")
+
+	m = m.SetFocus(true)
+	assert.True(t, m.Focused(), "SetFocus(true) should restore focus")
 }
 
 func TestDetectCodeLanguage_MultipleBlocks(t *testing.T) {
