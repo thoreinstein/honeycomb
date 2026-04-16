@@ -11,29 +11,26 @@ max_retries = 2
 [stages.refine]
 description = "Rough idea into well-formed spec"
 prompt = ".honeycomb/prompts/refine.md"
-runner = "openai"
-model = "google/gemma-4-e4b"
-endpoint = "http://localhost:1234/v1"
+runner = "gemini"
+model = "gemini-3-flash-preview"
 on_success = "analyze"
 
 [stages.refine.gate]
 prompt = ".honeycomb/prompts/refine-review.md"
 description = "Validate spec completeness and clarity"
+runner = "claude"
 
 [stages.analyze]
 description = "Deep analysis and task breakdown"
 prompt = ".honeycomb/prompts/analyze.md"
-runner = "openai"
-model = "google/gemma-4-e4b"
-endpoint = "http://localhost:1234/v1"
+runner = "gemini"
+model = "gemini-3-flash-preview"
 on_success = "implement"
 
 [stages.implement]
 description = "Code implementation"
 prompt = ".honeycomb/prompts/implement.md"
-runner = "openai"
-model = "google/gemma-4-e4b"
-endpoint = "http://localhost:1234/v1"
+runner = "claude"
 on_success = "review"
 worktree = true
 
@@ -52,6 +49,7 @@ reason = "review gate rejected, returning to implement to address feedback"
 [stages.review.gate]
 prompt = ".honeycomb/prompts/review-gate.md"
 description = "Validate review covers all dimensions and verdict is well-formed"
+runner = "claude"
 
 [stages.compound]
 description = "Extract and compound knowledge"
