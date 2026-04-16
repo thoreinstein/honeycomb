@@ -935,7 +935,7 @@ func TestView_OverviewSnapshot(t *testing.T) {
 	plain := stripANSI(view)
 
 	// Completion ratio present in header.
-	assert.Contains(t, plain, "[1/3 stages complete]",
+	assert.Contains(t, plain, "[1/3 stages done]",
 		"overview should show completion ratio")
 
 	// Spinner character present for running stage.

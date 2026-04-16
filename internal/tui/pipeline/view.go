@@ -81,17 +81,16 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", minutes, seconds)
 }
 
-// completionRatio returns a formatted "[N/M stages complete]" string.
+// completionRatio returns a formatted "[N/M stages done]" string.
+// Counts completed, failed, and aborted stages as "done" (no longer running).
 func (m Model) completionRatio() string {
-	total := 0
 	done := 0
 	for _, s := range m.stages {
-		total++
 		if s.State == StateCompleted || s.State == StateFailed || s.State == StateAborted {
 			done++
 		}
 	}
-	return fmt.Sprintf("[%d/%d stages complete]", done, total)
+	return fmt.Sprintf("[%d/%d stages done]", done, len(m.stages))
 }
 
 // pipelineSeparator returns a horizontal rule for between stage cards.
