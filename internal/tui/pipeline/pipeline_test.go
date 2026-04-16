@@ -838,6 +838,66 @@ func TestGateMessageID_UpdatedOnRetry(t *testing.T) {
 		"GateMessageID should update on retry")
 }
 
+func TestUpdate_SpinnerTickAdvancesFrame(t *testing.T) {
+	m := testModel()
+
+	// No running stages — spinner tick should stop (return nil cmd).
+	m, cmd := m.Update(SpinnerTickMsg{Time: time.Now()})
+	assert.Nil(t, cmd, "spinner should stop when no stages are running")
+	assert.Equal(t, 0, m.spinner, "spinner should not advance when no stages are running")
+
+	// Set a stage to running — spinner should advance and re-dispatch.
+	m.stages[0].State = StateRunning
+	m.stages[0].StartedAt = time.Now()
+
+	m, cmd = m.Update(SpinnerTickMsg{Time: time.Now()})
+	assert.NotNil(t, cmd, "spinner should re-dispatch when stages are running")
+	assert.Equal(t, 1, m.spinner, "spinner should advance to frame 1")
+
+	// Advance through all frames to verify wrapping.
+	for i := 2; i <= len(brailleFrames); i++ {
+		m, _ = m.Update(SpinnerTickMsg{Time: time.Now()})
+		assert.Equal(t, i%len(brailleFrames), m.spinner, "spinner frame should wrap at %d", i)
+	}
+}
+
+func TestView_OverviewSnapshot(t *testing.T) {
+	m := testModel()
+	m.width = 60
+	m.height = 20
+
+	// Set mixed stage states.
+	m.stages[0].State = StateCompleted
+	m.stages[0].Elapsed = 12 * time.Second
+	m.stages[1].State = StateRunning
+	m.stages[1].StartedAt = time.Now().Add(-5 * time.Second)
+	m.stages[1].Elapsed = 5 * time.Second
+	// Stage 2 remains pending.
+
+	// Set spinner to frame 3 for deterministic output.
+	m.spinner = 3
+
+	view := m.View()
+	plain := stripANSI(view)
+
+	// Completion ratio present in header.
+	assert.Contains(t, plain, "[1/3 stages complete]",
+		"overview should show completion ratio")
+
+	// Spinner character present for running stage.
+	assert.Contains(t, view, brailleFrames[3],
+		"running stage should display the current Braille spinner frame")
+
+	// Separators present between cards.
+	assert.Contains(t, plain, "───",
+		"overview should contain horizontal separators between cards")
+
+	// Stage names present.
+	assert.Contains(t, plain, "refine")
+	assert.Contains(t, plain, "analyze")
+	assert.Contains(t, plain, "implement")
+}
+
 func TestFormatDuration(t *testing.T) {
 	tests := []struct {
 		d    time.Duration
