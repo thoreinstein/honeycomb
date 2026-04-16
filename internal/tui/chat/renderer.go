@@ -2,10 +2,10 @@
 package chat
 
 import (
-	"regexp"
 	"strings"
 	"sync"
 
+	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/glamour/ansi"
 	"github.com/theappiary/honeycomb/internal/tui/style"
@@ -202,29 +202,77 @@ func markdownStyle() ansi.StyleConfig {
 
 func stringPtr(s string) *string { return &s }
 
-// fenceLine matches any line that is exactly ``` with optional trailing whitespace,
-// or ``` followed by a language tag.
-var fenceLine = regexp.MustCompile("(?m)^```([a-zA-Z]*)\\s*$")
-
-// detectCodeLanguage adds a "go" language hint to untagged code fences.
-// It walks fence lines in order, tracking open/close state. Only an opening
-// fence that has no language tag gets the hint. Already-tagged fences and
-// closing fences are left unchanged.
+// detectCodeLanguage uses chroma's lexer analysis to add language hints to
+// untagged fenced code blocks. It extracts the code body from each untagged
+// block, runs chroma.Analyse on it, and inserts the detected language tag.
+// Blocks that already have a language tag or that chroma cannot confidently
+// identify are left unchanged.
 func detectCodeLanguage(content string) string {
+	lines := strings.Split(content, "\n")
+	var result []string
+	var blockLines []string
 	inBlock := false
-	return fenceLine.ReplaceAllStringFunc(content, func(match string) string {
-		if inBlock {
-			// This is a closing fence — leave as-is.
-			inBlock = false
-			return match
+	fenceStart := -1
+
+	for i, line := range lines {
+		trimmed := strings.TrimRight(line, " \t")
+
+		if !inBlock {
+			if strings.HasPrefix(trimmed, "```") {
+				tag := strings.TrimPrefix(trimmed, "```")
+				tag = strings.TrimSpace(tag)
+				if tag != "" {
+					// Already tagged — pass through until closing fence.
+					inBlock = true
+					fenceStart = -1 // signal: already tagged, no rewrite needed
+					result = append(result, line)
+				} else {
+					// Untagged opening fence — start collecting body.
+					inBlock = true
+					fenceStart = i
+					blockLines = nil
+					result = append(result, line) // placeholder, may be rewritten
+				}
+			} else {
+				result = append(result, line)
+			}
+		} else {
+			if trimmed == "```" {
+				// Closing fence.
+				if fenceStart >= 0 && len(blockLines) > 0 {
+					// Analyse the block body with chroma.
+					body := strings.Join(blockLines, "\n")
+					if lang := analyseLanguage(body); lang != "" {
+						result[fenceStart] = "```" + lang
+					}
+				}
+				result = append(result, line)
+				inBlock = false
+				fenceStart = -1
+				blockLines = nil
+			} else {
+				if fenceStart >= 0 {
+					blockLines = append(blockLines, line)
+				}
+				result = append(result, line)
+			}
 		}
-		// This is an opening fence.
-		inBlock = true
-		sub := fenceLine.FindStringSubmatch(match)
-		if len(sub) > 1 && sub[1] != "" {
-			// Already has a language tag — leave as-is.
-			return match
-		}
-		return "```go"
-	})
+	}
+
+	return strings.Join(result, "\n")
+}
+
+// analyseLanguage runs chroma's lexer analysis on code content and returns
+// the lowercase language name if a lexer matches, or "" if no confident
+// match is found.
+func analyseLanguage(code string) string {
+	lexer := lexers.Analyse(code)
+	if lexer == nil {
+		return ""
+	}
+	config := lexer.Config()
+	if config == nil {
+		return ""
+	}
+	return strings.ToLower(config.Name)
 }

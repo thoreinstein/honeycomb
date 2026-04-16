@@ -2,6 +2,7 @@ package chat
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -239,15 +240,46 @@ func TestRenderSystemMessage_Framing(t *testing.T) {
 	assert.Contains(t, rendered, "─────", "system messages should have horizontal rule")
 }
 
-func TestDetectCodeLanguage(t *testing.T) {
-	input := "```\nfmt.Println(\"hello\")\n```"
+func TestDetectCodeLanguage_GoDetected(t *testing.T) {
+	// Untagged block with clearly Go code — chroma should detect it.
+	input := "```\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n```"
 	result := detectCodeLanguage(input)
-	assert.Equal(t, "```go\nfmt.Println(\"hello\")\n```", result,
-		"opening fence should get go hint, closing fence should stay bare")
+	assert.Contains(t, result, "```go",
+		"untagged Go code should be detected and tagged by chroma")
 }
 
 func TestDetectCodeLanguage_TaggedPreserved(t *testing.T) {
 	input := "```python\nprint('hello')\n```"
 	result := detectCodeLanguage(input)
 	assert.Equal(t, input, result, "already-tagged fences should not be modified")
+}
+
+func TestDetectCodeLanguage_UnknownLeftUntagged(t *testing.T) {
+	// Plain text that chroma cannot confidently identify should remain untagged.
+	input := "```\nsome random text\nthat is not code\n```"
+	result := detectCodeLanguage(input)
+	assert.Equal(t, input, result,
+		"untagged blocks that chroma cannot identify should remain untagged")
+}
+
+func TestDetectCodeLanguage_MultipleBlocks(t *testing.T) {
+	// Multiple blocks: one tagged (preserved), one untagged plaintext (unchanged).
+	input := "```json\n{\"key\": \"value\"}\n```\n\nSome text\n\n```\nplain text notes\n```"
+	result := detectCodeLanguage(input)
+	assert.Contains(t, result, "```json",
+		"already-tagged json fence should be preserved")
+	// The plaintext block should remain untagged since chroma won't detect it.
+	lines := strings.Split(result, "\n")
+	// Find the second ``` opening fence
+	fenceCount := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") && trimmed != "```json" {
+			fenceCount++
+			if fenceCount == 2 { // second untagged opening fence
+				assert.Equal(t, "```", trimmed,
+					"undetectable plaintext block should remain untagged")
+			}
+		}
+	}
 }
