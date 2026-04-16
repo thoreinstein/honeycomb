@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/color"
 	"os"
+	"strings"
 	"sync"
 
 	"charm.land/lipgloss/v2"
@@ -14,13 +15,14 @@ import (
 
 // Theme holds the semantic colors for the TUI.
 type Theme struct {
-	Primary   color.Color // user messages, focused borders
-	Accent    color.Color // success, coordinators, approved gates
-	Warning   color.Color // running stages, waiting gates
-	Danger    color.Color // failures, rejected gates
-	Muted     color.Color // system messages, separators, pending
-	Subtle    color.Color // aborted stages
-	Highlight color.Color // gated stages
+	Primary             color.Color // user messages, focused borders
+	Accent              color.Color // success, coordinators, approved gates
+	Warning             color.Color // running stages, waiting gates
+	Danger              color.Color // failures, rejected gates
+	Muted               color.Color // system messages, separators, pending
+	Subtle              color.Color // aborted stages
+	Highlight           color.Color // gated stages
+	BackgroundSecondary color.Color // secondary surface — focused input background
 }
 
 var (
@@ -42,6 +44,9 @@ func resolveTheme() {
 		Muted:     ld(lipgloss.Color("#77767B"), lipgloss.Color("#9A9996")),
 		Subtle:    ld(lipgloss.Color("#9A9996"), lipgloss.Color("#77767B")),
 		Highlight: ld(lipgloss.Color("#A347BA"), lipgloss.Color("#C061CB")),
+		// Nord-inspired secondary background: polar-night for light mode,
+		// snow-storm for dark mode to avoid washing out on bright terminals.
+		BackgroundSecondary: ld(lipgloss.Color("#ECEFF4"), lipgloss.Color("#2E3440")),
 	}
 
 	// Message roles.
@@ -105,6 +110,22 @@ func IsDark() bool {
 func ColorToHex(c color.Color) string {
 	r, g, b, _ := c.RGBA()
 	return fmt.Sprintf("#%02X%02X%02X", r>>8, g>>8, b>>8)
+}
+
+// SupportsUTF8 reports whether the current terminal locale advertises UTF-8.
+// It inspects LC_ALL, LC_CTYPE, and LANG in that order. When none are set we
+// conservatively assume UTF-8, matching modern terminal defaults; callers that
+// need a fallback glyph should gate on this helper.
+func SupportsUTF8() bool {
+	for _, key := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		v := os.Getenv(key)
+		if v == "" {
+			continue
+		}
+		up := strings.ToUpper(v)
+		return strings.Contains(up, "UTF-8") || strings.Contains(up, "UTF8")
+	}
+	return true
 }
 
 var (
