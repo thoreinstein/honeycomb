@@ -53,6 +53,10 @@ func (r *Renderer) RenderMarkdown(content string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.renderer == nil {
+		return content
+	}
+
 	out, err := r.renderer.Render(content)
 	if err != nil {
 		return content
@@ -82,7 +86,8 @@ func (r *Renderer) rebuild() {
 		glamour.WithWordWrap(wrapWidth),
 	)
 	if err != nil {
-		// Fallback: create a minimal renderer with auto style.
+		// Fallback: auto style should always succeed; if it doesn't,
+		// RenderMarkdown will return plain text via the nil check.
 		tr, _ = glamour.NewTermRenderer(
 			glamour.WithAutoStyle(),
 			glamour.WithWordWrap(wrapWidth),
@@ -195,12 +200,21 @@ func markdownStyle() ansi.StyleConfig {
 			StyleBlock: ansi.StyleBlock{
 				Margin: &margin,
 			},
-			Theme: "dracula",
+			Theme: chromaTheme(),
 		},
 	}
 }
 
 func stringPtr(s string) *string { return &s }
+
+// chromaTheme returns the chroma syntax highlighting theme appropriate for
+// the detected terminal background.
+func chromaTheme() string {
+	if style.IsDark() {
+		return "dracula"
+	}
+	return "github"
+}
 
 // detectCodeLanguage uses chroma's lexer analysis to add language hints to
 // untagged fenced code blocks. It extracts the code body from each untagged

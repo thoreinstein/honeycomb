@@ -25,11 +25,13 @@ type Theme struct {
 
 var (
 	currentTheme Theme
+	isDark       bool
 	themeOnce    sync.Once
 )
 
 func resolveTheme() {
 	hasDark := lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
+	isDark = hasDark
 	ld := lipgloss.LightDark(hasDark)
 
 	currentTheme = Theme{
@@ -86,6 +88,13 @@ func Init() { themeOnce.Do(resolveTheme) }
 func CurrentTheme() Theme {
 	themeOnce.Do(resolveTheme)
 	return currentTheme
+}
+
+// IsDark reports whether the terminal was detected as having a dark background.
+// Must be called after Init or CurrentTheme.
+func IsDark() bool {
+	themeOnce.Do(resolveTheme)
+	return isDark
 }
 
 // ColorToHex converts an image/color.Color to a hex string (e.g. "#57E389")
