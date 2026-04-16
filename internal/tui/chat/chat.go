@@ -58,16 +58,16 @@ type Message struct {
 // The textarea is stored as a pointer because bubbles v2 textarea uses
 // pointer receivers for mutations (Focus, Reset, SetValue, SetWidth, etc.).
 type Model struct {
-	viewport       viewport.Model
-	textarea       *textarea.Model
-	renderer       *Renderer
-	spinner        spinner.Model
-	messages       []Message
-	width          int
-	height         int
-	focused        bool    // true when this panel has the outer keyboard focus
-	focusCmd       tea.Cmd // stored from Focus() in New(), returned by Init()
-	spinnerActive  bool    // true while a spinner tick chain is in flight
+	viewport      viewport.Model
+	textarea      *textarea.Model
+	renderer      *Renderer
+	spinner       spinner.Model
+	messages      []Message
+	width         int
+	height        int
+	focused       bool    // true when this panel has the outer keyboard focus
+	focusCmd      tea.Cmd // stored from Focus() in New(), returned by Init()
+	spinnerActive bool    // true while a spinner tick chain is in flight
 }
 
 const (
