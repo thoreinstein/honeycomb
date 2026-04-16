@@ -58,7 +58,7 @@ func (r *Renderer) RenderMarkdown(content string) string {
 		return content
 	}
 	// glamour adds leading/trailing newlines; trim for inline display.
-	return strings.TrimRight(out, "\n")
+	return strings.Trim(out, "\n")
 }
 
 // RenderSystemMessage frames a system message with a dot prefix and
@@ -103,10 +103,11 @@ func markdownStyle() ansi.StyleConfig {
 	margin := uint(0)
 	indent1 := uint(1)
 
+	boolUnderline := true
+
 	return ansi.StyleConfig{
 		Document: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				BlockPrefix: "\n",
 				BlockSuffix: "\n",
 				Color:       &accent,
 			},
@@ -131,22 +132,22 @@ func markdownStyle() ansi.StyleConfig {
 		},
 		H1: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				Prefix: "# ",
-				Color:  &accent,
-				Bold:   &boolTrue,
+				Color:     &accent,
+				Bold:      &boolTrue,
+				Underline: &boolUnderline,
+				Upper:     &boolTrue,
 			},
 		},
 		H2: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				Prefix: "## ",
-				Color:  &accent,
-				Bold:   &boolTrue,
+				Color: &accent,
+				Bold:  &boolTrue,
 			},
 		},
 		H3: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				Prefix: "### ",
 				Color:  &accent,
+				Italic: &boolTrue,
 			},
 		},
 		Text: ansi.StylePrimitive{

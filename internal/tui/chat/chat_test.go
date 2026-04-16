@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -203,10 +204,31 @@ func TestRenderSingleMessage_CoordinatorRendersMarkdown(t *testing.T) {
 	msg := Message{Role: "coordinator", Content: "# Hello\n\nThis is **bold**."}
 	rendered := m.renderSingleMessage(msg)
 
+	// Strip ANSI escapes so we test the actual visible text, not sequences
+	// that happen to split "# " from "Hello".
+	plain := ansi.Strip(rendered)
+
 	// The rendered output should NOT contain the literal "# " prefix —
 	// glamour transforms it into styled text.
-	assert.NotContains(t, rendered, "# Hello",
+	assert.NotContains(t, plain, "# Hello",
 		"coordinator message should render markdown, not preserve literal syntax")
+
+	// Heading text should still be present (uppercased by H1 style).
+	assert.Contains(t, plain, "HELLO",
+		"heading text should still appear in the rendered output (uppercased for H1)")
+}
+
+func TestRenderSingleMessage_CoordinatorNoLeadingBlankLine(t *testing.T) {
+	m := New()
+	m = m.SetSize(80, 24)
+
+	msg := Message{Role: "coordinator", Content: "Some simple text."}
+	rendered := m.renderSingleMessage(msg)
+
+	// The rendered output should not start with a blank line —
+	// that wastes viewport space.
+	assert.NotEqual(t, "\n", string(rendered[0]),
+		"coordinator message should not start with a leading newline")
 }
 
 func TestRenderSystemMessage_Framing(t *testing.T) {
