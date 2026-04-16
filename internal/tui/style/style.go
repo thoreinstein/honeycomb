@@ -44,8 +44,9 @@ func resolveTheme() {
 		Muted:     ld(lipgloss.Color("#77767B"), lipgloss.Color("#9A9996")),
 		Subtle:    ld(lipgloss.Color("#9A9996"), lipgloss.Color("#77767B")),
 		Highlight: ld(lipgloss.Color("#A347BA"), lipgloss.Color("#C061CB")),
-		// Nord-inspired secondary background: polar-night for light mode,
-		// snow-storm for dark mode to avoid washing out on bright terminals.
+		// Nord-inspired secondary background: snow-storm for light mode,
+		// polar-night for dark mode — keeps the focused textarea readable
+		// on both without washing out on bright terminals.
 		BackgroundSecondary: ld(lipgloss.Color("#ECEFF4"), lipgloss.Color("#2E3440")),
 	}
 

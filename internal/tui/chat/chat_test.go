@@ -2,10 +2,12 @@ package chat
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -301,6 +303,63 @@ func TestSetFocus_TogglesFocusedState(t *testing.T) {
 
 	m = m.SetFocus(true)
 	assert.True(t, m.Focused(), "SetFocus(true) should restore focus")
+}
+
+// bgColorHex extracts the background color hex from a lipgloss.Style's
+// base. Lipgloss never returns nil here — an unset background surfaces as
+// a zero-valued color (RGBA 0,0,0,0), which we report as "".
+func bgColorHex(s lipgloss.Style) string {
+	bg := s.GetBackground()
+	r, g, b, a := bg.RGBA()
+	if r == 0 && g == 0 && b == 0 && a == 0 {
+		return ""
+	}
+	return style.ColorToHex(color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: 0xFF})
+}
+
+func TestSetFocus_AppliesBackgroundSecondary(t *testing.T) {
+	style.Init()
+	m := New()
+
+	// Panel starts focused, so the textarea base should already have
+	// BackgroundSecondary applied (set by New).
+	wantHex := style.ColorToHex(style.CurrentTheme().BackgroundSecondary)
+	require.NotEmpty(t, wantHex, "theme should resolve BackgroundSecondary to a color")
+
+	focused := m.textarea.Styles().Focused.Base
+	assert.Equal(t, wantHex, bgColorHex(focused),
+		"focused textarea should use BackgroundSecondary when panel starts focused")
+
+	// Blurring should clear the background.
+	m = m.SetFocus(false)
+	blurredAfterBlur := m.textarea.Styles().Blurred.Base
+	assert.NotEqual(t, wantHex, bgColorHex(blurredAfterBlur),
+		"blurred textarea should not carry BackgroundSecondary when panel is unfocused")
+
+	// Refocusing should restore it.
+	m = m.SetFocus(true)
+	focusedAfterRefocus := m.textarea.Styles().Focused.Base
+	assert.Equal(t, wantHex, bgColorHex(focusedAfterRefocus),
+		"refocused textarea should restore BackgroundSecondary")
+}
+
+func TestHintText_LocaleFallback(t *testing.T) {
+	t.Run("UTF-8 locale uses middle dot", func(t *testing.T) {
+		t.Setenv("LC_ALL", "en_US.UTF-8")
+		t.Setenv("LC_CTYPE", "")
+		t.Setenv("LANG", "")
+		assert.Contains(t, hintText(), " · /run",
+			"UTF-8 locale should use middle-dot separator")
+	})
+	t.Run("POSIX locale falls back to ASCII period", func(t *testing.T) {
+		t.Setenv("LC_ALL", "POSIX")
+		t.Setenv("LC_CTYPE", "")
+		t.Setenv("LANG", "")
+		assert.NotContains(t, hintText(), "·",
+			"POSIX locale must not emit middle-dot")
+		assert.Contains(t, hintText(), " . /run",
+			"POSIX locale should use ASCII period separator")
+	})
 }
 
 func TestDetectCodeLanguage_MultipleBlocks(t *testing.T) {

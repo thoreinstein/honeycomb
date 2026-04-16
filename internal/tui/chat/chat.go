@@ -75,10 +75,17 @@ func promptGlyph() string {
 	return "> "
 }
 
-// hintText is the persistent command-discovery footer shown at the bottom of
-// the chat panel. Kept short so it survives narrow terminals; the root model
-// clips anything past the panel width.
-const hintText = "tab: switch panel · /run <ticket> · /pipeline · ctrl+l logs · ctrl+s status"
+// hintText returns the persistent command-discovery footer shown at the bottom
+// of the chat panel. The middle-dot separator falls back to ASCII "." on
+// non-UTF-8 locales, symmetric with promptGlyph's fallback so the whole
+// bottom row stays legible under minimal locales.
+func hintText() string {
+	sep := " · "
+	if !style.SupportsUTF8() {
+		sep = " . "
+	}
+	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "ctrl+l logs" + sep + "ctrl+s status"
+}
 
 // New creates a new chat Model with a focused textarea and empty viewport.
 func New() Model {
@@ -92,11 +99,15 @@ func New() Model {
 	// Style the prompt bold + primary in both states so the chevron remains
 	// a clear anchor when focus toggles to the pipeline panel. The textarea
 	// theme defaults only adjust foreground; we extend with bold for weight.
+	// The Model starts focused, so apply BackgroundSecondary here — subsequent
+	// focus/blur transitions go through applyPanelFocusStyles.
 	styles := ta.Styles()
 	theme := style.CurrentTheme()
 	promptStyle := lipgloss.NewStyle().Foreground(theme.Primary).Bold(true)
 	styles.Focused.Prompt = promptStyle
 	styles.Blurred.Prompt = promptStyle
+	styles.Focused.Base = styles.Focused.Base.Background(theme.BackgroundSecondary)
+	styles.Blurred.Base = styles.Blurred.Base.Background(theme.BackgroundSecondary)
 	ta.SetStyles(styles)
 
 	// Focus must be called on the pointer before the value is copied
@@ -307,6 +318,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 // so View renders the highlighted border.
 func (m *Model) Focus() tea.Cmd {
 	m.focused = true
+	m.applyPanelFocusStyles(true)
 	return m.textarea.Focus()
 }
 
@@ -314,15 +326,35 @@ func (m *Model) Focus() tea.Cmd {
 // unfocused so View renders the muted border.
 func (m *Model) Blur() {
 	m.focused = false
+	m.applyPanelFocusStyles(false)
 	m.textarea.Blur()
 }
 
 // SetFocus toggles the panel's focus state without driving the textarea —
 // callers that manage textarea focus separately (e.g. tests) use this to
-// control border rendering only.
+// control border rendering only. The textarea background is still updated so
+// the focused-panel cue stays in sync.
 func (m Model) SetFocus(focused bool) Model {
 	m.focused = focused
+	m.applyPanelFocusStyles(focused)
 	return m
+}
+
+// applyPanelFocusStyles updates the textarea's base background based on panel
+// focus. When focused, the textarea picks up theme.BackgroundSecondary so the
+// active input is visually distinct. When unfocused, the background is cleared
+// so the panel blends with the terminal.
+func (m *Model) applyPanelFocusStyles(focused bool) {
+	styles := m.textarea.Styles()
+	if focused {
+		bg := style.CurrentTheme().BackgroundSecondary
+		styles.Focused.Base = styles.Focused.Base.Background(bg)
+		styles.Blurred.Base = styles.Blurred.Base.Background(bg)
+	} else {
+		styles.Focused.Base = styles.Focused.Base.UnsetBackground()
+		styles.Blurred.Base = styles.Blurred.Base.UnsetBackground()
+	}
+	m.textarea.SetStyles(styles)
 }
 
 // Focused reports whether the panel currently owns the outer keyboard focus.
@@ -340,7 +372,7 @@ func (m Model) View() string {
 	separator := style.SeparatorStyle.Render(strings.Repeat("─", innerWidth))
 	hint := style.SystemStyle.
 		Width(innerWidth).
-		Render(ansiTrimToWidth(hintText, innerWidth))
+		Render(ansiTrimToWidth(hintText(), innerWidth))
 
 	body := strings.Join([]string{
 		m.viewport.View(),
