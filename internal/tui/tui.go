@@ -697,19 +697,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case pipeline.BrokerEventMsg:
-		// Post stage progress to chat so the user sees what's happening.
-		if statusMsg := brokerEventChatMessage(msg); statusMsg != "" {
-			m.chat = m.chat.AddMessage(chat.Message{
-				Role: "system", Content: statusMsg, Time: time.Now(),
-			})
-		}
 		// If a coordinator request is in-flight, overlay the stage status
 		// onto the animated placeholder so the user sees forward progress
 		// in-place without losing the Thinking... cue. We re-verify the
 		// tracked index still points to a loading message before touching
 		// it, guarding against unexpected insertions that stale the index.
-		if progress := brokerEventLoadingText(msg.Event); progress != "" && m.chatPending {
+		progress := brokerEventLoadingText(msg.Event)
+		if progress != "" && m.chatPending {
 			m.chat = m.chat.UpdateLoadingTextAt(m.chatPlaceholderAt, progress)
+		}
+		// Post stage progress to chat as a permanent system message — but
+		// skip it when the same event already updated the active loading
+		// placeholder, otherwise the user sees the same status twice.
+		if statusMsg := brokerEventChatMessage(msg); statusMsg != "" {
+			redundant := progress != "" && m.chatPending
+			if !redundant {
+				m.chat = m.chat.AddMessage(chat.Message{
+					Role: "system", Content: statusMsg, Time: time.Now(),
+				})
+			}
 		}
 		// Update pipeline state for coordinator (independent of UI panel).
 		m.updatePipelineState(msg.Event)

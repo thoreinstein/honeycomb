@@ -309,7 +309,9 @@ func (m *Model) renderSingleMessage(msg Message) string {
 		if text == "" {
 			text = "Thinking..."
 		}
-		return m.spinner.View() + " " + style.SpinnerStyle.Render(text)
+		// Spinner glyph and label use distinct styles: glyph stays plain
+		// primary; label is bold so the active operation visually anchors.
+		return m.spinner.View() + " " + style.LoadingTextStyle.Render(text)
 	}
 	switch msg.Role {
 	case "user":

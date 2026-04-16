@@ -25,8 +25,9 @@ type Theme struct {
 	BackgroundSecondary color.Color // secondary surface — focused input background
 
 	// Spinner selects the animation used by loading indicators. Accepted
-	// values match SpinnerByName: "dot" (default), "pulse", "miniDot",
-	// "line", "points", "ellipsis". Unknown values fall back to "dot".
+	// values: "dot" (default), "pulse", "miniDot", "line", "points",
+	// "ellipsis". Unknown values fall back to "dot". The chat package
+	// resolves the name to the concrete bubbles spinner type.
 	Spinner string
 }
 
@@ -62,6 +63,10 @@ func resolveTheme() {
 	// Spinner foreground picks up the primary theme color so it visually
 	// anchors to user-focus cues without stealing attention from messages.
 	SpinnerStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
+	// LoadingTextStyle is the bold accent applied to status text next to
+	// the spinner glyph. Bold separates the active operation from the
+	// surrounding system messages without changing the spinner color.
+	LoadingTextStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary).Bold(true)
 
 	// Message roles.
 	UserStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
@@ -178,5 +183,6 @@ var (
 	PanelFocusedBorderStyle lipgloss.Style
 
 	// Spinner.
-	SpinnerStyle lipgloss.Style
+	SpinnerStyle     lipgloss.Style
+	LoadingTextStyle lipgloss.Style
 )

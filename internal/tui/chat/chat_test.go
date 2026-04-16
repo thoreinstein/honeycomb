@@ -257,12 +257,19 @@ func TestRenderSingleMessage_LoadingIndicator(t *testing.T) {
 	assert.Contains(t, plain, "Thinking...",
 		"loading message should render its LoadingText")
 
-	// A spinner glyph should precede the text. We can't assert on a specific
-	// frame (the spinner may be on any frame at render time), but the output
-	// must be longer than the text alone — the spinner adds at least one
-	// visible rune plus a space separator.
-	assert.Greater(t, len(plain), len("Thinking..."),
-		"loading message should prefix the text with a spinner glyph")
+	// A spinner frame should precede the text. The default theme spinner is
+	// "dot" which renders Braille glyphs (Unicode U+2800–U+28FF). Confirm at
+	// least one Braille rune appears in the rendered output so we know the
+	// spinner is actually animating, not just padding the text.
+	hasBraille := false
+	for _, r := range plain {
+		if r >= 0x2800 && r <= 0x28FF {
+			hasBraille = true
+			break
+		}
+	}
+	assert.True(t, hasBraille,
+		"loading message should render a Braille spinner frame; got %q", plain)
 }
 
 func TestRenderSingleMessage_LoadingIndicator_DefaultsText(t *testing.T) {

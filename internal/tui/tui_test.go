@@ -177,6 +177,7 @@ func TestBrokerEvent_UpdatesActivePlaceholderLoadingText(t *testing.T) {
 	next, _ := m.Update(chat.ChatRequestMsg{Input: "status?"})
 	m = asModel(t, next)
 	require.True(t, m.chatPending, "precondition: chat should be pending")
+	beforeCount := m.chat.MessageCount()
 
 	// Dispatch a broker event for a started stage while the placeholder
 	// is still loading. The placeholder's LoadingText should update to
@@ -192,6 +193,12 @@ func TestBrokerEvent_UpdatesActivePlaceholderLoadingText(t *testing.T) {
 	view := ansi.Strip(m.chat.View())
 	assert.Contains(t, view, "Running stage: refine",
 		"active loading placeholder should pick up pipeline progress text")
+
+	// And no duplicate "stage started: refine" system message should be
+	// appended when the same event already updated the placeholder, so the
+	// total message count must not grow.
+	assert.Equal(t, beforeCount, m.chat.MessageCount(),
+		"redundant system message must be suppressed when placeholder updates with the same event")
 }
 
 func TestBrokerEvent_NoLoadingUpdate_WhenChatIdle(t *testing.T) {
