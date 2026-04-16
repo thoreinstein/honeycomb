@@ -244,6 +244,110 @@ func TestRenderSystemMessage_Framing(t *testing.T) {
 	assert.Contains(t, rendered, "─────", "system messages should have horizontal rule")
 }
 
+func TestRenderSingleMessage_LoadingIndicator(t *testing.T) {
+	style.Init()
+	m := New()
+	m = m.SetSize(80, 24)
+
+	msg := Message{Role: "coordinator", IsLoading: true, LoadingText: "Thinking..."}
+	rendered := m.renderSingleMessage(msg)
+	plain := ansi.Strip(rendered)
+
+	// The loading text should appear verbatim in the rendered output.
+	assert.Contains(t, plain, "Thinking...",
+		"loading message should render its LoadingText")
+
+	// A spinner glyph should precede the text. We can't assert on a specific
+	// frame (the spinner may be on any frame at render time), but the output
+	// must be longer than the text alone — the spinner adds at least one
+	// visible rune plus a space separator.
+	assert.Greater(t, len(plain), len("Thinking..."),
+		"loading message should prefix the text with a spinner glyph")
+}
+
+func TestRenderSingleMessage_LoadingIndicator_DefaultsText(t *testing.T) {
+	style.Init()
+	m := New()
+	m = m.SetSize(80, 24)
+
+	// With no LoadingText, renderSingleMessage should fall back to a sensible
+	// default so the spinner doesn't appear to spin next to empty space.
+	msg := Message{Role: "coordinator", IsLoading: true}
+	plain := ansi.Strip(m.renderSingleMessage(msg))
+	assert.Contains(t, plain, "Thinking...",
+		"loading message without explicit text should default to 'Thinking...'")
+}
+
+func TestReplaceLastMessage_SwapsLoadingPlaceholder(t *testing.T) {
+	m := New()
+	m = m.SetSize(80, 24)
+	m = m.AddMessage(Message{Role: "user", Content: "hello"})
+	m = m.AddMessage(Message{
+		Role:        "coordinator",
+		IsLoading:   true,
+		LoadingText: "Thinking...",
+	})
+
+	// Precondition: a loading message exists and should be visible in the
+	// viewport.
+	require.True(t, m.messages[1].IsLoading,
+		"precondition: second message is the loading placeholder")
+
+	// Replace it with the final coordinator response.
+	final := Message{Role: "coordinator", Content: "done"}
+	m = m.ReplaceLastMessage(final)
+
+	require.Len(t, m.messages, 2)
+	assert.False(t, m.messages[1].IsLoading,
+		"replaced message must no longer be in loading state")
+	assert.Equal(t, "done", m.messages[1].Content)
+
+	// After replacement, the spinner tick loop should terminate — hasLoadingMessage
+	// must return false so a subsequent TickMsg yields a nil command.
+	assert.False(t, m.hasLoadingMessage(),
+		"no loading messages should remain after replacement")
+}
+
+func TestSpinnerTick_ReturnsCommand(t *testing.T) {
+	style.Init()
+	m := New()
+	cmd := m.SpinnerTick()
+	require.NotNil(t, cmd, "SpinnerTick must return a command to drive the animation")
+}
+
+func TestUpdate_SpinnerTick_KeepsTickingWhileLoading(t *testing.T) {
+	style.Init()
+	m := New()
+	m = m.SetSize(80, 24)
+	m = m.AddMessage(Message{
+		Role: "coordinator", IsLoading: true, LoadingText: "Thinking...",
+	})
+
+	// Simulate a tick delivered by the bubbletea runtime. The chat model must
+	// advance the spinner and return a follow-up command so the animation
+	// continues.
+	tick := m.SpinnerTick()()
+	updated, cmd := m.Update(tick)
+
+	require.NotNil(t, cmd,
+		"tick handler should return a follow-up tick command while a loading message exists")
+	assert.True(t, updated.hasLoadingMessage(),
+		"loading state must be preserved across tick handling")
+}
+
+func TestUpdate_SpinnerTick_StopsWhenLoadingCleared(t *testing.T) {
+	style.Init()
+	m := New()
+	m = m.SetSize(80, 24)
+
+	// No loading messages in the history — a tick should be a no-op and
+	// return nil so the animation loop terminates.
+	tick := m.SpinnerTick()()
+	_, cmd := m.Update(tick)
+	assert.Nil(t, cmd,
+		"tick handler should return nil when no loading messages remain")
+}
+
 func TestDetectCodeLanguage_GoDetected(t *testing.T) {
 	// Untagged block with clearly Go code — chroma should detect it.
 	input := "```\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n```"

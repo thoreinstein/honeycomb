@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
@@ -60,6 +61,7 @@ type Model struct {
 	viewport viewport.Model
 	textarea *textarea.Model
 	renderer *Renderer
+	spinner  spinner.Model
 	messages []Message
 	width    int
 	height   int
@@ -82,6 +84,31 @@ func promptGlyph() string {
 		return "❯ "
 	}
 	return "> "
+}
+
+// spinnerByName resolves a theme Spinner string to the bubbles/spinner frame
+// set. Unknown names fall back to Dot; non-UTF-8 locales always get Line so
+// the animation stays legible under ASCII-only terminals.
+func spinnerByName(name string) spinner.Spinner {
+	if !style.SupportsUTF8() {
+		return spinner.Line
+	}
+	switch name {
+	case "pulse":
+		return spinner.Pulse
+	case "miniDot":
+		return spinner.MiniDot
+	case "line":
+		return spinner.Line
+	case "points":
+		return spinner.Points
+	case "ellipsis":
+		return spinner.Ellipsis
+	case "dot", "":
+		return spinner.Dot
+	default:
+		return spinner.Dot
+	}
 }
 
 // hintText returns the persistent command-discovery footer shown at the bottom
@@ -126,14 +153,40 @@ func New() Model {
 	vp := viewport.New()
 	vp.SoftWrap = true
 
+	sp := spinner.New(
+		spinner.WithSpinner(spinnerByName(theme.Spinner)),
+		spinner.WithStyle(style.SpinnerStyle),
+	)
+
 	return Model{
 		viewport: vp,
 		textarea: &ta,
 		renderer: NewRenderer(80),
+		spinner:  sp,
 		messages: []Message{},
 		focused:  true,
 		focusCmd: focusCmd,
 	}
+}
+
+// SpinnerTick returns the command that advances the spinner one frame.
+// Callers start the animation by returning this command after inserting
+// a message with IsLoading=true; the subsequent TickMsg flow is handled
+// internally by Update.
+func (m Model) SpinnerTick() tea.Cmd {
+	return m.spinner.Tick
+}
+
+// hasLoadingMessage reports whether any message in the history is currently
+// rendering as a loading indicator. Used to decide whether to re-render the
+// viewport on each spinner frame.
+func (m *Model) hasLoadingMessage() bool {
+	for _, msg := range m.messages {
+		if msg.IsLoading {
+			return true
+		}
+	}
+	return false
 }
 
 // SetSize updates the model dimensions and recalculates child component sizes.
@@ -229,8 +282,17 @@ func buildChatHistory(msgs []Message, limit int) []ChatHistory {
 // renderSingleMessage applies role-appropriate rendering to a single message.
 // User messages are rendered as plain text with lipgloss styling (preserving
 // markdown syntax literally). Coordinator messages are rendered as styled
-// markdown via glamour. System messages get a framed presentation.
+// markdown via glamour. System messages get a framed presentation. Loading
+// messages short-circuit to an animated spinner + LoadingText regardless of
+// role so the rendering is visually consistent.
 func (m *Model) renderSingleMessage(msg Message) string {
+	if msg.IsLoading {
+		text := msg.LoadingText
+		if text == "" {
+			text = "Thinking..."
+		}
+		return m.spinner.View() + " " + style.SpinnerStyle.Render(text)
+	}
 	switch msg.Role {
 	case "user":
 		return style.UserStyle.Render(msg.Content)
@@ -268,6 +330,19 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
+	case spinner.TickMsg:
+		// Advance the spinner frame and keep the animation loop alive only
+		// while at least one message is still rendering as loading. When the
+		// last loading placeholder is replaced (via ReplaceMessageAt), the
+		// returned command is nil and the tick loop terminates naturally.
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		if m.hasLoadingMessage() {
+			m.renderMessages()
+			m.viewport.GotoBottom()
+			return m, cmd
+		}
+		return m, nil
 	case tea.KeyPressMsg:
 		if msg.String() == "enter" {
 			input := strings.TrimSpace(m.textarea.Value())
