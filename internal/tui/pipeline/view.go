@@ -14,9 +14,13 @@ import (
 var brailleFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // stageIcon returns the display icon for a given stage state.
-func stageIcon(state StageState) string {
+// When the stage is running, spinner provides the Braille animation frame.
+func stageIcon(state StageState, spinner string) string {
 	switch state {
 	case StateRunning:
+		if spinner != "" {
+			return style.StageRunningStyle.Render(spinner)
+		}
 		return style.StageRunningStyle.Render("\u25b6")
 	case StateCompleted:
 		return style.StageCompletedStyle.Render("\u25cf")
@@ -77,6 +81,27 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", minutes, seconds)
 }
 
+// completionRatio returns a formatted "[N/M stages complete]" string.
+func (m Model) completionRatio() string {
+	total := 0
+	done := 0
+	for _, s := range m.stages {
+		total++
+		if s.State == StateCompleted || s.State == StateFailed || s.State == StateAborted {
+			done++
+		}
+	}
+	return fmt.Sprintf("[%d/%d stages complete]", done, total)
+}
+
+// pipelineSeparator returns a horizontal rule for between stage cards.
+func pipelineSeparator(width int) string {
+	if width < 1 {
+		width = 1
+	}
+	return style.PipelineSeparatorStyle.Render(strings.Repeat("─", width))
+}
+
 // renderOverview renders the pipeline overview with all stages listed.
 func (m Model) renderOverview() string {
 	// Border consumes 2 chars on each side.
@@ -86,16 +111,22 @@ func (m Model) renderOverview() string {
 		innerWidth = 1
 	}
 
+	// Current spinner frame for running stages.
+	spinnerChar := ""
+	if m.spinner < len(brailleFrames) {
+		spinnerChar = brailleFrames[m.spinner]
+	}
+
 	var lines []string
-	lines = append(lines, fmt.Sprintf(" Pipeline: %s", m.ticketID))
-	lines = append(lines, "")
+	lines = append(lines, fmt.Sprintf(" Pipeline: %s  %s", m.ticketID, style.StagePendingStyle.Render(m.completionRatio())))
+	lines = append(lines, pipelineSeparator(innerWidth))
 
 	for ri, row := range m.rows {
 		si := m.stages[row.StageIndex]
 
 		if row.Kind == RowStage {
 			name := string(si.Name)
-			icon := stageIcon(si.State)
+			icon := stageIcon(si.State, spinnerChar)
 			status := stageStatus(si.State)
 			elapsed := formatDuration(si.Elapsed)
 
@@ -121,7 +152,7 @@ func (m Model) renderOverview() string {
 				dotsLen = 1
 			}
 
-			dots := style.StagePendingStyle.Render(strings.Repeat("\u00b7", dotsLen))
+			dots := style.StagePendingStyle.Render(strings.Repeat("·", dotsLen))
 
 			var line string
 			if right != "" {
@@ -141,11 +172,21 @@ func (m Model) renderOverview() string {
 			if ri == m.cursor {
 				cursor = "> "
 			}
-			gateText := fmt.Sprintf("%s  \u251c\u2500 gate: %s %s", cursor, si.GateState, gateIcon(si.GateState))
+			gateText := fmt.Sprintf("%s  ├─ gate: %s %s", cursor, si.GateState, gateIcon(si.GateState))
 			if ri == m.cursor {
 				gateText = style.StageSelectedStyle.Render(gateText)
 			}
 			lines = append(lines, gateText)
+		}
+
+		// Insert separator between stage cards (after stage row, or after
+		// gate row if the stage has one).
+		isLastRow := ri == len(m.rows)-1
+		if !isLastRow {
+			nextRow := m.rows[ri+1]
+			if nextRow.Kind == RowStage {
+				lines = append(lines, pipelineSeparator(innerWidth))
+			}
 		}
 	}
 
