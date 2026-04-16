@@ -58,15 +58,16 @@ type Message struct {
 // The textarea is stored as a pointer because bubbles v2 textarea uses
 // pointer receivers for mutations (Focus, Reset, SetValue, SetWidth, etc.).
 type Model struct {
-	viewport viewport.Model
-	textarea *textarea.Model
-	renderer *Renderer
-	spinner  spinner.Model
-	messages []Message
-	width    int
-	height   int
-	focused  bool    // true when this panel has the outer keyboard focus
-	focusCmd tea.Cmd // stored from Focus() in New(), returned by Init()
+	viewport       viewport.Model
+	textarea       *textarea.Model
+	renderer       *Renderer
+	spinner        spinner.Model
+	messages       []Message
+	width          int
+	height         int
+	focused        bool    // true when this panel has the outer keyboard focus
+	focusCmd       tea.Cmd // stored from Focus() in New(), returned by Init()
+	spinnerActive  bool    // true while a spinner tick chain is in flight
 }
 
 const (
@@ -169,11 +170,20 @@ func New() Model {
 	}
 }
 
-// SpinnerTick returns the command that advances the spinner one frame.
-// Callers start the animation by returning this command after inserting
-// a message with IsLoading=true; the subsequent TickMsg flow is handled
-// internally by Update.
-func (m Model) SpinnerTick() tea.Cmd {
+// SpinnerTick returns the command that advances the spinner one frame, but
+// only if a tick chain isn't already running. Callers issue this after
+// inserting a message with IsLoading=true; the subsequent TickMsg flow is
+// handled internally by Update. If multiple loading placeholders are inserted
+// in quick succession, this is a no-op for all but the first — the existing
+// tick loop continues to drive every loading message until none remain.
+//
+// The Model is mutated to track active state, so callers must reassign the
+// returned Model.
+func (m *Model) SpinnerTick() tea.Cmd {
+	if m.spinnerActive {
+		return nil
+	}
+	m.spinnerActive = true
 	return m.spinner.Tick
 }
 
@@ -358,10 +368,19 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		if m.hasLoadingMessage() {
+			// Preserve scroll position: only auto-scroll if the user was
+			// already at the bottom. Otherwise they're scrolled up reading
+			// older messages and we must not yank the viewport.
+			wasAtBottom := m.viewport.AtBottom()
 			m.renderMessages()
-			m.viewport.GotoBottom()
+			if wasAtBottom {
+				m.viewport.GotoBottom()
+			}
 			return m, cmd
 		}
+		// No more loading messages — clear the active flag so the next
+		// SpinnerTick() call starts a fresh tick chain when needed.
+		m.spinnerActive = false
 		return m, nil
 	case tea.KeyPressMsg:
 		if msg.String() == "enter" {

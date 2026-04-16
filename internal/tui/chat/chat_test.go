@@ -245,6 +245,14 @@ func TestRenderSystemMessage_Framing(t *testing.T) {
 }
 
 func TestRenderSingleMessage_LoadingIndicator(t *testing.T) {
+	// Force a UTF-8 locale so spinnerByName picks the Braille "dot" set.
+	// On non-UTF-8 environments (CI containers with LANG=C) the chat package
+	// would fall back to spinner.Line and the Braille assertion below would
+	// flake.
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
 	style.Init()
 	m := New()
 	m = m.SetSize(80, 24)
@@ -320,6 +328,48 @@ func TestSpinnerTick_ReturnsCommand(t *testing.T) {
 	m := New()
 	cmd := m.SpinnerTick()
 	require.NotNil(t, cmd, "SpinnerTick must return a command to drive the animation")
+}
+
+func TestSpinnerTick_NoOpWhenAlreadyActive(t *testing.T) {
+	style.Init()
+	m := New()
+
+	// First call starts the tick chain.
+	first := m.SpinnerTick()
+	require.NotNil(t, first, "first SpinnerTick must return a command")
+
+	// Second call while a chain is already in flight must be a no-op so we
+	// don't spawn a parallel tick loop (which would advance the spinner at
+	// 2x rate and waste wakeups).
+	second := m.SpinnerTick()
+	assert.Nil(t, second, "subsequent SpinnerTick while active must return nil")
+}
+
+func TestSpinnerActive_ClearedWhenLoadingDone(t *testing.T) {
+	style.Init()
+	m := New()
+	m = m.SetSize(80, 24)
+	m = m.AddMessage(Message{
+		Role: "coordinator", IsLoading: true, LoadingText: "Thinking...",
+	})
+
+	// Start ticking.
+	tick := m.SpinnerTick()()
+	updated, _ := m.Update(tick)
+	require.True(t, updated.spinnerActive, "spinnerActive should remain true while loading messages exist")
+
+	// Replace the loading message with a completed one. The next tick should
+	// terminate the loop and clear the active flag, allowing a fresh chain
+	// to start later.
+	updated = updated.ReplaceMessageAt(0, Message{Role: "coordinator", Content: "done"})
+	tick = updated.spinner.Tick()
+	updated, cmd := updated.Update(tick)
+	assert.Nil(t, cmd, "tick handler should return nil when no loading messages remain")
+	assert.False(t, updated.spinnerActive, "spinnerActive should be cleared when loading completes")
+
+	// A fresh SpinnerTick after the chain terminated must return a new cmd.
+	again := updated.SpinnerTick()
+	assert.NotNil(t, again, "SpinnerTick after termination must start a new chain")
 }
 
 func TestUpdate_SpinnerTick_KeepsTickingWhileLoading(t *testing.T) {
