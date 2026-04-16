@@ -142,10 +142,12 @@ func (m Model) Init() tea.Cmd {
 }
 
 // splitWidths returns the chat and pipeline panel widths when the pipeline is
-// visible. The separator takes 1 column.
+// visible. Both panels render their own borders — the seam between them is
+// formed by two adjacent border columns rather than a dedicated separator, so
+// the widths sum to the full terminal width.
 func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 	chatWidth = m.width * 40 / 100
-	pipeWidth = m.width - chatWidth - 1
+	pipeWidth = m.width - chatWidth
 	return
 }
 
@@ -368,15 +370,17 @@ func brokerEventChatMessage(msg pipeline.BrokerEventMsg) string {
 }
 
 // recalcSizes sets child model sizes based on current dimensions and whether
-// the pipeline panel is visible.
+// the pipeline panel is visible. Focus state is reconciled alongside sizing so
+// the borders stay consistent with m.focus after every window-size or
+// visibility change.
 func (m *Model) recalcSizes() {
 	if m.pipeVisible && m.pipeline != nil {
 		cw, pw := m.splitWidths()
-		m.chat = m.chat.SetSize(cw, m.height)
-		p := m.pipeline.SetSize(pw, m.height)
+		m.chat = m.chat.SetSize(cw, m.height).SetFocus(m.focus == FocusChat)
+		p := m.pipeline.SetSize(pw, m.height).SetFocus(m.focus == FocusPipeline)
 		m.pipeline = &p
 	} else {
-		m.chat = m.chat.SetSize(m.width, m.height)
+		m.chat = m.chat.SetSize(m.width, m.height).SetFocus(true)
 	}
 }
 
@@ -715,10 +719,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.focus == FocusChat {
 					m.focus = FocusPipeline
 					m.chat.Blur()
+					p := m.pipeline.SetFocus(true)
+					m.pipeline = &p
 					return m, nil
 				}
 				m.focus = FocusChat
 				cmd := m.chat.Focus()
+				p := m.pipeline.SetFocus(false)
+				m.pipeline = &p
 				return m, cmd
 			}
 		}
@@ -808,18 +816,9 @@ func (m Model) View() tea.View {
 	content := "loading..."
 	if m.ready {
 		if m.pipeVisible && m.pipeline != nil {
-			cw, pw := m.splitWidths()
-			chatBlock := lipgloss.NewStyle().Width(cw).Height(m.height).Render(m.chat.View())
-
-			// Vertical separator: a column of │ characters.
-			lines := make([]string, m.height)
-			for i := range lines {
-				lines[i] = style.SeparatorStyle.Render("│")
-			}
-			sep := strings.Join(lines, "\n")
-
-			pipeBlock := lipgloss.NewStyle().Width(pw).Height(m.height).Render(m.pipeline.View())
-			content = lipgloss.JoinHorizontal(lipgloss.Top, chatBlock, sep, pipeBlock)
+			// Each child renders its own rounded border — join directly and
+			// the adjacent border columns form the visual seam between panels.
+			content = lipgloss.JoinHorizontal(lipgloss.Top, m.chat.View(), m.pipeline.View())
 		} else {
 			content = m.chat.View()
 		}
