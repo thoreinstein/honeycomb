@@ -2,11 +2,11 @@ package pipeline
 
 import (
 	"fmt"
-	"regexp"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/broker"
@@ -14,12 +14,8 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-// ansiRegex strips ANSI escape sequences for test assertions against
-// rendered markdown content.
-var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*m`)
-
-// stripANSI removes ANSI escape codes from a string.
-func stripANSI(s string) string { return ansiRegex.ReplaceAllString(s, "") }
+// stripANSI removes ANSI escape codes from a string for test assertions.
+func stripANSI(s string) string { return ansi.Strip(s) }
 
 // testConfig returns a 3-stage pipeline config (refine→analyze→implement)
 // with gates on refine and analyze.
