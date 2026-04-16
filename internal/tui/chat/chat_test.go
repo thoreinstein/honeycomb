@@ -164,3 +164,68 @@ func TestBuildChatHistory_Limit(t *testing.T) {
 	require.Len(t, history, 5)
 	assert.Equal(t, "msg-25", history[0].Content, "should take the last 5")
 }
+
+func TestRenderSingleMessage_UserPreservesMarkdown(t *testing.T) {
+	m := New()
+	m = m.SetSize(80, 24)
+
+	// User messages containing markdown syntax should NOT be rendered as
+	// markdown — the literal characters must be preserved.
+	// lipgloss wraps each line with ANSI escapes, so for multi-line input
+	// we check that each line appears in the output.
+	cases := []struct {
+		name  string
+		input string
+		// lines expected to appear verbatim in the rendered output
+		expect []string
+	}{
+		{"italic", "*italic text*", []string{"*italic text*"}},
+		{"heading", "### Header", []string{"### Header"}},
+		{"code block", "```go\nfmt.Println()\n```", []string{"```go", "fmt.Println()", "```"}},
+		{"bold", "**bold**", []string{"**bold**"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := Message{Role: "user", Content: tc.input}
+			rendered := m.renderSingleMessage(msg)
+			for _, line := range tc.expect {
+				assert.Contains(t, rendered, line,
+					"user message should preserve %q literally", line)
+			}
+		})
+	}
+}
+
+func TestRenderSingleMessage_CoordinatorRendersMarkdown(t *testing.T) {
+	m := New()
+	m = m.SetSize(80, 24)
+
+	msg := Message{Role: "coordinator", Content: "# Hello\n\nThis is **bold**."}
+	rendered := m.renderSingleMessage(msg)
+
+	// The rendered output should NOT contain the literal "# " prefix —
+	// glamour transforms it into styled text.
+	assert.NotContains(t, rendered, "# Hello",
+		"coordinator message should render markdown, not preserve literal syntax")
+}
+
+func TestRenderSystemMessage_Framing(t *testing.T) {
+	rendered := RenderSystemMessage("stage started: refine")
+
+	assert.Contains(t, rendered, "●", "system messages should have dot prefix")
+	assert.Contains(t, rendered, "stage started: refine")
+	assert.Contains(t, rendered, "─────", "system messages should have horizontal rule")
+}
+
+func TestDetectCodeLanguage(t *testing.T) {
+	input := "```\nfmt.Println(\"hello\")\n```"
+	result := detectCodeLanguage(input)
+	assert.Equal(t, "```go\nfmt.Println(\"hello\")\n```", result,
+		"opening fence should get go hint, closing fence should stay bare")
+}
+
+func TestDetectCodeLanguage_TaggedPreserved(t *testing.T) {
+	input := "```python\nprint('hello')\n```"
+	result := detectCodeLanguage(input)
+	assert.Equal(t, input, result, "already-tagged fences should not be modified")
+}

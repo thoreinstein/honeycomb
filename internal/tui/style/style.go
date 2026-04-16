@@ -4,6 +4,7 @@
 package style
 
 import (
+	"fmt"
 	"image/color"
 	"os"
 	"sync"
@@ -85,6 +86,13 @@ func Init() { themeOnce.Do(resolveTheme) }
 func CurrentTheme() Theme {
 	themeOnce.Do(resolveTheme)
 	return currentTheme
+}
+
+// ColorToHex converts an image/color.Color to a hex string (e.g. "#57E389")
+// suitable for use in glamour's ansi.StylePrimitive.Color fields.
+func ColorToHex(c color.Color) string {
+	r, g, b, _ := c.RGBA()
+	return fmt.Sprintf("#%02X%02X%02X", r>>8, g>>8, b>>8)
 }
 
 var (

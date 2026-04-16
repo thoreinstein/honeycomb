@@ -48,6 +48,7 @@ type Message struct {
 type Model struct {
 	viewport viewport.Model
 	textarea *textarea.Model
+	renderer *Renderer
 	messages []Message
 	width    int
 	height   int
@@ -78,6 +79,7 @@ func New() Model {
 	return Model{
 		viewport: vp,
 		textarea: &ta,
+		renderer: NewRenderer(80),
 		messages: []Message{},
 		focusCmd: focusCmd,
 	}
@@ -99,6 +101,7 @@ func (m Model) SetSize(width, height int) Model {
 	m.viewport.SetHeight(viewportHeight)
 	m.textarea.SetWidth(width)
 	m.textarea.SetHeight(textareaHeight)
+	m.renderer.SetWidth(width)
 
 	m.renderMessages()
 	return m
@@ -158,23 +161,29 @@ func buildChatHistory(msgs []Message, limit int) []ChatHistory {
 	return filtered
 }
 
+// renderSingleMessage applies role-appropriate rendering to a single message.
+// User messages are rendered as plain text with lipgloss styling (preserving
+// markdown syntax literally). Coordinator messages are rendered as styled
+// markdown via glamour. System messages get a framed presentation.
+func (m *Model) renderSingleMessage(msg Message) string {
+	switch msg.Role {
+	case "user":
+		return style.UserStyle.Render(msg.Content)
+	case "system":
+		return RenderSystemMessage(msg.Content)
+	case "coordinator":
+		return m.renderer.RenderMarkdown(msg.Content)
+	default:
+		return msg.Content
+	}
+}
+
 // renderMessages rebuilds the viewport content string from all messages,
-// applying the appropriate lipgloss style for each role.
+// applying the appropriate rendering for each role.
 func (m *Model) renderMessages() {
 	var sb strings.Builder
 	for i, msg := range m.messages {
-		var styled string
-		switch msg.Role {
-		case "user":
-			styled = style.UserStyle.Render(msg.Content)
-		case "system":
-			styled = style.SystemStyle.Render(msg.Content)
-		case "coordinator":
-			styled = style.CoordinatorStyle.Render(msg.Content)
-		default:
-			styled = msg.Content
-		}
-		sb.WriteString(styled)
+		sb.WriteString(m.renderSingleMessage(msg))
 		if i < len(m.messages)-1 {
 			sb.WriteString("\n")
 		}
