@@ -4,8 +4,14 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
   };
-  outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      flake-utils,
+    }:
+    flake-utils.lib.eachDefaultSystem (
+      system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
         go_1_26_1 = pkgs.go.overrideAttrs (old: rec {
@@ -20,7 +26,8 @@
           };
           disallowedReferences = [ ];
         });
-      in {
+      in
+      {
         formatter = pkgs.nixfmt-rfc-style;
 
         devShells.default = pkgs.mkShell {
@@ -36,21 +43,21 @@
             uv
             python314
           ];
-          buildInputs = with pkgs; [
-            codex
-            dolt
-            gemini-cli
-            irssi
-            leafnode  # local NNTP for dev/testing (production uses INN2 on chicago)
-            lz4
-            ngircd
-            ollama
-            openssl.dev
-            openssl.out
-            zlib
-          ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
-            pkgs.apple-sdk_15
-          ];
+          buildInputs =
+            with pkgs;
+            [
+              dolt
+              irssi
+              leafnode # local NNTP for dev/testing (production uses INN2 on chicago)
+              lz4
+              ngircd
+              openssl.dev
+              openssl.out
+              zlib
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
+              pkgs.apple-sdk_15
+            ];
 
           shellHook = ''
             export CGO_ENABLED=1
@@ -58,5 +65,6 @@
             export PATH="${toString ./.}/scripts:$PATH"
           '';
         };
-      });
+      }
+    );
 }
