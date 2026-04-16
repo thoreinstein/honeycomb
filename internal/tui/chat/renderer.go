@@ -74,7 +74,8 @@ func RenderSystemMessage(content string) string {
 }
 
 // rebuild recreates the glamour TermRenderer with the current width and
-// theme-derived style. Must be called with r.mu held.
+// theme-derived style. Callers must either hold r.mu or guarantee exclusive
+// access (e.g. during construction in NewRenderer).
 func (r *Renderer) rebuild() {
 	wrapWidth := r.width - 4
 	if wrapWidth < 20 {
@@ -222,6 +223,9 @@ func chromaTheme() string {
 // Blocks that already have a language tag or that chroma cannot confidently
 // identify are left unchanged.
 func detectCodeLanguage(content string) string {
+	// Normalize CRLF to LF so fence detection works on all inputs.
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	content = strings.ReplaceAll(content, "\r", "\n")
 	lines := strings.Split(content, "\n")
 	var result []string
 	var blockLines []string
