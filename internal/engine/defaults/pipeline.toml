@@ -15,6 +15,7 @@ worktree_ttl = ""
 description = "Rough idea into well-formed spec"
 prompt = ".honeycomb/prompts/refine.md"
 on_success = "analyze"
+worktree = true
 
 [stages.refine.gate]
 prompt = ".honeycomb/prompts/refine-review.md"
@@ -24,6 +25,7 @@ description = "Validate spec completeness and clarity"
 description = "Deep analysis and task breakdown"
 prompt = ".honeycomb/prompts/analyze.md"
 on_success = "implement"
+worktree = true
 
 [stages.implement]
 description = "Code implementation"
@@ -49,3 +51,4 @@ description = "Validate review covers all dimensions and verdict is well-formed"
 [stages.compound]
 description = "Extract and compound knowledge"
 prompt = ".honeycomb/prompts/compound.md"
+worktree = true

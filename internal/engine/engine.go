@@ -159,6 +159,14 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			timeout = time.Duration(st.Timeout)
 		}
 
+		// Worktree: defaults to true when omitted; explicit worktree = false
+		// opts out. This keeps pipeline stages isolated from the main repo by
+		// default so ad-hoc edits don't corrupt the working tree.
+		worktree := true
+		if st.Worktree != nil {
+			worktree = *st.Worktree
+		}
+
 		// MaxRetries: stage-level overrides default.
 		maxRetries := defaultMaxRetries
 		if st.MaxRetries != nil {
@@ -222,7 +230,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			Routing:     routing,
 			ExitCodes:   exitCodes,
 			Gate:        gate,
-			Worktree:    st.Worktree,
+			Worktree:    worktree,
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,
 		}

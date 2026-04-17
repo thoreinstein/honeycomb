@@ -49,10 +49,10 @@ func TestResolve_EmbeddedDefault(t *testing.T) {
 		assert.Equal(t, 2, sc.MaxRetries, "stage %s max_retries", stage)
 	}
 
-	// Verify worktree flag.
-	assert.True(t, pc.Stages[protocol.Stage("implement")].Worktree)
-	assert.True(t, pc.Stages[protocol.Stage("review")].Worktree)
-	assert.False(t, pc.Stages[protocol.Stage("refine")].Worktree)
+	// Verify worktree flag — all stages default to true.
+	for _, stage := range pc.Order {
+		assert.True(t, pc.Stages[stage].Worktree, "stage %s should default to worktree=true", stage)
+	}
 
 	// Verify gates.
 	require.NotNil(t, pc.Stages[protocol.Stage("refine")].Gate, "refine should have a gate")
@@ -362,6 +362,27 @@ func TestConvertPipeline_DefaultsApplied(t *testing.T) {
 	b := pc.Stages[protocol.Stage("b")]
 	assert.Equal(t, 30*time.Minute, b.Timeout)
 	assert.Equal(t, 2, b.MaxRetries)
+}
+
+func TestConvertPipeline_WorktreeDefault(t *testing.T) {
+	trueVal := true
+	falseVal := false
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
+		Stages: map[string]stageTOML{
+			"a": {Prompt: "a.md"},                      // unset → true
+			"b": {Prompt: "b.md", Worktree: &falseVal}, // explicit false
+			"c": {Prompt: "c.md", Worktree: &trueVal},  // explicit true
+		},
+	}
+
+	pc, err := convertPipeline(pt, t.TempDir())
+	require.NoError(t, err)
+
+	assert.True(t, pc.Stages[protocol.Stage("a")].Worktree, "omitted worktree should resolve to true")
+	assert.False(t, pc.Stages[protocol.Stage("b")].Worktree, "explicit false should be preserved")
+	assert.True(t, pc.Stages[protocol.Stage("c")].Worktree, "explicit true should be preserved")
 }
 
 func TestConvertPipeline_MissingEntry(t *testing.T) {

@@ -55,9 +55,11 @@ type stageTOML struct {
 	Routing     []routingTOML     `toml:"routing"`
 	ExitCodes   map[string]string `toml:"exit_codes"`
 	Gate        *gateTOML         `toml:"gate"`
-	Worktree    bool              `toml:"worktree"`
-	Timeout     durationString    `toml:"timeout"`
-	MaxRetries  *int              `toml:"max_retries"`
+	// Worktree is a pointer so callers can distinguish "unset" (nil, resolves
+	// to the default of true) from an explicit opt-out (*false).
+	Worktree   *bool          `toml:"worktree"`
+	Timeout    durationString `toml:"timeout"`
+	MaxRetries *int           `toml:"max_retries"`
 }
 
 // gateTOML describes an optional review gate attached to a stage.
@@ -104,7 +106,7 @@ type shadowStage struct {
 	Routing     []routingTOML     `toml:"routing"`
 	ExitCodes   map[string]string `toml:"exit_codes"`
 	Gate        *gateTOML         `toml:"gate"`
-	Worktree    bool              `toml:"worktree"`
+	Worktree    *bool             `toml:"worktree"`
 	Timeout     string            `toml:"timeout"`
 	MaxRetries  *int              `toml:"max_retries"`
 }

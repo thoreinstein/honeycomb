@@ -78,21 +78,25 @@ worktree = true
 	assert.Equal(t, []string{"--model", "opus"}, refine.Args)
 	assert.Equal(t, stringOrStrings{"analyze"}, refine.OnSuccess)
 	assert.Equal(t, stringOrStrings{"refine", "compound"}, refine.OnFailure)
-	assert.False(t, refine.Worktree)
+	require.NotNil(t, refine.Worktree)
+	assert.False(t, *refine.Worktree)
 	assert.Equal(t, durationString(15*time.Minute), refine.Timeout)
 	require.NotNil(t, refine.MaxRetries)
 	assert.Equal(t, 3, *refine.MaxRetries)
 
-	// analyze stage — max_retries not set
+	// analyze stage — max_retries not set, worktree explicitly false
 	analyze := cfg.Stages["analyze"]
 	assert.Equal(t, stringOrStrings{"implement"}, analyze.OnSuccess)
 	assert.Equal(t, stringOrStrings{"refine"}, analyze.OnFailure)
 	assert.Nil(t, analyze.MaxRetries)
 	assert.Equal(t, durationString(20*time.Minute), analyze.Timeout)
+	require.NotNil(t, analyze.Worktree)
+	assert.False(t, *analyze.Worktree)
 
 	// implement stage — worktree true
 	impl := cfg.Stages["implement"]
-	assert.True(t, impl.Worktree)
+	require.NotNil(t, impl.Worktree)
+	assert.True(t, *impl.Worktree)
 	assert.Equal(t, stringOrStrings{"review"}, impl.OnSuccess)
 	assert.Equal(t, stringOrStrings{"analyze"}, impl.OnFailure)
 
@@ -174,6 +178,42 @@ command = "make"
 	assert.Nil(t, build.OnFailure)
 	assert.Nil(t, build.MaxRetries)
 	assert.Equal(t, durationString(0), build.Timeout)
+	// Worktree omitted — remains nil at the TOML layer. The engine
+	// resolves nil to the default (true) in convertPipeline.
+	assert.Nil(t, build.Worktree)
+}
+
+func TestParsePipelineFile_WorktreeDefault(t *testing.T) {
+	// Exercises the three shapes the parser must distinguish:
+	// unset → nil (engine treats as true),
+	// worktree = false → *false (explicit opt-out),
+	// worktree = true → *true.
+	data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "true"
+
+[stages.b]
+command = "true"
+worktree = false
+
+[stages.c]
+command = "true"
+worktree = true
+`)
+
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	assert.Nil(t, cfg.Stages["a"].Worktree, "omitted worktree should decode as nil")
+
+	require.NotNil(t, cfg.Stages["b"].Worktree)
+	assert.False(t, *cfg.Stages["b"].Worktree, "explicit false should decode as *false")
+
+	require.NotNil(t, cfg.Stages["c"].Worktree)
+	assert.True(t, *cfg.Stages["c"].Worktree, "explicit true should decode as *true")
 }
 
 func TestParsePipelineFile_StringVsArray_OnSuccess(t *testing.T) {
