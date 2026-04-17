@@ -1,12 +1,16 @@
 package worktree
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 )
 
 // CommandRunner executes an external command and returns its combined output.
@@ -46,6 +50,11 @@ func NewManager(repoRoot string, opts ...Option) *Manager {
 	return m
 }
 
+// BaseDir returns the directory under which Honeycomb worktrees are created.
+func (m *Manager) BaseDir() string {
+	return m.baseDir
+}
+
 // Create creates a new worktree on a new branch.
 // Returns the absolute path to the worktree directory.
 func (m *Manager) Create(ctx context.Context, branch string) (string, error) {
@@ -76,6 +85,197 @@ func (m *Manager) Remove(ctx context.Context, branch string) error {
 	}
 	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "branch", "-D", branch); err != nil {
 		return fmt.Errorf("delete branch %q: %w: %s", branch, err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// WorktreeInfo describes a Honeycomb-managed git worktree. The main worktree
+// and any worktrees located outside Manager.BaseDir are excluded from the
+// result of List and Prune.
+type WorktreeInfo struct {
+	Path    string    // absolute path to the worktree directory
+	Branch  string    // full branch name, e.g. "honeycomb/run-abc123"
+	Commit  string    // HEAD commit SHA (may be empty for corrupt worktrees)
+	ModTime time.Time // filesystem modification time of the worktree directory
+	Merged  bool      // true when the branch is absent from `git ls-remote --heads origin` (treated as merged/deleted)
+}
+
+// List enumerates Honeycomb-managed worktrees (those located under
+// Manager.BaseDir). The main worktree is never included.
+//
+// Each entry's Merged flag reflects whether the branch is missing from origin.
+// If the remote lookup fails (e.g. offline), Merged is false for every entry —
+// the reaper will not treat those worktrees as prunable via --merged.
+func (m *Manager) List(ctx context.Context) ([]WorktreeInfo, error) {
+	out, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list: %w: %s", err, bytes.TrimSpace(out))
+	}
+
+	all := parseWorktreePorcelain(out)
+
+	// Fetch remote branch set. Best-effort: a failure leaves remoteBranches nil
+	// and every entry will have Merged=false (safe default for a destructive op).
+	remoteBranches, _ := m.fetchRemoteBranches(ctx)
+
+	prefix := m.baseDir + string(os.PathSeparator)
+	results := make([]WorktreeInfo, 0, len(all))
+	for _, wt := range all {
+		// Filter to worktrees under m.baseDir. This excludes the main worktree
+		// and any ad-hoc worktrees created outside Honeycomb.
+		if !strings.HasPrefix(wt.Path, prefix) {
+			continue
+		}
+		// Skip detached worktrees — Honeycomb always creates branched worktrees,
+		// so detached entries are not ours to manage.
+		if wt.Branch == "" {
+			continue
+		}
+
+		info := wt
+		if st, err := os.Stat(wt.Path); err == nil {
+			info.ModTime = st.ModTime()
+		}
+		if remoteBranches != nil {
+			info.Merged = !remoteBranches[wt.Branch]
+		}
+		results = append(results, info)
+	}
+	return results, nil
+}
+
+// parseWorktreePorcelain parses the output of `git worktree list --porcelain`.
+// The porcelain format is a sequence of records separated by blank lines; each
+// record has a `worktree <path>` line, optionally followed by `HEAD <sha>` and
+// either `branch refs/heads/<name>` or `detached`.
+func parseWorktreePorcelain(out []byte) []WorktreeInfo {
+	var results []WorktreeInfo
+	var cur WorktreeInfo
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	flush := func() {
+		if cur.Path != "" {
+			results = append(results, cur)
+		}
+		cur = WorktreeInfo{}
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			flush()
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			cur.Path = strings.TrimPrefix(line, "worktree ")
+		case strings.HasPrefix(line, "HEAD "):
+			cur.Commit = strings.TrimPrefix(line, "HEAD ")
+		case strings.HasPrefix(line, "branch refs/heads/"):
+			cur.Branch = strings.TrimPrefix(line, "branch refs/heads/")
+		}
+	}
+	flush()
+	return results
+}
+
+// fetchRemoteBranches returns the set of branch names present on `origin`.
+// Returns (nil, err) if the remote lookup fails; callers treat a nil map as
+// "remote unavailable — do not flag anything as merged".
+func (m *Manager) fetchRemoteBranches(ctx context.Context) (map[string]bool, error) {
+	out, err := m.runner(ctx, "git", "-C", m.repoRoot, "ls-remote", "--heads", "origin")
+	if err != nil {
+		return nil, fmt.Errorf("git ls-remote: %w: %s", err, bytes.TrimSpace(out))
+	}
+	branches := make(map[string]bool)
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		ref := fields[1]
+		if !strings.HasPrefix(ref, "refs/heads/") {
+			continue
+		}
+		branches[strings.TrimPrefix(ref, "refs/heads/")] = true
+	}
+	return branches, nil
+}
+
+// PruneFilter selects which Honeycomb-managed worktrees are eligible for removal.
+//
+// A worktree is pruned when ALL of the following hold:
+//   - Its branch is not in ActiveIDs (as "honeycomb/<id>").
+//   - If OlderThan > 0: ModTime is older than now - OlderThan.
+//   - If Merged: the branch is absent from origin.
+//
+// DryRun reports what would be pruned without touching anything. Force passes
+// --force to `git worktree remove`, allowing removal of dirty worktrees.
+type PruneFilter struct {
+	OlderThan time.Duration
+	Merged    bool
+	ActiveIDs []string
+	Force     bool
+	DryRun    bool
+}
+
+// Prune removes worktrees matching the filter. Returns the worktrees that were
+// (or in DryRun mode, would be) removed. Individual removal errors are collected
+// via errors.Join so partial progress is preserved even when some removals fail.
+func (m *Manager) Prune(ctx context.Context, filter PruneFilter) ([]WorktreeInfo, error) {
+	worktrees, err := m.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	active := make(map[string]bool, len(filter.ActiveIDs))
+	for _, id := range filter.ActiveIDs {
+		active["honeycomb/"+id] = true
+	}
+
+	now := time.Now()
+	var pruned []WorktreeInfo
+	var errs []error
+	for _, wt := range worktrees {
+		if active[wt.Branch] {
+			continue
+		}
+		if filter.Merged && !wt.Merged {
+			continue
+		}
+		if filter.OlderThan > 0 && !wt.ModTime.IsZero() && now.Sub(wt.ModTime) < filter.OlderThan {
+			continue
+		}
+
+		if filter.DryRun {
+			pruned = append(pruned, wt)
+			continue
+		}
+
+		if rmErr := m.removeWorktree(ctx, wt, filter.Force); rmErr != nil {
+			errs = append(errs, rmErr)
+			continue
+		}
+		pruned = append(pruned, wt)
+	}
+	return pruned, errors.Join(errs...)
+}
+
+// removeWorktree removes a single worktree and deletes its branch.
+// Without Force, a dirty worktree triggers an error from `git worktree remove`
+// and the branch is left intact.
+func (m *Manager) removeWorktree(ctx context.Context, wt WorktreeInfo, force bool) error {
+	removeArgs := []string{"-C", m.repoRoot, "worktree", "remove"}
+	if force {
+		removeArgs = append(removeArgs, "--force")
+	}
+	removeArgs = append(removeArgs, wt.Path)
+	if out, err := m.runner(ctx, "git", removeArgs...); err != nil {
+		return fmt.Errorf("remove worktree %q: %w: %s", wt.Branch, err, bytes.TrimSpace(out))
+	}
+	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "branch", "-D", wt.Branch); err != nil {
+		return fmt.Errorf("delete branch %q: %w: %s", wt.Branch, err, bytes.TrimSpace(out))
 	}
 	return nil
 }
