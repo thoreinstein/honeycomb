@@ -1271,3 +1271,131 @@ func TestRun_ContextCancellation_PersistsCancelledState(t *testing.T) {
 	assert.Empty(t, b.gateResultIDs, "b.gateResultIDs should be empty")
 	assert.Empty(t, b.worktrees, "b.worktrees should be empty")
 }
+
+// TestRun_AutomatedReaping verifies that when worktreeTTL is configured, the
+// broker's Run loop periodically invokes the worktree reaper and the reaper
+// protects worktrees belonging to tasks still tracked in b.tasks.
+//
+// The test uses a stubbed runner that:
+//   - serves a fake `git worktree list --porcelain` listing a stale worktree
+//     plus the active task's (in-memory) worktree
+//   - records every `git worktree remove` call
+//
+// We then assert that the stale entry is removed and the active entry is not.
+func TestRun_AutomatedReaping(t *testing.T) {
+	repoRoot := t.TempDir()
+	baseDir := filepath.Join(repoRoot, ".worktrees")
+
+	// The stale worktree: a real directory with an mtime 2h in the past so
+	// the reaper's 1h OlderThan filter matches it.
+	stalePath := filepath.Join(baseDir, "honeycomb", "run-stale")
+	require.NoError(t, os.MkdirAll(stalePath, 0o755))
+	old := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(stalePath, old, old))
+
+	var (
+		mu           sync.Mutex
+		activeBranch string
+		activePath   string
+		removed      []string
+	)
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+
+		mu.Lock()
+		branch := activeBranch
+		apath := activePath
+		mu.Unlock()
+
+		switch {
+		case strings.Contains(joined, "worktree list --porcelain"):
+			out := fmt.Sprintf("worktree %s\nHEAD main\nbranch refs/heads/main\n\n", repoRoot)
+			if branch != "" {
+				out += fmt.Sprintf("worktree %s\nHEAD act\nbranch refs/heads/%s\n\n", apath, branch)
+			}
+			out += fmt.Sprintf("worktree %s\nHEAD stl\nbranch refs/heads/honeycomb/run-stale\n\n", stalePath)
+			return []byte(out), nil
+		case strings.Contains(joined, "ls-remote --heads origin"):
+			// Pretend all branches exist on origin; Merged filter isn't exercised here.
+			return nil, nil
+		case strings.Contains(joined, "worktree remove"):
+			mu.Lock()
+			removed = append(removed, args[len(args)-1])
+			mu.Unlock()
+			return nil, nil
+		case strings.Contains(joined, "branch -D"):
+			return nil, nil
+		}
+		return nil, nil
+	}
+
+	wtMgr := worktree.NewManager(repoRoot, worktree.WithRunner(runner))
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithWorktreeManager(wtMgr).
+		WithWorktreeTTL(1 * time.Hour).
+		WithReapInterval(30 * time.Millisecond).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			// Long sleep keeps the task alive so the reaper ticker has time to
+			// fire repeatedly. The test's context deadline kills it cleanly.
+			return "sleep", []string{"5"}
+		})
+
+	taskID, err := b.Submit(context.Background(), "ticket-reap")
+	require.NoError(t, err)
+
+	// Publish the active task's branch to the runner and materialize its
+	// directory with a recent mtime so os.Stat succeeds during Prune.
+	mu.Lock()
+	activeBranch = "honeycomb/" + taskID
+	activePath = filepath.Join(baseDir, activeBranch)
+	mu.Unlock()
+	require.NoError(t, os.MkdirAll(activePath, 0o755))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_ = b.Run(ctx)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Contains(t, removed, stalePath, "reaper must prune the stale worktree")
+	assert.NotContains(t, removed, activePath, "reaper must not prune an active task's worktree")
+}
+
+// TestRun_ReaperDisabled_WhenTTLZero verifies that when worktreeTTL is zero,
+// the reaper never fires — List should not be called even if a manager is wired.
+func TestRun_ReaperDisabled_WhenTTLZero(t *testing.T) {
+	repoRoot := t.TempDir()
+
+	var called bool
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "worktree list --porcelain") ||
+			strings.Contains(joined, "ls-remote") ||
+			strings.Contains(joined, "worktree remove") {
+			called = true
+		}
+		return nil, nil
+	}
+	wtMgr := worktree.NewManager(repoRoot, worktree.WithRunner(runner))
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithWorktreeManager(wtMgr).
+		// WithWorktreeTTL intentionally omitted — TTL defaults to zero.
+		WithReapInterval(20 * time.Millisecond).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "sleep", []string{"5"}
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-no-reap")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_ = b.Run(ctx)
+
+	assert.False(t, called, "reaper must not run when worktreeTTL is zero")
+}

@@ -242,15 +242,22 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 	}
 
 	return &PipelineConfig{
-		Name:              pt.Pipeline.Name,
-		Description:       pt.Pipeline.Description,
-		Entry:             protocol.Stage(pt.Pipeline.Entry),
-		Stages:            stages,
-		DefaultRunner:     pt.Defaults.Runner,
-		DefaultModel:      pt.Defaults.Model,
-		DefaultEndpoint:   pt.Defaults.Endpoint,
-		DefaultMaxRetries: pt.Defaults.MaxRetries,
+		Name:               pt.Pipeline.Name,
+		Description:        pt.Pipeline.Description,
+		Entry:              protocol.Stage(pt.Pipeline.Entry),
+		Stages:             stages,
+		DefaultRunner:      pt.Defaults.Runner,
+		DefaultModel:       pt.Defaults.Model,
+		DefaultEndpoint:    pt.Defaults.Endpoint,
+		DefaultMaxRetries:  pt.Defaults.MaxRetries,
+		DefaultWorktreeTTL: time.Duration(pt.Defaults.WorktreeTTL),
 	}, nil
+}
+
+// WorktreeTTL returns the configured worktree reap TTL from the pipeline defaults.
+// A zero duration means automated reaping is disabled.
+func (e *Engine) WorktreeTTL(pc *PipelineConfig) time.Duration {
+	return pc.DefaultWorktreeTTL
 }
 
 // StageCommand returns a broker.StageCommand function.

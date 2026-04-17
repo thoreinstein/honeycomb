@@ -11,15 +11,16 @@ import (
 
 // PipelineConfig holds the fully resolved pipeline configuration.
 type PipelineConfig struct {
-	Name              string
-	Description       string
-	Entry             protocol.Stage
-	Stages            map[protocol.Stage]StageConfig
-	Order             []protocol.Stage // topological sort of on_success edges
-	DefaultRunner     string           // default runner for prompt stages
-	DefaultModel      string           // default model for prompt stages
-	DefaultEndpoint   string           // default API endpoint for openai runner
-	DefaultMaxRetries int              // pipeline-level default
+	Name               string
+	Description        string
+	Entry              protocol.Stage
+	Stages             map[protocol.Stage]StageConfig
+	Order              []protocol.Stage // topological sort of on_success edges
+	DefaultRunner      string           // default runner for prompt stages
+	DefaultModel       string           // default model for prompt stages
+	DefaultEndpoint    string           // default API endpoint for openai runner
+	DefaultMaxRetries  int              // pipeline-level default
+	DefaultWorktreeTTL time.Duration    // age after which idle worktrees are reaped (0 disables automated reaping)
 }
 
 // StageConfig defines a single pipeline stage.

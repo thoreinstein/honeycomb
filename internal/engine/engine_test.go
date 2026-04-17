@@ -772,3 +772,23 @@ func TestConvertPipeline_Endpoint(t *testing.T) {
 	assert.Equal(t, "http://localhost:1234/v1", pc.Stages["a"].Endpoint)
 	assert.Equal(t, "http://localhost:11434/v1", pc.Stages["b"].Endpoint)
 }
+
+func TestEngine_WorktreeTTL(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{
+			Runner:      "claude",
+			WorktreeTTL: durationString(48 * time.Hour),
+		},
+		Stages: map[string]stageTOML{
+			"a": {Prompt: "a.md"},
+		},
+	}
+
+	pc, err := convertPipeline(pt, t.TempDir())
+	require.NoError(t, err)
+
+	e := New(testConfig(t))
+	assert.Equal(t, 48*time.Hour, pc.DefaultWorktreeTTL)
+	assert.Equal(t, 48*time.Hour, e.WorktreeTTL(pc), "accessor should surface the pipeline default")
+}

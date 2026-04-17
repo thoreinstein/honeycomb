@@ -118,7 +118,12 @@ type Broker struct {
 	gatePrompt      func(protocol.Stage) string          // resolves gate prompt path per stage
 	gateMode        func(protocol.Stage) string          // resolves gate mode per stage
 	observers       []*Observer                          // optional event observers for TUI
+	worktreeTTL     time.Duration                        // age threshold for automated worktree reaping (0 disables)
+	reapInterval    time.Duration                        // interval between reap cycles (0 uses defaultReapInterval)
 }
+
+// defaultReapInterval is the default tick cadence of the automated worktree reaper.
+const defaultReapInterval = 10 * time.Minute
 
 // NewBroker creates a broker with the given process manager and pipeline stages.
 // Panics if stages is empty — a pipeline must have at least one stage.
@@ -310,6 +315,21 @@ func (b *Broker) WithGateMode(fn func(protocol.Stage) string) *Broker {
 	return b
 }
 
+// WithWorktreeTTL sets the age after which unreferenced Honeycomb worktrees
+// are automatically pruned by the reaper during Run. A zero TTL disables the
+// reaper entirely — worktrees remain on disk until the user runs `hc worktree gc`.
+func (b *Broker) WithWorktreeTTL(ttl time.Duration) *Broker {
+	b.worktreeTTL = ttl
+	return b
+}
+
+// WithReapInterval overrides the reaper's tick interval. Test-only convenience;
+// production callers should leave this zero to inherit defaultReapInterval.
+func (b *Broker) WithReapInterval(d time.Duration) *Broker {
+	b.reapInterval = d
+	return b
+}
+
 // WithObserver adds an event observer. Events are sent via non-blocking
 // channel sends — slow consumers miss events. Nil observers are ignored.
 func (b *Broker) WithObserver(o *Observer) *Broker {
@@ -445,6 +465,20 @@ func (b *Broker) Run(ctx context.Context) error {
 
 	b.dispatchQueued(ctx)
 
+	// Spin up the worktree reaper only when TTL > 0 and a manager is wired.
+	// A nil reaperTick channel is a no-op in the select below, so the old
+	// code path (no reaping) costs nothing when TTL is disabled.
+	var reaperTick <-chan time.Time
+	if b.worktreeTTL > 0 && b.worktreeMgr != nil {
+		interval := b.reapInterval
+		if interval <= 0 {
+			interval = defaultReapInterval
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		reaperTick = ticker.C
+	}
+
 	for {
 		b.mu.RLock()
 		empty := len(b.tasks) == 0
@@ -462,6 +496,8 @@ func (b *Broker) Run(ctx context.Context) error {
 			b.handleProcessExit(ctx, event)
 		case <-b.submitCh:
 			b.dispatchQueued(ctx)
+		case <-reaperTick:
+			b.reapWorktrees(ctx)
 		case <-ctx.Done():
 			stopErr := b.procMgr.StopAll()
 
@@ -934,6 +970,44 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 			logger.InfoContext(ctx, "stage started", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage)
 			b.procs[name] = t.ID
 		}
+	}
+}
+
+// reapWorktrees runs a single prune cycle against the worktree manager,
+// protecting every task currently in b.tasks. Intended to be called from the
+// Run loop's reaper tick. Errors are logged; the reaper never returns an
+// error to the loop so a flaky `git` call cannot kill the broker.
+func (b *Broker) reapWorktrees(ctx context.Context) {
+	if b.worktreeMgr == nil || b.worktreeTTL <= 0 {
+		return
+	}
+
+	// Snapshot active task IDs under the read lock. We only need the IDs —
+	// the Prune call itself runs without the broker lock so git shell-outs
+	// don't block the event loop.
+	b.mu.RLock()
+	active := make([]string, 0, len(b.tasks))
+	for id := range b.tasks {
+		active = append(active, id)
+	}
+	b.mu.RUnlock()
+
+	logger := hclog.FromContext(ctx)
+	pruned, err := b.worktreeMgr.Prune(ctx, worktree.PruneFilter{
+		OlderThan: b.worktreeTTL,
+		ActiveIDs: active,
+	})
+	if err != nil {
+		logger.WarnContext(ctx, "worktree reaper encountered errors",
+			hclog.KeyError, err, "pruned", len(pruned))
+	}
+	if len(pruned) > 0 {
+		branches := make([]string, 0, len(pruned))
+		for _, wt := range pruned {
+			branches = append(branches, wt.Branch)
+		}
+		logger.InfoContext(ctx, "worktree reaper pruned stale worktrees",
+			"count", len(pruned), "branches", branches)
 	}
 }
 

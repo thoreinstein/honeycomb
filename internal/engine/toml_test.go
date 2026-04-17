@@ -103,6 +103,54 @@ worktree = true
 	assert.Equal(t, "Spec incomplete, loop back", refine.Routing[0].Reason)
 }
 
+func TestParsePipelineFile_WorktreeTTL(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "run"
+
+[defaults]
+worktree_ttl = "48h"
+
+[stages.run]
+command = "true"
+`)
+
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+	assert.Equal(t, durationString(48*time.Hour), cfg.Defaults.WorktreeTTL)
+}
+
+func TestParsePipelineFile_WorktreeTTL_Unset(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "run"
+
+[stages.run]
+command = "true"
+`)
+
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+	assert.Equal(t, durationString(0), cfg.Defaults.WorktreeTTL)
+}
+
+func TestParsePipelineFile_WorktreeTTL_Invalid(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "run"
+
+[defaults]
+worktree_ttl = "nonsense"
+
+[stages.run]
+command = "true"
+`)
+
+	_, err := parsePipelineFile(data)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worktree_ttl")
+}
+
 func TestParsePipelineFile_Minimal(t *testing.T) {
 	data := []byte(`
 [pipeline]

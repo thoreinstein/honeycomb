@@ -244,8 +244,14 @@ func (m *Manager) Prune(ctx context.Context, filter PruneFilter) ([]WorktreeInfo
 		if filter.Merged && !wt.Merged {
 			continue
 		}
-		if filter.OlderThan > 0 && !wt.ModTime.IsZero() && now.Sub(wt.ModTime) < filter.OlderThan {
-			continue
+		if filter.OlderThan > 0 {
+			// Unknown mtime (os.Stat failed) is the safe default — do not prune.
+			if wt.ModTime.IsZero() {
+				continue
+			}
+			if now.Sub(wt.ModTime) < filter.OlderThan {
+				continue
+			}
 		}
 
 		if filter.DryRun {

@@ -7,6 +7,9 @@ entry = "refine"
 runner = "claude"
 timeout = "30m"
 max_retries = 2
+# worktree_ttl: age after which idle Honeycomb worktrees are reaped automatically.
+# Leave empty (or unset) to disable automated reaping — `hc worktree gc` still works.
+worktree_ttl = ""
 
 [stages.refine]
 description = "Rough idea into well-formed spec"

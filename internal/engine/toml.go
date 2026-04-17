@@ -33,11 +33,12 @@ type pipelineSection struct {
 
 // defaultsSection provides fallback values inherited by all stages.
 type defaultsSection struct {
-	Timeout    durationString `toml:"timeout"`
-	MaxRetries int            `toml:"max_retries"`
-	Runner     string         `toml:"runner"`
-	Model      string         `toml:"model"`
-	Endpoint   string         `toml:"endpoint"`
+	Timeout     durationString `toml:"timeout"`
+	MaxRetries  int            `toml:"max_retries"`
+	Runner      string         `toml:"runner"`
+	Model       string         `toml:"model"`
+	Endpoint    string         `toml:"endpoint"`
+	WorktreeTTL durationString `toml:"worktree_ttl"`
 }
 
 // stageTOML describes one stage of the pipeline.
@@ -82,11 +83,12 @@ type routingTOML struct {
 // interface{} first and convert afterward.
 
 type shadowDefaults struct {
-	Timeout    string `toml:"timeout"`
-	MaxRetries int    `toml:"max_retries"`
-	Runner     string `toml:"runner"`
-	Model      string `toml:"model"`
-	Endpoint   string `toml:"endpoint"`
+	Timeout     string `toml:"timeout"`
+	MaxRetries  int    `toml:"max_retries"`
+	Runner      string `toml:"runner"`
+	Model       string `toml:"model"`
+	Endpoint    string `toml:"endpoint"`
+	WorktreeTTL string `toml:"worktree_ttl"`
 }
 
 type shadowStage struct {
@@ -128,14 +130,21 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 		return nil, fmt.Errorf("defaults.timeout: %w", err)
 	}
 
+	// Convert defaults worktree_ttl.
+	defaultsWorktreeTTL, err := parseDuration(shadow.Defaults.WorktreeTTL)
+	if err != nil {
+		return nil, fmt.Errorf("defaults.worktree_ttl: %w", err)
+	}
+
 	result := &pipelineTOML{
 		Pipeline: shadow.Pipeline,
 		Defaults: defaultsSection{
-			Timeout:    defaultsTimeout,
-			MaxRetries: shadow.Defaults.MaxRetries,
-			Runner:     shadow.Defaults.Runner,
-			Model:      shadow.Defaults.Model,
-			Endpoint:   shadow.Defaults.Endpoint,
+			Timeout:     defaultsTimeout,
+			MaxRetries:  shadow.Defaults.MaxRetries,
+			Runner:      shadow.Defaults.Runner,
+			Model:       shadow.Defaults.Model,
+			Endpoint:    shadow.Defaults.Endpoint,
+			WorktreeTTL: defaultsWorktreeTTL,
 		},
 		Stages: make(map[string]stageTOML, len(shadow.Stages)),
 	}
