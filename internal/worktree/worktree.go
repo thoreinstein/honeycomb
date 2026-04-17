@@ -104,8 +104,9 @@ type WorktreeInfo struct {
 // Manager.BaseDir). The main worktree is never included.
 //
 // Each entry's Merged flag reflects whether the branch is missing from origin.
-// If the remote lookup fails (e.g. offline), Merged is false for every entry —
-// the reaper will not treat those worktrees as prunable via --merged.
+// If the remote lookup fails OR returns an empty branch set (offline, no remote
+// configured, brand-new origin), Merged is false for every entry — `gc --merged`
+// must not nuke worktrees just because we can't see what's actually on origin.
 func (m *Manager) List(ctx context.Context) ([]WorktreeInfo, error) {
 	out, err := m.runner(ctx, "git", "-C", m.repoRoot, "worktree", "list", "--porcelain")
 	if err != nil {
@@ -114,8 +115,10 @@ func (m *Manager) List(ctx context.Context) ([]WorktreeInfo, error) {
 
 	all := parseWorktreePorcelain(out)
 
-	// Fetch remote branch set. Best-effort: a failure leaves remoteBranches nil
-	// and every entry will have Merged=false (safe default for a destructive op).
+	// Fetch remote branch set. Best-effort: failure or empty result leaves
+	// every entry with Merged=false. An empty result is treated as "no signal"
+	// rather than "all branches absent" — otherwise a misconfigured origin
+	// turns `gc --merged` into rm -rf.
 	remoteBranches, _ := m.fetchRemoteBranches(ctx)
 
 	prefix := m.baseDir + string(os.PathSeparator)
@@ -136,7 +139,7 @@ func (m *Manager) List(ctx context.Context) ([]WorktreeInfo, error) {
 		if st, err := os.Stat(wt.Path); err == nil {
 			info.ModTime = st.ModTime()
 		}
-		if remoteBranches != nil {
+		if len(remoteBranches) > 0 {
 			info.Merged = !remoteBranches[wt.Branch]
 		}
 		results = append(results, info)
@@ -223,7 +226,15 @@ type PruneFilter struct {
 // Prune removes worktrees matching the filter. Returns the worktrees that were
 // (or in DryRun mode, would be) removed. Individual removal errors are collected
 // via errors.Join so partial progress is preserved even when some removals fail.
+//
+// At least one positive criterion (OlderThan > 0 or Merged) is required.
+// A zero filter would otherwise prune every Honeycomb-managed worktree on disk;
+// rejecting it here is defense-in-depth against a buggy caller.
 func (m *Manager) Prune(ctx context.Context, filter PruneFilter) ([]WorktreeInfo, error) {
+	if filter.OlderThan <= 0 && !filter.Merged {
+		return nil, errors.New("prune: at least one of OlderThan or Merged is required")
+	}
+
 	worktrees, err := m.List(ctx)
 	if err != nil {
 		return nil, err

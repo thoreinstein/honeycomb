@@ -155,6 +155,30 @@ func TestList_MarksMissingRemoteBranchAsMerged(t *testing.T) {
 	assert.True(t, got[0].Merged, "branch absent from origin must be flagged as merged")
 }
 
+// Regression: when `git ls-remote --heads origin` returns success with no
+// output (misconfigured remote, brand-new origin, etc.), every branch must
+// stay Merged=false. Otherwise `hc worktree gc --merged` deletes everything.
+func TestList_EmptyRemoteDoesNotFlagAllAsMerged(t *testing.T) {
+	repoRoot := t.TempDir()
+	baseDir := filepath.Join(repoRoot, ".worktrees")
+	ours := filepath.Join(baseDir, "honeycomb", "run-empty-remote")
+	makeWorktreeDir(t, ours, time.Time{})
+
+	porcelain := fmt.Sprintf(
+		"worktree %s\nHEAD mainsha\nbranch refs/heads/main\n\n"+
+			"worktree %s\nHEAD wtsha\nbranch refs/heads/honeycomb/run-empty-remote\n\n",
+		repoRoot, ours,
+	)
+
+	fx := &listFixture{porcelain: porcelain, remote: ""}
+	mgr := NewManager(repoRoot, WithRunner(fx.runner()))
+
+	got, err := mgr.List(context.Background())
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.False(t, got[0].Merged, "empty ls-remote output must not flag worktrees as merged")
+}
+
 func TestList_SkipsDetachedWorktrees(t *testing.T) {
 	repoRoot := t.TempDir()
 	baseDir := filepath.Join(repoRoot, ".worktrees")
@@ -392,4 +416,18 @@ func TestPrune_CollectsErrorsAndContinues(t *testing.T) {
 	assert.Contains(t, err.Error(), "run-bad")
 	require.Len(t, pruned, 1)
 	assert.Equal(t, "honeycomb/run-good", pruned[0].Branch)
+}
+
+// A zero filter (no OlderThan, no Merged) would prune every Honeycomb worktree.
+// The CLI guards against this in buildGcFilter, but the Manager API must guard
+// itself too — defense in depth against a buggy future caller.
+func TestPrune_RejectsZeroFilter(t *testing.T) {
+	mgr := NewManager(t.TempDir(), WithRunner(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		t.Fatalf("Prune must reject zero filter before invoking git: %v", args)
+		return nil, nil
+	}))
+
+	_, err := mgr.Prune(context.Background(), PruneFilter{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "OlderThan or Merged")
 }
