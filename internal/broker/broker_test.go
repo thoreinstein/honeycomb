@@ -1358,9 +1358,21 @@ func TestRun_AutomatedReaping(t *testing.T) {
 	defer cancel()
 	_ = b.Run(ctx)
 
+	// The reaper runs in a goroutine, so a tick fired late in Run may still be
+	// completing when Run returns. Eventually-poll the recorded calls.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, p := range removed {
+			if p == stalePath {
+				return true
+			}
+		}
+		return false
+	}, 1*time.Second, 10*time.Millisecond, "reaper must prune the stale worktree")
+
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, removed, stalePath, "reaper must prune the stale worktree")
 	assert.NotContains(t, removed, activePath, "reaper must not prune an active task's worktree")
 }
 

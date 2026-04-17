@@ -113,7 +113,10 @@ func (m *Manager) List(ctx context.Context) ([]WorktreeInfo, error) {
 		return nil, fmt.Errorf("git worktree list: %w: %s", err, bytes.TrimSpace(out))
 	}
 
-	all := parseWorktreePorcelain(out)
+	all, err := parseWorktreePorcelain(out)
+	if err != nil {
+		return nil, fmt.Errorf("parse git worktree list: %w", err)
+	}
 
 	// Fetch remote branch set. Best-effort: failure or empty result leaves
 	// every entry with Merged=false. An empty result is treated as "no signal"
@@ -151,7 +154,11 @@ func (m *Manager) List(ctx context.Context) ([]WorktreeInfo, error) {
 // The porcelain format is a sequence of records separated by blank lines; each
 // record has a `worktree <path>` line, optionally followed by `HEAD <sha>` and
 // either `branch refs/heads/<name>` or `detached`.
-func parseWorktreePorcelain(out []byte) []WorktreeInfo {
+//
+// Returns sc.Err() so a scanner failure (e.g. token > MaxScanTokenSize) becomes
+// a hard error instead of silent partial parse — `gc --merged` cannot be allowed
+// to operate on an incomplete worktree set.
+func parseWorktreePorcelain(out []byte) ([]WorktreeInfo, error) {
 	var results []WorktreeInfo
 	var cur WorktreeInfo
 	sc := bufio.NewScanner(bytes.NewReader(out))
@@ -178,12 +185,12 @@ func parseWorktreePorcelain(out []byte) []WorktreeInfo {
 		}
 	}
 	flush()
-	return results
+	return results, sc.Err()
 }
 
 // fetchRemoteBranches returns the set of branch names present on `origin`.
-// Returns (nil, err) if the remote lookup fails; callers treat a nil map as
-// "remote unavailable — do not flag anything as merged".
+// Returns (nil, err) if the remote lookup or its parse fails; callers treat
+// nil/empty map as "remote unavailable — do not flag anything as merged".
 func (m *Manager) fetchRemoteBranches(ctx context.Context) (map[string]bool, error) {
 	out, err := m.runner(ctx, "git", "-C", m.repoRoot, "ls-remote", "--heads", "origin")
 	if err != nil {
@@ -202,6 +209,9 @@ func (m *Manager) fetchRemoteBranches(ctx context.Context) (map[string]bool, err
 			continue
 		}
 		branches[strings.TrimPrefix(ref, "refs/heads/")] = true
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("parse git ls-remote output: %w", err)
 	}
 	return branches, nil
 }
@@ -281,7 +291,9 @@ func (m *Manager) Prune(ctx context.Context, filter PruneFilter) ([]WorktreeInfo
 
 // removeWorktree removes a single worktree and deletes its branch.
 // Without Force, a dirty worktree triggers an error from `git worktree remove`
-// and the branch is left intact.
+// and the branch is left intact. A branch that's already gone (manually deleted
+// by the user before reaping) is treated as success — the goal is reaching the
+// post-state, not enforcing that we did every step.
 func (m *Manager) removeWorktree(ctx context.Context, wt WorktreeInfo, force bool) error {
 	removeArgs := []string{"-C", m.repoRoot, "worktree", "remove"}
 	if force {
@@ -292,7 +304,17 @@ func (m *Manager) removeWorktree(ctx context.Context, wt WorktreeInfo, force boo
 		return fmt.Errorf("remove worktree %q: %w: %s", wt.Branch, err, bytes.TrimSpace(out))
 	}
 	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "branch", "-D", wt.Branch); err != nil {
+		if branchAlreadyGone(out) {
+			return nil
+		}
 		return fmt.Errorf("delete branch %q: %w: %s", wt.Branch, err, bytes.TrimSpace(out))
 	}
 	return nil
+}
+
+// branchAlreadyGone reports whether a `git branch -D` failure indicates the
+// branch was already absent. `git branch -D missing` writes
+// "error: branch 'missing' not found." to stderr and exits non-zero.
+func branchAlreadyGone(out []byte) bool {
+	return bytes.Contains(out, []byte("not found"))
 }

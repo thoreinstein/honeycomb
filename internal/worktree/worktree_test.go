@@ -418,6 +418,44 @@ func TestPrune_CollectsErrorsAndContinues(t *testing.T) {
 	assert.Equal(t, "honeycomb/run-good", pruned[0].Branch)
 }
 
+// If `git branch -D` fails because the branch is already gone (user manually
+// deleted it after the worktree was created), the worktree removal still
+// counts as success — the post-state is what we wanted.
+func TestPrune_BranchAlreadyGoneIsNonFatal(t *testing.T) {
+	repoRoot := t.TempDir()
+	baseDir := filepath.Join(repoRoot, ".worktrees")
+
+	stalePath := filepath.Join(baseDir, "honeycomb", "run-orphan")
+	makeWorktreeDir(t, stalePath, time.Now().Add(-2*time.Hour))
+
+	porcelain := fmt.Sprintf(
+		"worktree %s\nHEAD m\nbranch refs/heads/main\n\n"+
+			"worktree %s\nHEAD x\nbranch refs/heads/honeycomb/run-orphan\n\n",
+		repoRoot, stalePath,
+	)
+
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "worktree list --porcelain"):
+			return []byte(porcelain), nil
+		case strings.Contains(joined, "ls-remote --heads origin"):
+			return nil, nil
+		case strings.Contains(joined, "worktree remove"):
+			return nil, nil
+		case strings.Contains(joined, "branch -D"):
+			return []byte("error: branch 'honeycomb/run-orphan' not found."), fmt.Errorf("exit 1")
+		}
+		return nil, nil
+	}
+
+	mgr := NewManager(repoRoot, WithRunner(runner))
+	pruned, err := mgr.Prune(context.Background(), PruneFilter{OlderThan: time.Hour})
+	require.NoError(t, err, "branch-already-gone must not fail Prune")
+	require.Len(t, pruned, 1)
+	assert.Equal(t, "honeycomb/run-orphan", pruned[0].Branch)
+}
+
 // A zero filter (no OlderThan, no Merged) would prune every Honeycomb worktree.
 // The CLI guards against this in buildGcFilter, but the Manager API must guard
 // itself too — defense in depth against a buggy future caller.

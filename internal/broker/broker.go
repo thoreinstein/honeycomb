@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -120,6 +121,7 @@ type Broker struct {
 	observers       []*Observer                          // optional event observers for TUI
 	worktreeTTL     time.Duration                        // age threshold for automated worktree reaping (0 disables)
 	reapInterval    time.Duration                        // interval between reap cycles (0 uses defaultReapInterval)
+	reapInFlight    atomic.Bool                          // guards against overlapping reaper goroutines
 }
 
 // defaultReapInterval is the default tick cadence of the automated worktree reaper.
@@ -497,7 +499,16 @@ func (b *Broker) Run(ctx context.Context) error {
 		case <-b.submitCh:
 			b.dispatchQueued(ctx)
 		case <-reaperTick:
-			b.reapWorktrees(ctx)
+			// Run prune off the event loop. Git shell-outs (especially ls-remote
+			// over the network) can take seconds; blocking here would back up
+			// procMgr.Events() and stall stage handling. The atomic guard
+			// prevents overlapping reaper goroutines if a prune outlives a tick.
+			if b.reapInFlight.CompareAndSwap(false, true) {
+				go func() {
+					defer b.reapInFlight.Store(false)
+					b.reapWorktrees(ctx)
+				}()
+			}
 		case <-ctx.Done():
 			stopErr := b.procMgr.StopAll()
 
@@ -974,17 +985,18 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 }
 
 // reapWorktrees runs a single prune cycle against the worktree manager,
-// protecting every task currently in b.tasks. Intended to be called from the
-// Run loop's reaper tick. Errors are logged; the reaper never returns an
-// error to the loop so a flaky `git` call cannot kill the broker.
+// protecting every task currently in b.tasks. Called from a goroutine
+// dispatched by the Run loop's reaper tick (guarded by b.reapInFlight to
+// prevent overlapping invocations). Errors are logged; the reaper never
+// returns an error so a flaky `git` call cannot kill the broker.
 func (b *Broker) reapWorktrees(ctx context.Context) {
 	if b.worktreeMgr == nil || b.worktreeTTL <= 0 {
 		return
 	}
 
 	// Snapshot active task IDs under the read lock. We only need the IDs —
-	// the Prune call itself runs without the broker lock so git shell-outs
-	// don't block the event loop.
+	// the Prune call itself runs without the broker lock and on a goroutine
+	// so its git shell-outs don't block the event loop.
 	b.mu.RLock()
 	active := make([]string, 0, len(b.tasks))
 	for id := range b.tasks {
