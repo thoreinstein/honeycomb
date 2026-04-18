@@ -395,12 +395,12 @@ command = "review-agent"
 	require.NoError(t, err)
 
 	refine := cfg.Stages["refine"]
-	require.NotNil(t, refine.Gate)
-	assert.Equal(t, "prompts/refine-review.md", refine.Gate.Prompt)
-	assert.Equal(t, "Review the refined spec", refine.Gate.Description)
+	require.Len(t, refine.Gates, 1)
+	assert.Equal(t, "prompts/refine-review.md", refine.Gates[0].Prompt)
+	assert.Equal(t, "Review the refined spec", refine.Gates[0].Description)
 
 	review := cfg.Stages["review"]
-	assert.Nil(t, review.Gate)
+	assert.Empty(t, review.Gates)
 }
 
 func TestParsePipelineFile_GateConfig_NoPrompt(t *testing.T) {
@@ -418,9 +418,64 @@ description = "Manual approval gate"
 	require.NoError(t, err)
 
 	build := cfg.Stages["build"]
-	require.NotNil(t, build.Gate)
-	assert.Empty(t, build.Gate.Prompt)
-	assert.Equal(t, "Manual approval gate", build.Gate.Description)
+	require.Len(t, build.Gates, 1)
+	assert.Empty(t, build.Gates[0].Prompt)
+	assert.Equal(t, "Manual approval gate", build.Gates[0].Description)
+}
+
+// TestParsePipelineFile_MultipleGates verifies the array-of-tables form
+// where a stage declares several gates that must run in sequence. Each
+// gate retains its own configuration (mode, prompt, runner, etc.) and the
+// order in the file is the dispatch order.
+func TestParsePipelineFile_MultipleGates(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "review"
+
+[stages.review]
+command = "review-agent"
+
+[[stages.review.gate]]
+prompt = "prompts/automated-check.md"
+description = "Automated quality check"
+runner = "codex"
+
+[[stages.review.gate]]
+prompt = "prompts/manual-signoff.md"
+description = "Human sign-off"
+mode = "manual"
+`)
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	review := cfg.Stages["review"]
+	require.Len(t, review.Gates, 2, "should parse both gates in order")
+
+	assert.Equal(t, "prompts/automated-check.md", review.Gates[0].Prompt)
+	assert.Equal(t, "Automated quality check", review.Gates[0].Description)
+	assert.Equal(t, "codex", review.Gates[0].Runner)
+	assert.Empty(t, review.Gates[0].Mode, "automated gate has no mode string")
+
+	assert.Equal(t, "prompts/manual-signoff.md", review.Gates[1].Prompt)
+	assert.Equal(t, "manual", review.Gates[1].Mode)
+}
+
+// TestParsePipelineFile_EmptyGateArray exercises the edge case of an
+// explicitly empty [[stages.X.gate]] array. Older configs may rely on
+// omitting the field entirely; an empty array must decode to no gates
+// rather than fall through the type switch and error.
+func TestParsePipelineFile_EmptyGateArray(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "true"
+gate = []
+`)
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Stages["a"].Gates, "empty array decodes to no gates")
 }
 
 func TestParsePipelineFile_InvalidTOML(t *testing.T) {
@@ -443,8 +498,9 @@ model = "pro"
 `)
 	pt, err := parsePipelineFile(data)
 	require.NoError(t, err)
-	assert.Equal(t, "gemini", pt.Stages["a"].Gate.Runner)
-	assert.Equal(t, "pro", pt.Stages["a"].Gate.Model)
+	require.Len(t, pt.Stages["a"].Gates, 1)
+	assert.Equal(t, "gemini", pt.Stages["a"].Gates[0].Runner)
+	assert.Equal(t, "pro", pt.Stages["a"].Gates[0].Model)
 }
 
 func TestDecodeStringOrStrings(t *testing.T) {

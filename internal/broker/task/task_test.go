@@ -206,6 +206,96 @@ func TestTransition_Gated_StageRetry(t *testing.T) {
 	assert.Equal(t, 1, tk.RetryCount)
 }
 
+// TestTransition_MultiGate_FirstApprovalKeepsGated verifies that approving
+// a gate when more gates remain in the sequence keeps the task in
+// StateGated and advances GateIndex rather than transitioning to StateQueued.
+func TestTransition_MultiGate_FirstApprovalKeepsGated(t *testing.T) {
+	tk := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
+	require.NoError(t, tk.Transition(EventStageStarted))
+	require.NoError(t, tk.Transition(EventStageComplete))
+	assert.Equal(t, StateGated, tk.State)
+	assert.Equal(t, 0, tk.GateIndex)
+
+	// First gate of three approved — stay gated, bump index.
+	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(3)))
+	assert.Equal(t, StateGated, tk.State, "task should stay gated until last gate")
+	assert.Equal(t, 1, tk.GateIndex)
+	assert.Equal(t, protocol.StageRefine, tk.Stage, "stage does not change between gates")
+
+	// Second gate approved — still one more to go.
+	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(3)))
+	assert.Equal(t, StateGated, tk.State)
+	assert.Equal(t, 2, tk.GateIndex)
+
+	// Final gate approved — advance stage and reset the index.
+	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(3)))
+	assert.Equal(t, StateQueued, tk.State)
+	assert.Equal(t, protocol.StageAnalyze, tk.Stage)
+	assert.Equal(t, 0, tk.GateIndex, "GateIndex resets when a stage advances")
+}
+
+// TestTransition_MultiGate_RetryResetsIndex verifies that a stage retry
+// (gate rejection with retries remaining) restarts the gate sequence from
+// index 0, not wherever the rejection hit.
+func TestTransition_MultiGate_RetryResetsIndex(t *testing.T) {
+	tk := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
+	require.NoError(t, tk.Transition(EventStageStarted))
+	require.NoError(t, tk.Transition(EventStageComplete))
+
+	// Approve first gate of two; now gated on gate 1.
+	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(2)))
+	assert.Equal(t, 1, tk.GateIndex)
+
+	// Retry from gated — index should reset to 0 so the stage starts
+	// clean and then must pass the whole gate sequence again.
+	require.NoError(t, tk.Transition(EventStageRetry))
+	assert.Equal(t, StateQueued, tk.State)
+	assert.Equal(t, 0, tk.GateIndex)
+	assert.Equal(t, 1, tk.RetryCount)
+}
+
+// TestTransition_MultiGate_FinalStageCompletes verifies that multi-gate
+// approval on the final stage still reaches StateCompleted once the last
+// gate approves, not StateQueued.
+func TestTransition_MultiGate_FinalStageCompletes(t *testing.T) {
+	// Walk to the last stage via normal single-gate approvals.
+	tk := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
+	for range defaultStages[:len(defaultStages)-1] {
+		require.NoError(t, tk.Transition(EventStageStarted))
+		require.NoError(t, tk.Transition(EventStageComplete))
+		require.NoError(t, tk.Transition(EventGateApproved))
+	}
+	assert.Equal(t, protocol.StageCompound, tk.Stage)
+	require.NoError(t, tk.Transition(EventStageStarted))
+	require.NoError(t, tk.Transition(EventStageComplete))
+
+	// Two gates on the final stage.
+	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(2)))
+	assert.Equal(t, StateGated, tk.State, "first of two gates on final stage, still gated")
+
+	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(2)))
+	assert.Equal(t, StateCompleted, tk.State, "final gate on final stage completes the task")
+}
+
+// TestTransition_MultiGate_RoutingResetsIndex verifies that a routing
+// decision from a multi-gate stage resets GateIndex when landing at the
+// target — the new stage's gates start at 0 regardless of how far the
+// failed stage got in its own gate sequence.
+func TestTransition_MultiGate_RoutingResetsIndex(t *testing.T) {
+	tk := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
+	require.NoError(t, tk.Transition(EventStageStarted))
+	require.NoError(t, tk.Transition(EventStageComplete))
+	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(2)))
+	assert.Equal(t, 1, tk.GateIndex)
+
+	// Route from gated (simulate a second-gate rejection handled inline).
+	require.NoError(t, tk.Transition(EventRouteDecision))
+	require.NoError(t, tk.Transition(EventRouteDecision, WithTargetStage(protocol.StageAnalyze)))
+	assert.Equal(t, StateQueued, tk.State)
+	assert.Equal(t, protocol.StageAnalyze, tk.Stage)
+	assert.Equal(t, 0, tk.GateIndex, "routing to a new stage resets the gate index")
+}
+
 func TestTransition_InvalidFromCompleted(t *testing.T) {
 	task := NewTask("run-1", "ticket-42", protocol.StageCompound, []protocol.Stage{protocol.StageCompound}, nil)
 	require.NoError(t, task.Transition(EventStageStarted))

@@ -55,9 +55,9 @@ func TestResolve_EmbeddedDefault(t *testing.T) {
 	}
 
 	// Verify gates.
-	require.NotNil(t, pc.Stages[protocol.Stage("refine")].Gate, "refine should have a gate")
-	require.NotNil(t, pc.Stages[protocol.Stage("review")].Gate, "review should have a gate")
-	assert.Nil(t, pc.Stages[protocol.Stage("implement")].Gate, "implement should not have a gate")
+	require.NotEmpty(t, pc.Stages[protocol.Stage("refine")].Gates, "refine should have a gate")
+	require.NotEmpty(t, pc.Stages[protocol.Stage("review")].Gates, "review should have a gate")
+	assert.Empty(t, pc.Stages[protocol.Stage("implement")].Gates, "implement should not have a gate")
 }
 
 func TestResolve_CustomFile(t *testing.T) {
@@ -245,9 +245,9 @@ func TestEngine_GateCommand(t *testing.T) {
 		DefaultRunner: "claude",
 		Stages: map[protocol.Stage]StageConfig{
 			"refine": {
-				Gate: &GateConfig{
+				Gates: []GateConfig{{
 					Prompt: "/abs/path/gate.md",
-				},
+				}},
 			},
 			"analyze": {
 				// No gate
@@ -258,17 +258,23 @@ func TestEngine_GateCommand(t *testing.T) {
 	gateCmd := eng.GateCommand(pc)
 
 	// Gated stage returns @hc-agent with --gate flag.
-	cmd, args := gateCmd("refine", "run-123")
+	cmd, args := gateCmd("refine", 0, "run-123")
 	assert.Equal(t, "@hc-agent", cmd)
 	assert.Equal(t, []string{"--gate"}, args)
 
 	// Ungated stage returns empty (auto-approve).
-	cmd, args = gateCmd("analyze", "run-123")
+	cmd, args = gateCmd("analyze", 0, "run-123")
 	assert.Empty(t, cmd)
 	assert.Nil(t, args)
 
 	// Unknown stage returns empty.
-	cmd, args = gateCmd("unknown", "run-123")
+	cmd, args = gateCmd("unknown", 0, "run-123")
+	assert.Empty(t, cmd)
+	assert.Nil(t, args)
+
+	// Out-of-range gate index on a gated stage returns empty, matching the
+	// "end of sequence" sentinel the broker relies on.
+	cmd, args = gateCmd("refine", 1, "run-123")
 	assert.Empty(t, cmd)
 	assert.Nil(t, args)
 }
@@ -281,9 +287,9 @@ func TestEngine_GateCommand_FailsClosed_NoPrompt(t *testing.T) {
 		DefaultRunner: "claude",
 		Stages: map[protocol.Stage]StageConfig{
 			"refine": {
-				Gate: &GateConfig{
+				Gates: []GateConfig{{
 					Description: "Manual gate with no prompt",
-				},
+				}},
 			},
 		},
 	}
@@ -291,7 +297,7 @@ func TestEngine_GateCommand_FailsClosed_NoPrompt(t *testing.T) {
 	gateCmd := eng.GateCommand(pc)
 
 	// Gate configured but no prompt: fail closed with non-executable path.
-	cmd, args := gateCmd("refine", "run-123")
+	cmd, args := gateCmd("refine", 0, "run-123")
 	assert.Equal(t, "/dev/null", cmd)
 	assert.Nil(t, args)
 }
@@ -516,9 +522,41 @@ func TestConvertPipeline_GatePromptResolution(t *testing.T) {
 		Stages: map[string]stageTOML{
 			"review": {
 				Command: "review-agent",
-				Gate: &gateTOML{
+				Gates: []gateTOML{{
 					Prompt:      "prompts/gate.md",
 					Description: "Gate review",
+				}},
+			},
+		},
+	}
+
+	pc, err := convertPipeline(pt, "/project/root")
+	require.NoError(t, err)
+
+	review := pc.Stages["review"]
+	require.Len(t, review.Gates, 1)
+	assert.Equal(t, "/project/root/prompts/gate.md", review.Gates[0].Prompt)
+	assert.Equal(t, "Gate review", review.Gates[0].Description)
+}
+
+func TestConvertPipeline_MultipleGates(t *testing.T) {
+	// Multiple gates run serially in the order they are declared. Each
+	// gate's prompt is resolved relative to the pipeline root directory.
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "review"},
+		Stages: map[string]stageTOML{
+			"review": {
+				Command: "review-agent",
+				Gates: []gateTOML{
+					{
+						Prompt:      "prompts/automated.md",
+						Description: "Automated quality check",
+					},
+					{
+						Prompt:      "prompts/manual.md",
+						Description: "Human sign-off",
+						Mode:        "manual",
+					},
 				},
 			},
 		},
@@ -528,9 +566,11 @@ func TestConvertPipeline_GatePromptResolution(t *testing.T) {
 	require.NoError(t, err)
 
 	review := pc.Stages["review"]
-	require.NotNil(t, review.Gate)
-	assert.Equal(t, "/project/root/prompts/gate.md", review.Gate.Prompt)
-	assert.Equal(t, "Gate review", review.Gate.Description)
+	require.Len(t, review.Gates, 2, "both gates should round-trip")
+	assert.Equal(t, "/project/root/prompts/automated.md", review.Gates[0].Prompt)
+	assert.Empty(t, review.Gates[0].Mode)
+	assert.Equal(t, "/project/root/prompts/manual.md", review.Gates[1].Prompt)
+	assert.Equal(t, "manual", review.Gates[1].Mode)
 }
 
 func TestStageCommand_WithResolvedPrompt_ReturnsHcAgent(t *testing.T) {
@@ -694,18 +734,18 @@ func TestGateOverrides(t *testing.T) {
 			"a": {
 				Runner: "gemini",
 				Model:  "pro",
-				Gate: &GateConfig{
+				Gates: []GateConfig{{
 					Prompt: "gp.md",
-				},
+				}},
 			},
 			"b": {
 				Runner: "gemini",
 				Model:  "pro",
-				Gate: &GateConfig{
+				Gates: []GateConfig{{
 					Prompt: "gp.md",
 					Runner: "codex",
 					Model:  "gpt-3.5",
-				},
+				}},
 			},
 		},
 	}
@@ -716,16 +756,59 @@ func TestGateOverrides(t *testing.T) {
 
 	// Stage a gate: no explicit runner/model, falls back to pipeline defaults
 	// (never the stage runner — gates must use independent runners).
-	assert.Equal(t, "claude", gateRunner(protocol.Stage("a")))
-	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("a")))
+	assert.Equal(t, "claude", gateRunner(protocol.Stage("a"), 0))
+	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("a"), 0))
 
 	// Stage b gate: explicit runner+model overrides.
-	assert.Equal(t, "codex", gateRunner(protocol.Stage("b")))
-	assert.Equal(t, "gpt-3.5", gateModel(protocol.Stage("b")))
+	assert.Equal(t, "codex", gateRunner(protocol.Stage("b"), 0))
+	assert.Equal(t, "gpt-3.5", gateModel(protocol.Stage("b"), 0))
 
 	// Non-existent stage falls back to pipeline defaults.
-	assert.Equal(t, "claude", gateRunner(protocol.Stage("nonexistent")))
-	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("nonexistent")))
+	assert.Equal(t, "claude", gateRunner(protocol.Stage("nonexistent"), 0))
+	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("nonexistent"), 0))
+
+	// Out-of-range gate index also falls back to pipeline defaults.
+	assert.Equal(t, "claude", gateRunner(protocol.Stage("a"), 5))
+	assert.Equal(t, "gpt-4", gateModel(protocol.Stage("a"), 5))
+}
+
+func TestGateCount(t *testing.T) {
+	pc := &PipelineConfig{
+		Stages: map[protocol.Stage]StageConfig{
+			"none":   {},
+			"single": {Gates: []GateConfig{{Prompt: "a.md"}}},
+			"multi":  {Gates: []GateConfig{{Prompt: "a.md"}, {Prompt: "b.md"}}},
+		},
+	}
+
+	eng := New(nil)
+	count := eng.GateCount(pc)
+	assert.Equal(t, 0, count("none"))
+	assert.Equal(t, 1, count("single"))
+	assert.Equal(t, 2, count("multi"))
+	assert.Equal(t, 0, count("unknown"))
+}
+
+func TestGateEndpoint_MultipleGates(t *testing.T) {
+	// Each gate in a multi-gate stage resolves its endpoint
+	// independently; index 0 uses its own override, index 1 falls back.
+	pc := &PipelineConfig{
+		DefaultEndpoint: "http://localhost:1234/v1",
+		Stages: map[protocol.Stage]StageConfig{
+			"review": {
+				Endpoint: "http://stage.example/v1",
+				Gates: []GateConfig{
+					{Prompt: "a.md", Endpoint: "http://gate0.example/v1"},
+					{Prompt: "b.md"},
+				},
+			},
+		},
+	}
+
+	eng := New(nil)
+	ep := eng.GateEndpoint(pc)
+	assert.Equal(t, "http://gate0.example/v1", ep("review", 0), "first gate uses its own override")
+	assert.Equal(t, "http://localhost:1234/v1", ep("review", 1), "second gate falls back to pipeline default, not stage")
 }
 
 func TestStageEndpoint(t *testing.T) {
@@ -750,14 +833,14 @@ func TestGateEndpoint(t *testing.T) {
 		Stages: map[protocol.Stage]StageConfig{
 			"a": {
 				Endpoint: "http://localhost:11434/v1",
-				Gate:     &GateConfig{Prompt: "gp.md"},
+				Gates:    []GateConfig{{Prompt: "gp.md"}},
 			},
 			"b": {
 				Endpoint: "http://localhost:11434/v1",
-				Gate: &GateConfig{
+				Gates: []GateConfig{{
 					Prompt:   "gp.md",
 					Endpoint: "http://localhost:9999/v1",
-				},
+				}},
 			},
 		},
 	}
@@ -766,11 +849,11 @@ func TestGateEndpoint(t *testing.T) {
 	gateEndpoint := eng.GateEndpoint(pc)
 
 	// Stage a gate: no explicit endpoint, falls back to pipeline default (never stage).
-	assert.Equal(t, "http://localhost:1234/v1", gateEndpoint(protocol.Stage("a")))
+	assert.Equal(t, "http://localhost:1234/v1", gateEndpoint(protocol.Stage("a"), 0))
 	// Stage b gate: explicit endpoint override.
-	assert.Equal(t, "http://localhost:9999/v1", gateEndpoint(protocol.Stage("b")))
+	assert.Equal(t, "http://localhost:9999/v1", gateEndpoint(protocol.Stage("b"), 0))
 	// Non-existent stage falls back to default.
-	assert.Equal(t, "http://localhost:1234/v1", gateEndpoint(protocol.Stage("nonexistent")))
+	assert.Equal(t, "http://localhost:1234/v1", gateEndpoint(protocol.Stage("nonexistent"), 0))
 }
 
 func TestConvertPipeline_Endpoint(t *testing.T) {

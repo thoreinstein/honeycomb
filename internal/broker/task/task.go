@@ -9,11 +9,16 @@ import (
 
 // Task tracks a pipeline run through its lifecycle states.
 type Task struct {
-	ID            string
-	TicketID      string
-	State         State
-	Stage         protocol.Stage
-	Stages        []protocol.Stage
+	ID       string
+	TicketID string
+	State    State
+	Stage    protocol.Stage
+	Stages   []protocol.Stage
+	// GateIndex is the position of the gate currently executing for the
+	// task's stage (0 = first gate). It advances on gate approval when more
+	// gates remain, and resets to 0 whenever the task moves to a new stage
+	// (via advance or routing) or retries a stage.
+	GateIndex     int
 	Successors    map[protocol.Stage]protocol.Stage // on_success DAG edges
 	RetryCount    int
 	ParentMsgID   string
@@ -65,8 +70,10 @@ func NewTask(id, ticketID string, entry protocol.Stage, stages []protocol.Stage,
 }
 
 type transitionContext struct {
-	targetStage protocol.Stage
-	hasTarget   bool
+	targetStage   protocol.Stage
+	hasTarget     bool
+	totalGates    int
+	hasTotalGates bool
 }
 
 // TransitionOption configures a transition.
@@ -78,6 +85,17 @@ func WithTargetStage(stage protocol.Stage) TransitionOption {
 	return func(tc *transitionContext) {
 		tc.targetStage = stage
 		tc.hasTarget = true
+	}
+}
+
+// WithTotalGates tells Transition how many gates the current stage has in
+// total (>= 1). Used with EventGateApproved so the task can decide whether
+// to remain in StateGated for the next gate in the sequence or advance to
+// the next stage. When omitted, the legacy single-gate path is taken.
+func WithTotalGates(n int) TransitionOption {
+	return func(tc *transitionContext) {
+		tc.totalGates = n
+		tc.hasTotalGates = true
 	}
 }
 
@@ -95,8 +113,18 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 		return fmt.Errorf("invalid transition: %s + %s", t.State, event)
 	}
 
-	// Special case: gate_approved on final stage -> COMPLETED
-	if event == EventGateApproved && t.isFinalStage() {
+	// Multi-gate approval: if more gates remain for this stage, stay in
+	// StateGated so the broker can dispatch the next gate. Otherwise fall
+	// through to the normal single-gate advancement path below.
+	multiGatePending := event == EventGateApproved &&
+		tc.hasTotalGates && t.GateIndex+1 < tc.totalGates
+	if multiGatePending {
+		next = StateGated
+	}
+
+	// Special case: gate_approved on final stage -> COMPLETED. Only applies
+	// when all gates in the sequence have approved (or there's only one).
+	if event == EventGateApproved && !multiGatePending && t.isFinalStage() {
 		next = StateCompleted
 	}
 
@@ -118,16 +146,25 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 
 	// Side effects
 	switch {
+	case multiGatePending:
+		// Advance to the next gate in the sequence; stage is unchanged.
+		t.GateIndex++
 	case event == EventGateApproved && next == StateQueued:
 		t.advanceStage()
+		t.GateIndex = 0
+	case event == EventGateApproved && next == StateCompleted:
+		t.GateIndex = 0
 	case t.State == StateRouting && next == StateQueued:
 		t.RetryCount++
 		if tc.hasTarget {
 			t.Stage = tc.targetStage
 		}
+		t.GateIndex = 0
 	case event == EventStageRetry && next == StateQueued:
-		// Retry in place — same stage, increment count.
+		// Retry in place — same stage, increment count. Reset GateIndex so
+		// the retry starts from the first gate, not wherever rejection hit.
 		t.RetryCount++
+		t.GateIndex = 0
 	}
 
 	t.State = next

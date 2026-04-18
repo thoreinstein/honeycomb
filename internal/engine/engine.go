@@ -197,23 +197,28 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			prompt = filepath.Join(rootDir, prompt)
 		}
 
-		// Convert gate config.
-		var gate *GateConfig
-		if st.Gate != nil {
-			if st.Gate.Mode != "" && st.Gate.Mode != "manual" {
-				return nil, fmt.Errorf("stage %q: invalid gate.mode %q (must be \"manual\" or omitted)", name, st.Gate.Mode)
-			}
-			gatePrompt := st.Gate.Prompt
-			if gatePrompt != "" && !filepath.IsAbs(gatePrompt) {
-				gatePrompt = filepath.Join(rootDir, gatePrompt)
-			}
-			gate = &GateConfig{
-				Mode:        st.Gate.Mode,
-				Prompt:      gatePrompt,
-				Description: st.Gate.Description,
-				Runner:      st.Gate.Runner,
-				Model:       st.Gate.Model,
-				Endpoint:    st.Gate.Endpoint,
+		// Convert gate configs. A stage may have zero, one, or many gates;
+		// they execute serially in declaration order with independent runner/
+		// model/endpoint overrides.
+		var gates []GateConfig
+		if len(st.Gates) > 0 {
+			gates = make([]GateConfig, 0, len(st.Gates))
+			for i, g := range st.Gates {
+				if g.Mode != "" && g.Mode != "manual" {
+					return nil, fmt.Errorf("stage %q gate[%d]: invalid gate.mode %q (must be \"manual\" or omitted)", name, i, g.Mode)
+				}
+				gatePrompt := g.Prompt
+				if gatePrompt != "" && !filepath.IsAbs(gatePrompt) {
+					gatePrompt = filepath.Join(rootDir, gatePrompt)
+				}
+				gates = append(gates, GateConfig{
+					Mode:        g.Mode,
+					Prompt:      gatePrompt,
+					Description: g.Description,
+					Runner:      g.Runner,
+					Model:       g.Model,
+					Endpoint:    g.Endpoint,
+				})
 			}
 		}
 
@@ -229,7 +234,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			OnFailure:   onFailure,
 			Routing:     routing,
 			ExitCodes:   exitCodes,
-			Gate:        gate,
+			Gates:       gates,
 			Worktree:    worktree,
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,
@@ -290,22 +295,38 @@ func (e *Engine) StageCommand(pc *PipelineConfig) broker.StageCommand {
 }
 
 // GateCommand returns a broker.GateCommand function that maps pipeline
-// stages to gate review commands. Returns ("", nil) for ungated stages.
+// stages to gate review commands. The broker passes the current gate index
+// (0-based) so multi-gate stages resolve the right entry in sc.Gates.
+// Returns ("", nil) for ungated stages or when gateIndex is out of range.
 func (e *Engine) GateCommand(pc *PipelineConfig) broker.GateCommand {
-	return func(stage protocol.Stage, taskID string) (string, []string) {
+	return func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 		sc, ok := pc.Stages[stage]
-		if !ok || sc.Gate == nil {
+		if !ok || gateIndex < 0 || gateIndex >= len(sc.Gates) {
 			return "", nil
 		}
 
 		// Gate is configured but prompt is missing -- fail closed.
-		if sc.Gate.Prompt == "" {
+		if sc.Gates[gateIndex].Prompt == "" {
 			return "/dev/null", nil
 		}
 
 		// Gate uses @hc-agent with --gate flag so VERDICT: FAIL
 		// produces a non-zero exit code for the broker.
 		return "@hc-agent", []string{"--gate"}
+	}
+}
+
+// GateCount returns a function that maps a stage to the number of gates
+// configured for it. Ungated stages and unknown stages return 0. The broker
+// uses this to know how many serial gate dispatches a stage requires before
+// advancing to its successor.
+func (e *Engine) GateCount(pc *PipelineConfig) func(protocol.Stage) int {
+	return func(stage protocol.Stage) int {
+		sc, ok := pc.Stages[stage]
+		if !ok {
+			return 0
+		}
+		return len(sc.Gates)
 	}
 }
 
@@ -393,73 +414,89 @@ func (e *Engine) StagePrompt(pc *PipelineConfig) func(protocol.Stage) string {
 	}
 }
 
-// GatePrompt returns a function that maps a stage to its gate prompt path.
-// Returns empty string for ungated stages.
-func (e *Engine) GatePrompt(pc *PipelineConfig) func(protocol.Stage) string {
-	return func(stage protocol.Stage) string {
-		sc, ok := pc.Stages[stage]
-		if !ok || sc.Gate == nil {
+// gateAt returns the gate config at the given index for a stage, or nil if
+// the stage has no gate at that index (out of range, unknown stage, or no
+// gates at all). Centralises the bounds check so every Gate* helper stays
+// trivial.
+func gateAt(pc *PipelineConfig, stage protocol.Stage, gateIndex int) *GateConfig {
+	sc, ok := pc.Stages[stage]
+	if !ok || gateIndex < 0 || gateIndex >= len(sc.Gates) {
+		return nil
+	}
+	return &sc.Gates[gateIndex]
+}
+
+// GatePrompt returns a function that maps a (stage, gateIndex) to the prompt
+// path for that specific gate. Returns empty string for ungated stages or an
+// out-of-range index.
+func (e *Engine) GatePrompt(pc *PipelineConfig) func(protocol.Stage, int) string {
+	return func(stage protocol.Stage, gateIndex int) string {
+		g := gateAt(pc, stage, gateIndex)
+		if g == nil {
 			return ""
 		}
-		return sc.Gate.Prompt
+		return g.Prompt
 	}
 }
 
-// GateRunner returns a function that maps a stage to its resolved gate runner.
-// Falls back to the pipeline default runner — never the stage runner, because
-// a gate must use a different runner than the stage it reviews.
-func (e *Engine) GateRunner(pc *PipelineConfig) func(protocol.Stage) string {
-	return func(stage protocol.Stage) string {
-		sc, ok := pc.Stages[stage]
-		if !ok || sc.Gate == nil {
+// GateRunner returns a function that maps a (stage, gateIndex) to the
+// resolved gate runner. Falls back to the pipeline default runner — never
+// the stage runner, because a gate must use a different runner than the
+// stage it reviews.
+func (e *Engine) GateRunner(pc *PipelineConfig) func(protocol.Stage, int) string {
+	return func(stage protocol.Stage, gateIndex int) string {
+		g := gateAt(pc, stage, gateIndex)
+		if g == nil {
 			return pc.DefaultRunner
 		}
-		if sc.Gate.Runner != "" {
-			return sc.Gate.Runner
+		if g.Runner != "" {
+			return g.Runner
 		}
 		return pc.DefaultRunner
 	}
 }
 
-// GateModel returns a function that maps a stage to its resolved gate model.
-// Falls back to the pipeline default model — never the stage model.
-func (e *Engine) GateModel(pc *PipelineConfig) func(protocol.Stage) string {
-	return func(stage protocol.Stage) string {
-		sc, ok := pc.Stages[stage]
-		if !ok || sc.Gate == nil {
+// GateModel returns a function that maps a (stage, gateIndex) to the
+// resolved gate model. Falls back to the pipeline default model — never the
+// stage model.
+func (e *Engine) GateModel(pc *PipelineConfig) func(protocol.Stage, int) string {
+	return func(stage protocol.Stage, gateIndex int) string {
+		g := gateAt(pc, stage, gateIndex)
+		if g == nil {
 			return pc.DefaultModel
 		}
-		if sc.Gate.Model != "" {
-			return sc.Gate.Model
+		if g.Model != "" {
+			return g.Model
 		}
 		return pc.DefaultModel
 	}
 }
 
-// GateEndpoint returns a function that maps a stage to its resolved gate API endpoint.
-// Falls back to the pipeline default endpoint — never the stage endpoint.
-func (e *Engine) GateEndpoint(pc *PipelineConfig) func(protocol.Stage) string {
-	return func(stage protocol.Stage) string {
-		sc, ok := pc.Stages[stage]
-		if !ok || sc.Gate == nil {
+// GateEndpoint returns a function that maps a (stage, gateIndex) to the
+// resolved gate API endpoint. Falls back to the pipeline default endpoint —
+// never the stage endpoint.
+func (e *Engine) GateEndpoint(pc *PipelineConfig) func(protocol.Stage, int) string {
+	return func(stage protocol.Stage, gateIndex int) string {
+		g := gateAt(pc, stage, gateIndex)
+		if g == nil {
 			return pc.DefaultEndpoint
 		}
-		if sc.Gate.Endpoint != "" {
-			return sc.Gate.Endpoint
+		if g.Endpoint != "" {
+			return g.Endpoint
 		}
 		return pc.DefaultEndpoint
 	}
 }
 
-// GateMode returns a function that maps a stage to its gate mode.
-// Returns empty string for ungated stages.
-func (e *Engine) GateMode(pc *PipelineConfig) func(protocol.Stage) string {
-	return func(stage protocol.Stage) string {
-		sc, ok := pc.Stages[stage]
-		if !ok || sc.Gate == nil {
+// GateMode returns a function that maps a (stage, gateIndex) to the gate
+// mode. Returns empty string for ungated stages or an out-of-range index.
+func (e *Engine) GateMode(pc *PipelineConfig) func(protocol.Stage, int) string {
+	return func(stage protocol.Stage, gateIndex int) string {
+		g := gateAt(pc, stage, gateIndex)
+		if g == nil {
 			return ""
 		}
-		return sc.Gate.Mode
+		return g.Mode
 	}
 }
 

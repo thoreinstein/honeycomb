@@ -417,7 +417,7 @@ func TestRun_GatedStage_Approves(t *testing.T) {
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageRefine {
 				return "true", nil // gate approves
 			}
@@ -434,13 +434,111 @@ func TestRun_GatedStage_Approves(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// TestRun_MultiGate_BothApprove verifies that a stage with two sequential
+// gates dispatches them in order: only after the second gate approves does
+// the task advance to the next stage. Uses sync.Map to count dispatches
+// per gate index and asserts the pipeline reaches completion.
+func TestRun_MultiGate_BothApprove(t *testing.T) {
+	procMgr := process.NewManager()
+
+	var mu sync.Mutex
+	// dispatches["<stage>/<gateIndex>"] → number of times that gate fired.
+	dispatches := map[string]int{}
+
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		// refine has two serial gates; the rest have none.
+		WithGateCount(func(stage protocol.Stage) int {
+			if stage == protocol.StageRefine {
+				return 2
+			}
+			return 0
+		}).
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
+			if stage != protocol.StageRefine {
+				return "", nil
+			}
+			if gateIndex >= 2 {
+				return "", nil // out-of-range sentinel matches engine contract
+			}
+			mu.Lock()
+			dispatches[fmt.Sprintf("%s/%d", stage, gateIndex)]++
+			mu.Unlock()
+			// Both gates approve.
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-multigate")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, dispatches["refine/0"], "first gate should run exactly once")
+	assert.Equal(t, 1, dispatches["refine/1"], "second gate should run after first approves")
+}
+
+// TestRun_MultiGate_FirstRejectsFailsStage verifies that a rejection from
+// the first gate in a serial sequence halts the stage — the second gate
+// must not run, and the pipeline fails (no retry configured here).
+func TestRun_MultiGate_FirstRejectsFailsStage(t *testing.T) {
+	procMgr := process.NewManager()
+
+	var mu sync.Mutex
+	dispatches := map[string]int{}
+
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCount(func(stage protocol.Stage) int {
+			if stage == protocol.StageRefine {
+				return 2
+			}
+			return 0
+		}).
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
+			if stage != protocol.StageRefine {
+				return "", nil
+			}
+			mu.Lock()
+			dispatches[fmt.Sprintf("%s/%d", stage, gateIndex)]++
+			mu.Unlock()
+			if gateIndex == 0 {
+				return "false", nil // first gate rejects
+			}
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-multigate-reject")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err, "pipeline should fail when first gate rejects")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, dispatches["refine/0"], "first gate runs once")
+	assert.Zero(t, dispatches["refine/1"], "second gate must not run when the first rejects")
+}
+
 func TestRun_GatedStage_Rejects(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageRefine {
 				return "false", nil // gate rejects
 			}
@@ -464,7 +562,7 @@ func TestRun_GateApproval_ThreadsParentChain(t *testing.T) {
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageRefine {
 				return "true", nil // gate approves
 			}
@@ -622,9 +720,9 @@ func TestDispatchGate_DoesNotInheritStageRunner(t *testing.T) {
 		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "codex" }).
-		WithGateRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithGateRunner(func(_ protocol.Stage, _ int) string { return "claude" }).
 		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" }).
-		WithGatePrompt(func(_ protocol.Stage) string { return "/path/to/gate.md" })
+		WithGatePrompt(func(_ protocol.Stage, _ int) string { return "/path/to/gate.md" })
 
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageReview, defaultStages, nil)
 	tsk.State = task.StateRunning
@@ -705,7 +803,7 @@ func TestRun_GatedStage_RetriesOnRejection(t *testing.T) {
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageRefine {
 				rejectCount++
 				if rejectCount <= 1 {
@@ -735,7 +833,7 @@ func TestRun_GatedStage_RetriesExhausted(t *testing.T) {
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageRefine {
 				return "false", nil // always reject
 			}
@@ -768,7 +866,7 @@ func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageRefine {
 				return "false", nil // gate rejects
 			}
@@ -906,7 +1004,7 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return agentPath, nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageReview {
 				return agentPath, []string{"--gate"}
 			}
@@ -923,7 +1021,7 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 			}
 			return 0
 		}).
-		WithGatePrompt(func(stage protocol.Stage) string {
+		WithGatePrompt(func(stage protocol.Stage, gateIndex int) string {
 			return "review-gate.md"
 		}).
 		WithStagePrompt(func(stage protocol.Stage) string {
@@ -932,7 +1030,7 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 		WithStageRunner(func(stage protocol.Stage) string {
 			return "claude"
 		}).
-		WithGateRunner(func(stage protocol.Stage) string {
+		WithGateRunner(func(stage protocol.Stage, gateIndex int) string {
 			return "claude"
 		})
 
@@ -1100,10 +1198,10 @@ func TestManualGate_ApproveAndReject(t *testing.T) {
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateMode(func(stage protocol.Stage) string {
+			WithGateMode(func(stage protocol.Stage, gateIndex int) string {
 				if stage == protocol.StageRefine {
 					return "manual"
 				}
@@ -1159,10 +1257,10 @@ func TestManualGate_ApproveAndReject(t *testing.T) {
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateMode(func(stage protocol.Stage) string {
+			WithGateMode(func(stage protocol.Stage, gateIndex int) string {
 				if stage == protocol.StageRefine {
 					return "manual"
 				}

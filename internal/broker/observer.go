@@ -26,12 +26,16 @@ const (
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.
 type BrokerEvent struct {
-	Type          BrokerEventType
-	TaskID        string
-	TicketID      string
-	State         task.State
-	Stage         protocol.Stage
-	FromStage     protocol.Stage // set on routing events
+	Type      BrokerEventType
+	TaskID    string
+	TicketID  string
+	State     task.State
+	Stage     protocol.Stage
+	FromStage protocol.Stage // set on routing events
+	// GateIndex is the 0-based position of the gate this event pertains to
+	// within a stage's serial gate sequence. Zero for non-gate events and
+	// single-gate stages.
+	GateIndex     int
 	ExitCode      int
 	RetryCount    int
 	GateMode      string // "manual" or empty (default)

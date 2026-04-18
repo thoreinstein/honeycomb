@@ -122,7 +122,7 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 			Name:        name,
 			Description: sc.Description,
 			State:       StatePending,
-			HasGate:     sc.Gate != nil,
+			HasGate:     len(sc.Gates) > 0,
 			GateState:   GateWaiting,
 		}
 		stages = append(stages, si)

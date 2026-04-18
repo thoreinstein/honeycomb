@@ -36,10 +36,14 @@ type StageConfig struct {
 	OnFailure   []protocol.Stage
 	Routing     []RoutingRule
 	ExitCodes   map[int]string
-	Gate        *GateConfig
-	Worktree    bool
-	Timeout     time.Duration
-	MaxRetries  int
+	// Gates is the ordered list of review gates attached to this stage. Empty
+	// means the stage has no gate (auto-approve on completion). One gate
+	// preserves the original single-gate behaviour; two or more are
+	// dispatched serially in order — each must approve before the next runs.
+	Gates      []GateConfig
+	Worktree   bool
+	Timeout    time.Duration
+	MaxRetries int
 }
 
 // GateConfig defines an optional review gate for a stage.

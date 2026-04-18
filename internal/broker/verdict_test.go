@@ -75,7 +75,7 @@ func TestVerdictRouting_SetsGateRejected(t *testing.T) {
 			}
 			return "true", nil
 		}).
-		WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 			if stage == protocol.StageReview {
 				return "true", nil // gate approves but verdict will be FAIL
 			}
@@ -133,7 +133,7 @@ func TestVerdictAwareRouting(t *testing.T) {
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 				return "true", nil
 			})
 
@@ -184,7 +184,7 @@ func TestVerdictAwareRouting(t *testing.T) {
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 				return "true", nil
 			})
 
@@ -234,7 +234,7 @@ func TestVerdictAwareRouting(t *testing.T) {
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 				return "true", nil
 			})
 
@@ -285,7 +285,7 @@ func TestVerdictAwareRouting(t *testing.T) {
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
-			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 				if stage == protocol.StageRefine {
 					gateDispatched = true
 				}
@@ -325,7 +325,7 @@ func TestVerdictAwareRouting(t *testing.T) {
 				}
 				return "true", nil
 			}).
-			WithGateCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
 				return "false", nil // gate process fails
 			})
 

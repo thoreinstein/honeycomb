@@ -54,7 +54,12 @@ type stageTOML struct {
 	OnFailure   stringOrStrings   `toml:"on_failure"`
 	Routing     []routingTOML     `toml:"routing"`
 	ExitCodes   map[string]string `toml:"exit_codes"`
-	Gate        *gateTOML         `toml:"gate"`
+	// Gates is the resolved sequence of review gates for this stage. A stage
+	// may declare zero, one (via a single [stages.<name>.gate] table), or
+	// multiple (via [[stages.<name>.gate]] array-of-tables) gates. Gates run
+	// serially in declaration order — each must be approved before the next
+	// dispatches, and any rejection triggers the stage's normal routing rules.
+	Gates []gateTOML
 	// Worktree is a pointer so callers can distinguish "unset" (nil, resolves
 	// to the default of true) from an explicit opt-out (*false).
 	Worktree   *bool          `toml:"worktree"`
@@ -105,10 +110,14 @@ type shadowStage struct {
 	OnFailure   interface{}       `toml:"on_failure"`
 	Routing     []routingTOML     `toml:"routing"`
 	ExitCodes   map[string]string `toml:"exit_codes"`
-	Gate        *gateTOML         `toml:"gate"`
-	Worktree    *bool             `toml:"worktree"`
-	Timeout     string            `toml:"timeout"`
-	MaxRetries  *int              `toml:"max_retries"`
+	// Gate accepts either a single inline table ([stages.X.gate]) or an
+	// array of tables ([[stages.X.gate]]). go-toml/v2 decodes the former
+	// as map[string]interface{} and the latter as []map[string]interface{};
+	// decodeGates normalises both shapes.
+	Gate       interface{} `toml:"gate"`
+	Worktree   *bool       `toml:"worktree"`
+	Timeout    string      `toml:"timeout"`
+	MaxRetries *int        `toml:"max_retries"`
 }
 
 type shadowPipeline struct {
@@ -167,6 +176,11 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			return nil, fmt.Errorf("stages.%s.timeout: %w", name, err)
 		}
 
+		gates, err := decodeGates(ss.Gate)
+		if err != nil {
+			return nil, fmt.Errorf("stages.%s.gate: %w", name, err)
+		}
+
 		result.Stages[name] = stageTOML{
 			Description: ss.Description,
 			Prompt:      ss.Prompt,
@@ -179,7 +193,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			OnFailure:   onFailure,
 			Routing:     ss.Routing,
 			ExitCodes:   ss.ExitCodes,
-			Gate:        ss.Gate,
+			Gates:       gates,
 			Worktree:    ss.Worktree,
 			Timeout:     stageTimeout,
 			MaxRetries:  ss.MaxRetries,
@@ -210,6 +224,87 @@ func decodeStringOrStrings(v interface{}) (stringOrStrings, error) {
 	default:
 		return nil, fmt.Errorf("expected string or array, got %T", v)
 	}
+}
+
+// decodeGates normalises the `gate` field into a slice of gateTOML entries.
+// The TOML can be written in three shapes:
+//   - omitted entirely   → returns nil
+//   - single inline table ([stages.X.gate])   → one-element slice
+//   - array of tables ([[stages.X.gate]])     → slice in declaration order
+//
+// go-toml/v2 decodes the first into map[string]interface{} and the second into
+// []map[string]interface{}; we round-trip each map through a second decode so
+// the untyped map materialises as a strongly-typed gateTOML without hand-rolled
+// field mapping.
+func decodeGates(v interface{}) ([]gateTOML, error) {
+	switch val := v.(type) {
+	case nil:
+		return nil, nil
+	case map[string]interface{}:
+		g, err := gateFromMap(val)
+		if err != nil {
+			return nil, err
+		}
+		return []gateTOML{g}, nil
+	case []map[string]interface{}:
+		gates := make([]gateTOML, 0, len(val))
+		for i, m := range val {
+			g, err := gateFromMap(m)
+			if err != nil {
+				return nil, fmt.Errorf("gate[%d]: %w", i, err)
+			}
+			gates = append(gates, g)
+		}
+		return gates, nil
+	case []interface{}:
+		// Some decoders represent array-of-tables as []interface{} of maps.
+		gates := make([]gateTOML, 0, len(val))
+		for i, elem := range val {
+			m, ok := elem.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("gate[%d]: expected table, got %T", i, elem)
+			}
+			g, err := gateFromMap(m)
+			if err != nil {
+				return nil, fmt.Errorf("gate[%d]: %w", i, err)
+			}
+			gates = append(gates, g)
+		}
+		return gates, nil
+	default:
+		return nil, fmt.Errorf("expected table or array of tables, got %T", v)
+	}
+}
+
+// gateFromMap converts an untyped table (as produced by go-toml/v2 when
+// decoding into interface{}) into a typed gateTOML. Unknown keys are ignored
+// silently — go-toml's direct decoder already validates structure; here we
+// only care about the fields gateTOML declares.
+func gateFromMap(m map[string]interface{}) (gateTOML, error) {
+	var g gateTOML
+	for k, v := range m {
+		s, ok := v.(string)
+		if !ok {
+			return gateTOML{}, fmt.Errorf("%q: expected string, got %T", k, v)
+		}
+		switch k {
+		case "mode":
+			g.Mode = s
+		case "prompt":
+			g.Prompt = s
+		case "description":
+			g.Description = s
+		case "runner":
+			g.Runner = s
+		case "model":
+			g.Model = s
+		case "endpoint":
+			g.Endpoint = s
+		default:
+			return gateTOML{}, fmt.Errorf("unknown gate field %q", k)
+		}
+	}
+	return g, nil
 }
 
 // parseDuration converts a duration string like "30m" into a durationString.

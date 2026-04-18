@@ -32,12 +32,12 @@ func testConfig() engine.PipelineConfig {
 			protocol.StageRefine: {
 				Description: "Refine the spec",
 				OnSuccess:   []protocol.Stage{protocol.StageAnalyze},
-				Gate:        &engine.GateConfig{Prompt: "Review refined spec"},
+				Gates:       []engine.GateConfig{{Prompt: "Review refined spec"}},
 			},
 			protocol.StageAnalyze: {
 				Description: "Analyze the spec",
 				OnSuccess:   []protocol.Stage{protocol.StageImplement},
-				Gate:        &engine.GateConfig{Prompt: "Review analysis"},
+				Gates:       []engine.GateConfig{{Prompt: "Review analysis"}},
 			},
 			protocol.StageImplement: {
 				Description: "Implement the plan",

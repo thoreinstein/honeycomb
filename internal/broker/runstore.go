@@ -10,10 +10,15 @@ import (
 
 // RunRecord is a snapshot of a pipeline run's current state.
 type RunRecord struct {
-	RunID      string
-	TicketID   string
-	State      task.State
-	Stage      protocol.Stage
+	RunID    string
+	TicketID string
+	State    task.State
+	Stage    protocol.Stage
+	// GateIndex records which gate in the stage's serial sequence is
+	// currently executing (0 = first gate, or no gate yet dispatched).
+	// Persisted so a broker restart can resume a multi-gate stage at the
+	// right position rather than restarting from gate 0.
+	GateIndex  int
 	RetryCount int
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
