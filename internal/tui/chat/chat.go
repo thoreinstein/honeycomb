@@ -117,12 +117,16 @@ func spinnerByName(name string) spinner.Spinner {
 // of the chat panel. The middle-dot separator falls back to ASCII "." on
 // non-UTF-8 locales, symmetric with promptGlyph's fallback so the whole
 // bottom row stays legible under minimal locales.
+//
+// The "tab: chat/pipeline/events" wording names the three-panel cycle rather
+// than a vague "switch panel" so users discover the events log without
+// having to tab into it blind.
 func hintText() string {
 	sep := " · "
 	if !style.SupportsUTF8() {
 		sep = " . "
 	}
-	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "ctrl+l logs" + sep + "ctrl+s status"
+	return "tab: chat/pipeline/events" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "ctrl+l logs" + sep + "ctrl+s status"
 }
 
 // New creates a new chat Model with a focused textarea and empty viewport.

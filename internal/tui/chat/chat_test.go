@@ -838,8 +838,8 @@ func TestView_HintFooterPresent(t *testing.T) {
 	m = m.SetSize(80, 20)
 	// Strip ANSI so we can assert on visible text without fighting color codes.
 	plain := ansi.Strip(m.View())
-	assert.Contains(t, plain, "tab: switch panel",
-		"hint footer should be rendered under the textarea")
+	assert.Contains(t, plain, "tab: chat/pipeline/events",
+		"hint footer should name the three-panel focus cycle so users discover the events log")
 	assert.Contains(t, plain, "/run",
 		"hint footer should advertise the /run command")
 }
@@ -910,6 +910,15 @@ func TestHintText_LocaleFallback(t *testing.T) {
 			"POSIX locale must not emit middle-dot")
 		assert.Contains(t, hintText(), " . /run",
 			"POSIX locale should use ASCII period separator")
+	})
+	t.Run("names the three-panel cycle", func(t *testing.T) {
+		// Guard the user-facing contract: the footer should enumerate the
+		// three panels so the events log is discoverable without docs.
+		t.Setenv("LC_ALL", "en_US.UTF-8")
+		t.Setenv("LC_CTYPE", "")
+		t.Setenv("LANG", "")
+		assert.Contains(t, hintText(), "tab: chat/pipeline/events",
+			"hint text should enumerate the focus cycle's three panels")
 	})
 }
 
