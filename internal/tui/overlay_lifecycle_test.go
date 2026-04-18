@@ -7,7 +7,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/overlay"
 )
 
@@ -17,6 +19,36 @@ import (
 // Mod/Code as well as String(), so this is the realistic production shape
 // rather than the synthetic Text-populated form the earlier tests used.
 func ctrlLKey() tea.KeyPressMsg { return tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'l'} }
+
+// ctrlSKey mirrors ctrlLKey for Ctrl+S — realistic Mod+Code production shape.
+func ctrlSKey() tea.KeyPressMsg { return tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 's'} }
+
+// ctrlLRawKey returns a tea.KeyPressMsg shaped like what some transport paths
+// emit — the raw ASCII control byte (0x0c for Ctrl+L) in Code with neither
+// Mod nor Text set. The matcher's raw-byte branch catches this shape; the
+// String() and Mod+Code branches both miss it.
+func ctrlLRawKey() tea.KeyPressMsg { return tea.KeyPressMsg{Code: 0x0c} }
+
+// ctrlSRawKey returns the raw-byte shape for Ctrl+S (0x13). Same rationale
+// as ctrlLRawKey.
+func ctrlSRawKey() tea.KeyPressMsg { return tea.KeyPressMsg{Code: 0x13} }
+
+// ctrlLStringKey returns a tea.KeyPressMsg whose Text field is populated with
+// the literal "ctrl+l" — a synthetic shape that only the matcher's String()
+// branch recognizes, since Mod and Code are both zero.
+func ctrlLStringKey() tea.KeyPressMsg { return tea.KeyPressMsg{Text: "ctrl+l"} }
+
+// ctrlSStringKey mirrors ctrlLStringKey for Ctrl+S.
+func ctrlSStringKey() tea.KeyPressMsg { return tea.KeyPressMsg{Text: "ctrl+s"} }
+
+// newTestSubstrateManager returns a substrate.Manager with minimal config —
+// enough for Ctrl+S tests that only need a non-nil manager pointer to satisfy
+// Update's nil-guard. The returned manager is not started, and no network or
+// subprocess work is performed.
+func newTestSubstrateManager(t *testing.T) *substrate.Manager {
+	t.Helper()
+	return substrate.NewManager(&config.Config{DataDir: t.TempDir()})
+}
 
 func TestCtrlL_Repro(t *testing.T) {
 	ring := log.NewRingHandler(nil, 100)
@@ -121,4 +153,122 @@ func TestCtrlL_ActualResizeStillDismisses(t *testing.T) {
 
 	assert.Nil(t, nm2.overlay,
 		"a real resize (different dimensions) must dismiss the overlay so it can be reopened at the new size")
+}
+
+// TestCtrlL_MatcherBranches exercises each of isCtrlKey's three branches
+// independently by constructing tea.KeyPressMsg shapes that only one branch
+// can recognize. This proves the matcher isn't secretly collapsing to a
+// single-field check — every transport variant (String(), Mod+Code, raw
+// byte) must independently trigger the logs overlay.
+func TestCtrlL_MatcherBranches(t *testing.T) {
+	tests := []struct {
+		name   string
+		key    tea.KeyPressMsg
+		branch string
+	}{
+		{
+			name:   "string branch",
+			key:    ctrlLStringKey(),
+			branch: `msg.String() == "ctrl+l" via Text field`,
+		},
+		{
+			name:   "modifier branch",
+			key:    ctrlLKey(),
+			branch: `msg.Mod.Contains(ModCtrl) && msg.Code == 'l'`,
+		},
+		{
+			name:   "raw-byte branch",
+			key:    ctrlLRawKey(),
+			branch: `msg.Code == 0x0c (no Mod, no Text)`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ring := log.NewRingHandler(nil, 100)
+			m := NewWithDeps(ring, nil, nil, nil, "")
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			require.NotNil(t, nm.overlay,
+				"overlay should open via %s", tc.branch)
+			_, ok := nm.overlay.(*overlay.LogsModel)
+			assert.True(t, ok,
+				"overlay should be *overlay.LogsModel (branch: %s)", tc.branch)
+		})
+	}
+}
+
+// TestCtrlS_MatcherBranches mirrors TestCtrlL_MatcherBranches for Ctrl+S.
+// Ctrl+S opens the status overlay, which requires a non-nil substrate
+// manager — we pass a minimally-configured one since the test only cares
+// that the overlay model is installed, not that a real status fetch runs.
+func TestCtrlS_MatcherBranches(t *testing.T) {
+	tests := []struct {
+		name   string
+		key    tea.KeyPressMsg
+		branch string
+	}{
+		{
+			name:   "string branch",
+			key:    ctrlSStringKey(),
+			branch: `msg.String() == "ctrl+s" via Text field`,
+		},
+		{
+			name:   "modifier branch",
+			key:    ctrlSKey(),
+			branch: `msg.Mod.Contains(ModCtrl) && msg.Code == 's'`,
+		},
+		{
+			name:   "raw-byte branch",
+			key:    ctrlSRawKey(),
+			branch: `msg.Code == 0x13 (no Mod, no Text)`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newTestSubstrateManager(t)
+			m := NewWithDeps(nil, mgr, nil, nil, "")
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			require.NotNil(t, nm.overlay,
+				"overlay should open via %s", tc.branch)
+			_, ok := nm.overlay.(*overlay.StatusModel)
+			assert.True(t, ok,
+				"overlay should be *overlay.StatusModel (branch: %s)", tc.branch)
+		})
+	}
+}
+
+// TestCtrlS_NilManager confirms Ctrl+S is a no-op when no substrate manager
+// is configured, matching the existing Ctrl+L+nil-ring behaviour. This
+// guards the matcher's nil-guard path for all three transport shapes.
+func TestCtrlS_NilManager(t *testing.T) {
+	tests := []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{"string branch", ctrlSStringKey()},
+		{"modifier branch", ctrlSKey()},
+		{"raw-byte branch", ctrlSRawKey()},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewWithDeps(nil, nil, nil, nil, "")
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			assert.Nil(t, nm.overlay,
+				"overlay should NOT be set if substrate manager is nil")
+		})
+	}
 }
