@@ -691,6 +691,39 @@ func TestPipelineStartMsg_ClearsEventsLog(t *testing.T) {
 		"a new pipeline run must wipe the events log so old stage messages don't bleed across tasks")
 }
 
+// TestPipelineStartMsg_AddsStartToast pins the coordinator-driven start path:
+// when a PipelineStartMsg arrives (not a chat-initiated /run), the root model
+// must surface a "pipeline started: <run id>" toast so the operator sees the
+// same transient lifecycle cue as the /run path. Without this assertion, the
+// two start paths can silently diverge — which is exactly the regression the
+// previous review caught.
+func TestPipelineStartMsg_AddsStartToast(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+	beforeToasts := m.toasts.Count()
+
+	obs := broker.NewObserver(16)
+	next, _ := m.Update(pipeline.PipelineStartMsg{
+		Config:   testPipelineConfig(),
+		Observer: obs,
+		RunID:    "run-42",
+		TicketID: "ticket-42",
+		NNTPAddr: "localhost:119",
+	})
+	m = asModel(t, next)
+
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"coordinator-driven start must not append to chat — the lifecycle cue belongs in a toast")
+	assert.Equal(t, beforeToasts+1, m.toasts.Count(),
+		"coordinator-driven start should add exactly one toast, matching the /run path")
+
+	got := m.toasts.Toasts()[0]
+	assert.Contains(t, got.Message, "run-42",
+		"start toast must name the run id so the operator can correlate the kickoff")
+	assert.Equal(t, toast.SeverityInfo, got.Severity,
+		"pipeline start is a non-error lifecycle event — Info severity with the short TTL")
+}
+
 func TestChatResponse_ReplacesLoadingPlaceholder(t *testing.T) {
 	m := modelWithChatter()
 

@@ -1005,6 +1005,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.pipeline != nil {
 			m.pipeline.Close()
 		}
+		// Mirror the /run path's lifecycle toast so coordinator-driven
+		// starts get the same transient "pipeline started: <id>" cue that
+		// chat-initiated runs do. Without this the operator has no visual
+		// acknowledgement that a coordinator-requested run actually kicked
+		// off — the panel appears, but nothing signals the transition.
+		m.toasts = m.toasts.Add("pipeline started: "+msg.RunID, toast.SeverityInfo)
 		// Reset the events log for the new run — same rationale as the
 		// /run path, so stale events don't bleed across task boundaries.
 		m.events = m.events.Clear()
