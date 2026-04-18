@@ -2,9 +2,11 @@
 package chat
 
 import (
+	"image/color"
 	"strings"
 	"sync"
 
+	"charm.land/lipgloss/v2"
 	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/glamour/ansi"
@@ -65,12 +67,97 @@ func (r *Renderer) RenderMarkdown(content string) string {
 	return strings.Trim(out, "\n")
 }
 
-// RenderSystemMessage frames a system message with a dot prefix and
-// horizontal rule, using the SystemStyle from the theme.
+// RenderSystemMessage returns the raw system message content. Framing
+// (vertical border + icon) is applied by frameMessage, which is called
+// from the chat model for all roles so every message is visually anchored
+// the same way. This function exists as a role-specific hook: future
+// formatting of system content (boxing, truncation) lives here.
 func RenderSystemMessage(content string) string {
-	styled := style.SystemStyle.Render("● " + content)
-	rule := style.SystemStyle.Render("─────")
-	return rule + "\n" + styled + "\n" + rule
+	return content
+}
+
+// roleGlyphs resolves the vertical border, leading icon, and color for a
+// given chat role. The ornaments fall back to ASCII on non-UTF-8 locales so
+// the panel stays legible under minimal terminals.
+//
+// Border/icon pairs:
+//   - coordinator: "┃" + "✦" (Primary)
+//   - user:        "┃" + ">" (Accent)
+//   - system:      "┃" + "⚙" (Muted)
+//
+// Unknown roles inherit the system palette so stray messages still render
+// with a visible frame instead of silently disappearing.
+func roleGlyphs(role string) (border, icon string, fg color.Color) {
+	theme := style.CurrentTheme()
+	utf8 := style.SupportsUTF8()
+
+	border = "┃"
+	if !utf8 {
+		border = "|"
+	}
+
+	switch role {
+	case "coordinator":
+		icon = "✦"
+		if !utf8 {
+			icon = "*"
+		}
+		fg = theme.Primary
+	case "user":
+		icon = ">"
+		fg = theme.Accent
+	case "system":
+		icon = "⚙"
+		if !utf8 {
+			icon = "#"
+		}
+		fg = theme.Muted
+	default:
+		icon = "⚙"
+		if !utf8 {
+			icon = "#"
+		}
+		fg = theme.Muted
+	}
+	return border, icon, fg
+}
+
+// frameMessage prepends a role-colored vertical border to every visual line
+// of content and a role-specific icon to the first line. Subsequent lines are
+// padded so their text aligns under the first line's content column.
+//
+// The border and icon pick up their color from the role's theme entry; the
+// content itself is passed through untouched so pre-rendered styling (e.g.
+// glamour markdown) survives intact. If content is empty the helper returns
+// a single framed blank line so the frame is visible even for placeholder
+// messages.
+func frameMessage(content, role string) string {
+	borderGlyph, iconGlyph, fg := roleGlyphs(role)
+	frameStyle := lipgloss.NewStyle().Foreground(fg)
+
+	// Build the two line prefixes once: the first carries the icon, the
+	// rest carry blank space of equal visual width so wrapped lines stay
+	// aligned under the content column.
+	iconWidth := lipgloss.Width(iconGlyph)
+	firstPrefix := frameStyle.Render(borderGlyph+" "+iconGlyph) + " "
+	contPrefix := frameStyle.Render(borderGlyph) + " " + strings.Repeat(" ", iconWidth) + " "
+
+	if content == "" {
+		return firstPrefix
+	}
+
+	lines := strings.Split(content, "\n")
+	var b strings.Builder
+	for i, line := range lines {
+		if i == 0 {
+			b.WriteString(firstPrefix)
+		} else {
+			b.WriteString("\n")
+			b.WriteString(contPrefix)
+		}
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 // rebuild recreates the glamour TermRenderer with the current width and

@@ -307,13 +307,18 @@ func buildChatHistory(msgs []Message, limit int) []ChatHistory {
 	return filtered
 }
 
-// renderSingleMessage applies role-appropriate rendering to a single message.
-// User messages are rendered as plain text with lipgloss styling (preserving
-// markdown syntax literally). Coordinator messages are rendered as styled
-// markdown via glamour. System messages get a framed presentation. Loading
-// messages short-circuit to an animated spinner + LoadingText regardless of
-// role so the rendering is visually consistent.
+// renderSingleMessage applies role-appropriate rendering to a single message
+// and then frames the result with a role-colored vertical border + icon via
+// frameMessage. User messages are rendered as plain text with lipgloss styling
+// (preserving markdown syntax literally). Coordinator messages are rendered as
+// styled markdown via glamour. System messages are passed through
+// RenderSystemMessage which handles boxing and truncation. Loading messages
+// short-circuit to an animated spinner + LoadingText but are still framed so
+// every chat row has the same left-anchor.
 func (m *Model) renderSingleMessage(msg Message) string {
+	role := msg.Role
+	var body string
+
 	if msg.IsLoading {
 		text := msg.LoadingText
 		if text == "" {
@@ -321,18 +326,21 @@ func (m *Model) renderSingleMessage(msg Message) string {
 		}
 		// Spinner glyph and label use distinct styles: glyph stays plain
 		// primary; label is bold so the active operation visually anchors.
-		return m.spinner.View() + " " + style.LoadingTextStyle.Render(text)
+		body = m.spinner.View() + " " + style.LoadingTextStyle.Render(text)
+	} else {
+		switch role {
+		case "user":
+			body = style.UserStyle.Render(msg.Content)
+		case "system":
+			body = RenderSystemMessage(msg.Content)
+		case "coordinator":
+			body = m.renderer.RenderMarkdown(msg.Content)
+		default:
+			body = msg.Content
+		}
 	}
-	switch msg.Role {
-	case "user":
-		return style.UserStyle.Render(msg.Content)
-	case "system":
-		return RenderSystemMessage(msg.Content)
-	case "coordinator":
-		return m.renderer.RenderMarkdown(msg.Content)
-	default:
-		return msg.Content
-	}
+
+	return frameMessage(body, role)
 }
 
 // renderMessages rebuilds the viewport content string from all messages,

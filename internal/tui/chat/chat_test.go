@@ -237,11 +237,95 @@ func TestRenderSingleMessage_CoordinatorNoLeadingBlankLine(t *testing.T) {
 }
 
 func TestRenderSystemMessage_Framing(t *testing.T) {
-	rendered := RenderSystemMessage("stage started: refine")
+	// Force a UTF-8 locale so we can assert on the canonical glyphs. On
+	// non-UTF-8 terminals the framing falls back to ASCII; that path is
+	// covered separately in TestFrameMessage_ASCIIFallback.
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
 
-	assert.Contains(t, rendered, "●", "system messages should have dot prefix")
-	assert.Contains(t, rendered, "stage started: refine")
-	assert.Contains(t, rendered, "─────", "system messages should have horizontal rule")
+	style.Init()
+	m := New()
+	m = m.SetSize(80, 24)
+
+	msg := Message{Role: "system", Content: "stage started: refine"}
+	rendered := m.renderSingleMessage(msg)
+	plain := ansi.Strip(rendered)
+
+	assert.Contains(t, plain, "┃", "system messages should carry a thick vertical left border")
+	assert.Contains(t, plain, "⚙", "system messages should use the gear icon")
+	assert.Contains(t, plain, "stage started: refine",
+		"system message content should appear inside the frame")
+}
+
+func TestFrameMessage_RoleIcons(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	style.Init()
+
+	cases := []struct {
+		role string
+		icon string
+	}{
+		{"coordinator", "✦"},
+		{"user", ">"},
+		{"system", "⚙"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.role, func(t *testing.T) {
+			framed := frameMessage("hello", tc.role)
+			plain := ansi.Strip(framed)
+			assert.Contains(t, plain, "┃",
+				"frame must include the thick vertical border")
+			assert.Contains(t, plain, tc.icon,
+				"frame for %q must include the %q icon", tc.role, tc.icon)
+			assert.Contains(t, plain, "hello",
+				"frame must preserve the message content")
+		})
+	}
+}
+
+func TestFrameMessage_MultiLineAlignment(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	style.Init()
+
+	framed := frameMessage("line one\nline two\nline three", "coordinator")
+	plain := ansi.Strip(framed)
+	lines := strings.Split(plain, "\n")
+
+	require.Len(t, lines, 3, "frame must preserve line count")
+	assert.Contains(t, lines[0], "✦",
+		"first line should carry the role icon")
+	assert.NotContains(t, lines[1], "✦",
+		"continuation lines should not repeat the icon")
+	assert.NotContains(t, lines[2], "✦",
+		"continuation lines should not repeat the icon")
+	for i, line := range lines {
+		assert.True(t, strings.HasPrefix(line, "┃"),
+			"line %d should start with the vertical border, got %q", i, line)
+	}
+}
+
+func TestFrameMessage_ASCIIFallback(t *testing.T) {
+	t.Setenv("LC_ALL", "POSIX")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	style.Init()
+
+	framed := frameMessage("hello", "coordinator")
+	plain := ansi.Strip(framed)
+	assert.Contains(t, plain, "|",
+		"non-UTF-8 locale should fall back to '|' border glyph")
+	assert.Contains(t, plain, "*",
+		"non-UTF-8 locale should fall back to '*' coordinator icon")
+	assert.NotContains(t, plain, "┃",
+		"non-UTF-8 locale must not emit the Unicode border")
 }
 
 func TestRenderSingleMessage_LoadingIndicator(t *testing.T) {
