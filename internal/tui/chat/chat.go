@@ -32,6 +32,20 @@ type ChangesCommandMsg struct {
 	Feedback string
 }
 
+// ApproveCommandMsg is emitted when the user types /approve [rationale] to
+// approve the currently gated stage, optionally with a free-text rationale.
+// The Rationale field is already trimmed and may be empty; the root TUI
+// formats the final VERDICT: PASS article body around it and drives the
+// broker ApproveGate callback.
+//
+// Symmetric with ChangesCommandMsg but with an important difference: the
+// rationale is optional. Operators who just want to approve without
+// justification can submit /approve (or press a + Enter with the pre-filled
+// command); a rationale is supplied by typing it after the command prefix.
+type ApproveCommandMsg struct {
+	Rationale string
+}
+
 // ChatRequestMsg is emitted when the user sends a normal (non-slash-command) message.
 // The TUI root handles this by dispatching to the coordinator LLM.
 type ChatRequestMsg struct {
@@ -135,7 +149,7 @@ func hintText() string {
 	if !style.SupportsUTF8() {
 		sep = " . "
 	}
-	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status"
+	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/approve [text]" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status"
 }
 
 // New creates a new chat Model with a focused textarea and empty viewport.
@@ -464,6 +478,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 						return m, nil
 					}
 					return m, func() tea.Msg { return ChangesCommandMsg{Feedback: feedback} }
+				case "/approve":
+					// Rationale is optional — operators who just want to
+					// approve (the legacy `a` key behaviour) should be able
+					// to submit /approve alone. TrimSpace collapses the
+					// "/approve " pre-fill case to an empty rationale so
+					// `a` + Enter remains a two-keystroke approval.
+					rationale := strings.TrimSpace(strings.TrimPrefix(input, "/approve"))
+					return m, func() tea.Msg { return ApproveCommandMsg{Rationale: rationale} }
 				default:
 					m = m.AddMessage(Message{
 						Role: "system", Content: "unknown command: " + parts[0], Time: time.Now(),
@@ -501,6 +523,21 @@ func (m *Model) Focus() tea.Cmd {
 	m.focused = true
 	m.applyPanelFocusStyles(true)
 	return m.textarea.Focus()
+}
+
+// SetInput replaces the textarea contents with s and moves the cursor to the
+// end. Used by the root TUI to pre-fill slash-command prefixes (e.g.
+// "/approve ") when pivoting from a pipeline keybinding into chat input, so
+// the operator can either just press Enter to dispatch the command or
+// continue typing to supply an argument. Exposed as a pointer receiver
+// because the underlying textarea mutates via pointer and callers already
+// hold *Model during key-driven transitions.
+func (m *Model) SetInput(s string) {
+	m.textarea.SetValue(s)
+	// SetValue leaves the cursor at the beginning; CursorEnd moves it to the
+	// end so subsequent typing appends after the pre-fill rather than
+	// inserting between the prefix and its trailing space.
+	m.textarea.CursorEnd()
 }
 
 // Blur removes keyboard focus from the chat input and marks the panel as

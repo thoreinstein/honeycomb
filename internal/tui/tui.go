@@ -1214,13 +1214,74 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case pipeline.GateApproveMsg:
+		// `a` in the pipeline panel no longer dispatches approval directly;
+		// instead it pivots into the chat pane and pre-fills the /approve
+		// slash command so the operator can optionally add a rationale
+		// before confirming with Enter. This keeps approval symmetric with
+		// /changes (both route through chat) and gives manual approvals a
+		// durable justification trail without forcing operators who have
+		// nothing to add to type anything more than a + Enter.
 		if m.activeBroker == nil || m.activeBroker.approve == nil {
 			return m, nil
 		}
-		// Single-flight: a/r can be held or mashed while the broker is
-		// still processing the first call. Drop repeat presses until the
-		// in-flight action resolves (ToolResultMsg clears the flag).
+		// Guard on a waiting manual gate so `a` pressed in a stale focus
+		// state can't silently pre-fill the textarea against a gate that
+		// already advanced — the command would then fire against a
+		// non-gated task and the broker would reject it with a confusing
+		// error. The ApproveCommandMsg handler re-checks the guard when
+		// Enter fires, closing the race between prompt and dispatch.
+		if m.pipeline == nil {
+			return m, nil
+		}
+		if _, ok := m.pipeline.ActiveGatedStage(); !ok {
+			return m, nil
+		}
+		// Single-flight: if a prior /approve is still in flight, don't
+		// clobber the textarea or surface a second prompt.
 		if m.gateActionPending {
+			return m, nil
+		}
+		// Pivot focus to chat so the pre-filled command is immediately
+		// editable. Blur the pipeline panel in the same transition so its
+		// border reflects the new focus owner.
+		m.focus = FocusChat
+		p := m.pipeline.SetFocus(false)
+		m.pipeline = &p
+		focusCmd := m.chat.Focus()
+		m.chat.SetInput("/approve ")
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role: "system", Content: "Enter rationale for approval (optional), then press Enter to confirm.", Time: time.Now(),
+		})
+		return m, focusCmd
+
+	case chat.ApproveCommandMsg:
+		// /approve is only meaningful against a waiting manual gate —
+		// mirrors the /changes guard rail. Without a pipeline or gated
+		// stage there's nowhere to post the verdict article.
+		if m.pipeline == nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "no pipeline active", Time: time.Now(),
+			})
+			return m, nil
+		}
+		stage, ok := m.pipeline.ActiveGatedStage()
+		if !ok {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "/approve is only available when a manual gate is waiting", Time: time.Now(),
+			})
+			return m, nil
+		}
+		if m.activeBroker == nil || m.activeBroker.approve == nil {
+			// Defensive: pipeline reports a waiting gate but no callback is
+			// wired. Surface a clear error instead of silently posting an
+			// article the broker can't act on.
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "/approve: approve callback unavailable", Time: time.Now(),
+			})
+			return m, nil
+		}
+		if m.gateActionPending {
+			// Single-flight: same guard as /changes and the old a/r path.
 			return m, nil
 		}
 		m.gateActionPending = true
@@ -1228,22 +1289,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Role:        "system",
 			Time:        time.Now(),
 			IsLoading:   true,
-			LoadingText: "Approving manual gate...",
+			LoadingText: "Approving " + string(stage.Name) + "...",
 		})
 		m.toolPlaceholderAt = m.chat.MessageCount() - 1
 		approve := m.activeBroker.approve
 		return m, tea.Batch(
-			func() tea.Msg {
-				// Coordinator-driven approval path (tool proposal) carries no
-				// operator rationale — pass "" so the broker logs it as a
-				// non-interactive approval, preserving the historical
-				// behaviour of the /execute-proposal flow while keeping the
-				// rationale channel open for the interactive /approve path.
-				if err := approve(context.Background(), ""); err != nil {
-					return ToolResultMsg{Err: err}
-				}
-				return ToolResultMsg{Content: "Manual gate approved."}
-			},
+			approveWithRationaleCmd(m.pipeline.NNTPAddr(), m.pipeline.TaskID(), m.pipeline.TicketID(), stage, msg.Rationale, approve),
 			m.chat.SpinnerTick(),
 		)
 
@@ -1559,6 +1610,105 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 			return ToolResultMsg{Err: fmt.Errorf("request changes: %w", err)}
 		}
 		return ToolResultMsg{Content: fmt.Sprintf("Changes requested on %s.", stage.Name)}
+	}
+}
+
+// approveWithRationaleCmd posts an operator approval article into the gate's
+// pre-generated Message-ID slot and, on success, calls the broker approve
+// callback so the task advances (or cascades into the next gate).
+//
+// Mirrors rejectWithFeedbackCmd — same threading chain, same Message-ID
+// slot, same ordering contract (article durable on the substrate before the
+// broker transitions the task) — but emits VERDICT: PASS and carries an
+// optional operator rationale. The rationale may be empty: the article is
+// still posted so every manual gate decision leaves a persistent audit
+// record, and the broker logs the empty case at its side.
+//
+// On any failure (dial, fetch, format, post) the command returns a
+// ToolResultMsg with the error and the broker is NOT invoked — the task
+// must stay gated so the operator can try again after fixing the
+// substrate. Symmetric with the rejection path's failure handling.
+func approveWithRationaleCmd(nntpAddr, runID, ticketID string, stage pipeline.StageInfo, rationale string, approve func(context.Context, string) error) tea.Cmd {
+	return func() tea.Msg {
+		// Pre-flight: need both the pre-generated gate slot (target
+		// Message-ID) and the stage result (parent + newsgroup source) or
+		// we can't form a well-formed article.
+		if stage.GateMessageID == "" {
+			return ToolResultMsg{Err: fmt.Errorf("no gate message-id available for %s", stage.Name)}
+		}
+		if stage.MessageID == "" {
+			return ToolResultMsg{Err: fmt.Errorf("no stage result message-id available for %s", stage.Name)}
+		}
+
+		dialer := currentNNTPDialer()
+		dialCtx, cancel := context.WithTimeout(context.Background(), rejectFeedbackDialTimeout)
+		defer cancel()
+		client, err := dialer(dialCtx, nntpAddr)
+		if err != nil {
+			if dialCtx.Err() == context.DeadlineExceeded {
+				return ToolResultMsg{Err: fmt.Errorf("nntp dial timed out after %s: %w", rejectFeedbackDialTimeout, err)}
+			}
+			return ToolResultMsg{Err: fmt.Errorf("nntp dial: %w", err)}
+		}
+		defer client.Close() //nolint:errcheck // best-effort cleanup
+
+		raw, err := client.ArticleByID(stage.MessageID)
+		if err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("fetch stage result: %w", err)}
+		}
+		stageArticle, err := protocol.ParseArticle(raw)
+		if err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("parse stage result: %w", err)}
+		}
+
+		// Build the approval article. VERDICT: PASS is the wire-level
+		// signal downstream scanners can use to distinguish a manual
+		// approval from an automated pass; the operator's free-text
+		// rationale follows (may be empty — the blank line still anchors
+		// the separator so a later rationale append preserves format).
+		body := "VERDICT: PASS\n\n" + rationale
+
+		// RFC 5322 threading chain: extend the stage article's References
+		// if present, otherwise seed with its Message-ID.
+		references := strings.TrimSpace(stageArticle.References)
+		if references == "" {
+			references = stage.MessageID
+		} else {
+			references = references + " " + stage.MessageID
+		}
+
+		approvalArticle := protocol.Article{
+			From:       fmt.Sprintf("operator@%s", protocol.MessageIDDomain),
+			Newsgroups: stageArticle.Newsgroups,
+			Subject:    fmt.Sprintf("[%s] %s gate-approval", stage.Name, runID),
+			MessageID:  stage.GateMessageID,
+			Date:       time.Now().Format(time.RFC1123Z),
+			InReplyTo:  stage.MessageID,
+			References: references,
+			Stage:      stage.Name,
+			RunID:      runID,
+			TicketID:   ticketID,
+			Status:     protocol.StatusComplete,
+			Parent:     stage.MessageID,
+			Repo:       stageArticle.Repo,
+			Body:       body,
+		}
+		formatted, err := protocol.FormatArticle(approvalArticle)
+		if err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("format approval article: %w", err)}
+		}
+		if err := client.Post(formatted); err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("post approval article: %w", err)}
+		}
+
+		// Only call the broker after the approval article is durably
+		// posted — mirrors rejectWithFeedbackCmd so the gate event log and
+		// the NNTP record stay consistent if the broker crashes between
+		// the post and the transition.
+		if err := approve(context.Background(), rationale); err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("approve gate: %w", err)}
+		}
+		return ToolResultMsg{Content: fmt.Sprintf("Approved %s.", stage.Name)}
 	}
 }
 
