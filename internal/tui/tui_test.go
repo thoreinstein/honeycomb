@@ -299,6 +299,71 @@ func TestBrokerEvent_UpdatesActivePlaceholderLoadingText(t *testing.T) {
 		"broker event with a status line should land in the Events Log panel")
 }
 
+// TestBrokerEvent_ManualGateInjectsChatMessage pins the manual-gate visibility
+// contract: when the broker emits EventGateStarted with GateMode="manual", a
+// system message must land in the chat history so the operator sees the
+// approval prompt even when their focus is on chat. Other gate modes and
+// non-gate events must NOT pollute the chat history — they belong in the
+// events log.
+func TestBrokerEvent_ManualGateInjectsChatMessage(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+	beforeEvents := m.events.Count()
+
+	// Manual gate event — should add a chat message and not affect events.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:     broker.EventGateStarted,
+		Stage:    protocol.StageRefine,
+		GateMode: "manual",
+	}})
+	m = asModel(t, next)
+
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount(),
+		"manual gate event must inject a system message into chat so the operator sees the approval prompt")
+	assert.Equal(t, beforeEvents, m.events.Count(),
+		"EventGateStarted must not flow into the events log — only stage events surface there")
+
+	// The injected message must contain both the stage name (so the
+	// operator knows which gate is waiting) and the interaction hint
+	// (so they know how to act on it without consulting docs).
+	view := ansi.Strip(m.chat.View())
+	assert.Contains(t, view, "refine",
+		"injected message must name the gated stage so the operator knows which gate is waiting")
+	assert.Contains(t, view, "yes/no",
+		"injected message must surface the chat-input affordance so the operator knows they can type yes/no")
+	assert.Contains(t, view, "a/r",
+		"injected message must surface the pipeline-panel shortcut as an alternate path")
+
+	// Regression guard: a non-manual gate (empty GateMode == default/auto)
+	// must NOT inject a chat message — the chat injection is reserved for
+	// gates that actually require operator input.
+	chatBeforeAuto := m.chat.MessageCount()
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:  broker.EventGateStarted,
+		Stage: protocol.StageRefine,
+		// GateMode left empty — non-manual gate.
+	}})
+	m = asModel(t, next)
+	assert.Equal(t, chatBeforeAuto, m.chat.MessageCount(),
+		"non-manual gate events must not inject chat messages — only manual gates require operator input")
+
+	// Regression guard: a standard EventStageStarted must continue to land
+	// in the events log only, not in chat. Existing tests cover the events
+	// routing; this assertion narrowly pins the no-chat-pollution contract
+	// alongside the manual-gate path so the two stay distinct.
+	chatBeforeStage := m.chat.MessageCount()
+	eventsBeforeStage := m.events.Count()
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:  broker.EventStageStarted,
+		Stage: protocol.StageRefine,
+	}})
+	m = asModel(t, next)
+	assert.Equal(t, chatBeforeStage, m.chat.MessageCount(),
+		"EventStageStarted must remain a chat no-op — only manual gates inject chat messages")
+	assert.Equal(t, eventsBeforeStage+1, m.events.Count(),
+		"EventStageStarted must continue to land in the events log")
+}
+
 func TestBrokerEvent_NoLoadingUpdate_WhenChatIdle(t *testing.T) {
 	m := modelWithChatter()
 
