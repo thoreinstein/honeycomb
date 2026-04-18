@@ -460,6 +460,13 @@ func TestStatusBar_ShowsTabAndPipelineMetadata(t *testing.T) {
 }
 
 func TestHealthFetched_UpdatesStatusBar(t *testing.T) {
+	// Pin locale so style.SupportsUTF8 returns true and the renderer emits
+	// the bullet glyph this test counts. Without this the test is
+	// environment-dependent (LANG=C flips to the ASCII fallback).
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
 	// The health fetch goroutine returns a HealthFetchedMsg with a Services
 	// slice; the root Update must push those into the status bar so the
 	// next render reflects current health. We can't easily mock the

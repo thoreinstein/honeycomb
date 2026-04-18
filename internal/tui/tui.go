@@ -241,11 +241,18 @@ func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 }
 
 // overlayDimensions returns the width and height for overlay panels,
-// approximately 80% x 70% of the terminal, clamped to min 3x5 and
-// capped at the terminal size.
+// approximately 80% x 70% of the compositing area, clamped to min 3x5 and
+// capped at the workspace (terminal minus the status bar row). Capping on
+// workspace rather than terminal height prevents the overlay being drawn
+// into the status-bar row on very short terminals, which would otherwise
+// clip it at render time.
 func (m Model) overlayDimensions() (w, h int) {
+	workspaceH := m.height - m.statusbar.Height()
+	if workspaceH < 0 {
+		workspaceH = 0
+	}
 	w = m.width * 80 / 100
-	h = m.height * 70 / 100
+	h = workspaceH * 70 / 100
 	// Overlays need room for borders (2) and headers (2-3 lines).
 	if w < 3 {
 		w = 3
@@ -253,12 +260,12 @@ func (m Model) overlayDimensions() (w, h int) {
 	if h < 5 {
 		h = 5
 	}
-	// Never exceed terminal dimensions.
+	// Never exceed the compositing area.
 	if w > m.width {
 		w = m.width
 	}
-	if h > m.height {
-		h = m.height
+	if h > workspaceH {
+		h = workspaceH
 	}
 	return
 }

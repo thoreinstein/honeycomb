@@ -88,6 +88,13 @@ func TestView_ClampsOutOfRangeStageIndex(t *testing.T) {
 }
 
 func TestView_CoordinatorAndHealthOnRight(t *testing.T) {
+	// Pin locale so style.SupportsUTF8 returns true and the renderer emits
+	// the bullet glyph countDots asserts on. Without this the test becomes
+	// environment-dependent (LANG=C would flip it to the ASCII fallback).
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
 	m := New().
 		SetWidth(100).
 		SetCoordinatorModel("gpt-4o-mini").
