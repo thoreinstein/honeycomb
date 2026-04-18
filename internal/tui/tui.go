@@ -983,6 +983,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if progress != "" && m.chatPending {
 			m.chat = m.chat.UpdateLoadingTextAt(m.chatPlaceholderAt, progress)
 		}
+		// Manual approval gates stall the pipeline until a human acts.
+		// Surface them as a system message in the chat history so the
+		// operator sees the prompt even when their attention is on the
+		// chat viewport rather than the pipeline panel. Other gate modes
+		// (auto-approve, etc.) don't need this — only "manual" requires
+		// operator input.
+		if msg.Event.Type == broker.EventGateStarted && msg.Event.GateMode == "manual" {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role:    "system",
+				Content: fmt.Sprintf("Gate waiting for approval on %s. Type yes/no or use Tab → a/r.", string(msg.Event.Stage)),
+				Time:    time.Now(),
+			})
+		}
 		// Route stage progress to the Events Log panel instead of chat so
 		// the chat history stays conversational. Empty strings (events that
 		// aren't worth surfacing) are dropped by AddEvent itself.
