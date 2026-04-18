@@ -135,6 +135,136 @@ func TestRejectGate_NotGated(t *testing.T) {
 	require.Error(t, err, "should error when task is not in gated state")
 }
 
+// TestRequestChanges_RetryAvailable pins the core semantic split between
+// /changes and /reject: when retries remain, the operator path drives the
+// task back through the retry loop with the feedback article as the new
+// stage input — it does NOT hard-fail like RejectGate would.
+func TestRequestChanges_RetryAvailable(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, []protocol.Stage{"refine", "review"})
+	// Allow at least one retry so RequestChanges picks the retry branch.
+	b = b.WithMaxRetries(func(_ protocol.Stage) int { return 2 })
+	obs := NewObserver(16)
+	b = b.WithObserver(obs)
+
+	ctx := context.Background()
+	taskID, err := b.Submit(ctx, "ticket-1")
+	require.NoError(t, err)
+
+	b.mu.Lock()
+	tsk := b.tasks[taskID]
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	b.gateResultIDs[taskID] = "<feedback@honeycomb.local>"
+	b.mu.Unlock()
+
+	err = b.RequestChanges(ctx, taskID)
+	require.NoError(t, err)
+
+	b.mu.RLock()
+	tsk = b.tasks[taskID]
+	state := tsk.State
+	retryCount := tsk.RetryCount
+	parent := tsk.ParentMsgID
+	stageName := tsk.Stage
+	b.mu.RUnlock()
+
+	// The task must reenter the queued state for a retry — NOT StateFailed,
+	// which is what RejectGate would do. This is the whole point of the
+	// /changes path.
+	assert.Equal(t, task.StateQueued, state,
+		"RequestChanges with retries remaining must queue a retry, not fail the task")
+	assert.Equal(t, 1, retryCount, "retry counter must advance")
+	assert.Equal(t, "<feedback@honeycomb.local>", parent,
+		"ParentMsgID must point to the feedback article so the retry reads operator feedback as input")
+	assert.Equal(t, protocol.Stage("refine"), stageName,
+		"retry happens in place on the gated stage, not a different one")
+
+	// The emitted EventGateRejected must carry the feedback Message-ID so
+	// UI layers can link the retry to the feedback article.
+	for {
+		select {
+		case ev := <-obs.Events():
+			if ev.Type == EventGateRejected {
+				assert.Equal(t, "<feedback@honeycomb.local>", ev.GateMessageID,
+					"reject event must carry the feedback article's Message-ID")
+				assert.Equal(t, 1, ev.RetryCount,
+					"reject event must reflect the post-increment retry count")
+				return
+			}
+		default:
+			t.Fatal("expected EventGateRejected in observer events")
+		}
+	}
+}
+
+// TestRequestChanges_RetriesExhausted pins the bounded-failure fallback:
+// once retry budget is spent, RequestChanges degrades to RejectGate
+// semantics so a runaway /changes loop can't iterate forever.
+func TestRequestChanges_RetriesExhausted(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, []protocol.Stage{"refine", "review"})
+	// Zero-retry budget forces the retries-exhausted branch on the first
+	// /changes call — simpler than advancing RetryCount by hand.
+	b = b.WithMaxRetries(func(_ protocol.Stage) int { return 0 })
+	obs := NewObserver(16)
+	b = b.WithObserver(obs)
+
+	ctx := context.Background()
+	taskID, err := b.Submit(ctx, "ticket-1")
+	require.NoError(t, err)
+
+	b.mu.Lock()
+	tsk := b.tasks[taskID]
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	b.gateResultIDs[taskID] = "<feedback-exhausted@honeycomb.local>"
+	b.mu.Unlock()
+
+	err = b.RequestChanges(ctx, taskID)
+	require.NoError(t, err)
+
+	b.mu.RLock()
+	state := b.tasks[taskID].State
+	b.mu.RUnlock()
+	assert.Equal(t, task.StateFailed, state,
+		"RequestChanges with no retries remaining must fall through to terminal failure")
+
+	for {
+		select {
+		case ev := <-obs.Events():
+			if ev.Type == EventGateRejected {
+				assert.Equal(t, "<feedback-exhausted@honeycomb.local>", ev.GateMessageID)
+				return
+			}
+		default:
+			t.Fatal("expected EventGateRejected in observer events")
+		}
+	}
+}
+
+func TestRequestChanges_NotGated(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, []protocol.Stage{"refine"})
+
+	ctx := context.Background()
+	taskID, err := b.Submit(ctx, "ticket-1")
+	require.NoError(t, err)
+
+	err = b.RequestChanges(ctx, taskID)
+	require.Error(t, err, "should error when task is not in gated state")
+}
+
+func TestRequestChanges_NotFound(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, []protocol.Stage{"refine"})
+
+	ctx := context.Background()
+	err := b.RequestChanges(ctx, "nonexistent-task")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found")
+}
+
 func TestRetryStage(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, []protocol.Stage{"refine", "review"})

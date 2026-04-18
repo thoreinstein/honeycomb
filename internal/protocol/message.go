@@ -96,6 +96,14 @@ type Article struct {
 	Branch   string // worktree branch for the run, when applicable
 	Feedback string // message-ID of feedback article (backward routing only)
 
+	// Standard RFC 5322 threading headers. Optional; emitted only when set.
+	// Threading via these headers gives NNTP readers (and any downstream
+	// federation) a conventional parent chain alongside the honeycomb-
+	// specific X-Honeycomb-Parent — which is what the engine reads for
+	// routing but not what stock readers know to thread against.
+	InReplyTo  string // RFC 5322 "In-Reply-To" — typically immediate parent Message-ID
+	References string // RFC 5322 "References" — space-separated ancestry Message-IDs
+
 	// Body is the markdown content.
 	Body string
 }

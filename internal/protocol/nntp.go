@@ -54,6 +54,14 @@ func FormatArticle(a Article) (string, error) {
 	writeHeader(&b, "Subject", a.Subject)
 	writeHeader(&b, "Message-ID", a.MessageID)
 	writeHeader(&b, "Date", a.Date)
+	// Optional RFC 5322 threading headers — only emitted when set so
+	// existing articles that don't opt in round-trip unchanged.
+	if strings.TrimSpace(a.InReplyTo) != "" {
+		writeHeader(&b, "In-Reply-To", a.InReplyTo)
+	}
+	if strings.TrimSpace(a.References) != "" {
+		writeHeader(&b, "References", a.References)
+	}
 
 	// Custom headers.
 	writeHeader(&b, HeaderStage, string(a.Stage))
@@ -192,6 +200,8 @@ func ParseArticle(raw string) (Article, error) {
 		Subject:    h("Subject"),
 		MessageID:  h("Message-ID"),
 		Date:       h("Date"),
+		InReplyTo:  h("In-Reply-To"),
+		References: h("References"),
 		Stage:      validStages[h(HeaderStage)],
 		RunID:      h(HeaderRun),
 		TicketID:   h(HeaderTicket),

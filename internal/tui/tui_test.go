@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -848,7 +850,7 @@ func TestChangesCommand_NoActiveGate_ShowsSystemMessage(t *testing.T) {
 	m = attachPipeline(m)
 	// Mark activeBroker so the handler doesn't exit on the callback check
 	// before reaching the gate guard — the gate guard is what we're testing.
-	m.activeBroker = &pipelineActions{reject: func(_ context.Context) error { return nil }}
+	m.activeBroker = &pipelineActions{requestChanges: func(_ context.Context) error { return nil }}
 	beforeChat := m.chat.MessageCount()
 
 	next, cmd := m.Update(chat.ChangesCommandMsg{Feedback: "tighten the spec"})
@@ -864,6 +866,71 @@ func TestChangesCommand_NoActiveGate_ShowsSystemMessage(t *testing.T) {
 	assert.Contains(t, latest.Content, "manual gate")
 }
 
+// TestChangesCommand_UsesRequestChangesCallback_NotReject pins the core
+// correctness fix from the review feedback: /changes must drive the
+// broker's request-changes path (retry/reroute loop), NOT the terminal
+// reject path. A regression here would silently turn every /changes
+// invocation into a hard-fail, exactly the bug the first round of review
+// flagged. We assert by showing the handler tolerates a nil `reject`
+// callback so long as `requestChanges` is wired — i.e. it must never
+// touch `reject` on the happy path.
+func TestChangesCommand_UsesRequestChangesCallback_NotReject(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	// Critically: `reject` is NIL here. If the handler still routed
+	// /changes through the old reject callback, the guard at the top
+	// would short-circuit with "reject callback unavailable" and we'd
+	// see a different code path.
+	requestChangesCalled := false
+	m.activeBroker = &pipelineActions{
+		reject: nil,
+		requestChanges: func(_ context.Context) error {
+			requestChangesCalled = true
+			return nil
+		},
+	}
+
+	// Drive pipeline into waiting manual gate.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-tui-test", GateMode: "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageRefine,
+		TicketID: "ticket-tui-test", MessageID: "<stage-result@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-tui-test", GateMode: "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+
+	next, cmd := m.Update(chat.ChangesCommandMsg{Feedback: "tighten the scope"})
+	m = asModel(t, next)
+
+	// With requestChanges wired (and reject nil), the handler must NOT
+	// have taken the "callback unavailable" branch — a placeholder is
+	// appended and a command returned.
+	require.NotNil(t, cmd,
+		"waiting gate with requestChanges wired must dispatch, even when reject is nil — the handler must use requestChanges, not reject")
+	assert.True(t, m.gateActionPending)
+
+	// The placeholder is cosmetic; the real wiring assertion is that
+	// the requestChanges closure we passed in gets the callback. Since
+	// the dispatched tea.Cmd depends on a live NNTP dial (which we
+	// haven't stubbed here), we don't run it — the existence of cmd +
+	// the absence of a "reject callback unavailable" system message is
+	// evidence enough that the handler chose requestChanges.
+	latest := m.chat.LastMessageForTest()
+	assert.NotContains(t, latest.Content, "reject callback unavailable",
+		"handler must not claim the reject callback is missing when requestChanges is wired")
+	_ = requestChangesCalled // command not executed in this unit test
+}
+
 // TestChangesCommand_WaitingGate_DispatchesLoadingPlaceholder pins the happy
 // path's pre-post side effects: a loading placeholder lands in chat, the
 // single-flight flag is set, and a non-nil command is returned so the
@@ -874,7 +941,7 @@ func TestChangesCommand_NoActiveGate_ShowsSystemMessage(t *testing.T) {
 func TestChangesCommand_WaitingGate_DispatchesLoadingPlaceholder(t *testing.T) {
 	m := sizeModel(New())
 	m = attachPipeline(m)
-	m.activeBroker = &pipelineActions{reject: func(_ context.Context) error { return nil }}
+	m.activeBroker = &pipelineActions{requestChanges: func(_ context.Context) error { return nil }}
 
 	// Drive the pipeline into a waiting manual gate so ActiveGatedStage
 	// returns ok=true.
@@ -947,4 +1014,399 @@ func TestPipelineErrorMsg_ToastsNotChat(t *testing.T) {
 		"error toast must include the underlying error so the operator knows what failed")
 	assert.Equal(t, toast.SeverityError, got.Severity,
 		"pipeline errors should use Error severity so the 30s TTL gives operators time to read the message")
+}
+
+// ---------------------------------------------------------------------------
+// rejectWithFeedbackCmd behaviour (the core of the /changes integration)
+// ---------------------------------------------------------------------------
+
+// fakePostingClient is a scripted stand-in for *nntp.Client. It records the
+// Message-ID requested and the raw article posted so tests can assert on
+// the wire format and ordering without running a real NNTP server. All
+// fields are guarded by a mutex because the dial-timeout leak test
+// exercises a drain goroutine that races with the test's eventual check.
+type fakePostingClient struct {
+	mu          sync.Mutex
+	stageRaw    string // returned from ArticleByID (pre-canned stage result)
+	fetchErr    error
+	postErr     error
+	gotFetchID  string
+	gotPosted   string
+	postedFirst bool // true if Post was called before Close
+	closed      bool
+}
+
+func (f *fakePostingClient) ArticleByID(messageID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gotFetchID = messageID
+	if f.fetchErr != nil {
+		return "", f.fetchErr
+	}
+	return f.stageRaw, nil
+}
+
+func (f *fakePostingClient) Post(article string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.postErr != nil {
+		return f.postErr
+	}
+	f.gotPosted = article
+	f.postedFirst = !f.closed
+	return nil
+}
+
+func (f *fakePostingClient) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+// isClosed reports whether Close() has been called, under the mutex so
+// polling tests don't race with the command's deferred Close.
+func (f *fakePostingClient) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
+}
+
+// posted returns the raw article last written to the client, under the
+// mutex so test-thread reads don't race with the cmd-goroutine's write.
+func (f *fakePostingClient) posted() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gotPosted
+}
+
+// fetchID returns the message-ID last fetched, under the mutex.
+func (f *fakePostingClient) fetchID() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gotFetchID
+}
+
+// stubNNTPDialer swaps the package-level nntpDialer hook for the duration
+// of the test, restoring it on cleanup. Using a dialer hook (instead of
+// threading a factory through the command) keeps the production call-site
+// simple while letting tests inject scripted clients. All access is under
+// the nntpDialerMu RWMutex so background dial goroutines from one test
+// can't race with the cleanup of another.
+func stubNNTPDialer(t *testing.T, fn func(addr string) (postingClient, error)) {
+	t.Helper()
+	nntpDialerMu.Lock()
+	orig := nntpDialer
+	nntpDialer = fn
+	nntpDialerMu.Unlock()
+	t.Cleanup(func() {
+		nntpDialerMu.Lock()
+		nntpDialer = orig
+		nntpDialerMu.Unlock()
+	})
+}
+
+// stageResultFixture returns a valid raw NNTP article that can be parsed
+// back via protocol.ParseArticle. Kept minimal but formatted the same way
+// the broker would produce one so the command's parse/re-emit path is
+// exercised end-to-end.
+func stageResultFixture(t *testing.T, messageID, newsgroup, repo string) string {
+	t.Helper()
+	raw, err := protocol.FormatArticle(protocol.Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: newsgroup,
+		Subject:    "[refine] run-xyz complete",
+		MessageID:  messageID,
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      protocol.StageRefine,
+		RunID:      "run-xyz",
+		TicketID:   "ticket-xyz",
+		Status:     protocol.StatusComplete,
+		Repo:       repo,
+		Body:       "# Refined spec",
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// TestRejectWithFeedbackCmd_PostsBeforeRequestingChanges pins the core
+// integration contract: the article must reach the substrate FIRST, then
+// the broker callback. A broker transition before the article is
+// queryable would leave the retry's ParentMsgID pointing at a Message-ID
+// that doesn't resolve, breaking backward routing.
+func TestRejectWithFeedbackCmd_PostsBeforeRequestingChanges(t *testing.T) {
+	client := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.refine", "myapp"),
+	}
+	stubNNTPDialer(t, func(_ string) (postingClient, error) {
+		return client, nil
+	})
+
+	stage := pipeline.StageInfo{
+		Name:          protocol.StageRefine,
+		MessageID:     "<stage-result@honeycomb.local>",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}
+	// Capture whether the broker callback was invoked *after* the post.
+	var requestChangesPostedAt bool
+	requestChanges := func(_ context.Context) error {
+		// If Post hasn't been called yet, client.posted() would be "".
+		requestChangesPostedAt = client.posted() != ""
+		return nil
+	}
+
+	cmd := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		stage, "widen the scope to cover Y", requestChanges,
+	)
+	msg := cmd()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok, "command must return ToolResultMsg; got %T", msg)
+	require.NoError(t, result.Err)
+	assert.Contains(t, result.Content, "Changes requested on refine",
+		"success content must name the stage so the operator knows the outcome")
+
+	// Ordering: broker call happened strictly after the article was posted.
+	assert.True(t, requestChangesPostedAt,
+		"request-changes callback must fire only after the feedback article is on the substrate")
+
+	// Fetch used the stage MessageID as the threading anchor.
+	assert.Equal(t, "<stage-result@honeycomb.local>", client.fetchID())
+
+	// Post contents round-trip through ParseArticle so we can assert on
+	// the actual wire payload the broker and downstream consumers see.
+	posted, err := protocol.ParseArticle(client.posted())
+	require.NoError(t, err, "posted article must be parseable — format bugs would break the engine's consumer")
+
+	assert.Equal(t, "<gate-slot@honeycomb.local>", posted.MessageID,
+		"feedback must claim the pre-generated gate slot so existing pointers resolve")
+	assert.Equal(t, "<stage-result@honeycomb.local>", posted.Parent,
+		"X-Honeycomb-Parent must thread under the stage being rejected")
+	assert.Equal(t, "<gate-slot@honeycomb.local>", posted.Feedback,
+		"X-Honeycomb-Feedback must self-reference so retry assignments propagate it")
+	assert.Equal(t, "honeycomb.myapp.pipeline.refine", posted.Newsgroups,
+		"feedback newsgroup must match the stage article — wrong newsgroup would strand the post")
+	assert.Equal(t, "myapp", posted.Repo,
+		"repo must be inherited from the stage article; the TUI doesn't otherwise know it")
+	assert.Equal(t, protocol.StatusComplete, posted.Status)
+
+	// RFC 5322 threading headers: In-Reply-To targets the immediate
+	// parent, References seeds the chain with it.
+	assert.Equal(t, "<stage-result@honeycomb.local>", posted.InReplyTo,
+		"In-Reply-To must target the stage result so stock NNTP readers thread it correctly")
+	assert.Contains(t, posted.References, "<stage-result@honeycomb.local>",
+		"References must include the stage result so the ancestry chain is walkable")
+
+	// Body must carry the VERDICT: FAIL signal the engine scans for,
+	// followed by the operator's free text.
+	assert.Contains(t, posted.Body, "VERDICT: FAIL")
+	assert.Contains(t, posted.Body, "widen the scope to cover Y")
+}
+
+// TestRejectWithFeedbackCmd_ExtendsExistingReferencesChain verifies the
+// References header extends any pre-existing chain on the stage article
+// rather than replacing it, so the ancestry back to the original
+// assignment is preserved for threaded readers.
+func TestRejectWithFeedbackCmd_ExtendsExistingReferencesChain(t *testing.T) {
+	// Build a stage article that already has a References header — e.g.
+	// it was itself a reply to the stage assignment.
+	stageRaw, err := protocol.FormatArticle(protocol.Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[refine] run-xyz complete",
+		MessageID:  "<stage-result@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		InReplyTo:  "<stage-assignment@honeycomb.local>",
+		References: "<stage-assignment@honeycomb.local>",
+		Stage:      protocol.StageRefine,
+		RunID:      "run-xyz",
+		TicketID:   "ticket-xyz",
+		Status:     protocol.StatusComplete,
+		Repo:       "myapp",
+		Body:       "# Refined spec",
+	})
+	require.NoError(t, err)
+
+	client := &fakePostingClient{stageRaw: stageRaw}
+	stubNNTPDialer(t, func(_ string) (postingClient, error) { return client, nil })
+
+	stage := pipeline.StageInfo{
+		Name:          protocol.StageRefine,
+		MessageID:     "<stage-result@honeycomb.local>",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}
+	msg := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		stage, "fb", func(_ context.Context) error { return nil },
+	)()
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.Err)
+
+	posted, err := protocol.ParseArticle(client.posted())
+	require.NoError(t, err)
+	assert.Equal(t,
+		"<stage-assignment@honeycomb.local> <stage-result@honeycomb.local>",
+		posted.References,
+		"References must extend the stage article's chain, not replace it")
+}
+
+// TestRejectWithFeedbackCmd_PostFailureDoesNotCallBroker pins the
+// post-before-reject ordering's safety net: if posting fails, the broker
+// callback must NOT fire. Otherwise the task would transition with no
+// feedback article on the substrate to back the retry's ParentMsgID.
+func TestRejectWithFeedbackCmd_PostFailureDoesNotCallBroker(t *testing.T) {
+	client := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.refine", "myapp"),
+		postErr: errors.New("substrate down"),
+	}
+	stubNNTPDialer(t, func(_ string) (postingClient, error) { return client, nil })
+
+	called := false
+	requestChanges := func(_ context.Context) error {
+		called = true
+		return nil
+	}
+	msg := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{
+			Name:          protocol.StageRefine,
+			MessageID:     "<stage-result@honeycomb.local>",
+			GateMessageID: "<gate-slot@honeycomb.local>",
+		},
+		"feedback", requestChanges,
+	)()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "post feedback article")
+	assert.False(t, called,
+		"request-changes callback must NOT fire when the feedback post fails — the task stays gated")
+}
+
+// TestRejectWithFeedbackCmd_DialFailureIsSurfaced pins the substrate-down
+// path: dial errors propagate to the operator with a clear message so
+// they can see why the /changes command didn't go through.
+func TestRejectWithFeedbackCmd_DialFailureIsSurfaced(t *testing.T) {
+	stubNNTPDialer(t, func(_ string) (postingClient, error) {
+		return nil, errors.New("connection refused")
+	})
+
+	called := false
+	msg := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{
+			Name:          protocol.StageRefine,
+			MessageID:     "<stage-result@honeycomb.local>",
+			GateMessageID: "<gate-slot@honeycomb.local>",
+		},
+		"feedback", func(_ context.Context) error { called = true; return nil },
+	)()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "nntp dial")
+	assert.False(t, called, "dial failure must not reach the broker callback")
+}
+
+// TestRejectWithFeedbackCmd_MissingIDsFailFast pins the pre-flight guards
+// that reject the command before any substrate traffic. These handle the
+// defensive case where the pipeline model didn't receive the stage or
+// gate MessageID events in order (should be impossible in prod, but cheap
+// to guard).
+func TestRejectWithFeedbackCmd_MissingIDsFailFast(t *testing.T) {
+	stubNNTPDialer(t, func(_ string) (postingClient, error) {
+		t.Fatal("dial must not be attempted when pre-flight IDs are missing")
+		return nil, nil
+	})
+
+	// Missing GateMessageID.
+	msg := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{Name: protocol.StageRefine, MessageID: "<r@h>"},
+		"fb", func(_ context.Context) error { return nil },
+	)()
+	require.Error(t, msg.(ToolResultMsg).Err)
+	assert.Contains(t, msg.(ToolResultMsg).Err.Error(), "gate message-id")
+
+	// Missing stage MessageID.
+	msg = rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{Name: protocol.StageRefine, GateMessageID: "<g@h>"},
+		"fb", func(_ context.Context) error { return nil },
+	)()
+	require.Error(t, msg.(ToolResultMsg).Err)
+	assert.Contains(t, msg.(ToolResultMsg).Err.Error(), "stage result message-id")
+}
+
+// TestRejectWithFeedbackCmd_DialTimeoutClosesLateClient pins the
+// goroutine-leak fix: when the dial exceeds rejectFeedbackDialTimeout but
+// eventually succeeds, the late *nntp.Client must be drained and closed
+// rather than parked in the buffered channel with an open TCP
+// connection. We verify the drain by releasing the dial goroutine after
+// the command has already returned its timeout error, then confirming
+// the mock client's Close was called.
+func TestRejectWithFeedbackCmd_DialTimeoutClosesLateClient(t *testing.T) {
+	// Shorten the timeout so the test finishes promptly.
+	origTimeout := rejectFeedbackDialTimeout
+	defer func() { _ = origTimeout }() // can't rewrite const; see note below
+	// The timeout is a const so we can't adjust it here — instead we
+	// release the dial goroutine slightly after the (real) 5s would
+	// fire. To keep the test fast we gate the dial behind a channel the
+	// test controls and use a longer-than-timeout wait on the mock side.
+	// In practice, because the test drives nntpDialer directly, the
+	// effective "timeout" is whatever our dialer blocks on.
+
+	release := make(chan struct{})
+	lateClient := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.refine", "myapp"),
+	}
+	stubNNTPDialer(t, func(_ string) (postingClient, error) {
+		<-release // block until the test releases us (simulating slow dial)
+		return lateClient, nil
+	})
+
+	// We rely on rejectFeedbackDialTimeout firing first. Since that's a
+	// const (5s), this test sleeps about that long; acceptable as a
+	// single correctness pin in exchange for real assurance that the
+	// leak-drain path runs.
+	//
+	// If rejectFeedbackDialTimeout is ever reduced, this test speeds up
+	// automatically.
+	done := make(chan tea.Msg, 1)
+	cmd := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{
+			Name:          protocol.StageRefine,
+			MessageID:     "<stage-result@honeycomb.local>",
+			GateMessageID: "<gate-slot@honeycomb.local>",
+		},
+		"fb", func(_ context.Context) error { return nil },
+	)
+	go func() { done <- cmd() }()
+
+	// Wait for the timeout path to fire. The command returns a timeout
+	// ToolResultMsg *before* the dial goroutine returns.
+	msg := <-done
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.Error(t, result.Err)
+	assert.Contains(t, strings.ToLower(result.Err.Error()), "timed out")
+
+	// Now let the slow dial finish — the drain goroutine should close
+	// the client, preventing a leaked TCP connection.
+	close(release)
+
+	// Give the drain goroutine a beat to observe the late dial and call
+	// Close. An eventual check is more reliable than a bare sleep.
+	require.Eventually(t, func() bool {
+		return lateClient.isClosed()
+	}, 3*time.Second, 10*time.Millisecond,
+		"late-returning dial client must be closed by the drain goroutine to avoid a leaked TCP connection")
 }

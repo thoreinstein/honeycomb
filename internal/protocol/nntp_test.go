@@ -72,6 +72,65 @@ func TestFormatArticle_WithParent(t *testing.T) {
 	assert.Contains(t, raw, "X-Honeycomb-Parent: <abc@honeycomb.local>\r\n")
 }
 
+// TestFormatArticle_WithThreadingHeaders verifies the optional RFC 5322
+// In-Reply-To and References headers are emitted and round-trip through
+// ParseArticle. These give stock NNTP readers (and any federating relay)
+// the conventional parent chain alongside X-Honeycomb-Parent.
+func TestFormatArticle_WithThreadingHeaders(t *testing.T) {
+	a := Article{
+		From:       "operator@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.review",
+		Subject:    "[review] run-xyz gate-review",
+		MessageID:  "<feedback@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		InReplyTo:  "<stage-result@honeycomb.local>",
+		References: "<stage-assignment@honeycomb.local> <stage-result@honeycomb.local>",
+		Stage:      StageReview,
+		RunID:      "run-xyz",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Parent:     "<stage-result@honeycomb.local>",
+		Repo:       "myapp",
+		Body:       "VERDICT: FAIL\n\nneeds more detail",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+
+	// Headers should be emitted on the wire.
+	assert.Contains(t, raw, "In-Reply-To: <stage-result@honeycomb.local>\r\n")
+	assert.Contains(t, raw, "References: <stage-assignment@honeycomb.local> <stage-result@honeycomb.local>\r\n")
+
+	// Round-trip through ParseArticle to ensure both fields survive.
+	parsed, err := ParseArticle(raw)
+	require.NoError(t, err)
+	assert.Equal(t, "<stage-result@honeycomb.local>", parsed.InReplyTo)
+	assert.Equal(t, "<stage-assignment@honeycomb.local> <stage-result@honeycomb.local>", parsed.References)
+}
+
+// TestFormatArticle_ThreadingHeadersOmittedWhenEmpty pins the
+// backward-compat behaviour: articles that don't set the new threading
+// fields must not emit the corresponding headers, so existing fixtures
+// and round-trips are unaffected.
+func TestFormatArticle_ThreadingHeadersOmittedWhenEmpty(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[refine] run-a1b2 complete",
+		MessageID:  "<abc@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "body",
+	}
+	raw, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.NotContains(t, raw, "In-Reply-To")
+	assert.NotContains(t, raw, "References:")
+}
+
 func TestFormatArticle_Failed(t *testing.T) {
 	a := Article{
 		From:       "implement@honeycomb.local",

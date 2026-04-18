@@ -1688,6 +1688,102 @@ func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
 	return nil
 }
 
+// RequestChanges rejects the gate with an operator-supplied feedback
+// article already posted at gateResultIDs[taskID], then drives the same
+// retry/reroute loop the automated non-zero-exit-code gate-reject path
+// takes. Semantic difference from RejectGate: this never terminates the
+// task unless retries are exhausted (or no evaluator/coord match applies
+// and retries are exhausted) — the operator is explicitly asking for
+// another attempt informed by the feedback.
+//
+// Evaluator/coordinator routing is NOT invoked here: RequestChanges is an
+// explicit operator instruction and should retry-in-place against the
+// feedback, not divert to a different stage via rule match. Operators who
+// want cross-stage routing use /reroute, not /changes.
+//
+// Caller contract: before invoking, the caller MUST post the feedback
+// article at the pre-generated gateResultIDs[taskID] Message-ID slot.
+// The broker assumes the article exists and threads retry's ParentMsgID
+// to it so the retry reads the feedback as input.
+//
+// When RetryCount has hit maxRetries, falls back to RejectGate semantics
+// (terminal fail) so a runaway /changes loop still bounds itself.
+func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	logger := hclog.FromContext(ctx)
+
+	t, ok := b.tasks[taskID]
+	if !ok {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	if t.State != task.StateGated {
+		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
+	}
+
+	maxRetries := 0
+	if b.maxRetries != nil {
+		maxRetries = b.maxRetries(t.Stage)
+	}
+
+	rejectedIndex := t.GateIndex
+	gateID := b.gateResultIDs[t.ID]
+
+	// Synthetic exit code identifies operator request-changes in logs and
+	// events; kept stable so downstream consumers can recognise the path.
+	const operatorExitCode = 1
+
+	if t.RetryCount < maxRetries {
+		// Retry-in-place with feedback article as the parent so the retry
+		// dispatch reads the operator's text as input. Mirrors the
+		// automated reject path at the !routed branch.
+		t.ParentMsgID = gateID
+		if err := t.Transition(task.EventStageRetry); err != nil {
+			return fmt.Errorf("request changes: %w", err)
+		}
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
+			State: t.State, Stage: t.Stage, GateIndex: rejectedIndex,
+			GateResult: "rejected", GateMessageID: gateID, ExitCode: operatorExitCode,
+			RetryCount: t.RetryCount, Timestamp: time.Now()})
+		logger.InfoContext(ctx, "operator requested changes, retrying",
+			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
+			"gate_index", rejectedIndex, "retry_count", t.RetryCount, "max_retries", maxRetries)
+	} else {
+		// Retries exhausted — fall through to terminal failure so runaway
+		// /changes loops are bounded by the configured limit.
+		if err := t.Transition(task.EventGateRejected); err != nil {
+			return fmt.Errorf("request changes: %w", err)
+		}
+		b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
+			State: t.State, Stage: t.Stage, GateIndex: rejectedIndex,
+			GateResult: "rejected", GateMessageID: gateID, ExitCode: operatorExitCode,
+			RetryCount: t.RetryCount, Timestamp: time.Now()})
+		logger.ErrorContext(ctx, "operator requested changes, retries exhausted",
+			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
+			"retry_count", t.RetryCount, "max_retries", maxRetries)
+	}
+
+	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+		RunID:      t.ID,
+		TicketID:   t.TicketID,
+		State:      t.State,
+		Stage:      t.Stage,
+		GateIndex:  t.GateIndex,
+		RetryCount: t.RetryCount,
+		CreatedAt:  t.CreatedAt,
+		UpdatedAt:  time.Now(),
+	})
+
+	// Wake the event loop so dispatchQueued picks up the retry (or prunes
+	// the failed task, when retries exhausted).
+	select {
+	case b.submitCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 // RetryStage re-queues a failed task to retry its current stage.
 // The stage parameter is validated against the task's current stage to prevent
 // the UI from displaying a misleading confirmation. To retry a different

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
@@ -37,19 +38,21 @@ type PipelineRun struct {
 	RunFunc  func(ctx context.Context) error // blocks until pipeline completes
 	Cleanup  func()
 	// Action callbacks for coordinator-driven operations.
-	RetryFunc   func(ctx context.Context, stage string) error
-	RerouteFunc func(ctx context.Context, targetStage string) error
-	ApproveFunc func(ctx context.Context) error
-	RejectFunc  func(ctx context.Context) error
+	RetryFunc          func(ctx context.Context, stage string) error
+	RerouteFunc        func(ctx context.Context, targetStage string) error
+	ApproveFunc        func(ctx context.Context) error
+	RejectFunc         func(ctx context.Context) error
+	RequestChangesFunc func(ctx context.Context) error // operator "request changes" path — retry/reroute with feedback
 }
 
 // pipelineActions holds broker action callbacks for the current pipeline run.
 type pipelineActions struct {
-	retry   func(ctx context.Context, stage string) error
-	reroute func(ctx context.Context, targetStage string) error
-	approve func(ctx context.Context) error
-	reject  func(ctx context.Context) error
-	taskID  string
+	retry          func(ctx context.Context, stage string) error
+	reroute        func(ctx context.Context, targetStage string) error
+	approve        func(ctx context.Context) error
+	reject         func(ctx context.Context) error
+	requestChanges func(ctx context.Context) error
+	taskID         string
 }
 
 // PipelineSetupFunc creates and starts a pipeline for a ticket ID.
@@ -847,13 +850,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			TicketID: run.TicketID,
 			Stages:   initStages,
 		}
-		if run.RetryFunc != nil || run.RerouteFunc != nil || run.ApproveFunc != nil || run.RejectFunc != nil {
+		if run.RetryFunc != nil || run.RerouteFunc != nil || run.ApproveFunc != nil || run.RejectFunc != nil || run.RequestChangesFunc != nil {
 			m.activeBroker = &pipelineActions{
-				retry:   run.RetryFunc,
-				reroute: run.RerouteFunc,
-				approve: run.ApproveFunc,
-				reject:  run.RejectFunc,
-				taskID:  run.TaskID,
+				retry:          run.RetryFunc,
+				reroute:        run.RerouteFunc,
+				approve:        run.ApproveFunc,
+				reject:         run.RejectFunc,
+				requestChanges: run.RequestChangesFunc,
+				taskID:         run.TaskID,
 			}
 		}
 		m.focus = FocusPipeline
@@ -893,14 +897,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 			return m, nil
 		}
-		if m.activeBroker == nil || m.activeBroker.reject == nil {
+		if m.activeBroker == nil || m.activeBroker.requestChanges == nil {
 			// Defensive: the pipeline reports a waiting gate but we have no
-			// reject callback wired through. This should be impossible in a
-			// production setup (broker callbacks are installed alongside the
-			// pipeline observer) but surfacing a clear error beats silently
+			// request-changes callback wired through. This should be impossible
+			// in a production setup (broker callbacks are installed alongside
+			// the pipeline observer) but surfacing a clear error beats silently
 			// posting an article the broker can't act on.
 			m.chat = m.chat.AddMessage(chat.Message{
-				Role: "system", Content: "/changes: reject callback unavailable", Time: time.Now(),
+				Role: "system", Content: "/changes: request-changes callback unavailable", Time: time.Now(),
 			})
 			return m, nil
 		}
@@ -917,9 +921,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			LoadingText: "Requesting changes on " + string(stage.Name) + "...",
 		})
 		m.toolPlaceholderAt = m.chat.MessageCount() - 1
-		reject := m.activeBroker.reject
+		requestChanges := m.activeBroker.requestChanges
 		return m, tea.Batch(
-			rejectWithFeedbackCmd(m.pipeline.NNTPAddr(), m.pipeline.TaskID(), m.pipeline.TicketID(), stage, msg.Feedback, reject),
+			rejectWithFeedbackCmd(m.pipeline.NNTPAddr(), m.pipeline.TaskID(), m.pipeline.TicketID(), stage, msg.Feedback, requestChanges),
 			m.chat.SpinnerTick(),
 		)
 
@@ -1323,15 +1327,46 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // rejectFeedbackDialTimeout caps how long the NNTP dial for /changes may
-// block the tea.Cmd goroutine. Substrate availability is normally
-// instantaneous on localhost, so a short ceiling here surfaces a hung or
-// down substrate as a visible error rather than a silently wedged TUI.
+// wait before the command bails. 5s is generous for a local substrate; a
+// wedged server gets surfaced to the operator promptly rather than
+// silently wedging the tea.Cmd goroutine.
 const rejectFeedbackDialTimeout = 5 * time.Second
 
+// postingClient is the subset of *nntp.Client rejectWithFeedbackCmd
+// actually calls. Narrowing the dependency makes the command testable
+// without a live NNTP server — tests supply a scripted implementation.
+type postingClient interface {
+	ArticleByID(messageID string) (string, error)
+	Post(article string) error
+	Close() error
+}
+
+// nntpDialer is the hook point tests use to stand in a scripted client.
+// Production delegates to nntp.Dial; tests in the same package overwrite
+// it per-case (via stubNNTPDialer) and restore it in a cleanup. Access is
+// guarded by nntpDialerMu so goroutines reading the hook race-free even
+// while another test's cleanup restores the production value.
+var (
+	nntpDialerMu sync.RWMutex
+	nntpDialer   = func(addr string) (postingClient, error) {
+		return nntp.Dial(addr)
+	}
+)
+
+// currentNNTPDialer returns the currently-installed dialer under the
+// read lock. Used by rejectWithFeedbackCmd to pin the dialer before the
+// background goroutine reads the package-level var — prevents a race
+// with test cleanup that restores the production value.
+func currentNNTPDialer() func(string) (postingClient, error) {
+	nntpDialerMu.RLock()
+	defer nntpDialerMu.RUnlock()
+	return nntpDialer
+}
+
 // rejectWithFeedbackCmd posts an operator feedback article into the gate's
-// pre-generated Message-ID slot and, on success, calls the broker reject
-// callback so the task transitions to its routing/retry path with the
-// feedback article wired in.
+// pre-generated Message-ID slot and, on success, calls the broker
+// request-changes callback so the task re-enters the retry/reroute loop
+// with the feedback article wired in as the new stage input.
 //
 // The Message-ID of the posted article is the stage's GateMessageID — the
 // same ID the broker pre-allocated when it emitted EventGateStarted. Using
@@ -1340,7 +1375,8 @@ const rejectFeedbackDialTimeout = 5 * time.Second
 // article so the feedback threads under the output being rejected, and
 // Feedback self-references so downstream assignment articles can propagate
 // X-Honeycomb-Feedback into the retry's context without an additional
-// round trip.
+// round trip. We also emit standard RFC 5322 In-Reply-To / References so
+// any NNTP reader or federating relay sees the conventional parent chain.
 //
 // We fetch the stage result article first so Newsgroups and Repo come
 // straight from the record the feedback is threading under — the TUI
@@ -1348,10 +1384,10 @@ const rejectFeedbackDialTimeout = 5 * time.Second
 // wrong newsgroup would defeat the whole backward-routing contract.
 //
 // On any failure (dial, fetch, format, post) the command returns a
-// ToolResultMsg with the error and RejectGate is NOT invoked — the task
+// ToolResultMsg with the error and the broker is NOT invoked — the task
 // must stay gated so the operator can try again after fixing the
 // substrate.
-func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.StageInfo, feedback string, reject func(context.Context) error) tea.Cmd {
+func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.StageInfo, feedback string, requestChanges func(context.Context) error) tea.Cmd {
 	return func() tea.Msg {
 		// Pre-flight: we need both the pre-generated gate slot (target
 		// Message-ID) and the stage result (parent + newsgroup source) or
@@ -1367,22 +1403,52 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 		// net.Dial doesn't honour deadlines by itself on some platforms;
 		// wrap the whole command in a timeout so a wedged substrate can't
 		// hold the tea.Cmd goroutine indefinitely.
-		dialCh := make(chan *nntp.Client, 1)
+		//
+		// Leak note: if the dial eventually succeeds *after* the timeout
+		// fires, the goroutine below sends its *nntp.Client into dialCh,
+		// which is buffered (cap=1) so the send never blocks. Without an
+		// explicit consumer, that client would sit in the channel forever
+		// with an open TCP connection. The drain goroutine below consumes
+		// the late success and closes the connection cleanly.
+		dialCh := make(chan postingClient, 1)
 		errCh := make(chan error, 1)
+		// Pin the dialer under the read lock BEFORE spawning the
+		// goroutine so the goroutine's read is synchronized against any
+		// subsequent stubNNTPDialer cleanup — the race detector won't see
+		// a happens-before edge between "goroutine finished" and "test
+		// cleanup wrote" otherwise, even if the writes are temporally
+		// ordered.
+		dialer := currentNNTPDialer()
 		go func() {
-			c, err := nntp.Dial(nntpAddr)
+			c, err := dialer(nntpAddr)
 			if err != nil {
 				errCh <- err
 				return
 			}
 			dialCh <- c
 		}()
-		var client *nntp.Client
+		var client postingClient
 		select {
 		case client = <-dialCh:
 		case err := <-errCh:
 			return ToolResultMsg{Err: fmt.Errorf("nntp dial: %w", err)}
 		case <-time.After(rejectFeedbackDialTimeout):
+			// Drain a late dial success so the buffered client channel
+			// can't park a live connection with no receiver. Run the
+			// drain in a background goroutine so the TUI isn't blocked
+			// waiting for a hung dial that might never return.
+			go func() {
+				select {
+				case c := <-dialCh:
+					_ = c.Close()
+				case <-errCh:
+					// late failure — nothing to close.
+				case <-time.After(30 * time.Second):
+					// Give up; the dial goroutine will still terminate
+					// when its own net.Dial returns, but we've long
+					// since moved on.
+				}
+			}()
 			return ToolResultMsg{Err: fmt.Errorf("nntp dial timed out after %s", rejectFeedbackDialTimeout)}
 		}
 		defer client.Close() //nolint:errcheck // best-effort cleanup
@@ -1400,12 +1466,25 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 		// signal the engine's verdict scanner picks up; the operator's
 		// free text follows so the retry agent has actionable context.
 		body := "VERDICT: FAIL\n\n" + feedback
+
+		// RFC 5322 threading chain. If the stage article already has a
+		// References header, extend it; otherwise seed with its
+		// Message-ID so readers can walk back to the stage output.
+		references := strings.TrimSpace(stageArticle.References)
+		if references == "" {
+			references = stage.MessageID
+		} else {
+			references = references + " " + stage.MessageID
+		}
+
 		feedbackArticle := protocol.Article{
 			From:       fmt.Sprintf("operator@%s", protocol.MessageIDDomain),
 			Newsgroups: stageArticle.Newsgroups,
 			Subject:    fmt.Sprintf("[%s] %s gate-review", stage.Name, runID),
 			MessageID:  stage.GateMessageID,
 			Date:       time.Now().Format(time.RFC1123Z),
+			InReplyTo:  stage.MessageID,
+			References: references,
 			Stage:      stage.Name,
 			RunID:      runID,
 			TicketID:   ticketID,
@@ -1423,11 +1502,12 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 			return ToolResultMsg{Err: fmt.Errorf("post feedback article: %w", err)}
 		}
 
-		// Only call RejectGate after the feedback is durably posted — if
-		// the broker fails the task before the article is queryable,
-		// downstream routing can't chain the retry off the feedback.
-		if err := reject(context.Background()); err != nil {
-			return ToolResultMsg{Err: fmt.Errorf("reject gate: %w", err)}
+		// Only call the broker after the feedback is durably posted — if
+		// the broker transitions the task before the article is
+		// queryable, downstream routing can't chain the retry off the
+		// feedback.
+		if err := requestChanges(context.Background()); err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("request changes: %w", err)}
 		}
 		return ToolResultMsg{Content: fmt.Sprintf("Changes requested on %s.", stage.Name)}
 	}

@@ -228,6 +228,9 @@ func cmdTUI(ctx context.Context) error {
 			RejectFunc: func(ctx context.Context) error {
 				return setup.Broker.RejectGate(ctx, taskID)
 			},
+			RequestChangesFunc: func(ctx context.Context) error {
+				return setup.Broker.RequestChanges(ctx, taskID)
+			},
 		}, nil
 	}
 
