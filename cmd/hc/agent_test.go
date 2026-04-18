@@ -377,3 +377,47 @@ func TestCallOpenAI(t *testing.T) {
 	require.True(t, ok)
 	assert.Len(t, messages, 2)
 }
+
+// TestCallOpenAI_EmbeddedPrompt covers the embedded:// prompt path that
+// runs through readPrompt. Mirrors the embedded-prompt coverage the
+// Claude/Gemini/Codex runners have in TestBuildAgentCommand_EmbeddedPrompt —
+// without this, the OpenAI runner's embedded-prompt path would be the only
+// runner path this PR adds that lacked a test.
+func TestCallOpenAI_EmbeddedPrompt(t *testing.T) {
+	wantPrompt, err := defaults.FS.ReadFile("prompts/refine.md")
+	require.NoError(t, err, "embedded refine.md must load for the test")
+	wantPromptStr := string(wantPrompt)
+
+	var receivedBody map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&receivedBody))
+
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]interface{}{
+			"id":     "chatcmpl-test",
+			"object": "chat.completion",
+			"model":  "test-model",
+			"choices": []map[string]interface{}{{
+				"index":         0,
+				"message":       map[string]interface{}{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+		}))
+	}))
+	defer server.Close()
+
+	_, err = callOpenAI(context.Background(), server.URL+"/v1", "test-model", "embedded://refine.md", "test input")
+	require.NoError(t, err)
+
+	// The system message must carry the embedded prompt verbatim — the
+	// readPrompt path is the only thing linking "embedded://refine.md"
+	// to the actual refine.md bytes.
+	messages, ok := receivedBody["messages"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, messages, 2)
+	system, ok := messages[0].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "system", system["role"])
+	assert.Equal(t, wantPromptStr, system["content"],
+		"system message must hold the embedded prompt content verbatim")
+}
