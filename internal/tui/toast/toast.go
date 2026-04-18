@@ -302,15 +302,21 @@ func PlaceToasts(bg, fg string, width, height int) string {
 	// Clip any foreground line that would exceed the available width so a
 	// long toast message can't push past the right edge and trigger
 	// terminal wrapping, which would corrupt the row count and blow out
-	// the layout. Leaves rightMargin columns free on the right.
+	// the layout. Leaves rightMargin columns free on the right. The
+	// truncation suffix tracks locale support so the fallback stays
+	// legible on non-UTF-8 terminals — symmetric with severityGlyph.
 	const rightMargin = 1
 	maxLineWidth := width - rightMargin
 	if maxLineWidth < 1 {
 		maxLineWidth = 1
 	}
+	truncationSuffix := "..."
+	if style.SupportsUTF8() {
+		truncationSuffix = "…"
+	}
 	for i, l := range fgLines {
 		if ansi.StringWidth(l) > maxLineWidth {
-			fgLines[i] = ansi.Truncate(l, maxLineWidth, "…")
+			fgLines[i] = ansi.Truncate(l, maxLineWidth, truncationSuffix)
 		}
 	}
 
