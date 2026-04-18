@@ -13,6 +13,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 )
@@ -372,6 +373,63 @@ func TestStatusBar_ShowsTabAndPipelineMetadata(t *testing.T) {
 		"status bar should surface the active ticket id so users don't have to dig into the pipeline panel")
 	assert.Contains(t, lastLine, "refine (1/1)",
 		"status bar should surface the stage progress counter")
+}
+
+func TestHealthFetched_UpdatesStatusBar(t *testing.T) {
+	// The health fetch goroutine returns a HealthFetchedMsg with a Services
+	// slice; the root Update must push those into the status bar so the
+	// next render reflects current health. We can't easily mock the
+	// manager here, so we drive the message directly — the handler under
+	// test is the one that wires fetched results into the bar.
+	m := sizeModel(New())
+
+	services := []substrate.ServiceStatus{
+		{Name: "dolt", Healthy: true},
+		{Name: "ngircd", Healthy: false, Error: "connection refused"},
+		{Name: "leafnode", Healthy: true},
+	}
+
+	next, _ := m.Update(HealthFetchedMsg{Services: services})
+	m = asModel(t, next)
+
+	// Render and confirm each service dot reached the final row. We check
+	// the stripped view so styling doesn't affect the assertion.
+	view := ansi.Strip(m.View().Content)
+	lines := strings.Split(view, "\n")
+	lastLine := lines[len(lines)-1]
+
+	// Three services → three bullet glyphs.
+	dotCount := 0
+	for _, r := range lastLine {
+		if r == '●' {
+			dotCount++
+		}
+	}
+	assert.Equal(t, 3, dotCount,
+		"HealthFetchedMsg must push all services into the status bar so each renders as a dot")
+}
+
+func TestHealthFetched_NoManager_NoSchedule(t *testing.T) {
+	// When no substrate manager is configured (e.g. tests), the fetch
+	// message handler should still update the status bar but MUST NOT
+	// return a scheduling command — otherwise the loop would re-trigger
+	// forever with nil fetches.
+	m := sizeModel(New())
+	require.Nil(t, m.subMgr, "precondition: no substrate manager in default New()")
+
+	_, cmd := m.Update(HealthFetchedMsg{Services: nil})
+	assert.Nil(t, cmd,
+		"HealthFetchedMsg without a manager must not arm the next tick")
+}
+
+func TestHealthTick_NoManager_NoFetch(t *testing.T) {
+	// Belt-and-suspenders: HealthTickMsg itself must be a no-op without a
+	// manager. Belt because Init won't start the loop; suspenders because
+	// a future caller could synthesize a tick and shouldn't crash.
+	m := sizeModel(New())
+	_, cmd := m.Update(HealthTickMsg{})
+	assert.Nil(t, cmd,
+		"HealthTickMsg without a manager must not dispatch a fetch command")
 }
 
 func TestChatResponse_ReplacesLoadingPlaceholder(t *testing.T) {

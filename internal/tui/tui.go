@@ -82,6 +82,50 @@ type ToolResultMsg struct {
 	Err     error
 }
 
+// HealthTickMsg is the heartbeat that triggers a fresh substrate health
+// fetch. It self-schedules on every HealthFetchedMsg so the loop keeps
+// running for the lifetime of the TUI without explicit cancellation.
+type HealthTickMsg struct{}
+
+// HealthFetchedMsg carries the results of a substrate.Manager.Status() call
+// back to the root model. Separated from the overlay package's
+// StatusFetchedMsg so the two consumers (status bar and status overlay)
+// don't race each other's updates.
+type HealthFetchedMsg struct {
+	Services []substrate.ServiceStatus
+}
+
+// healthCheckInterval controls how often the status bar refreshes substrate
+// health. 10 seconds is long enough that the background fetches don't
+// meaningfully compete with chat/pipeline work, and short enough that a
+// service crash is visible within one conversational beat. Each fetch runs
+// in a tea.Cmd goroutine so it never blocks the UI thread.
+const healthCheckInterval = 10 * time.Second
+
+// healthTickCmd schedules the next HealthTickMsg after healthCheckInterval.
+// Returns nil (a no-op command) when the substrate manager isn't configured
+// — tests construct the TUI without a manager and mustn't start the loop.
+func healthTickCmd(mgr *substrate.Manager) tea.Cmd {
+	if mgr == nil {
+		return nil
+	}
+	return tea.Tick(healthCheckInterval, func(time.Time) tea.Msg {
+		return HealthTickMsg{}
+	})
+}
+
+// fetchHealthCmd runs mgr.Status() in a background goroutine. Status
+// internally caps itself at a 5s context, so the command can't hang the
+// message loop even if a service is wedged.
+func fetchHealthCmd(mgr *substrate.Manager) tea.Cmd {
+	if mgr == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return HealthFetchedMsg{Services: mgr.Status()}
+	}
+}
+
 // Focus tracks which panel has keyboard focus.
 type Focus int
 
@@ -146,10 +190,17 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 	}
 }
 
-// Init initializes child models and resolves the terminal theme.
+// Init initializes child models and resolves the terminal theme. Also
+// triggers the first substrate health fetch when a manager is configured —
+// the next fetch schedules itself from HealthFetchedMsg so the status-bar
+// health dots light up within one fetch window without further plumbing.
 func (m Model) Init() tea.Cmd {
 	style.Init()
-	return m.chat.Init()
+	cmds := []tea.Cmd{m.chat.Init()}
+	if c := fetchHealthCmd(m.subMgr); c != nil {
+		cmds = append(cmds, c)
+	}
+	return tea.Batch(cmds...)
 }
 
 // minSplitWidth is the smallest total terminal width at which the side-by-side
@@ -481,6 +532,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		return m, nil
+
+	// Substrate health heartbeat: kick off a fresh fetch. The next tick is
+	// scheduled from HealthFetchedMsg so a slow fetch never overlaps itself.
+	case HealthTickMsg:
+		return m, fetchHealthCmd(m.subMgr)
+
+	// Substrate health results: push into the status bar and arm the next
+	// tick. If the fetch returned no services (manager was nil), we still
+	// drain the message but skip scheduling — the loop is effectively off.
+	case HealthFetchedMsg:
+		m.statusbar = m.statusbar.SetServices(msg.Services)
+		return m, healthTickCmd(m.subMgr)
 
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
