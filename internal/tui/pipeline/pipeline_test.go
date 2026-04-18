@@ -156,28 +156,37 @@ func TestUpdate_BrokerEventUpdatesStageState(t *testing.T) {
 			},
 		},
 		{
-			name: "EventGateStarted sets StateGated GateWaiting",
+			name: "EventGateStarted sets StateGated GateWaiting and GateMode",
 			event: broker.BrokerEvent{
 				Type:      broker.EventGateStarted,
 				Stage:     protocol.StageRefine,
+				GateMode:  "manual",
 				Timestamp: now,
 			},
 			wantState: StateGated,
 			wantGate:  GateWaiting,
+			checkExtra: func(t *testing.T, s StageInfo) {
+				assert.Equal(t, "manual", s.GateMode)
+			},
 		},
 		{
-			name: "EventGateApproved sets GateApproved and StateCompleted",
+			name: "EventGateApproved updates GateMode",
 			setup: func(m *Model) {
 				m.stages[0].State = StateGated
 				m.stages[0].GateState = GateWaiting
+				m.stages[0].GateMode = "manual"
 			},
 			event: broker.BrokerEvent{
 				Type:      broker.EventGateApproved,
 				Stage:     protocol.StageRefine,
+				GateMode:  "manual",
 				Timestamp: now,
 			},
 			wantState: StateCompleted,
 			wantGate:  GateApproved,
+			checkExtra: func(t *testing.T, s StageInfo) {
+				assert.Equal(t, "manual", s.GateMode)
+			},
 		},
 		{
 			name: "EventGateRejected sets GateRejected",
@@ -254,6 +263,39 @@ func TestUpdate_TickUpdatesRunningElapsed(t *testing.T) {
 		"pending stage elapsed should be 0")
 	assert.Equal(t, time.Duration(0), m.stages[2].Elapsed,
 		"pending stage elapsed should be 0")
+}
+
+func TestUpdate_GateActionKeybindings(t *testing.T) {
+	m := testModel()
+
+	// 1. Automated gate waiting — a/r should be no-ops.
+	m.stages[0].State = StateGated
+	m.stages[0].GateState = GateWaiting
+	m.stages[0].GateMode = ""
+
+	_, cmd := m.Update(keyPress('a'))
+	assert.Nil(t, cmd, "a should be no-op for automated gate")
+
+	_, cmd = m.Update(keyPress('r'))
+	assert.Nil(t, cmd, "r should be no-op for automated gate")
+
+	// 2. Manual gate waiting — a/r should emit messages.
+	m.stages[0].GateMode = "manual"
+
+	_, cmd = m.Update(keyPress('a'))
+	require.NotNil(t, cmd)
+	assert.IsType(t, GateApproveMsg{}, cmd())
+
+	_, cmd = m.Update(keyPress('r'))
+	require.NotNil(t, cmd)
+	assert.IsType(t, GateRejectMsg{}, cmd())
+
+	// 3. Manual gate already approved — a/r should be no-ops again.
+	m.stages[0].State = StateCompleted
+	m.stages[0].GateState = GateApproved
+
+	_, cmd = m.Update(keyPress('a'))
+	assert.Nil(t, cmd)
 }
 
 func TestUpdate_CursorNavigation(t *testing.T) {

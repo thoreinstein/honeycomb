@@ -52,13 +52,16 @@ func stageStatus(state StageState) string {
 }
 
 // gateIcon returns the display icon for a gate state.
-func gateIcon(state GateState) string {
+func gateIcon(state GateState, mode string) string {
 	switch state {
 	case GateApproved:
 		return style.GateApprovedStyle.Render("\u2713")
 	case GateRejected:
 		return style.GateRejectedStyle.Render("\u2717")
 	default:
+		if mode == "manual" {
+			return style.GateWaitingManualStyle.Render("\u23f8") // pause icon
+		}
 		return style.GateWaitingStyle.Render("\u2026")
 	}
 }
@@ -171,7 +174,7 @@ func (m Model) renderOverview() string {
 			if ri == m.cursor {
 				cursor = "> "
 			}
-			gateText := fmt.Sprintf("%s  ├─ gate: %s %s", cursor, si.GateState, gateIcon(si.GateState))
+			gateText := fmt.Sprintf("%s  ├─ gate: %s %s", cursor, si.GateState, gateIcon(si.GateState, si.GateMode))
 			if ri == m.cursor {
 				gateText = style.StageSelectedStyle.Render(gateText)
 			}

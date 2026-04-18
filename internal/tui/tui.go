@@ -866,6 +866,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case pipeline.GateApproveMsg:
+		if m.activeBroker == nil || m.activeBroker.approve == nil {
+			return m, nil
+		}
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role:        "system",
+			Time:        time.Now(),
+			IsLoading:   true,
+			LoadingText: "Approving manual gate...",
+		})
+		m.toolPlaceholderAt = m.chat.MessageCount() - 1
+		return m, tea.Batch(
+			func() tea.Msg {
+				return ToolResultMsg{Err: m.activeBroker.approve(context.Background())}
+			},
+			m.chat.SpinnerTick(),
+		)
+
+	case pipeline.GateRejectMsg:
+		if m.activeBroker == nil || m.activeBroker.reject == nil {
+			return m, nil
+		}
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role:        "system",
+			Time:        time.Now(),
+			IsLoading:   true,
+			LoadingText: "Rejecting manual gate...",
+		})
+		m.toolPlaceholderAt = m.chat.MessageCount() - 1
+		return m, tea.Batch(
+			func() tea.Msg {
+				return ToolResultMsg{Err: m.activeBroker.reject(context.Background())}
+			},
+			m.chat.SpinnerTick(),
+		)
+
 	case tea.KeyPressMsg:
 		// Ctrl+C always quits, regardless of overlay state.
 		// Cancel any running pipeline so the broker goroutine exits.
@@ -1062,6 +1098,9 @@ func (m Model) deriveHints() []string {
 			hints = append(hints, "Tab: pipeline")
 		} else {
 			hints = append(hints, "Tab: chat")
+			if m.pipeline.ManualGateActive() {
+				hints = append(hints, "a: approve", "r: reject")
+			}
 		}
 	}
 	hints = append(hints,

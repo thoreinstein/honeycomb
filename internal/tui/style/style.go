@@ -101,6 +101,7 @@ func resolveTheme() {
 	GateApprovedStyle = lipgloss.NewStyle().Foreground(currentTheme.Accent)
 	GateRejectedStyle = lipgloss.NewStyle().Foreground(currentTheme.Danger)
 	GateWaitingStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning)
+	GateWaitingManualStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning).Bold(true)
 
 	// Log levels.
 	LogDebugStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
@@ -193,6 +194,7 @@ var (
 	GateApprovedStyle lipgloss.Style
 	GateRejectedStyle lipgloss.Style
 	GateWaitingStyle  lipgloss.Style
+	GateWaitingManualStyle lipgloss.Style
 
 	// Log levels.
 	LogDebugStyle lipgloss.Style

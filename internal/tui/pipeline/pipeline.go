@@ -75,6 +75,7 @@ type StageInfo struct {
 	State         StageState
 	HasGate       bool
 	GateState     GateState
+	GateMode      string // "manual" or empty (default)
 	StartedAt     time.Time
 	FinishedAt    time.Time
 	Elapsed       time.Duration
@@ -257,17 +258,20 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		case broker.EventGateStarted:
 			s.State = StateGated
 			s.GateState = GateWaiting
+			s.GateMode = msg.Event.GateMode
 			if msg.Event.GateMessageID != "" {
 				s.GateMessageID = msg.Event.GateMessageID
 			}
 		case broker.EventGateApproved:
 			s.State = StateCompleted
 			s.GateState = GateApproved
+			s.GateMode = msg.Event.GateMode
 			if msg.Event.GateMessageID != "" {
 				s.GateMessageID = msg.Event.GateMessageID
 			}
 		case broker.EventGateRejected:
 			s.GateState = GateRejected
+			s.GateMode = msg.Event.GateMode
 			if msg.Event.GateMessageID != "" {
 				s.GateMessageID = msg.Event.GateMessageID
 			}
@@ -350,6 +354,20 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyPressMsg:
+		// Direct actions for manual gates. Only active when a manual gate
+		// is waiting.
+		switch msg.String() {
+		case "a", "r":
+			for _, s := range m.stages {
+				if s.State == StateGated && s.GateState == GateWaiting && s.GateMode == "manual" {
+					if msg.String() == "a" {
+						return m, func() tea.Msg { return GateApproveMsg{} }
+					}
+					return m, func() tea.Msg { return GateRejectMsg{} }
+				}
+			}
+		}
+
 		switch m.mode {
 		case ViewOverview:
 			switch msg.String() {
@@ -536,6 +554,17 @@ func (m *Model) TaskID() string { return m.runID }
 
 // TicketID returns the pipeline's ticket ID.
 func (m *Model) TicketID() string { return m.ticketID }
+
+// ManualGateActive returns true if any stage is currently gated with a
+// manual gate in the waiting state.
+func (m Model) ManualGateActive() bool {
+	for _, s := range m.stages {
+		if s.State == StateGated && s.GateState == GateWaiting && s.GateMode == "manual" {
+			return true
+		}
+	}
+	return false
+}
 
 // SetFocus toggles the panel's focus state so the next View uses the focused
 // or muted border. Returns the updated model for call-site chaining.

@@ -42,3 +42,9 @@ type PipelineStartMsg struct {
 
 // PipelineDismissMsg tells the root model to hide the pipeline panel.
 type PipelineDismissMsg struct{}
+
+// GateApproveMsg triggers an immediate approval of a manual gate.
+type GateApproveMsg struct{}
+
+// GateRejectMsg triggers an immediate rejection of a manual gate.
+type GateRejectMsg struct{}
