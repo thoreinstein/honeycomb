@@ -14,11 +14,12 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/testutil"
+	"github.com/theappiary/honeycomb/internal/testutil/dolttest"
 )
 
 func TestDoltStore_UpsertAndActive(t *testing.T) {
 	testutil.RequireDolt(t)
-	db := testutil.DoltDB(t)
+	db := dolttest.DoltDB(t)
 	store := broker.NewDoltStore(db)
 
 	ctx := context.Background()
