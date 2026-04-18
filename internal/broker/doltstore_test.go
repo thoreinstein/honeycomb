@@ -24,9 +24,12 @@ func TestDoltStore_UpsertAndActive(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().Truncate(time.Second)
 
+	// Write a row with GateIndex=1 so the schema change is exercised — the
+	// column must round-trip alongside RetryCount and the other fields.
 	err := store.Upsert(ctx, broker.RunRecord{
 		RunID: "run-abc", TicketID: "ticket-42",
-		State: task.StateRunning, Stage: protocol.StageRefine,
+		State: task.StateGated, Stage: protocol.StageReview,
+		GateIndex: 1,
 		CreatedAt: now, UpdatedAt: now,
 	})
 	require.NoError(t, err)
@@ -35,7 +38,8 @@ func TestDoltStore_UpsertAndActive(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, active, 1)
 	assert.Equal(t, "run-abc", active[0].RunID)
-	assert.Equal(t, task.StateRunning, active[0].State)
+	assert.Equal(t, task.StateGated, active[0].State)
+	assert.Equal(t, 1, active[0].GateIndex, "gate_index should persist and read back")
 
 	err = store.Upsert(ctx, broker.RunRecord{
 		RunID: "run-abc", TicketID: "ticket-42",

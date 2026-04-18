@@ -22,10 +22,11 @@ func NewDoltStore(db *sql.DB) *DoltStore {
 
 // Upsert inserts or updates the run record in the pipeline_runs table.
 func (s *DoltStore) Upsert(ctx context.Context, r RunRecord) error {
-	query := `INSERT INTO pipeline_runs (run_id, ticket_id, state, stage, retry_count, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+	query := `INSERT INTO pipeline_runs (run_id, ticket_id, state, stage, gate_index, retry_count, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
-	retry_count = VALUES(retry_count), updated_at = VALUES(updated_at)`
+	gate_index = VALUES(gate_index), retry_count = VALUES(retry_count),
+	updated_at = VALUES(updated_at)`
 
 	createdAt := r.CreatedAt
 	updatedAt := r.UpdatedAt
@@ -38,7 +39,7 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 
 	_, err := s.db.ExecContext(ctx, query,
 		r.RunID, r.TicketID, string(r.State), string(r.Stage),
-		r.RetryCount, createdAt, updatedAt,
+		r.GateIndex, r.RetryCount, createdAt, updatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("doltstore upsert: %w", err)
@@ -49,7 +50,7 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 // Active returns all runs not in a terminal state (completed, failed, or cancelled),
 // ordered by most recently updated first.
 func (s *DoltStore) Active(ctx context.Context) ([]RunRecord, error) {
-	query := `SELECT run_id, ticket_id, state, stage, retry_count, created_at, updated_at
+	query := `SELECT run_id, ticket_id, state, stage, gate_index, retry_count, created_at, updated_at
 FROM pipeline_runs WHERE state NOT IN ('completed', 'failed', 'cancelled')
 ORDER BY updated_at DESC`
 
@@ -65,7 +66,7 @@ ORDER BY updated_at DESC`
 		var state, stage string
 		var createdAt, updatedAt time.Time
 		if err := rows.Scan(&r.RunID, &r.TicketID, &state, &stage,
-			&r.RetryCount, &createdAt, &updatedAt); err != nil {
+			&r.GateIndex, &r.RetryCount, &createdAt, &updatedAt); err != nil {
 			return nil, fmt.Errorf("doltstore scan: %w", err)
 		}
 		r.State = task.State(state)
