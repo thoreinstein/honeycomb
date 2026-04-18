@@ -255,26 +255,123 @@ func TestStatusBar_ReservesBottomRow(t *testing.T) {
 }
 
 func TestStatusBar_RendersOnBottomRow(t *testing.T) {
-	m := New()
+	// Exercise the full deriveStatusBar path: set the coordinator model via
+	// the constructor (which the cmd/hc entry point populates) and attach a
+	// pipeline so the hint list includes Tab. Content must then land on the
+	// final terminal row.
+	m := NewWithDeps(nil, nil, nil, nil, "gpt-4o-mini")
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m = asModel(t, updated)
-
-	// Exercise the Set* surface so the status bar has visible content —
-	// otherwise we'd only be asserting against an empty padding row.
-	m.statusbar = m.statusbar.
-		SetHints([]string{"Tab: switch"}).
-		SetCoordinatorModel("gpt-4o-mini")
-	m.recalcSizes()
+	m = attachPipeline(m)
 
 	view := ansi.Strip(m.View().Content)
 	lines := strings.Split(view, "\n")
 	require.Len(t, lines, 40, "view must render 40 lines for a 40-row terminal")
 
 	lastLine := lines[len(lines)-1]
-	assert.Contains(t, lastLine, "Tab: switch",
+	assert.Contains(t, lastLine, "Tab:",
 		"status bar content must land on the final row so it's visually pinned to the terminal bottom")
 	assert.Contains(t, lastLine, "gpt-4o-mini",
-		"status bar content must land on the final row so it's visually pinned to the terminal bottom")
+		"coordinator model must appear on the final row so it's visually pinned to the terminal bottom")
+}
+
+func TestDeriveHints_NoOverlay_NoPipeline(t *testing.T) {
+	m := sizeModel(New())
+	hints := m.deriveHints()
+
+	assert.NotContains(t, hints, "Tab: pipeline",
+		"Tab hint should be omitted when no pipeline panel is visible — tab would be a no-op")
+	assert.Contains(t, hints, "Ctrl+L: logs")
+	assert.Contains(t, hints, "Ctrl+S: status")
+	assert.Contains(t, hints, "Ctrl+C: quit")
+}
+
+func TestDeriveHints_WithPipeline_TabHintReflectsFocus(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	// Chat focused — Tab moves to pipeline.
+	assert.Equal(t, FocusChat, m.focus)
+	assert.Contains(t, m.deriveHints(), "Tab: pipeline",
+		"Tab hint should advertise pipeline as the target when chat is focused")
+
+	// After tabbing, the hint flips to describe where Tab will go next.
+	next, _ := m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusPipeline, m.focus)
+	assert.Contains(t, m.deriveHints(), "Tab: chat",
+		"Tab hint should advertise chat as the target when pipeline is focused")
+}
+
+func TestDeriveHints_OverlayActive_ShowsEsc(t *testing.T) {
+	m := sizeModel(New())
+	// Simulate opening a logs overlay — we can short-circuit the ring
+	// dependency by assigning a pointer directly; deriveHints only inspects
+	// m.overlay != nil, not its concrete type.
+	m.overlay = &struct{ placeholder int }{}
+
+	hints := m.deriveHints()
+
+	assert.Equal(t, []string{"Esc: close", "Ctrl+C: quit"}, hints,
+		"overlay hints should collapse to just Esc/Quit so the user sees the exit affordance")
+}
+
+func TestDerivePipelineProgress_NoPipeline(t *testing.T) {
+	m := sizeModel(New())
+	ticketID, stage, idx, total := m.derivePipelineProgress()
+
+	assert.Empty(t, ticketID)
+	assert.Empty(t, stage)
+	assert.Zero(t, idx)
+	assert.Zero(t, total,
+		"without a pipeline, the centre section must fully collapse so the bar shows no stale metadata")
+}
+
+func TestDerivePipelineProgress_PrefersRunningStage(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	// Drive the pipeline sub-model through a started event so its running
+	// stage is the source of truth the status bar should reflect.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:     broker.EventStageStarted,
+		Stage:    protocol.StageRefine,
+		TicketID: "ticket-tui-test",
+	}})
+	m = asModel(t, next)
+
+	ticketID, stage, idx, total := m.derivePipelineProgress()
+	assert.Equal(t, "ticket-tui-test", ticketID)
+	assert.Equal(t, "refine", stage,
+		"running stage name should come from the pipeline's StageStatuses snapshot")
+	assert.Equal(t, 1, idx, "one-based index into the stage order")
+	assert.Equal(t, 1, total, "test pipeline has a single stage")
+}
+
+func TestStatusBar_ShowsTabAndPipelineMetadata(t *testing.T) {
+	// End-to-end check via the rendered view — the status bar row must
+	// contain both focus-derived hints and pipeline metadata after a
+	// pipeline is attached and advanced.
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:     broker.EventStageStarted,
+		Stage:    protocol.StageRefine,
+		TicketID: "ticket-tui-test",
+	}})
+	m = asModel(t, next)
+
+	view := ansi.Strip(m.View().Content)
+	lines := strings.Split(view, "\n")
+	require.NotEmpty(t, lines)
+	lastLine := lines[len(lines)-1]
+
+	assert.Contains(t, lastLine, "Tab:",
+		"status bar should surface the Tab focus-switch hint whenever both panels are visible")
+	assert.Contains(t, lastLine, "ticket-tui-test",
+		"status bar should surface the active ticket id so users don't have to dig into the pipeline panel")
+	assert.Contains(t, lastLine, "refine (1/1)",
+		"status bar should surface the stage progress counter")
 }
 
 func TestChatResponse_ReplacesLoadingPlaceholder(t *testing.T) {

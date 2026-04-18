@@ -914,6 +914,112 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 	}
 }
 
+// deriveStatusBar returns the status bar model refreshed with hints and
+// pipeline metadata derived from the current Model state. Service health and
+// coordinator model name are preserved from the persistent status bar so
+// external pushes (the health tick loop, initial NewWithDeps) aren't
+// clobbered on every render.
+//
+// This is called during View so the bar always reflects the latest focus,
+// overlay, and pipeline state without every Update branch having to remember
+// to push those fields manually.
+func (m Model) deriveStatusBar() statusbar.Model {
+	bar := m.statusbar.
+		SetWidth(m.width).
+		SetHints(m.deriveHints()).
+		SetCoordinatorModel(m.coordinatorModel)
+
+	ticketID, stageLabel, stageIndex, total := m.derivePipelineProgress()
+	bar = bar.SetPipeline(ticketID, stageLabel, stageIndex, total)
+	return bar
+}
+
+// deriveHints builds the keybinding-hint list for the current focus and
+// overlay state. Order matters — the hints render left-to-right and the user
+// should see the most contextually relevant shortcut first.
+func (m Model) deriveHints() []string {
+	// When an overlay is active, Esc is the only way back so it leads.
+	if m.overlay != nil {
+		return []string{"Esc: close", "Ctrl+C: quit"}
+	}
+
+	// When awaiting action confirmation, surface the yes/no affordance so
+	// users don't lose track of what the coordinator proposed.
+	if m.pendingProposal != nil {
+		return []string{"yes: confirm", "anything else: cancel", "Ctrl+C: quit"}
+	}
+
+	var hints []string
+	// Tab only does something meaningful when both panels are visible.
+	if m.pipeVisible && m.pipeline != nil {
+		if m.focus == FocusChat {
+			hints = append(hints, "Tab: pipeline")
+		} else {
+			hints = append(hints, "Tab: chat")
+		}
+	}
+	hints = append(hints,
+		"Ctrl+L: logs",
+		"Ctrl+S: status",
+		"Ctrl+C: quit",
+	)
+	return hints
+}
+
+// derivePipelineProgress extracts the centre-section fields from the active
+// pipeline model. Returns zero values when no pipeline is running so the
+// status bar hides the section.
+//
+// The active stage is chosen in priority order: running > gated > last
+// completed. The first two are transient states so they take precedence
+// over a stale "completed" marker left by the previous stage.
+func (m Model) derivePipelineProgress() (ticketID, stageLabel string, stageIndex, total int) {
+	if m.pipeline == nil {
+		return "", "", 0, 0
+	}
+	ticketID = m.pipeline.TicketID()
+	stages := m.pipeline.StageStatuses()
+	total = len(stages)
+	if total == 0 {
+		return ticketID, "", 0, 0
+	}
+
+	// Prefer running, then gated, then the most recent non-pending stage.
+	running, gated, lastAdvanced := -1, -1, -1
+	for i, s := range stages {
+		switch s.State {
+		case string(pipeline.StateRunning):
+			if running == -1 {
+				running = i
+			}
+		case string(pipeline.StateGated):
+			if gated == -1 {
+				gated = i
+			}
+		case string(pipeline.StatePending):
+			// Skip — not yet reached.
+		default:
+			lastAdvanced = i
+		}
+	}
+
+	var active int
+	switch {
+	case running >= 0:
+		active = running
+	case gated >= 0:
+		active = gated
+	case lastAdvanced >= 0:
+		active = lastAdvanced
+	default:
+		// All pending — show the first stage as the one about to run so the
+		// user sees forward-looking context rather than a blank progress.
+		active = 0
+	}
+
+	return ticketID, stages[active].Name, active + 1, total
+}
+
 // View renders the TUI. In bubbletea v2, View() returns a tea.View struct.
 // AltScreen is set declaratively so the TUI always runs in the alternate
 // screen buffer, including the initial loading state.
@@ -947,7 +1053,7 @@ func (m Model) View() tea.View {
 		content = placeOverlay(content, overlayContent, m.width, workspaceHeight)
 	}
 
-	full := lipgloss.JoinVertical(lipgloss.Left, content, m.statusbar.View())
+	full := lipgloss.JoinVertical(lipgloss.Left, content, m.deriveStatusBar().View())
 
 	v := tea.NewView(full)
 	v.AltScreen = true
