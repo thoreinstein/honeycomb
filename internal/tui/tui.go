@@ -276,10 +276,9 @@ func (m Model) overlayDimensions() (w, h int) {
 // Overlay sub-models are value types (LogsModel/StatusModel) whose Update
 // methods return an updated value by convention (bubbletea idiom). We write
 // the updated value back through the existing heap pointer rather than
-// allocating a new one, so the pointer stored in Model.overlay stays stable
-// across Update cycles. Stable pointers make equality checks (e.g. overlay
-// dispatch gates in the root Update) predictable and avoid any reliance on
-// escape analysis to keep the returned struct alive.
+// allocating a new one per tick. This avoids an allocation on every overlay
+// update and keeps Model.overlay's pointer identity stable, which leaves
+// room for future identity-based logic without an invisible refactor.
 func updateOverlay(ov any, msg tea.Msg) (any, tea.Cmd) {
 	switch o := ov.(type) {
 	case *overlay.LogsModel:

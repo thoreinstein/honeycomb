@@ -44,9 +44,10 @@ func TestCtrlL_NilRing(t *testing.T) {
 
 // TestCtrlL_UpdatePersistence verifies that the logs overlay survives a
 // subsequent Update cycle (e.g. the periodic LogsTickMsg that refreshes
-// content). Without this guarantee the overlay appears and then vanishes as
-// soon as the first tick fires — a regression path where updateOverlay
-// returned a dangling or zeroed value to m.overlay.
+// content) with its pointer identity intact. Without this guarantee the
+// overlay appears and then either vanishes or gets replaced on every tick —
+// a regression where updateOverlay failed to write the updated sub-model
+// value back through the existing heap pointer.
 func TestCtrlL_UpdatePersistence(t *testing.T) {
 	ring := log.NewRingHandler(nil, 100)
 	m := NewWithDeps(ring, nil, nil, nil, "")
@@ -69,12 +70,8 @@ func TestCtrlL_UpdatePersistence(t *testing.T) {
 	after, ok := nm2.overlay.(*overlay.LogsModel)
 	require.True(t, ok,
 		"overlay must remain a *overlay.LogsModel after a tick — updateOverlay must preserve the concrete type")
-	assert.NotNil(t, after,
-		"overlay pointer must remain non-nil after a tick")
-	// The underlying model may be a new allocation — we only care that a
-	// valid LogsModel is still reachable from m.overlay. Reference the
-	// before value to keep the assertion narrative clear.
-	_ = before
+	assert.Same(t, before, after,
+		"overlay pointer identity must be stable across a tick — updateOverlay must write the updated value back through the existing heap pointer, not allocate a new one")
 }
 
 // TestCtrlL_ResizePersistence verifies that a redundant WindowSizeMsg (same
