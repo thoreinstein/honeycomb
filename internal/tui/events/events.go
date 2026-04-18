@@ -65,7 +65,7 @@ func (m Model) SetSize(width, height int) Model {
 
 	m.viewport.SetWidth(innerWidth)
 	m.viewport.SetHeight(innerHeight)
-	m.renderEvents()
+	m = m.renderEvents()
 	return m
 }
 
@@ -86,7 +86,7 @@ func (m Model) Focused() bool { return m.focused }
 // progress without digging through logs.
 //
 // Empty text is ignored so callers that filter events via
-// brokerEventChatMessage (which returns "" for uninteresting events) can
+// brokerEventStatusMessage (which returns "" for uninteresting events) can
 // pass the result through without guarding themselves.
 func (m Model) AddEvent(text string) Model {
 	if text == "" {
@@ -95,7 +95,7 @@ func (m Model) AddEvent(text string) Model {
 	stamp := time.Now().Format("15:04:05")
 	line := style.SystemStyle.Render(stamp) + " " + text
 	m.events = append(m.events, line)
-	m.renderEvents()
+	m = m.renderEvents()
 	m.viewport.GotoBottom()
 	return m
 }
@@ -113,11 +113,14 @@ func (m Model) Clear() Model {
 // and for external callers that want to surface an events counter.
 func (m Model) Count() int { return len(m.events) }
 
-// renderEvents writes the accumulated event lines into the viewport.
-// Separated so SetSize and AddEvent/Clear can share the same rendering
-// path without duplicating the join-and-set dance.
-func (m *Model) renderEvents() {
+// renderEvents writes the accumulated event lines into the viewport and
+// returns the updated model. Separated so SetSize and AddEvent can share
+// the same rendering path without duplicating the join-and-set dance.
+// Returns Model (rather than using a pointer receiver) to match the
+// value-type Bubble Tea idiom the rest of this package uses.
+func (m Model) renderEvents() Model {
 	m.viewport.SetContent(strings.Join(m.events, "\n"))
+	return m
 }
 
 // Init satisfies the tea.Model interface. The events panel has no

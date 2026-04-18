@@ -455,10 +455,10 @@ func (m *Model) updatePipelineState(e broker.BrokerEvent) {
 	}
 }
 
-// brokerEventChatMessage returns a human-readable status string for broker
-// events that should appear in chat. Returns empty for events that don't
-// warrant a chat message.
-func brokerEventChatMessage(msg pipeline.BrokerEventMsg) string {
+// brokerEventStatusMessage returns a human-readable status string for broker
+// events that should appear in the Events Log panel. Returns empty for
+// events that don't warrant a surfaced line.
+func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 	e := msg.Event
 	stage := string(e.Stage)
 	switch e.Type {
@@ -524,10 +524,11 @@ func (m Model) canSplitEvents(mainHeight int) bool {
 // the seam between them exactly like the chat/pipeline horizontal split.
 func eventsHeights(mainHeight int) (pipelineH, eventsH int) {
 	eventsH = mainHeight / 2
-	// Keep the events panel between 4 rows (legible min) and half the column
-	// so pipeline details aren't squeezed on taller terminals.
-	if eventsH < 4 {
-		eventsH = 4
+	// Keep the events panel between 5 rows (legible min: 2 border + 2 header
+	// + 1 content row) and half the column so pipeline details aren't
+	// squeezed on taller terminals.
+	if eventsH < 5 {
+		eventsH = 5
 	}
 	pipelineH = mainHeight - eventsH
 	if pipelineH < 1 {
@@ -943,7 +944,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Route stage progress to the Events Log panel instead of chat so
 		// the chat history stays conversational. Empty strings (events that
 		// aren't worth surfacing) are dropped by AddEvent itself.
-		if statusMsg := brokerEventChatMessage(msg); statusMsg != "" {
+		if statusMsg := brokerEventStatusMessage(msg); statusMsg != "" {
 			m.events = m.events.AddEvent(statusMsg)
 		}
 		// Update pipeline state for coordinator (independent of UI panel).
