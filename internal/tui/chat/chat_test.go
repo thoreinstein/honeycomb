@@ -347,6 +347,40 @@ func TestRenderSystemMessage_TruncatesLongContent(t *testing.T) {
 		"truncation should surface a footer pointing at the logs")
 }
 
+func TestRenderMessages_BlankLineBetweenMessages(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	style.Init()
+	m := New()
+	m = m.SetSize(80, 24)
+	m = m.AddMessage(Message{Role: "user", Content: "hello"})
+	m = m.AddMessage(Message{Role: "coordinator", Content: "hi there"})
+
+	// The viewport content should contain both frames separated by at least
+	// one unframed blank line. We scan the stripped content for a line that
+	// carries no vertical border — that's the separator.
+	plain := ansi.Strip(m.viewport.View())
+	lines := strings.Split(plain, "\n")
+
+	var sawBlank bool
+	var sawBorder bool
+	for _, line := range lines {
+		trimmed := strings.TrimRight(line, " ")
+		if strings.Contains(trimmed, "┃") {
+			sawBorder = true
+			continue
+		}
+		if sawBorder && trimmed == "" {
+			sawBlank = true
+			break
+		}
+	}
+	assert.True(t, sawBlank,
+		"renderMessages should insert a blank (unframed) line between messages")
+}
+
 func TestRenderSystemMessage_WidthClampedToRenderer(t *testing.T) {
 	style.Init()
 

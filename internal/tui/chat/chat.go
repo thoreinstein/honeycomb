@@ -344,14 +344,18 @@ func (m *Model) renderSingleMessage(msg Message) string {
 }
 
 // renderMessages rebuilds the viewport content string from all messages,
-// applying the appropriate rendering for each role.
+// applying the appropriate rendering for each role. A single blank line is
+// inserted between adjacent messages so the chat stays easy to scan even
+// when many framed rows stack on top of one another. The separator is
+// intentionally unframed — the absence of a border telegraphs "this row is
+// breathing room, not a message".
 func (m *Model) renderMessages() {
 	var sb strings.Builder
 	for i, msg := range m.messages {
-		sb.WriteString(m.renderSingleMessage(msg))
-		if i < len(m.messages)-1 {
-			sb.WriteString("\n")
+		if i > 0 {
+			sb.WriteString("\n\n")
 		}
+		sb.WriteString(m.renderSingleMessage(msg))
 	}
 	m.viewport.SetContent(sb.String())
 }
