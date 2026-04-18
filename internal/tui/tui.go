@@ -272,14 +272,24 @@ func (m Model) overlayDimensions() (w, h int) {
 
 // updateOverlay routes a message to the active overlay, dispatching to the
 // correct concrete type. Returns the updated overlay and any command.
+//
+// Overlay sub-models are value types (LogsModel/StatusModel) whose Update
+// methods return an updated value by convention (bubbletea idiom). We write
+// the updated value back through the existing heap pointer rather than
+// allocating a new one, so the pointer stored in Model.overlay stays stable
+// across Update cycles. Stable pointers make equality checks (e.g. overlay
+// dispatch gates in the root Update) predictable and avoid any reliance on
+// escape analysis to keep the returned struct alive.
 func updateOverlay(ov any, msg tea.Msg) (any, tea.Cmd) {
 	switch o := ov.(type) {
 	case *overlay.LogsModel:
 		updated, cmd := o.Update(msg)
-		return &updated, cmd
+		*o = updated
+		return o, cmd
 	case *overlay.StatusModel:
 		updated, cmd := o.Update(msg)
-		return &updated, cmd
+		*o = updated
+		return o, cmd
 	}
 	return ov, nil
 }
@@ -560,11 +570,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, healthTickCmd(m.subMgr)
 
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-		m.recalcSizes()
-		// Dismiss overlay on resize — user can reopen at the new size.
-		m.overlay = nil
+		// Terminals emit WindowSizeMsg unconditionally at startup and on
+		// every SIGWINCH, including redundant ones where the reported size
+		// matches what we already have. Only treat size changes as real
+		// resizes — redundant messages must not dismiss overlays or
+		// re-run layout math, otherwise pressing Ctrl+L right before a
+		// stray resize event would make the overlay appear to flicker
+		// closed on its own.
+		resized := msg.Width != m.width || msg.Height != m.height
+		if resized {
+			m.width = msg.Width
+			m.height = msg.Height
+			m.recalcSizes()
+			// Dismiss overlay on a real resize — its panel was sized for
+			// the old dimensions so the user reopens at the new size.
+			m.overlay = nil
+		}
 		if !m.ready {
 			m.ready = true
 			m.chat = m.chat.AddMessage(chat.Message{
