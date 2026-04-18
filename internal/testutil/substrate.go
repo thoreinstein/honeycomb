@@ -12,6 +12,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/substrate"
 )
 
 // binAvailable returns true if the binary is on PATH or the env var
@@ -134,7 +135,7 @@ func DoltDB(t *testing.T) *sql.DB {
 	}
 	db.Close() //nolint:errcheck
 
-	// Create database and pipeline_runs table.
+	// Create the honeycomb database (migrations assume it exists).
 	db, err = sql.Open("mysql", dsn)
 	if err != nil {
 		t.Fatalf("DoltDB: open for setup: %v", err)
@@ -143,30 +144,19 @@ func DoltDB(t *testing.T) *sql.DB {
 		db.Close() //nolint:errcheck
 		t.Fatalf("DoltDB: create database: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, "USE honeycomb"); err != nil {
-		db.Close() //nolint:errcheck
-		t.Fatalf("DoltDB: use honeycomb: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS pipeline_runs (
-		run_id      VARCHAR(36) PRIMARY KEY,
-		ticket_id   VARCHAR(255) NOT NULL,
-		state       VARCHAR(20) NOT NULL,
-		stage       VARCHAR(50) NOT NULL,
-		gate_index  INT NOT NULL DEFAULT 0,
-		retry_count INT NOT NULL DEFAULT 0,
-		created_at  TIMESTAMP NOT NULL,
-		updated_at  TIMESTAMP NOT NULL
-	)`); err != nil {
-		db.Close() //nolint:errcheck
-		t.Fatalf("DoltDB: create table: %v", err)
-	}
 	db.Close() //nolint:errcheck
 
-	// Return a connection to the honeycomb database.
+	// Return a connection to the honeycomb database, after applying the
+	// versioned migrations — production code paths do the same, so tests
+	// exercise the real schema-construction path.
 	hcDSN := fmt.Sprintf("root@tcp(127.0.0.1:%d)/honeycomb?timeout=5s&readTimeout=5s&writeTimeout=5s&parseTime=true", cfg.DoltPort)
 	db, err = sql.Open("mysql", hcDSN)
 	if err != nil {
 		t.Fatalf("DoltDB: open honeycomb db: %v", err)
+	}
+	if err := substrate.ApplyMigrations(ctx, db); err != nil {
+		db.Close() //nolint:errcheck
+		t.Fatalf("DoltDB: apply migrations: %v", err)
 	}
 	t.Cleanup(func() { db.Close() }) //nolint:errcheck
 

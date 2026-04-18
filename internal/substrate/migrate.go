@@ -74,12 +74,15 @@ func loadMigrations(efs fs.FS) ([]migration, error) {
 	return migs, nil
 }
 
-// runMigrations applies any pending embedded migrations against db.
+// ApplyMigrations applies any pending embedded migrations against db.
 // It is idempotent: already-applied versions are skipped. Before the
 // first application on an existing database it detects schema drift
 // (see detectBootstrapVersion) and seeds schema_migrations so legacy
 // installs converge onto the versioned path.
-func runMigrations(ctx context.Context, db *sql.DB) error {
+//
+// Callers must pass a connection already targeted at the honeycomb
+// database (e.g., from Manager.DoltDSN).
+func ApplyMigrations(ctx context.Context, db *sql.DB) error {
 	migs, err := loadMigrations(migrationsFS)
 	if err != nil {
 		return fmt.Errorf("load migrations: %w", err)

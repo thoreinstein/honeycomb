@@ -200,7 +200,7 @@ func (d *DoltServer) Migrate(ctx context.Context) error {
 	}
 	defer db.Close() //nolint:errcheck
 
-	if err := runMigrations(ctx, db); err != nil {
+	if err := ApplyMigrations(ctx, db); err != nil {
 		return fmt.Errorf("dolt migrate: %w", err)
 	}
 	return nil
