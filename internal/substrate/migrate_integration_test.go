@@ -125,6 +125,59 @@ func TestIntegration_Migrate_DriftRepair_AlreadyCurrent(t *testing.T) {
 	assert.Contains(t, versions, 2)
 }
 
+// TestIntegration_Migrate_InterruptedUpgrade simulates a crash between
+// migration 0002's ALTER TABLE committing and recordApplied running.
+// On disk we end up with:
+//
+//   - pipeline_runs carrying gate_index (the ALTER succeeded), and
+//   - schema_migrations containing only version 1 (the insert for
+//     version 2 never fired).
+//
+// A naive runner would treat version 2 as pending and try to re-ALTER,
+// hitting a duplicate-column error and wedging startup permanently.
+// ApplyMigrations must instead observe that the schema already reflects
+// version 2 (via detectBootstrapVersion) and backfill schema_migrations.
+func TestIntegration_Migrate_InterruptedUpgrade(t *testing.T) {
+	db := dolttest.DoltDBBare(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// The schema a successful 0002 leaves behind.
+	_, err := db.ExecContext(ctx, `CREATE TABLE pipeline_runs (
+		run_id      VARCHAR(36) PRIMARY KEY,
+		ticket_id   VARCHAR(255) NOT NULL,
+		state       VARCHAR(20) NOT NULL,
+		stage       VARCHAR(50) NOT NULL,
+		gate_index  INT NOT NULL DEFAULT 0,
+		retry_count INT NOT NULL DEFAULT 0,
+		created_at  TIMESTAMP NOT NULL,
+		updated_at  TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+
+	// Stand up schema_migrations with only version 1 recorded —
+	// exactly the state after an interrupted 0002.
+	_, err = db.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version    INT PRIMARY KEY,
+		name       VARCHAR(255) NOT NULL,
+		applied_at TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+		1, "0001_initial", time.Now().UTC(),
+	)
+	require.NoError(t, err)
+
+	// The crux: this must NOT return a duplicate-column error.
+	require.NoError(t, substrate.ApplyMigrations(ctx, db))
+
+	versions := appliedVersionSet(t, ctx, db)
+	assert.Contains(t, versions, 1, "version 1 should remain recorded")
+	assert.Contains(t, versions, 2, "version 2 should be backfilled, not re-applied")
+}
+
 // appliedVersionSet reads schema_migrations and returns the set of
 // recorded versions as a map for easy membership checks.
 func appliedVersionSet(t *testing.T, ctx context.Context, db *sql.DB) map[int]struct{} {

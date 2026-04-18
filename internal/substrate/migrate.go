@@ -75,10 +75,12 @@ func loadMigrations(efs fs.FS) ([]migration, error) {
 }
 
 // ApplyMigrations applies any pending embedded migrations against db.
-// It is idempotent: already-applied versions are skipped. Before the
-// first application on an existing database it detects schema drift
-// (see detectBootstrapVersion) and seeds schema_migrations so legacy
-// installs converge onto the versioned path.
+// It is idempotent: already-applied versions are skipped. On every
+// call it reconciles the live schema against schema_migrations via
+// detectBootstrapVersion, so both legacy deployments (hardcoded
+// CREATE TABLE) and interrupted upgrades (DDL committed but the
+// schema_migrations row never inserted) converge onto the versioned
+// path without replaying DDL that would conflict.
 //
 // Callers must pass a connection already targeted at the honeycomb
 // database (e.g., from Manager.DoltDSN).
@@ -97,20 +99,36 @@ func ApplyMigrations(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("read applied versions: %w", err)
 	}
 
-	// Bootstrap: if nothing has been recorded yet, detect whether the
-	// database already carries schema from a pre-migration deployment
-	// and mark the corresponding versions as applied.
-	if len(applied) == 0 {
-		bootstrapVersion, err := detectBootstrapVersion(ctx, db)
-		if err != nil {
-			return fmt.Errorf("detect bootstrap version: %w", err)
+	// Reconcile recorded versions against the live schema. This covers
+	// two scenarios with one mechanism:
+	//
+	//   1. Fresh bootstrap — schema_migrations is empty but an older
+	//      hardcoded CREATE TABLE may already have the schema at
+	//      version 1 or 2. Record those so we don't try to re-run them.
+	//
+	//   2. Interrupted upgrade — a previous run executed migration N's
+	//      DDL but crashed before recordApplied. Re-running the DDL
+	//      would hit "duplicate column" and wedge startup forever.
+	//      Bootstrap detection sees the column is already there and
+	//      backfills schema_migrations so we skip the replay.
+	//
+	// detectBootstrapVersion reports the highest version whose schema
+	// effect is already visible. Anything in [1..bootstrapVersion] not
+	// yet recorded gets backfilled here. New migrations must extend
+	// detectBootstrapVersion so this recovery path continues to cover
+	// interrupted upgrades — see the comment there.
+	bootstrapVersion, err := detectBootstrapVersion(ctx, db)
+	if err != nil {
+		return fmt.Errorf("detect bootstrap version: %w", err)
+	}
+	for v := 1; v <= bootstrapVersion; v++ {
+		if _, ok := applied[v]; ok {
+			continue
 		}
-		for v := 1; v <= bootstrapVersion; v++ {
-			if err := recordApplied(ctx, db, v, migrationName(migs, v)); err != nil {
-				return fmt.Errorf("record bootstrap version %d: %w", v, err)
-			}
-			applied[v] = struct{}{}
+		if err := recordApplied(ctx, db, v, migrationName(migs, v)); err != nil {
+			return fmt.Errorf("record bootstrap version %d: %w", v, err)
 		}
+		applied[v] = struct{}{}
 	}
 
 	for _, m := range migs {
@@ -162,8 +180,13 @@ func appliedVersions(ctx context.Context, db *sql.DB) (map[int]struct{}, error) 
 
 // applyMigration executes a migration script and records its version.
 // Dolt/MySQL DDL typically triggers implicit commits, so we do not wrap
-// the script in a transaction — the script itself must be idempotent
-// or safe to retry if it fails partway through.
+// the script in a transaction. If a migration crashes between the DDL
+// and recordApplied, ApplyMigrations recovers on the next run via the
+// bootstrap-reconciliation loop: detectBootstrapVersion sees the DDL
+// effect is already present and backfills schema_migrations rather
+// than replaying the DDL (which would fail on e.g. duplicate-column).
+// This means each new migration must also teach detectBootstrapVersion
+// how to recognize its effect.
 func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
 	if _, err := db.ExecContext(ctx, m.sql); err != nil {
 		return fmt.Errorf("exec: %w", err)
@@ -184,17 +207,23 @@ func recordApplied(ctx context.Context, db *sql.DB, version int, name string) er
 	return err
 }
 
-// detectBootstrapVersion inspects an existing database (schema_migrations
-// absent or empty) and reports how many migrations its current schema
-// already satisfies:
+// detectBootstrapVersion inspects the database and reports how many
+// migrations its current schema already satisfies:
 //
 //	0 — fresh database; no pipeline_runs table yet.
 //	1 — pipeline_runs exists without gate_index (pre-0002 deployment).
-//	2 — pipeline_runs exists with gate_index (post-0002 deployment that
-//	    was created by the old hardcoded CREATE TABLE).
+//	2 — pipeline_runs exists with gate_index (post-0002 deployment,
+//	    whether that schema came from the old hardcoded CREATE TABLE,
+//	    a successful 0002 run, or an interrupted 0002 run that
+//	    committed the ALTER but not the schema_migrations row).
 //
 // The check is conservative: if pipeline_runs is missing we assume 0
 // and let the migration runner create the table from scratch.
+//
+// Every new migration must extend this function to recognize its
+// effect. Otherwise, a crash between the DDL and recordApplied will
+// wedge startup on the next run when the replay hits a DDL conflict
+// (e.g. duplicate column).
 func detectBootstrapVersion(ctx context.Context, db *sql.DB) (int, error) {
 	hasTable, err := tableExists(ctx, db, "pipeline_runs")
 	if err != nil {
