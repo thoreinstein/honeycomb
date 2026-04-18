@@ -485,6 +485,114 @@ func TestRun_MultiGate_BothApprove(t *testing.T) {
 	assert.Equal(t, 1, dispatches["refine/1"], "second gate should run after first approves")
 }
 
+// TestRun_MultiGate_AutoApprovedFirstDispatchesSecond verifies the fix for
+// the regression where a multi-gate stage with gate 0 intentionally empty
+// (auto-approved) would advance the stage instead of dispatching gate 1.
+// The broker must recognise that gate 0's empty command means "auto-approve
+// this gate", keep the task in StateGated, and then dispatch gate 1.
+func TestRun_MultiGate_AutoApprovedFirstDispatchesSecond(t *testing.T) {
+	procMgr := process.NewManager()
+
+	var mu sync.Mutex
+	dispatches := map[string]int{}
+
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCount(func(stage protocol.Stage) int {
+			if stage == protocol.StageRefine {
+				return 2
+			}
+			return 0
+		}).
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
+			if stage != protocol.StageRefine {
+				return "", nil
+			}
+			// Record every call, including the auto-approved sentinel — the
+			// broker must still query gateCmd for gate 0 before deciding to
+			// auto-approve.
+			mu.Lock()
+			dispatches[fmt.Sprintf("%s/%d", stage, gateIndex)]++
+			mu.Unlock()
+			if gateIndex == 0 {
+				return "", nil // auto-approve the first gate
+			}
+			if gateIndex >= 2 {
+				return "", nil // end-of-sequence sentinel
+			}
+			return "true", nil // second gate approves
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-autoapprove-first")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	// Gate 0 is queried exactly once and auto-approved; gate 1 must still run.
+	assert.Equal(t, 1, dispatches["refine/0"], "gate 0 should be queried once (auto-approve path)")
+	assert.Equal(t, 1, dispatches["refine/1"], "gate 1 must be dispatched after gate 0 auto-approves")
+}
+
+// TestRun_MultiGate_AllAutoApprovedAdvances verifies that when every gate in
+// a serial sequence auto-approves (all gateCmd returns empty), the stage
+// still advances correctly — driveGates must walk the entire chain in one
+// pass rather than stalling after the first auto-approval.
+func TestRun_MultiGate_AllAutoApprovedAdvances(t *testing.T) {
+	procMgr := process.NewManager()
+
+	var mu sync.Mutex
+	dispatches := map[string]int{}
+
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			mu.Lock()
+			dispatches["stage:"+string(stage)]++
+			mu.Unlock()
+			return "true", nil
+		}).
+		WithGateCount(func(stage protocol.Stage) int {
+			if stage == protocol.StageRefine {
+				return 3
+			}
+			return 0
+		}).
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
+			if stage != protocol.StageRefine {
+				return "", nil
+			}
+			mu.Lock()
+			dispatches[fmt.Sprintf("%s/%d", stage, gateIndex)]++
+			mu.Unlock()
+			// Every gate auto-approves.
+			return "", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-all-auto")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, dispatches["refine/0"], "gate 0 queried once")
+	assert.Equal(t, 1, dispatches["refine/1"], "gate 1 queried once")
+	assert.Equal(t, 1, dispatches["refine/2"], "gate 2 queried once")
+	// After all three auto-approvals, the pipeline must reach analyze.
+	assert.GreaterOrEqual(t, dispatches["stage:analyze"], 1, "next stage should run after all gates auto-approve")
+}
+
 // TestRun_MultiGate_FirstRejectsFailsStage verifies that a rejection from
 // the first gate in a serial sequence halts the stage — the second gate
 // must not run, and the pipeline fails (no retry configured here).
@@ -1309,6 +1417,105 @@ func TestManualGate_ApproveAndReject(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestManualGate_ApproveCascadesThroughAutoApprovedSibling verifies the
+// ApproveGate fast path handles a serial sequence where the gate following
+// a manual approval is itself auto-approved (gateCmd returns ""). Without
+// driveGates, the task would be stuck in StateGated after ApproveGate
+// because the old fast path only re-dispatched when gateCmd was non-empty.
+func TestManualGate_ApproveCascadesThroughAutoApprovedSibling(t *testing.T) {
+	procMgr := process.NewManager()
+
+	var mu sync.Mutex
+	cmdCalls := map[string]int{}
+
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			mu.Lock()
+			cmdCalls["stage:"+string(stage)]++
+			mu.Unlock()
+			return "true", nil
+		}).
+		WithGateCount(func(stage protocol.Stage) int {
+			if stage == protocol.StageRefine {
+				return 2
+			}
+			return 0
+		}).
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
+			if stage != protocol.StageRefine {
+				return "", nil
+			}
+			mu.Lock()
+			cmdCalls[fmt.Sprintf("%s/%d", stage, gateIndex)]++
+			mu.Unlock()
+			if gateIndex == 0 {
+				// Any non-empty command works — dispatchGate only starts a
+				// process when mode is non-manual, so "true" is fine.
+				return "true", nil
+			}
+			return "", nil // gate 1 auto-approves
+		}).
+		WithGateMode(func(stage protocol.Stage, gateIndex int) string {
+			// Only gate 0 on refine is manual; gate 1 is empty-cmd auto-approve.
+			if stage == protocol.StageRefine && gateIndex == 0 {
+				return "manual"
+			}
+			return ""
+		})
+
+	obs := NewObserver(64)
+	b.WithObserver(obs)
+
+	taskID, err := b.Submit(context.Background(), "ticket-manual-then-auto")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+
+	// Wait for the manual gate to announce itself.
+	for {
+		select {
+		case ev := <-obs.Events():
+			if ev.Type == EventGateStarted && ev.GateMode == "manual" && ev.GateIndex == 0 {
+				goto manualGateStarted
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for manual gate 0 to start")
+		}
+	}
+manualGateStarted:
+
+	// Approve the manual gate. The broker must then auto-approve gate 1 and
+	// advance to the next stage without a further wakeup.
+	require.NoError(t, b.ApproveGate(ctx, taskID))
+
+	// Wait for task completion (all later stages auto-gate).
+	for {
+		select {
+		case ev := <-obs.Events():
+			if ev.Type == EventTaskCompleted {
+				cancel()
+				<-done
+				goto completed
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for completion after manual approve + auto-approved sibling gate")
+		}
+	}
+completed:
+
+	mu.Lock()
+	defer mu.Unlock()
+	// Gate 0 queried when it starts (manual dispatch path); gate 1 queried
+	// by driveGates after the approval; analyze stage reached afterwards.
+	assert.GreaterOrEqual(t, cmdCalls["refine/0"], 1, "gate 0 should have been queried")
+	assert.GreaterOrEqual(t, cmdCalls["refine/1"], 1, "gate 1 must be queried after approval — the auto-approve cascade is what this test is about")
+	assert.GreaterOrEqual(t, cmdCalls["stage:analyze"], 1, "pipeline should have advanced to analyze after gate cascade")
 }
 
 type mockRunStore struct {

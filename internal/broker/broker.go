@@ -780,6 +780,64 @@ func gateParentMsgID(stageResult, taskParent string) string {
 	return taskParent
 }
 
+// driveGates advances a task through its stage's serial gate sequence,
+// auto-approving any gate whose gateCmd returns "" and dispatching the
+// first gate that requires a real process. Must be called with b.mu held
+// and t.State == StateGated.
+//
+// This is the single source of truth for "what happens next after entering
+// StateGated": it resolves the entire chain of auto-approved gates in one
+// go instead of relying on the event loop to re-visit the task between
+// each auto-approval. Without this loop, a sequence like "manual gate
+// approved, then auto-approved gate" would leave the task stranded in
+// StateGated because submitCh only wakes dispatchQueued, which skips
+// gated tasks.
+func (b *Broker) driveGates(ctx context.Context, t *task.Task, event process.Event, logger *slog.Logger) {
+	totalGates := b.totalGatesFor(t.Stage)
+	for t.State == task.StateGated {
+		cmd, cmdArgs := b.gateCmd(t.Stage, t.GateIndex, t.ID)
+		if cmd != "" {
+			b.dispatchGate(ctx, t, cmd, cmdArgs, event, logger)
+			return
+		}
+		// Auto-approve: thread parent chain to stage result only on the final
+		// gate of the sequence. Intermediate gates leave ParentMsgID alone so
+		// the next gate still chains off the stage output rather than its
+		// sibling gate's (non-existent) feedback.
+		if totalGates <= 1 || t.GateIndex+1 >= totalGates {
+			if resultID, ok := b.stageResultIDs[t.ID]; ok {
+				t.ParentMsgID = resultID
+			}
+		}
+		approvedStage := t.Stage
+		approvedIndex := t.GateIndex
+		var transitionErr error
+		if totalGates > 1 {
+			transitionErr = t.Transition(task.EventGateApproved, task.WithTotalGates(totalGates))
+		} else {
+			transitionErr = t.Transition(task.EventGateApproved)
+		}
+		if transitionErr != nil {
+			logger.ErrorContext(ctx, "gate auto-approve transition failed",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, approvedStage, hclog.KeyError, transitionErr)
+			return
+		}
+		b.emit(BrokerEvent{
+			Type:       EventGateApproved,
+			TaskID:     t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      approvedStage,
+			GateIndex:  approvedIndex,
+			GateResult: "auto-approved",
+			Timestamp:  time.Now(),
+		})
+		logger.InfoContext(ctx, "gate auto-approved",
+			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage,
+			"gate_index", approvedIndex)
+	}
+}
+
 // dispatchGate handles the gate dispatch logic: validates runner/prompt,
 // posts assignment article, and starts the gate process. Reads t.GateIndex
 // to resolve which gate in a serial sequence is being dispatched.
@@ -1427,26 +1485,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	}
 	if t.State == task.StateGated {
 		// GateIndex tells b.gateCmd which entry in a stage's serial gate
-		// sequence to dispatch. On fresh entry from a completed stage, this
-		// is 0; on re-entry after approval of an earlier gate, it has been
-		// advanced by the multi-gate Transition path above.
-		cmd, cmdArgs := b.gateCmd(t.Stage, t.GateIndex, t.ID)
-		if cmd == "" {
-			// No gate configured at this index — auto-approve. Thread the
-			// Parent chain for the next stage.
-			if resultID, ok := b.stageResultIDs[t.ID]; ok {
-				t.ParentMsgID = resultID
-			}
-			approvedStage := t.Stage
-			approvedIndex := t.GateIndex
-			t.Transition(task.EventGateApproved) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateIndex: approvedIndex, GateResult: "auto-approved", Timestamp: time.Now()})
-			logger.InfoContext(ctx, "gate auto-approved",
-				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage,
-				"gate_index", approvedIndex)
-		} else {
-			b.dispatchGate(ctx, t, cmd, cmdArgs, event, logger)
-		}
+		// sequence to dispatch. On fresh entry from a completed stage this is
+		// 0; on re-entry after approval of an earlier gate it has been
+		// advanced by the multi-gate Transition path above. driveGates walks
+		// the chain of auto-approved gates in one go, dispatching the first
+		// gate that requires a real process.
+		b.driveGates(ctx, t, event, logger)
 
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 			RunID:      t.ID,
@@ -1588,25 +1632,26 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
 	default:
 	}
 
-	// When more gates remain, immediately synthesise a gate dispatch cycle
-	// so we don't wait for an unrelated wakeup. handleProcessExit expects a
-	// process.Event; we reproduce just the gate-dispatch section inline.
+	// When more gates remain, drive the gate chain inline so we don't wait
+	// for an unrelated wakeup — and so we don't strand the task in
+	// StateGated when the next gate is itself auto-approved (empty gateCmd).
+	// driveGates handles both the dispatch and auto-approve paths, and
+	// advances the task to StateQueued (for the next stage) if every
+	// remaining gate auto-approves. The submitCh signal above then wakes
+	// dispatchQueued, which picks up the now-queued task.
 	if t.State == task.StateGated {
-		cmd, cmdArgs := b.gateCmd(t.Stage, t.GateIndex, t.ID)
-		if cmd != "" {
-			logger := hclog.FromContext(ctx)
-			b.dispatchGate(ctx, t, cmd, cmdArgs, process.Event{}, logger)
-			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-				RunID:      t.ID,
-				TicketID:   t.TicketID,
-				State:      t.State,
-				Stage:      t.Stage,
-				GateIndex:  t.GateIndex,
-				RetryCount: t.RetryCount,
-				CreatedAt:  t.CreatedAt,
-				UpdatedAt:  time.Now(),
-			})
-		}
+		logger := hclog.FromContext(ctx)
+		b.driveGates(ctx, t, process.Event{}, logger)
+		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+			RunID:      t.ID,
+			TicketID:   t.TicketID,
+			State:      t.State,
+			Stage:      t.Stage,
+			GateIndex:  t.GateIndex,
+			RetryCount: t.RetryCount,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  time.Now(),
+		})
 	}
 	return nil
 }
