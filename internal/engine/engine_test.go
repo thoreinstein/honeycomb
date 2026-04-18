@@ -433,7 +433,7 @@ func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
 		Pipeline: pipelineSection{Name: "t", Entry: "a"},
 		Defaults: defaultsSection{Runner: "claude"},
 		Stages: map[string]stageTOML{
-			"a": {Prompt: ".honeycomb/prompts/refine.md"},
+			"a": {Prompt: ".honeycomb/prompts/nonexistent.md"},
 			"b": {Prompt: "/absolute/path/prompt.md"},
 			"c": {Command: "make"}, // no prompt; command stage is valid without prompt
 		},
@@ -442,12 +442,28 @@ func TestConvertPipeline_ResolvesPromptPaths(t *testing.T) {
 	pc, err := convertPipeline(pt, "/repo/root")
 	require.NoError(t, err)
 
-	// Relative prompt resolved against root.
-	assert.Equal(t, "/repo/root/.honeycomb/prompts/refine.md", pc.Stages["a"].Prompt)
+	// Relative prompt resolved against root (and not in embedded FS).
+	assert.Equal(t, "/repo/root/.honeycomb/prompts/nonexistent.md", pc.Stages["a"].Prompt)
 	// Absolute prompt unchanged.
 	assert.Equal(t, "/absolute/path/prompt.md", pc.Stages["b"].Prompt)
 	// Empty prompt stays empty.
 	assert.Empty(t, pc.Stages["c"].Prompt)
+}
+
+func TestConvertPipeline_EmbeddedPromptFallback(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
+		Stages: map[string]stageTOML{
+			"a": {Prompt: ".honeycomb/prompts/refine.md"},
+		},
+	}
+
+	// File doesn't exist at this path, but refine.md is embedded.
+	pc, err := convertPipeline(pt, "/tmp/empty")
+	require.NoError(t, err)
+
+	assert.Equal(t, "embedded://refine.md", pc.Stages["a"].Prompt)
 }
 
 func TestConvertPipeline_ExitCodes(t *testing.T) {

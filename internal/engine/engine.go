@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"embed"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,11 +10,9 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/defaults"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
-
-//go:embed defaults/pipeline.toml
-var defaultPipelineFS embed.FS
 
 // Engine ties together TOML parsing and DAG validation to produce a
 // fully resolved PipelineConfig.
@@ -60,6 +57,34 @@ func (e *Engine) Resolve(workDir string) (*PipelineConfig, error) {
 	return pc, nil
 }
 
+// resolvePrompt handles relative path resolution with fallback to embedded defaults.
+func resolvePrompt(path string, rootDir string) string {
+	if path == "" {
+		return ""
+	}
+	if filepath.IsAbs(path) {
+		return path
+	}
+
+	// Check if it exists on disk.
+	abs := filepath.Join(rootDir, path)
+	if _, err := os.Stat(abs); err == nil {
+		return abs
+	}
+
+	// Not on disk. Check if it's a known embedded prompt.
+	// We look for the filename in prompts/*.md
+	base := filepath.Base(path)
+	embeddedPath := "prompts/" + base
+	if _, err := defaults.FS.Open(embeddedPath); err == nil {
+		return "embedded://" + base
+	}
+
+	// Fallback to the absolute path even if it doesn't exist,
+	// so the error is clear to the user.
+	return abs
+}
+
 // loadPipelineData finds a pipeline file on disk or falls back to the
 // embedded default. Returns the data and the root directory (parent of
 // .honeycomb/) for resolving relative paths. For embedded defaults,
@@ -76,7 +101,7 @@ func loadPipelineData(workDir string) ([]byte, string, error) {
 		return data, rootDir, nil
 	}
 
-	data, err := defaultPipelineFS.ReadFile("defaults/pipeline.toml")
+	data, err := defaults.FS.ReadFile("pipeline.toml")
 	if err != nil {
 		return nil, "", fmt.Errorf("read embedded default pipeline: %w", err)
 	}
@@ -192,10 +217,9 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		}
 
 		// Resolve relative prompt paths against the pipeline root directory.
-		prompt := st.Prompt
-		if prompt != "" && !filepath.IsAbs(prompt) {
-			prompt = filepath.Join(rootDir, prompt)
-		}
+		// Falls back to embedded:// if the file is missing from disk but exists
+		// in the binary.
+		prompt := resolvePrompt(st.Prompt, rootDir)
 
 		// Convert gate configs. A stage may have zero, one, or many gates;
 		// they execute serially in declaration order with independent runner/
@@ -207,10 +231,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 				if g.Mode != "" && g.Mode != "manual" {
 					return nil, fmt.Errorf("stage %q gate[%d]: invalid gate.mode %q (must be \"manual\" or omitted)", name, i, g.Mode)
 				}
-				gatePrompt := g.Prompt
-				if gatePrompt != "" && !filepath.IsAbs(gatePrompt) {
-					gatePrompt = filepath.Join(rootDir, gatePrompt)
-				}
+				gatePrompt := resolvePrompt(g.Prompt, rootDir)
 				gates = append(gates, GateConfig{
 					Mode:        g.Mode,
 					Prompt:      gatePrompt,
