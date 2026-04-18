@@ -174,7 +174,7 @@ func TestCtrlL_MatcherBranches(t *testing.T) {
 		{
 			name:   "modifier branch",
 			key:    ctrlLKey(),
-			branch: `msg.Mod.Contains(ModCtrl) && msg.Code == 'l'`,
+			branch: `msg.Mod == tea.ModCtrl && msg.Code == 'l' (no extra modifiers)`,
 		},
 		{
 			name:   "raw-byte branch",
@@ -219,7 +219,7 @@ func TestCtrlS_MatcherBranches(t *testing.T) {
 		{
 			name:   "modifier branch",
 			key:    ctrlSKey(),
-			branch: `msg.Mod.Contains(ModCtrl) && msg.Code == 's'`,
+			branch: `msg.Mod == tea.ModCtrl && msg.Code == 's' (no extra modifiers)`,
 		},
 		{
 			name:   "raw-byte branch",
