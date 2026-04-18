@@ -105,6 +105,21 @@ func resolveTheme() {
 	PanelFocusedBorderStyle = lipgloss.NewStyle().
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(currentTheme.Primary)
+
+	// Status bar. The secondary background paints the whole row so the bar
+	// visually separates from the workspace without a border; the muted
+	// foreground keeps hint text readable on both light and dark themes.
+	StatusBarStyle = lipgloss.NewStyle().
+		Background(currentTheme.BackgroundSecondary).
+		Foreground(currentTheme.Muted)
+	// Health dot glyphs inherit the bar background so they sit flush on the
+	// secondary surface and only their foreground signals service state.
+	HealthDotHealthyStyle = lipgloss.NewStyle().
+		Background(currentTheme.BackgroundSecondary).
+		Foreground(currentTheme.Accent)
+	HealthDotUnhealthyStyle = lipgloss.NewStyle().
+		Background(currentTheme.BackgroundSecondary).
+		Foreground(currentTheme.Danger)
 }
 
 // Init triggers lazy theme resolution. Must be called before rendering
@@ -181,6 +196,11 @@ var (
 	// Panel borders.
 	PanelBorderStyle        lipgloss.Style
 	PanelFocusedBorderStyle lipgloss.Style
+
+	// Status bar.
+	StatusBarStyle          lipgloss.Style
+	HealthDotHealthyStyle   lipgloss.Style
+	HealthDotUnhealthyStyle lipgloss.Style
 
 	// Spinner.
 	SpinnerStyle     lipgloss.Style
