@@ -188,29 +188,20 @@ func (d *DoltServer) createDatabase(ctx context.Context) error {
 	return nil
 }
 
-// createPipelineRunsTable creates the pipeline_runs table in the honeycomb
-// database if it doesn't already exist. Called by the Manager after
-// createDatabase succeeds.
-func (d *DoltServer) createPipelineRunsTable(ctx context.Context) error {
+// Migrate applies any pending schema migrations to the honeycomb database.
+// It is idempotent and safe to call on every startup — already-applied
+// migrations are skipped via the schema_migrations tracking table, and
+// legacy installs are reconciled via drift detection (see runMigrations).
+func (d *DoltServer) Migrate(ctx context.Context) error {
 	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/honeycomb?timeout=5s&readTimeout=5s&writeTimeout=5s&parseTime=true", d.cfg.DoltPort)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
-		return fmt.Errorf("dolt create pipeline_runs: open: %w", err)
+		return fmt.Errorf("dolt migrate: open: %w", err)
 	}
 	defer db.Close() //nolint:errcheck
 
-	_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS pipeline_runs (
-		run_id      VARCHAR(36) PRIMARY KEY,
-		ticket_id   VARCHAR(255) NOT NULL,
-		state       VARCHAR(20) NOT NULL,
-		stage       VARCHAR(50) NOT NULL,
-		gate_index  INT NOT NULL DEFAULT 0,
-		retry_count INT NOT NULL DEFAULT 0,
-		created_at  TIMESTAMP NOT NULL,
-		updated_at  TIMESTAMP NOT NULL
-	)`)
-	if err != nil {
-		return fmt.Errorf("dolt create pipeline_runs: %w", err)
+	if err := runMigrations(ctx, db); err != nil {
+		return fmt.Errorf("dolt migrate: %w", err)
 	}
 	return nil
 }

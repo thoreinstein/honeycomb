@@ -1,0 +1,1 @@
+ALTER TABLE pipeline_runs ADD COLUMN gate_index INT NOT NULL DEFAULT 0;

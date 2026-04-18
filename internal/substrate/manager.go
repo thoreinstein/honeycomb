@@ -119,7 +119,7 @@ func (m *Manager) Up(ctx context.Context) error {
 		return fmt.Errorf("substrate up: %w", err)
 	}
 
-	if err := m.dolt.createPipelineRunsTable(dbCtx); err != nil {
+	if err := m.dolt.Migrate(dbCtx); err != nil {
 		for i := len(started) - 1; i >= 0; i-- {
 			started[i].stop() //nolint:errcheck
 		}
