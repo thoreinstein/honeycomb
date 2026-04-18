@@ -65,6 +65,7 @@ type Model struct {
 	messages      []Message
 	width         int
 	height        int
+	vpWidth       int     // viewport inner width, used by frameMessage to pre-wrap content
 	focused       bool    // true when this panel has the outer keyboard focus
 	focusCmd      tea.Cmd // stored from Focus() in New(), returned by Init()
 	spinnerActive bool    // true while a spinner tick chain is in flight
@@ -152,7 +153,11 @@ func New() Model {
 	focusCmd := ta.Focus()
 
 	vp := viewport.New()
-	vp.SoftWrap = true
+	// SoftWrap is off: frameMessage pre-wraps content and prefixes each
+	// display line with the role gutter. Leaving SoftWrap on would let the
+	// viewport re-wrap already-framed lines and strip the gutter from the
+	// continuation rows, breaking the "frame every message" contract.
+	vp.SoftWrap = false
 
 	sp := spinner.New(
 		spinner.WithSpinner(spinnerByName(theme.Spinner)),
@@ -230,6 +235,7 @@ func (m Model) SetSize(width, height int) Model {
 	m.textarea.SetWidth(innerWidth)
 	m.textarea.SetHeight(textareaHeight)
 	m.renderer.SetWidth(innerWidth)
+	m.vpWidth = innerWidth
 
 	m.renderMessages()
 	return m
@@ -340,7 +346,7 @@ func (m *Model) renderSingleMessage(msg Message) string {
 		}
 	}
 
-	return frameMessage(body, role)
+	return frameMessage(body, role, m.vpWidth)
 }
 
 // renderMessages rebuilds the viewport content string from all messages,

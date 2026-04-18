@@ -10,6 +10,7 @@ import (
 	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/glamour/ansi"
+	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
@@ -199,16 +200,26 @@ func roleGlyphs(role string) (border, icon string, fg color.Color) {
 	return border, icon, fg
 }
 
+// framePrefixWidth is the number of visible columns consumed by the
+// frameMessage prefix: border glyph (1) + space + icon-width column + space.
+// Icons in roleGlyphs are all single-column, so this is constant regardless
+// of role. Kept as a named constant so renderSystemMessage and any future
+// width-aware renderer can reserve the same gutter.
+const framePrefixWidth = 4
+
 // frameMessage prepends a role-colored vertical border to every visual line
-// of content and a role-specific icon to the first line. Subsequent lines are
-// padded so their text aligns under the first line's content column.
+// of content and a role-specific icon to the first line. Content is pre-wrapped
+// to outerWidth - framePrefixWidth before prefixing, so continuation display
+// lines carry the gutter alongside the first line. Passing outerWidth <= 0
+// disables wrapping — callers without a known viewport width get the legacy
+// split-on-'\n' behavior.
 //
 // The border and icon pick up their color from the role's theme entry; the
 // content itself is passed through untouched so pre-rendered styling (e.g.
 // glamour markdown) survives intact. If content is empty the helper returns
 // a single framed blank line so the frame is visible even for placeholder
 // messages.
-func frameMessage(content, role string) string {
+func frameMessage(content, role string, outerWidth int) string {
 	borderGlyph, iconGlyph, fg := roleGlyphs(role)
 	frameStyle := lipgloss.NewStyle().Foreground(fg)
 
@@ -221,6 +232,21 @@ func frameMessage(content, role string) string {
 
 	if content == "" {
 		return firstPrefix
+	}
+
+	// Pre-wrap so viewport soft-wrap never splits a line after the prefix
+	// has been applied. Word-wrap first (preserves words where possible),
+	// then hard-wrap to guarantee no line exceeds the content width even
+	// in pathological cases (long URLs, unbroken tokens, ANSI-padded
+	// output). A non-positive outerWidth means the caller hasn't sized us
+	// yet; skip wrapping and fall back to the raw '\n' split.
+	if outerWidth > 0 {
+		contentWidth := outerWidth - framePrefixWidth
+		if contentWidth < 1 {
+			contentWidth = 1
+		}
+		content = xansi.Wordwrap(content, contentWidth, "")
+		content = xansi.Hardwrap(content, contentWidth, true)
 	}
 
 	lines := strings.Split(content, "\n")

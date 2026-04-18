@@ -275,7 +275,7 @@ func TestFrameMessage_RoleIcons(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.role, func(t *testing.T) {
-			framed := frameMessage("hello", tc.role)
+			framed := frameMessage("hello", tc.role, 0)
 			plain := ansi.Strip(framed)
 			assert.Contains(t, plain, "┃",
 				"frame must include the thick vertical border")
@@ -294,7 +294,7 @@ func TestFrameMessage_MultiLineAlignment(t *testing.T) {
 
 	style.Init()
 
-	framed := frameMessage("line one\nline two\nline three", "coordinator")
+	framed := frameMessage("line one\nline two\nline three", "coordinator", 0)
 	plain := ansi.Strip(framed)
 	lines := strings.Split(plain, "\n")
 
@@ -585,6 +585,38 @@ func TestRenderSystemMessage_ShortContentNotTruncated(t *testing.T) {
 		"short system messages should not be truncated")
 }
 
+// TestFrameMessage_WrapsLongLinesWithGutter is the regression guard for the
+// soft-wrap-without-gutter bug that killed hc-k3t.3's first implement run.
+// A long single-line message must be pre-wrapped so EVERY display line the
+// viewport gets already carries the border prefix — viewport.SoftWrap is
+// off, and even if it weren't, continuation lines must never lose the gutter.
+func TestFrameMessage_WrapsLongLinesWithGutter(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	style.Init()
+
+	// A sentence longer than contentWidth (20 - 4 = 16). Word-wrap produces
+	// multiple lines; each must carry the border.
+	msg := "this message is longer than the narrow viewport can display"
+	framed := frameMessage(msg, "coordinator", 20)
+	plain := ansi.Strip(framed)
+	lines := strings.Split(plain, "\n")
+
+	require.Greater(t, len(lines), 1, "message must wrap into multiple display lines")
+	assert.Contains(t, lines[0], "✦",
+		"first line should carry the role icon")
+	for i, line := range lines {
+		assert.True(t, strings.HasPrefix(line, "┃"),
+			"line %d must begin with the vertical border gutter, got %q", i, line)
+	}
+	for i, line := range lines[1:] {
+		assert.NotContains(t, line, "✦",
+			"continuation line %d should not repeat the icon", i+1)
+	}
+}
+
 func TestFrameMessage_ASCIIFallback(t *testing.T) {
 	t.Setenv("LC_ALL", "POSIX")
 	t.Setenv("LC_CTYPE", "")
@@ -592,7 +624,7 @@ func TestFrameMessage_ASCIIFallback(t *testing.T) {
 
 	style.Init()
 
-	framed := frameMessage("hello", "coordinator")
+	framed := frameMessage("hello", "coordinator", 0)
 	plain := ansi.Strip(framed)
 	assert.Contains(t, plain, "|",
 		"non-UTF-8 locale should fall back to '|' border glyph")

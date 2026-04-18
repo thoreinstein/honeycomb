@@ -69,9 +69,9 @@ func resolveTheme() {
 	// Spinner foreground picks up the primary theme color so it visually
 	// anchors to user-focus cues without stealing attention from messages.
 	SpinnerStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
-	// LoadingTextStyle is the bold accent applied to status text next to
-	// the spinner glyph. Bold separates the active operation from the
-	// surrounding system messages without changing the spinner color.
+	// LoadingTextStyle is the bold Primary treatment applied to status text
+	// next to the spinner glyph. Bold separates the active operation from
+	// the surrounding system messages without changing the spinner color.
 	LoadingTextStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary).Bold(true)
 
 	// Message roles. Colors follow the role-to-color mapping in the chat
