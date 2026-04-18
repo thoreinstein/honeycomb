@@ -159,6 +159,7 @@ type Model struct {
 	pipelineState     *coordinator.PipelineContext // pipeline state for coordinator, independent of UI panel
 	statusbar         statusbar.Model              // persistent bottom status row
 	coordinatorModel  string                       // coordinator model name surfaced in the status bar
+	gateActionPending bool                         // single-flight guard for approve/reject dispatch
 }
 
 // New creates the root model.
@@ -792,6 +793,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.chat = m.chat.AddMessage(final)
 		}
+		// Clear the single-flight flag set by gate approve/reject dispatch.
+		// Harmless when cleared by other ToolResultMsg sources — the flag
+		// is only set by gate actions.
+		m.gateActionPending = false
 		return m, nil
 
 	case pipeline.PipelineStartMsg:
@@ -870,6 +875,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.activeBroker == nil || m.activeBroker.approve == nil {
 			return m, nil
 		}
+		// Single-flight: a/r can be held or mashed while the broker is
+		// still processing the first call. Drop repeat presses until the
+		// in-flight action resolves (ToolResultMsg clears the flag).
+		if m.gateActionPending {
+			return m, nil
+		}
+		m.gateActionPending = true
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role:        "system",
 			Time:        time.Now(),
@@ -892,6 +904,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.activeBroker == nil || m.activeBroker.reject == nil {
 			return m, nil
 		}
+		if m.gateActionPending {
+			return m, nil
+		}
+		m.gateActionPending = true
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role:        "system",
 			Time:        time.Now(),
@@ -958,19 +974,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
-		// Global a/r routing for manual gates. The pipeline sub-model owns
-		// the key handler — route the key there regardless of which panel
-		// has focus, so the user can approve/reject without first switching
-		// to the pipeline panel.
-		if (msg.String() == "a" || msg.String() == "r") && m.pipeline != nil && m.pipeline.ManualGateActive() {
-			var cmd tea.Cmd
-			p := *m.pipeline
-			p, cmd = p.Update(msg)
-			m.pipeline = &p
-			return m, cmd
-		}
-
 		// Normal key handling (no overlay active).
+		// a/r for manual gates are intentionally scoped to the pipeline
+		// panel's own Update handler — a global handler here would steal
+		// the letters 'a' and 'r' from chat text entry. Users tab to the
+		// pipeline panel to approve/reject; the status-bar hints below
+		// surface the shortcut only in that focus state.
 		switch msg.String() {
 		case "tab":
 			// Tab only toggles focus when both panels are actually visible.
@@ -1118,12 +1127,14 @@ func (m Model) deriveHints() []string {
 			hints = append(hints, "Tab: pipeline")
 		} else {
 			hints = append(hints, "Tab: chat")
+			// a/r only fire through the pipeline sub-model's handler, so
+			// advertise the shortcut only when the pipeline panel is focused —
+			// otherwise the letters would look actionable while actually
+			// flowing into the chat textarea.
+			if m.pipeline != nil && m.pipeline.ManualGateActive() {
+				hints = append(hints, "a: approve", "r: reject")
+			}
 		}
-	}
-	// Manual-gate hints surface regardless of which panel has focus —
-	// the root Update routes a/r to the pipeline sub-model globally.
-	if m.pipeline != nil && m.pipeline.ManualGateActive() {
-		hints = append(hints, "a: approve", "r: reject")
 	}
 	hints = append(hints,
 		"Ctrl+L: logs",
