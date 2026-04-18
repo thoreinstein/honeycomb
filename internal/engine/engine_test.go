@@ -466,6 +466,66 @@ func TestConvertPipeline_EmbeddedPromptFallback(t *testing.T) {
 	assert.Equal(t, "embedded://refine.md", pc.Stages["a"].Prompt)
 }
 
+// TestConvertPipeline_CustomPathDoesNotFallBackToEmbedded guards against the
+// earlier basename-only fallback bug: a user-defined prompt path outside the
+// conventional .honeycomb/prompts/ layout must NOT silently resolve to an
+// embedded default just because it shares a basename with a bundled prompt.
+// The resolved path should remain a plain on-disk path (which will later
+// surface a clear missing-file error) rather than become embedded://review.md.
+func TestConvertPipeline_CustomPathDoesNotFallBackToEmbedded(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
+		Stages: map[string]stageTOML{
+			// basename "review.md" matches an embedded default, but the
+			// directory is not the conventional .honeycomb/prompts/ location.
+			"a": {Prompt: "custom/review.md"},
+			// Another common shape: top-level directory override.
+			"b": {Prompt: "team/review-gate.md"},
+			// Deeper nesting under .honeycomb/ must also not match.
+			"c": {Prompt: ".honeycomb/custom/refine.md"},
+		},
+	}
+
+	pc, err := convertPipeline(pt, "/tmp/empty")
+	require.NoError(t, err)
+
+	for _, stage := range []protocol.Stage{"a", "b", "c"} {
+		got := pc.Stages[stage].Prompt
+		assert.NotContains(t, got, "embedded://",
+			"stage %q: custom path must not resolve to an embedded default (got %q)", stage, got)
+	}
+	assert.Equal(t, "/tmp/empty/custom/review.md", pc.Stages["a"].Prompt)
+	assert.Equal(t, "/tmp/empty/team/review-gate.md", pc.Stages["b"].Prompt)
+	assert.Equal(t, "/tmp/empty/.honeycomb/custom/refine.md", pc.Stages["c"].Prompt)
+}
+
+// TestConvertPipeline_GateCustomPathDoesNotFallBackToEmbedded mirrors the
+// stage-level guard for gate prompts. Gates use the same resolvePrompt helper
+// so a regression in either call site would leak through.
+func TestConvertPipeline_GateCustomPathDoesNotFallBackToEmbedded(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "review"},
+		Defaults: defaultsSection{Runner: "claude"},
+		Stages: map[string]stageTOML{
+			"review": {
+				Command: "review-agent",
+				Gates: []gateTOML{{
+					Prompt: "team/review-gate.md",
+				}},
+			},
+		},
+	}
+
+	pc, err := convertPipeline(pt, "/tmp/empty")
+	require.NoError(t, err)
+
+	got := pc.Stages["review"].Gates[0].Prompt
+	assert.NotContains(t, got, "embedded://",
+		"gate custom path must not resolve to an embedded default (got %q)", got)
+	assert.Equal(t, "/tmp/empty/team/review-gate.md", got)
+}
+
 func TestConvertPipeline_ExitCodes(t *testing.T) {
 	pt := &pipelineTOML{
 		Pipeline: pipelineSection{Entry: "review"},

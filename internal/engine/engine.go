@@ -57,7 +57,21 @@ func (e *Engine) Resolve(workDir string) (*PipelineConfig, error) {
 	return pc, nil
 }
 
-// resolvePrompt handles relative path resolution with fallback to embedded defaults.
+// defaultPromptDir is the conventional directory where Honeycomb looks for
+// per-repo prompt overrides. Only paths of the form
+// ".honeycomb/prompts/<name>.md" fall back to embedded defaults when the file
+// is missing on disk — custom locations (e.g. "team/review.md") must exist
+// on disk and are never silently rewritten to an embedded default, even if
+// the basename collides with a bundled prompt.
+const defaultPromptDir = ".honeycomb/prompts"
+
+// resolvePrompt handles relative path resolution with fallback to embedded
+// defaults. Absolute paths and empty strings are returned unchanged. Relative
+// paths are resolved against rootDir; if the resulting file does not exist on
+// disk, resolvePrompt only falls back to an embedded prompt when the input
+// path matches the conventional ".honeycomb/prompts/<name>.md" layout. This
+// prevents a user-defined "custom/review.md" from silently resolving to the
+// embedded "review.md" default.
 func resolvePrompt(path string, rootDir string) string {
 	if path == "" {
 		return ""
@@ -72,12 +86,15 @@ func resolvePrompt(path string, rootDir string) string {
 		return abs
 	}
 
-	// Not on disk. Check if it's a known embedded prompt.
-	// We look for the filename in prompts/*.md
+	// Not on disk. Only fall back to an embedded default when the caller
+	// referenced the conventional per-repo layout. Normalize to forward
+	// slashes so Windows-style separators in TOML resolve the same way.
 	base := filepath.Base(path)
-	embeddedPath := "prompts/" + base
-	if _, err := defaults.FS.Open(embeddedPath); err == nil {
-		return "embedded://" + base
+	if filepath.ToSlash(path) == defaultPromptDir+"/"+base {
+		embeddedPath := "prompts/" + base
+		if _, err := defaults.FS.Open(embeddedPath); err == nil {
+			return "embedded://" + base
+		}
 	}
 
 	// Fallback to the absolute path even if it doesn't exist,
