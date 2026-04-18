@@ -1586,9 +1586,17 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 // synchronously dispatches the next gate and/or auto-approves additional
 // remaining gates inline (via driveGates) before returning; otherwise the
 // task advances to its on_success successor.
-func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
+//
+// The rationale parameter is operator-supplied free text that describes why
+// the gate was approved. It's optional (empty string is allowed) and is
+// logged for observability; durable persistence of the rationale happens in
+// the caller's VERDICT: PASS article posted to the pre-generated gate slot
+// (see the TUI's approveWithRationaleCmd), symmetric with RequestChanges.
+func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	logger := hclog.FromContext(ctx)
 
 	t, ok := b.tasks[taskID]
 	if !ok {
@@ -1600,6 +1608,17 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
 	gatedStage := t.Stage
 	approvedIndex := t.GateIndex
 	totalGates := b.totalGatesFor(t.Stage)
+
+	// Log the operator's rationale when present so reviewers can correlate a
+	// manual approval decision with its justification without having to
+	// fetch the corresponding NNTP article. Empty rationale stays silent —
+	// log noise would otherwise accumulate on every gate cascade.
+	if rationale != "" {
+		logger.InfoContext(ctx, "operator approved gate with rationale",
+			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
+			hclog.KeyStage, string(gatedStage), "gate_index", approvedIndex,
+			"rationale", rationale)
+	}
 
 	// Thread the parent chain to the stage result only when this approval is
 	// the final gate in the sequence (or the stage has <=1 gate). Earlier
@@ -1641,7 +1660,6 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
 	// remaining gate auto-approves. The submitCh signal above then wakes
 	// dispatchQueued, which picks up the now-queued task.
 	if t.State == task.StateGated {
-		logger := hclog.FromContext(ctx)
 		b.driveGates(ctx, t, process.Event{}, logger)
 		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 			RunID:      t.ID,

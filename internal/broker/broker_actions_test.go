@@ -30,7 +30,7 @@ func TestApproveGate(t *testing.T) {
 	b.gateResultIDs[taskID] = "<gate-approve@honeycomb.local>"
 	b.mu.Unlock()
 
-	err = b.ApproveGate(ctx, taskID)
+	err = b.ApproveGate(ctx, taskID, "")
 	require.NoError(t, err)
 
 	b.mu.RLock()
@@ -64,7 +64,7 @@ func TestApproveGate_NotGated(t *testing.T) {
 	taskID, err := b.Submit(ctx, "ticket-1")
 	require.NoError(t, err)
 
-	err = b.ApproveGate(ctx, taskID)
+	err = b.ApproveGate(ctx, taskID, "")
 	require.Error(t, err, "should error when task is not in gated state")
 }
 
@@ -73,7 +73,7 @@ func TestApproveGate_NotFound(t *testing.T) {
 	b := NewBroker(procMgr, []protocol.Stage{"refine"})
 
 	ctx := context.Background()
-	err := b.ApproveGate(ctx, "nonexistent-task")
+	err := b.ApproveGate(ctx, "nonexistent-task", "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 }

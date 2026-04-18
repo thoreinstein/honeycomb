@@ -1342,7 +1342,7 @@ func TestManualGate_ApproveAndReject(t *testing.T) {
 	gateStarted:
 
 		// Approve the gate.
-		require.NoError(t, b.ApproveGate(ctx, taskID))
+		require.NoError(t, b.ApproveGate(ctx, taskID, ""))
 
 		// Wait for the task to complete (all remaining stages auto-gate).
 		for {
@@ -1492,7 +1492,7 @@ manualGateStarted:
 
 	// Approve the manual gate. The broker must then auto-approve gate 1 and
 	// advance to the next stage without a further wakeup.
-	require.NoError(t, b.ApproveGate(ctx, taskID))
+	require.NoError(t, b.ApproveGate(ctx, taskID, ""))
 
 	// Wait for task completion (all later stages auto-gate).
 	for {

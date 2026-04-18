@@ -222,8 +222,8 @@ func cmdTUI(ctx context.Context) error {
 			RerouteFunc: func(ctx context.Context, targetStage string) error {
 				return setup.Broker.RerouteTask(ctx, taskID, protocol.Stage(targetStage))
 			},
-			ApproveFunc: func(ctx context.Context) error {
-				return setup.Broker.ApproveGate(ctx, taskID)
+			ApproveFunc: func(ctx context.Context, rationale string) error {
+				return setup.Broker.ApproveGate(ctx, taskID, rationale)
 			},
 			RejectFunc: func(ctx context.Context) error {
 				return setup.Broker.RejectGate(ctx, taskID)

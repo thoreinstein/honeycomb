@@ -39,9 +39,14 @@ type PipelineRun struct {
 	RunFunc  func(ctx context.Context) error // blocks until pipeline completes
 	Cleanup  func()
 	// Action callbacks for coordinator-driven operations.
-	RetryFunc          func(ctx context.Context, stage string) error
-	RerouteFunc        func(ctx context.Context, targetStage string) error
-	ApproveFunc        func(ctx context.Context) error
+	RetryFunc   func(ctx context.Context, stage string) error
+	RerouteFunc func(ctx context.Context, targetStage string) error
+	// ApproveFunc accepts an optional rationale string — empty means
+	// "approve without justification", matching the shape of the /approve
+	// slash command where rationale is optional. Non-empty values are
+	// persisted in the VERDICT: PASS article posted to the gate slot before
+	// this callback fires and are also logged at the broker for observability.
+	ApproveFunc        func(ctx context.Context, rationale string) error
 	RejectFunc         func(ctx context.Context) error
 	RequestChangesFunc func(ctx context.Context) error // operator "request changes" path — retry/reroute with feedback
 }
@@ -50,7 +55,7 @@ type PipelineRun struct {
 type pipelineActions struct {
 	retry          func(ctx context.Context, stage string) error
 	reroute        func(ctx context.Context, targetStage string) error
-	approve        func(ctx context.Context) error
+	approve        func(ctx context.Context, rationale string) error
 	reject         func(ctx context.Context) error
 	requestChanges func(ctx context.Context) error
 	taskID         string
@@ -1229,7 +1234,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		approve := m.activeBroker.approve
 		return m, tea.Batch(
 			func() tea.Msg {
-				if err := approve(context.Background()); err != nil {
+				// Coordinator-driven approval path (tool proposal) carries no
+				// operator rationale — pass "" so the broker logs it as a
+				// non-interactive approval, preserving the historical
+				// behaviour of the /execute-proposal flow while keeping the
+				// rationale channel open for the interactive /approve path.
+				if err := approve(context.Background(), ""); err != nil {
 					return ToolResultMsg{Err: err}
 				}
 				return ToolResultMsg{Content: "Manual gate approved."}
@@ -1592,7 +1602,11 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 				return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}
 			}
 			if actions.approve != nil {
-				err = actions.approve(ctx)
+				// Coordinator proposals don't carry operator rationale —
+				// pass an empty string so the broker logs this as a
+				// non-interactive approval. The interactive /approve path
+				// in chat supplies rationale via ApproveCommandMsg.
+				err = actions.approve(ctx, "")
 			} else {
 				err = fmt.Errorf("approve not available")
 			}
