@@ -197,13 +197,24 @@ func appliedVersionSet(t *testing.T, ctx context.Context, db *sql.DB) map[int]st
 }
 
 // columnPresent reports whether a column exists on the given table
-// using Dolt's SHOW COLUMNS support.
+// using Dolt's SHOW COLUMNS support. Enumerates the full column list
+// and compares in Go rather than using SHOW COLUMNS ... LIKE — LIKE
+// treats `_` as a wildcard, so names like `run_id` would also match
+// `runXid` and produce false positives on nearly every column we have.
 func columnPresent(t *testing.T, ctx context.Context, db *sql.DB, table, column string) bool {
 	t.Helper()
-	rows, err := db.QueryContext(ctx, "SHOW COLUMNS FROM "+table+" LIKE '"+column+"'")
+	rows, err := db.QueryContext(ctx, "SHOW COLUMNS FROM "+table)
 	require.NoError(t, err)
 	defer rows.Close() //nolint:errcheck
-	found := rows.Next()
+
+	for rows.Next() {
+		var field, typ, nullable, key, defaultValue, extra sql.NullString
+		require.NoError(t, rows.Scan(&field, &typ, &nullable, &key, &defaultValue, &extra))
+		if field.Valid && field.String == column {
+			require.NoError(t, rows.Err())
+			return true
+		}
+	}
 	require.NoError(t, rows.Err())
-	return found
+	return false
 }

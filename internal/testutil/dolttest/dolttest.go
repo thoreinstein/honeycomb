@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"testing"
@@ -22,6 +23,23 @@ import (
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/testutil"
 )
+
+// freePort returns a TCP port that appeared free at the moment of the
+// listen-then-close dance. There is a small race window between the
+// close and the subsequent bind in Dolt's sql-server, but it is good
+// enough to decouple parallel tests from colliding on a fixed port.
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("freePort: listen: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatalf("freePort: close: %v", err)
+	}
+	return port
+}
 
 // DoltDB starts a temporary Dolt SQL server, creates the honeycomb
 // database, applies the embedded migrations, and returns a connected
@@ -58,7 +76,9 @@ func DoltDBBare(t *testing.T) *sql.DB {
 		t.Fatalf("DoltDBBare: resolve config: %v", err)
 	}
 	cfg.DataDir = t.TempDir()
-	cfg.DoltPort = 13307
+	// Pick a free ephemeral port so parallel package tests and
+	// developer-local Dolt instances don't collide on a fixed value.
+	cfg.DoltPort = freePort(t)
 
 	if err := cfg.EnsureDataDirs(); err != nil {
 		t.Fatalf("DoltDBBare: ensure dirs: %v", err)

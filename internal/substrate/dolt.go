@@ -191,9 +191,14 @@ func (d *DoltServer) createDatabase(ctx context.Context) error {
 // Migrate applies any pending schema migrations to the honeycomb database.
 // It is idempotent and safe to call on every startup — already-applied
 // migrations are skipped via the schema_migrations tracking table, and
-// legacy installs are reconciled via drift detection (see runMigrations).
+// legacy installs are reconciled via drift detection in ApplyMigrations.
+//
+// multiStatements=true is set on the DSN so a migration file can carry
+// multiple semicolon-separated statements. Migration SQL is embedded
+// authored source, not user input, so the usual injection concern does
+// not apply.
 func (d *DoltServer) Migrate(ctx context.Context) error {
-	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/honeycomb?timeout=5s&readTimeout=5s&writeTimeout=5s&parseTime=true", d.cfg.DoltPort)
+	dsn := fmt.Sprintf("root@tcp(127.0.0.1:%d)/honeycomb?timeout=5s&readTimeout=5s&writeTimeout=5s&parseTime=true&multiStatements=true", d.cfg.DoltPort)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return fmt.Errorf("dolt migrate: open: %w", err)
