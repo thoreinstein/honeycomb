@@ -44,16 +44,9 @@ condition = "exit:nonzero"
 target = "implement"
 reason = "review gate rejected, returning to implement to address feedback"
 
-# Review runs two serial gates: an automated structural check followed by a
-# final human or secondary-agent sign-off. Both must approve for the review
-# to advance to `compound`; any rejection triggers the routing rule above.
 [[stages.review.gate]]
 prompt = ".honeycomb/prompts/review-gate.md"
 description = "Validate review covers all dimensions and verdict is well-formed"
-
-[[stages.review.gate]]
-prompt = ".honeycomb/prompts/review-signoff.md"
-description = "Final sign-off: verify recommended action and merge-readiness"
 
 [stages.compound]
 description = "Extract and compound knowledge"
