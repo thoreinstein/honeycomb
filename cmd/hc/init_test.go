@@ -1,0 +1,150 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/theappiary/honeycomb/internal/defaults"
+)
+
+// resetInitFlags restores the package-level init flags to their zero values
+// between test cases. Cobra flag state is module-global, so tests must clean
+// up or they leak into one another.
+func resetInitFlags(t *testing.T) {
+	t.Helper()
+	saved := struct {
+		force, pipelineOnly, promptsOnly bool
+	}{initForce, initPipelineOnly, initPromptsOnly}
+	t.Cleanup(func() {
+		initForce, initPipelineOnly, initPromptsOnly = saved.force, saved.pipelineOnly, saved.promptsOnly
+	})
+	initForce, initPipelineOnly, initPromptsOnly = false, false, false
+}
+
+func TestRunInit_CleanDirectory(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir))
+
+	// pipeline.toml was copied verbatim from the embedded defaults.
+	got, err := os.ReadFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"))
+	require.NoError(t, err)
+	want, err := defaults.FS.ReadFile("pipeline.toml")
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "pipeline.toml content should match embedded default")
+
+	// Every embedded prompt ended up on disk with matching content.
+	promptsDir := filepath.Join(dir, ".honeycomb", "prompts")
+	entries, err := defaults.FS.ReadDir("prompts")
+	require.NoError(t, err)
+	require.NotEmpty(t, entries, "sanity: embedded prompts should not be empty")
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		wantPrompt, rerr := defaults.FS.ReadFile("prompts/" + e.Name())
+		require.NoError(t, rerr)
+		gotPrompt, rerr := os.ReadFile(filepath.Join(promptsDir, e.Name()))
+		require.NoError(t, rerr, "prompt %s should exist on disk", e.Name())
+		assert.Equal(t, wantPrompt, gotPrompt, "prompt %s content should match", e.Name())
+	}
+
+	// Next-steps guidance reaches stdout.
+	assert.Contains(t, out.String(), "Next steps:")
+	assert.Contains(t, out.String(), "hc up")
+}
+
+func TestRunInit_RefusesExistingDir(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb"), 0o755))
+
+	var out bytes.Buffer
+	err := runInit(&out, dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
+	assert.Contains(t, err.Error(), "--force")
+}
+
+func TestRunInit_ForceOverwrites(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	// Pre-seed with a sentinel pipeline.toml to prove it gets replaced.
+	honeycombDir := filepath.Join(dir, ".honeycomb")
+	require.NoError(t, os.MkdirAll(honeycombDir, 0o755))
+	sentinel := []byte("# stale content — must be replaced\n")
+	require.NoError(t, os.WriteFile(filepath.Join(honeycombDir, "pipeline.toml"), sentinel, 0o644))
+
+	initForce = true
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir))
+
+	got, err := os.ReadFile(filepath.Join(honeycombDir, "pipeline.toml"))
+	require.NoError(t, err)
+	want, err := defaults.FS.ReadFile("pipeline.toml")
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "--force should replace the sentinel with the embedded default")
+}
+
+func TestRunInit_PipelineOnly(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	initPipelineOnly = true
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir))
+
+	// pipeline.toml present.
+	_, err := os.Stat(filepath.Join(dir, ".honeycomb", "pipeline.toml"))
+	assert.NoError(t, err, "pipeline.toml should be written with --pipeline-only")
+
+	// prompts/ should not exist.
+	_, err = os.Stat(filepath.Join(dir, ".honeycomb", "prompts"))
+	assert.True(t, os.IsNotExist(err), "prompts/ should be skipped with --pipeline-only (got err=%v)", err)
+}
+
+func TestRunInit_PromptsOnly(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	initPromptsOnly = true
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir))
+
+	// pipeline.toml should not exist.
+	_, err := os.Stat(filepath.Join(dir, ".honeycomb", "pipeline.toml"))
+	assert.True(t, os.IsNotExist(err), "pipeline.toml should be skipped with --prompts-only (got err=%v)", err)
+
+	// prompts/ directory should contain at least one .md file.
+	entries, err := os.ReadDir(filepath.Join(dir, ".honeycomb", "prompts"))
+	require.NoError(t, err)
+	assert.NotEmpty(t, entries, "prompts/ should contain the embedded defaults")
+}
+
+func TestRunInit_MutuallyExclusiveFlags(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	initPipelineOnly = true
+	initPromptsOnly = true
+
+	var out bytes.Buffer
+	err := runInit(&out, dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mutually exclusive")
+
+	// Nothing should have been created.
+	_, err = os.Stat(filepath.Join(dir, ".honeycomb"))
+	assert.True(t, os.IsNotExist(err), ".honeycomb/ should not be created on flag conflict (got err=%v)", err)
+}
