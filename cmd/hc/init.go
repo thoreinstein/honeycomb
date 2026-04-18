@@ -55,11 +55,21 @@ func runInit(out io.Writer, workDir string) error {
 	// Safety: refuse to clobber an existing .honeycomb/ unless --force is set.
 	// With --force, remove the relevant paths entirely so stale files from
 	// older defaults do not linger after renames or removals upstream.
-	if _, err := os.Stat(targetDir); err == nil {
+	//
+	// If .honeycomb exists but is not a directory (e.g. the user dropped a
+	// file there by accident), scoped removal via ReadDir would fail with
+	// ENOTDIR — so when --force is passed we unconditionally RemoveAll the
+	// path and let MkdirAll rebuild it as a directory. Scoped --force flags
+	// don't meaningfully apply to a non-directory path.
+	if info, err := os.Stat(targetDir); err == nil {
 		if !initForce {
 			return fmt.Errorf(".honeycomb/ already exists; pass --force to overwrite")
 		}
-		if err := removeForRewrite(targetDir, promptsDir, writePipeline, writePrompts); err != nil {
+		if !info.IsDir() {
+			if err := os.RemoveAll(targetDir); err != nil {
+				return fmt.Errorf("remove %s: %w", targetDir, err)
+			}
+		} else if err := removeForRewrite(targetDir, promptsDir, writePipeline, writePrompts); err != nil {
 			return err
 		}
 	} else if !os.IsNotExist(err) {
@@ -102,7 +112,7 @@ func runInit(out io.Writer, workDir string) error {
 		}
 	}
 
-	printNextSteps(out)
+	printNextSteps(out, writePipeline, writePrompts)
 	return nil
 }
 
@@ -158,16 +168,23 @@ func copyEmbeddedFile(embeddedPath, dst string) error {
 }
 
 // printNextSteps renders the onboarding guidance shown after a successful init.
-// Output errors are treated as non-fatal — the scaffold has already succeeded by
-// the time this runs, and progress text should never mask a real failure.
-func printNextSteps(out io.Writer) {
-	lines := []string{
-		"",
-		"Next steps:",
-		"  1. Review .honeycomb/pipeline.toml and adjust stages, runners, and models.",
-		"  2. Edit .honeycomb/prompts/*.md to customize each stage's behavior.",
-		"  3. Run `hc up` to start the substrate, then `hc run <ticket-id>` to execute the pipeline.",
+// The pipeline and prompts steps are listed only when the corresponding files
+// were actually written, so --pipeline-only and --prompts-only don't tell the
+// user to edit files they explicitly skipped. Output errors are treated as
+// non-fatal — the scaffold has already succeeded by the time this runs, and
+// progress text should never mask a real failure.
+func printNextSteps(out io.Writer, wrotePipeline, wrotePrompts bool) {
+	lines := []string{"", "Next steps:"}
+	step := 1
+	if wrotePipeline {
+		lines = append(lines, fmt.Sprintf("  %d. Review .honeycomb/pipeline.toml and adjust stages, runners, and models.", step))
+		step++
 	}
+	if wrotePrompts {
+		lines = append(lines, fmt.Sprintf("  %d. Edit .honeycomb/prompts/*.md to customize each stage's behavior.", step))
+		step++
+	}
+	lines = append(lines, fmt.Sprintf("  %d. Run `hc up` to start the substrate, then `hc run <ticket-id>` to execute the pipeline.", step))
 	for _, line := range lines {
 		fmt.Fprintln(out, line) //nolint:errcheck // best-effort guidance text
 	}

@@ -210,3 +210,168 @@ func TestRunInit_MutuallyExclusiveFlags(t *testing.T) {
 	_, err = os.Stat(filepath.Join(dir, ".honeycomb"))
 	assert.True(t, os.IsNotExist(err), ".honeycomb/ should not be created on flag conflict (got err=%v)", err)
 }
+
+// TestRunInit_PipelineOnlyForce_PreservesPrompts verifies the scoped --force
+// path: --pipeline-only --force on an existing tree must wipe sibling files
+// (so a renamed/removed top-level default disappears) while preserving the
+// prompts/ subdirectory the user may have customized outside this run's scope.
+func TestRunInit_PipelineOnlyForce_PreservesPrompts(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	honeycombDir := filepath.Join(dir, ".honeycomb")
+	promptsDir := filepath.Join(honeycombDir, "prompts")
+	require.NoError(t, os.MkdirAll(promptsDir, 0o755))
+
+	// Seed: a user-customized prompt (should survive) and a stale top-level
+	// sibling file (should be removed).
+	customPrompt := filepath.Join(promptsDir, "refine.md")
+	staleSibling := filepath.Join(honeycombDir, "user-config.toml")
+	customBody := []byte("# user-customized refine prompt\n")
+	require.NoError(t, os.WriteFile(customPrompt, customBody, 0o644))
+	require.NoError(t, os.WriteFile(staleSibling, []byte("user stuff\n"), 0o644))
+
+	initForce = true
+	initPipelineOnly = true
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir))
+
+	// pipeline.toml rewritten from embedded defaults.
+	_, err := os.Stat(filepath.Join(honeycombDir, "pipeline.toml"))
+	assert.NoError(t, err, "pipeline.toml should exist after --pipeline-only --force")
+
+	// Stale sibling file removed.
+	_, err = os.Stat(staleSibling)
+	assert.True(t, os.IsNotExist(err), "stale top-level sibling file should be removed by --pipeline-only --force")
+
+	// User's customized prompt preserved — the whole point of --pipeline-only.
+	gotBody, err := os.ReadFile(customPrompt)
+	require.NoError(t, err, "user-customized prompt must survive --pipeline-only --force")
+	assert.Equal(t, customBody, gotBody, "prompts/ content must not be touched by --pipeline-only --force")
+}
+
+// TestRunInit_PromptsOnlyForce_PreservesPipeline mirrors the above for the
+// inverse scope: --prompts-only --force must wipe and re-seed prompts/ while
+// leaving a user-edited pipeline.toml untouched.
+func TestRunInit_PromptsOnlyForce_PreservesPipeline(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	honeycombDir := filepath.Join(dir, ".honeycomb")
+	promptsDir := filepath.Join(honeycombDir, "prompts")
+	require.NoError(t, os.MkdirAll(promptsDir, 0o755))
+
+	// Seed: user-edited pipeline.toml (must survive) and an obsolete prompt
+	// (should be removed so renamed defaults don't linger).
+	userPipeline := filepath.Join(honeycombDir, "pipeline.toml")
+	obsoletePrompt := filepath.Join(promptsDir, "obsolete-stage.md")
+	userPipelineBody := []byte("# user-edited pipeline config\n")
+	require.NoError(t, os.WriteFile(userPipeline, userPipelineBody, 0o644))
+	require.NoError(t, os.WriteFile(obsoletePrompt, []byte("# obsolete\n"), 0o644))
+
+	initForce = true
+	initPromptsOnly = true
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir))
+
+	// User's pipeline.toml preserved.
+	gotBody, err := os.ReadFile(userPipeline)
+	require.NoError(t, err, "user-edited pipeline.toml must survive --prompts-only --force")
+	assert.Equal(t, userPipelineBody, gotBody, "pipeline.toml must not be touched by --prompts-only --force")
+
+	// Obsolete prompt removed and on-disk prompts now match the embedded set.
+	_, err = os.Stat(obsoletePrompt)
+	assert.True(t, os.IsNotExist(err), "obsolete prompt should be removed by --prompts-only --force")
+
+	diskEntries, err := os.ReadDir(promptsDir)
+	require.NoError(t, err)
+	diskNames := make(map[string]struct{}, len(diskEntries))
+	for _, e := range diskEntries {
+		diskNames[e.Name()] = struct{}{}
+	}
+	embeddedPrompts, err := defaults.FS.ReadDir("prompts")
+	require.NoError(t, err)
+	wantNames := make(map[string]struct{}, len(embeddedPrompts))
+	for _, e := range embeddedPrompts {
+		if !e.IsDir() {
+			wantNames[e.Name()] = struct{}{}
+		}
+	}
+	assert.Equal(t, wantNames, diskNames, "prompts/ should match embedded defaults exactly after --prompts-only --force")
+}
+
+// TestRunInit_ForceRecoversFromNonDirectoryPath covers the edge case where
+// .honeycomb exists but is a regular file (e.g. the user typoed it into a
+// non-directory entry). Without --force the command still refuses; with
+// --force we RemoveAll the path and rebuild it as a directory instead of
+// falling into removeForRewrite's scoped branches (which would ENOTDIR).
+func TestRunInit_ForceRecoversFromNonDirectoryPath(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	// Drop a regular FILE at .honeycomb rather than a directory.
+	bogus := filepath.Join(dir, ".honeycomb")
+	require.NoError(t, os.WriteFile(bogus, []byte("oops\n"), 0o644))
+
+	initForce = true
+	initPipelineOnly = true
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir),
+		"--force must recover from a non-directory .honeycomb path by removing it and rebuilding")
+
+	// After init, .honeycomb should be a directory with pipeline.toml written.
+	info, err := os.Stat(bogus)
+	require.NoError(t, err)
+	assert.True(t, info.IsDir(), ".honeycomb should now be a directory")
+	_, err = os.Stat(filepath.Join(bogus, "pipeline.toml"))
+	assert.NoError(t, err, "pipeline.toml should exist after recovery")
+}
+
+// TestRunInit_NextStepsOmitsSkippedScope verifies that the post-init guidance
+// doesn't tell the user to edit prompts/*.md under --pipeline-only or to edit
+// pipeline.toml under --prompts-only. Each flag should only enumerate the
+// scope that was actually written.
+func TestRunInit_NextStepsOmitsSkippedScope(t *testing.T) {
+	t.Run("pipeline-only skips prompts guidance", func(t *testing.T) {
+		resetInitFlags(t)
+		dir := t.TempDir()
+		initPipelineOnly = true
+
+		var out bytes.Buffer
+		require.NoError(t, runInit(&out, dir))
+
+		text := out.String()
+		assert.Contains(t, text, "pipeline.toml",
+			"next-steps should mention pipeline.toml when it was written")
+		assert.NotContains(t, text, "prompts/*.md",
+			"next-steps must not tell the user to edit prompts/ under --pipeline-only")
+	})
+	t.Run("prompts-only skips pipeline guidance", func(t *testing.T) {
+		resetInitFlags(t)
+		dir := t.TempDir()
+		initPromptsOnly = true
+
+		var out bytes.Buffer
+		require.NoError(t, runInit(&out, dir))
+
+		text := out.String()
+		assert.Contains(t, text, "prompts/*.md",
+			"next-steps should mention prompts/*.md when they were written")
+		assert.NotContains(t, text, "pipeline.toml",
+			"next-steps must not tell the user to review pipeline.toml under --prompts-only")
+	})
+	t.Run("default scaffold lists both", func(t *testing.T) {
+		resetInitFlags(t)
+		dir := t.TempDir()
+
+		var out bytes.Buffer
+		require.NoError(t, runInit(&out, dir))
+
+		text := out.String()
+		assert.Contains(t, text, "pipeline.toml", "default scaffold should mention pipeline.toml")
+		assert.Contains(t, text, "prompts/*.md", "default scaffold should mention prompts/*.md")
+	})
+}
