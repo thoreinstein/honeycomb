@@ -121,6 +121,115 @@ func TestUpdate_ChangesCommandPreservesInternalWhitespace(t *testing.T) {
 		"internal whitespace in the feedback body must be preserved")
 }
 
+// TestUpdate_ApproveCommand pins the happy path for /approve with a
+// rationale: the emitted ApproveCommandMsg must carry the trimmed rationale
+// so the root TUI can persist it in the VERDICT: PASS article.
+func TestUpdate_ApproveCommand(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/approve looks good, shipping it")
+
+	m, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd, "should return a command for /approve")
+	msg := cmd()
+	approveMsg, ok := msg.(ApproveCommandMsg)
+	require.True(t, ok, "cmd should produce an ApproveCommandMsg, got %T", msg)
+	assert.Equal(t, "looks good, shipping it", approveMsg.Rationale,
+		"rationale should carry the trimmed free-text argument verbatim")
+
+	require.NotEmpty(t, m.messages)
+	assert.Equal(t, "/approve looks good, shipping it", m.messages[0].Content)
+	assert.Equal(t, "user", m.messages[0].Role)
+}
+
+// TestUpdate_ApproveCommandNoArgs pins the central UX contract that
+// differentiates /approve from /changes: approval may be submitted without a
+// rationale. The emitted message carries an empty Rationale so the root TUI
+// still posts a VERDICT: PASS article (the broker logs an empty-rationale
+// approval) instead of surfacing a usage hint.
+func TestUpdate_ApproveCommandNoArgs(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/approve")
+
+	m, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd,
+		"/approve with no argument must still dispatch — rationale is optional, unlike /changes")
+	msg := cmd()
+	approveMsg, ok := msg.(ApproveCommandMsg)
+	require.True(t, ok, "cmd should produce an ApproveCommandMsg, got %T", msg)
+	assert.Empty(t, approveMsg.Rationale,
+		"an empty rationale should pass through so the approve handler treats it as an unexplained approval")
+
+	// Only the user's own input should land in chat — no usage message.
+	require.Len(t, m.messages, 1)
+	assert.Equal(t, "user", m.messages[0].Role)
+	assert.Equal(t, "/approve", m.messages[0].Content)
+}
+
+// TestUpdate_ApproveCommandWhitespaceOnly pins that a bare "/approve "
+// (which is exactly what the root TUI pre-fills when the operator presses
+// `a`) still dispatches as an unexplained approval. Whitespace-only args
+// are collapsed to empty — the retry path needs a body, but approval
+// doesn't.
+func TestUpdate_ApproveCommandWhitespaceOnly(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/approve    ")
+
+	m, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd,
+		"whitespace-only rationale should still dispatch an empty-rationale approval")
+	msg := cmd()
+	approveMsg, ok := msg.(ApproveCommandMsg)
+	require.True(t, ok)
+	assert.Empty(t, approveMsg.Rationale,
+		"whitespace-only rationale must be normalised to empty so article body stays clean")
+}
+
+// TestUpdate_ApproveCommandPreservesInternalWhitespace mirrors the /changes
+// invariant: operator-typed intra-rationale whitespace survives untouched
+// into the emitted message so readable formatting isn't destroyed.
+func TestUpdate_ApproveCommandPreservesInternalWhitespace(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/approve  covers    edge  cases")
+
+	_, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd)
+	msg := cmd()
+	approveMsg, ok := msg.(ApproveCommandMsg)
+	require.True(t, ok)
+	assert.Equal(t, "covers    edge  cases", approveMsg.Rationale,
+		"internal whitespace in the rationale must be preserved")
+}
+
+// TestSetInput_PrefillsAndPositionsCursor pins the affordance the root TUI
+// relies on when the operator presses `a` from the pipeline panel: calling
+// SetInput must replace the textarea contents AND put the cursor at the
+// end so the next keystroke appends to the pre-fill instead of being
+// inserted before it.
+func TestSetInput_PrefillsAndPositionsCursor(t *testing.T) {
+	m := New()
+	m.SetInput("/approve ")
+
+	assert.Equal(t, "/approve ", m.textarea.Value(),
+		"SetInput must replace the textarea value with the supplied string")
+
+	// Pressing Enter directly after SetInput must produce the expected
+	// slash-command message. This is the "a + Enter = approve" UX path
+	// and a regression that clobbered cursor position could leave stray
+	// characters around the prefix.
+	_, cmd := m.Update(enterKey())
+	require.NotNil(t, cmd,
+		"Enter after SetInput(\"/approve \") must dispatch the approve command")
+	msg := cmd()
+	approveMsg, ok := msg.(ApproveCommandMsg)
+	require.True(t, ok, "expected ApproveCommandMsg, got %T", msg)
+	assert.Empty(t, approveMsg.Rationale,
+		"pressing Enter on the pre-fill alone should approve without rationale")
+}
+
 func TestUpdate_PipelineCommand(t *testing.T) {
 	m := New()
 	m.textarea.SetValue("/pipeline")

@@ -1377,3 +1377,397 @@ func TestRejectWithFeedbackCmd_DialTimeoutReturnsError(t *testing.T) {
 	assert.Contains(t, strings.ToLower(result.Err.Error()), "timed out",
 		"error must mention the timeout so operators can distinguish it from transport failures")
 }
+
+// ---------------------------------------------------------------------------
+// GateApproveMsg — rationale-prompt pivot
+// ---------------------------------------------------------------------------
+
+// TestUpdate_GateApprovePromptsForRationale pins the core UX change for
+// manual approvals: pressing `a` (the pipeline panel's GateApproveMsg) no
+// longer calls the broker directly — it pivots focus to chat, pre-fills
+// "/approve " so the operator can just press Enter, and posts a system
+// message explaining the rationale prompt.
+func TestUpdate_GateApprovePromptsForRationale(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	// A waiting manual gate is the precondition for `a` to be meaningful —
+	// without one the handler must no-op, which is covered separately.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-tui-test",
+		GateMode:      "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+
+	approveCalled := false
+	m.activeBroker = &pipelineActions{
+		approve: func(_ context.Context, _ string) error {
+			approveCalled = true
+			return nil
+		},
+	}
+	// Start with pipeline focused so we can observe the focus pivot.
+	m.focus = FocusPipeline
+	p := m.pipeline.SetFocus(true)
+	m.pipeline = &p
+	m.chat = m.chat.SetFocus(false)
+
+	beforeChat := m.chat.MessageCount()
+	next, _ = m.Update(pipeline.GateApproveMsg{})
+	m = asModel(t, next)
+
+	assert.False(t, approveCalled,
+		"GateApproveMsg must NOT call the approve callback directly — it now prompts for rationale first")
+	assert.Equal(t, FocusChat, m.focus,
+		"handler should pivot focus to chat so the pre-fill is immediately editable")
+	assert.True(t, m.chat.Focused(),
+		"chat panel must own focus after the pivot")
+	assert.False(t, m.pipeline.Focused(),
+		"pipeline panel must lose focus so the border reflects the new owner")
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount(),
+		"exactly one system message should explain the rationale prompt")
+	latest := m.chat.LastMessageForTest()
+	assert.Equal(t, "system", latest.Role)
+	assert.Contains(t, latest.Content, "rationale",
+		"prompt text must mention rationale so the operator understands what to type")
+	assert.False(t, m.gateActionPending,
+		"single-flight flag must stay clear during the prompt — only the dispatch itself should set it")
+}
+
+// TestUpdate_GateApproveNoActiveGate_NoOps pins the guard that stops `a`
+// from pre-filling the textarea when the gate is stale (already approved /
+// advanced). Without this the operator could type into a prompt whose
+// corresponding ApproveCommandMsg would fire against a non-gated task.
+func TestUpdate_GateApproveNoActiveGate_NoOps(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	m.activeBroker = &pipelineActions{
+		approve: func(_ context.Context, _ string) error { return nil },
+	}
+	beforeChat := m.chat.MessageCount()
+	beforeFocus := m.focus
+
+	next, cmd := m.Update(pipeline.GateApproveMsg{})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd, "no active gate → no-op")
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"no prompt should be appended when no gate is waiting")
+	assert.Equal(t, beforeFocus, m.focus,
+		"focus must not pivot when there's nothing to approve")
+}
+
+// ---------------------------------------------------------------------------
+// ApproveCommandMsg — handler dispatch
+// ---------------------------------------------------------------------------
+
+// TestApproveCommand_NoPipeline_ShowsSystemMessage pins the nil-pipeline
+// guard so /approve doesn't dereference a nil pointer when the operator
+// types it without an active pipeline.
+func TestApproveCommand_NoPipeline_ShowsSystemMessage(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.ApproveCommandMsg{Rationale: "ship it"})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd, "/approve without a pipeline must not dispatch")
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount())
+	latest := m.chat.LastMessageForTest()
+	assert.Equal(t, "system", latest.Role)
+	assert.Contains(t, latest.Content, "no pipeline active")
+}
+
+// TestApproveCommand_NoActiveGate_ShowsSystemMessage pins that /approve
+// against a running-but-not-gated pipeline surfaces a clear message
+// instead of silently posting an article the broker can't act on.
+func TestApproveCommand_NoActiveGate_ShowsSystemMessage(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	m.activeBroker = &pipelineActions{
+		approve: func(_ context.Context, _ string) error { return nil },
+	}
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.ApproveCommandMsg{Rationale: ""})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd, "/approve outside a waiting manual gate must be a no-op dispatch")
+	assert.False(t, m.gateActionPending)
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount())
+	latest := m.chat.LastMessageForTest()
+	assert.Equal(t, "system", latest.Role)
+	assert.Contains(t, latest.Content, "manual gate")
+}
+
+// TestApproveCommand_WaitingGate_DispatchesLoadingPlaceholder pins the
+// happy-path pre-post side effects: placeholder lands in chat, single-
+// flight flag is set, and a non-nil command is returned so the
+// downstream ToolResultMsg can replace the placeholder in place.
+func TestApproveCommand_WaitingGate_DispatchesLoadingPlaceholder(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	m.activeBroker = &pipelineActions{
+		approve: func(_ context.Context, _ string) error { return nil },
+	}
+
+	// Drive pipeline into waiting manual gate with a known stage result ID.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-tui-test",
+		GateMode:      "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageCompleted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-tui-test",
+		MessageID: "<stage-result@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-tui-test",
+		GateMode:      "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+
+	beforeChat := m.chat.MessageCount()
+	next, cmd := m.Update(chat.ApproveCommandMsg{Rationale: "looks good"})
+	m = asModel(t, next)
+
+	require.NotNil(t, cmd,
+		"waiting-gate /approve must return a batched post + spinner-tick command")
+	assert.True(t, m.gateActionPending,
+		"single-flight flag must block concurrent a/r/approve/changes until ToolResultMsg resolves")
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount(),
+		"a loading placeholder should be appended so ToolResultMsg can replace it in-place")
+	require.GreaterOrEqual(t, m.toolPlaceholderAt, 0,
+		"toolPlaceholderAt must track the placeholder index so ReplaceMessageAt targets it")
+	loading := m.chat.LastMessageForTest()
+	assert.True(t, loading.IsLoading,
+		"the appended placeholder must be flagged as loading so the spinner renders")
+	assert.Contains(t, loading.LoadingText, "refine",
+		"loading text should name the stage being approved")
+}
+
+// TestApproveCommand_MissingCallback pins the defensive guard for the
+// case where the pipeline reports a waiting gate but no approve callback
+// is wired. This is impossible in production (callbacks are installed
+// alongside the pipeline observer) but a silent dereference would be a
+// confusing crash — the guard surfaces a clear error instead.
+func TestApproveCommand_MissingCallback(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	// Waiting manual gate.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-tui-test",
+		GateMode:      "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+	// activeBroker is nil — pipeline reports a waiting gate, but the
+	// callback chain isn't wired. Handler must surface an error.
+	m.activeBroker = nil
+
+	beforeChat := m.chat.MessageCount()
+	next, cmd := m.Update(chat.ApproveCommandMsg{Rationale: "ship it"})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd, "missing callback → no dispatch")
+	assert.False(t, m.gateActionPending)
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount())
+	latest := m.chat.LastMessageForTest()
+	assert.Equal(t, "system", latest.Role)
+	assert.Contains(t, latest.Content, "approve",
+		"error message must mention approve so operators know which action is unavailable")
+}
+
+// ---------------------------------------------------------------------------
+// approveWithRationaleCmd behaviour
+// ---------------------------------------------------------------------------
+
+// TestApproveWithRationaleCmd_PostsBeforeApproving pins the core
+// integration contract: the VERDICT: PASS article must reach the
+// substrate FIRST, then the broker approve callback. Otherwise a broker
+// crash between the transition and the post would leave an approval
+// with no durable audit record.
+func TestApproveWithRationaleCmd_PostsBeforeApproving(t *testing.T) {
+	client := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.refine", "myapp"),
+	}
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
+		return client, nil
+	})
+
+	stage := pipeline.StageInfo{
+		Name:          protocol.StageRefine,
+		MessageID:     "<stage-result@honeycomb.local>",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}
+	var approveCalledAfterPost bool
+	var gotRationale string
+	approve := func(_ context.Context, rationale string) error {
+		approveCalledAfterPost = client.posted() != ""
+		gotRationale = rationale
+		return nil
+	}
+
+	cmd := approveWithRationaleCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		stage, "reviewed end-to-end, ready to ship", approve,
+	)
+	msg := cmd()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok, "command must return ToolResultMsg; got %T", msg)
+	require.NoError(t, result.Err)
+	assert.Contains(t, result.Content, "Approved refine",
+		"success content must name the stage so the operator knows the outcome")
+	assert.True(t, approveCalledAfterPost,
+		"approve callback must fire only after the VERDICT: PASS article is on the substrate")
+	assert.Equal(t, "reviewed end-to-end, ready to ship", gotRationale,
+		"rationale must flow through the approve callback so the broker logs it")
+
+	// Fetch used the stage MessageID as the threading anchor.
+	assert.Equal(t, "<stage-result@honeycomb.local>", client.fetchID())
+
+	posted, err := protocol.ParseArticle(client.posted())
+	require.NoError(t, err, "posted article must be parseable")
+
+	assert.Equal(t, "<gate-slot@honeycomb.local>", posted.MessageID,
+		"approval must claim the pre-generated gate slot so existing pointers resolve")
+	assert.Equal(t, "<stage-result@honeycomb.local>", posted.Parent,
+		"X-Honeycomb-Parent must thread under the stage being approved")
+	assert.Equal(t, "honeycomb.myapp.pipeline.refine", posted.Newsgroups,
+		"approval newsgroup must match the stage article")
+	assert.Equal(t, "myapp", posted.Repo,
+		"repo must be inherited from the stage article; the TUI doesn't otherwise know it")
+	assert.Equal(t, protocol.StatusComplete, posted.Status)
+
+	// RFC 5322 threading headers.
+	assert.Equal(t, "<stage-result@honeycomb.local>", posted.InReplyTo)
+	assert.Contains(t, posted.References, "<stage-result@honeycomb.local>")
+
+	// Body must carry the VERDICT: PASS signal followed by the rationale.
+	assert.Contains(t, posted.Body, "VERDICT: PASS",
+		"body must carry the VERDICT: PASS wire signal so scanners can distinguish manual approvals")
+	assert.Contains(t, posted.Body, "reviewed end-to-end, ready to ship")
+}
+
+// TestApproveWithRationaleCmd_EmptyRationaleStillPosts pins the
+// audit-trail contract: an empty rationale is allowed (operators who
+// have nothing to add can still approve via a + Enter) but the article
+// is still posted so the gate decision leaves a persistent record.
+func TestApproveWithRationaleCmd_EmptyRationaleStillPosts(t *testing.T) {
+	client := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.refine", "myapp"),
+	}
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
+		return client, nil
+	})
+
+	approveCalled := false
+	cmd := approveWithRationaleCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{
+			Name:          protocol.StageRefine,
+			MessageID:     "<stage-result@honeycomb.local>",
+			GateMessageID: "<gate-slot@honeycomb.local>",
+		},
+		"", func(_ context.Context, rationale string) error {
+			approveCalled = true
+			assert.Empty(t, rationale,
+				"empty rationale must flow through to the broker so the log marker matches the article")
+			return nil
+		},
+	)
+	msg := cmd()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.Err)
+	assert.True(t, approveCalled, "empty rationale must still trigger the approve callback")
+
+	// The article still gets posted — audit trail invariant.
+	require.NotEmpty(t, client.posted(),
+		"an article must be posted even with empty rationale so every manual approval is auditable")
+	posted, err := protocol.ParseArticle(client.posted())
+	require.NoError(t, err)
+	assert.Contains(t, posted.Body, "VERDICT: PASS",
+		"body must still carry the wire signal even when rationale is empty")
+}
+
+// TestApproveWithRationaleCmd_PostFailureDoesNotCallBroker pins the
+// post-before-approve safety net: if posting fails, the broker callback
+// must NOT fire. The task stays gated so the operator can retry after
+// fixing the substrate. Symmetric with the rejection path.
+func TestApproveWithRationaleCmd_PostFailureDoesNotCallBroker(t *testing.T) {
+	client := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.refine", "myapp"),
+		postErr: errors.New("substrate down"),
+	}
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) { return client, nil })
+
+	called := false
+	approve := func(_ context.Context, _ string) error {
+		called = true
+		return nil
+	}
+	msg := approveWithRationaleCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{
+			Name:          protocol.StageRefine,
+			MessageID:     "<stage-result@honeycomb.local>",
+			GateMessageID: "<gate-slot@honeycomb.local>",
+		},
+		"rationale", approve,
+	)()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "post approval article")
+	assert.False(t, called,
+		"approve callback must NOT fire when the approval post fails — the task stays gated")
+}
+
+// TestApproveWithRationaleCmd_MissingIDsFailFast pins the pre-flight
+// guards — same defensive case the rejection path covers. No substrate
+// traffic should be attempted if the pipeline model didn't surface the
+// required Message-IDs.
+func TestApproveWithRationaleCmd_MissingIDsFailFast(t *testing.T) {
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
+		t.Fatal("dial must not be attempted when pre-flight IDs are missing")
+		return nil, nil
+	})
+
+	// Missing GateMessageID.
+	msg := approveWithRationaleCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{Name: protocol.StageRefine, MessageID: "<r@h>"},
+		"rationale", func(_ context.Context, _ string) error { return nil },
+	)()
+	require.Error(t, msg.(ToolResultMsg).Err)
+	assert.Contains(t, msg.(ToolResultMsg).Err.Error(), "gate message-id")
+
+	// Missing stage MessageID.
+	msg = approveWithRationaleCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		pipeline.StageInfo{Name: protocol.StageRefine, GateMessageID: "<g@h>"},
+		"rationale", func(_ context.Context, _ string) error { return nil },
+	)()
+	require.Error(t, msg.(ToolResultMsg).Err)
+	assert.Contains(t, msg.(ToolResultMsg).Err.Error(), "stage result message-id")
+}
