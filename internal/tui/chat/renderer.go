@@ -67,13 +67,75 @@ func (r *Renderer) RenderMarkdown(content string) string {
 	return strings.Trim(out, "\n")
 }
 
-// RenderSystemMessage returns the raw system message content. Framing
-// (vertical border + icon) is applied by frameMessage, which is called
-// from the chat model for all roles so every message is visually anchored
-// the same way. This function exists as a role-specific hook: future
-// formatting of system content (boxing, truncation) lives here.
+// SystemMessageMaxLines is the cap on how many lines of system content the
+// chat renders inline. Anything above the cap is truncated to the first
+// SystemMessageKeepLines and replaced with a footer pointing at the full
+// logs, so a burst of pipeline chatter can't drown the conversation.
+const (
+	SystemMessageMaxLines  = 12
+	SystemMessageKeepLines = 10
+	systemTruncationFooter = "... [Truncated. Use ctrl+l for full logs]"
+)
+
+// systemBoxFrameOverhead is the number of columns the frameMessage prefix
+// (vertical border + space + role icon + space) steals from the viewport
+// width when computing how wide the boxed content can be. Kept in sync with
+// the prefix assembled in frameMessage.
+const systemBoxFrameOverhead = 4
+
+// RenderSystemMessage wraps system content in a muted, rounded box and
+// truncates long payloads. The box visually quarantines pipeline chatter and
+// tool output from the conversation stream; the truncation footer points the
+// user at the logs overlay when content has been clipped. The surrounding
+// vertical-border frame (see frameMessage) is added outside this function so
+// the box sits inside the role-colored frame without double-bordering.
+//
+// This is a free function so callers without a Renderer (tests, stateless
+// paths) can still produce a boxed system message; width clamping lives on
+// the Renderer method variant below.
 func RenderSystemMessage(content string) string {
-	return content
+	return renderSystemMessage(content, 0)
+}
+
+// RenderSystemMessage on a Renderer respects the current wrap width so the
+// box never overflows the viewport. A width of 0 disables clamping, which
+// matches the free-function behaviour used by tests.
+func (r *Renderer) RenderSystemMessage(content string) string {
+	r.mu.Lock()
+	width := r.width
+	r.mu.Unlock()
+	return renderSystemMessage(content, width)
+}
+
+func renderSystemMessage(content string, outerWidth int) string {
+	lines := strings.Split(content, "\n")
+	if len(lines) > SystemMessageMaxLines {
+		kept := append([]string{}, lines[:SystemMessageKeepLines]...)
+		kept = append(kept, systemTruncationFooter)
+		lines = kept
+	}
+	boxed := strings.Join(lines, "\n")
+
+	theme := style.CurrentTheme()
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(theme.Muted).
+		Foreground(theme.Muted).
+		Padding(0, 1)
+
+	// Cap the box's outer width so the surrounding frameMessage prefix
+	// doesn't push the right edge off the viewport. The minimum width keeps
+	// the box legible (two border columns + two padding columns + one
+	// content column) under very narrow terminals.
+	if outerWidth > 0 {
+		maxBox := outerWidth - systemBoxFrameOverhead
+		if maxBox < 5 {
+			maxBox = 5
+		}
+		box = box.Width(maxBox)
+	}
+
+	return box.Render(boxed)
 }
 
 // roleGlyphs resolves the vertical border, leading icon, and color for a

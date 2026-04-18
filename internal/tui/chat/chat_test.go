@@ -311,6 +311,69 @@ func TestFrameMessage_MultiLineAlignment(t *testing.T) {
 	}
 }
 
+func TestRenderSystemMessage_Boxed(t *testing.T) {
+	style.Init()
+
+	rendered := RenderSystemMessage("hello world")
+	plain := ansi.Strip(rendered)
+
+	// A rounded box adds top and bottom border lines; the content sits
+	// between them. Assert on the corner glyphs so we know the box is
+	// actually drawn, not just a raw string pass-through.
+	assert.Contains(t, plain, "╭", "boxed system message should draw a rounded top-left corner")
+	assert.Contains(t, plain, "╰", "boxed system message should draw a rounded bottom-left corner")
+	assert.Contains(t, plain, "hello world", "boxed system message should preserve its content")
+}
+
+func TestRenderSystemMessage_TruncatesLongContent(t *testing.T) {
+	style.Init()
+
+	// Build a message with more lines than the cap so truncation kicks in.
+	var lines []string
+	for i := 0; i < SystemMessageMaxLines+5; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	rendered := RenderSystemMessage(strings.Join(lines, "\n"))
+	plain := ansi.Strip(rendered)
+
+	// The first kept lines should survive; the ones past the cap should be
+	// replaced by the truncation footer.
+	assert.Contains(t, plain, "line 0", "truncation should keep the first line")
+	assert.Contains(t, plain, fmt.Sprintf("line %d", SystemMessageKeepLines-1),
+		"truncation should keep up to SystemMessageKeepLines")
+	assert.NotContains(t, plain, fmt.Sprintf("line %d", SystemMessageMaxLines),
+		"truncation should drop lines past the cap")
+	assert.Contains(t, plain, "Truncated",
+		"truncation should surface a footer pointing at the logs")
+}
+
+func TestRenderSystemMessage_WidthClampedToRenderer(t *testing.T) {
+	style.Init()
+
+	// A Renderer narrower than the content's intrinsic width should clamp the
+	// box so the surrounding frameMessage prefix still has room on the right.
+	// The visual width of each rendered line must not exceed the Renderer's
+	// outer width minus the frame prefix overhead.
+	r := NewRenderer(40)
+	rendered := r.RenderSystemMessage(strings.Repeat("x", 200))
+	for _, line := range strings.Split(rendered, "\n") {
+		assert.LessOrEqual(t, lipgloss.Width(line), 40-1,
+			"box width should fit within renderer's outer width minus frame overhead")
+	}
+}
+
+func TestRenderSystemMessage_ShortContentNotTruncated(t *testing.T) {
+	style.Init()
+
+	// A message shorter than the cap must not gain a truncation footer.
+	rendered := RenderSystemMessage("stage started: refine")
+	plain := ansi.Strip(rendered)
+
+	assert.Contains(t, plain, "stage started: refine")
+	assert.NotContains(t, plain, "Truncated",
+		"short system messages should not be truncated")
+}
+
 func TestFrameMessage_ASCIIFallback(t *testing.T) {
 	t.Setenv("LC_ALL", "POSIX")
 	t.Setenv("LC_CTYPE", "")

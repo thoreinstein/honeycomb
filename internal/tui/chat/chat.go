@@ -332,7 +332,7 @@ func (m *Model) renderSingleMessage(msg Message) string {
 		case "user":
 			body = style.UserStyle.Render(msg.Content)
 		case "system":
-			body = RenderSystemMessage(msg.Content)
+			body = m.renderer.RenderSystemMessage(msg.Content)
 		case "coordinator":
 			body = m.renderer.RenderMarkdown(msg.Content)
 		default:
