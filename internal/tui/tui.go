@@ -877,9 +877,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			LoadingText: "Approving manual gate...",
 		})
 		m.toolPlaceholderAt = m.chat.MessageCount() - 1
+		approve := m.activeBroker.approve
 		return m, tea.Batch(
 			func() tea.Msg {
-				return ToolResultMsg{Err: m.activeBroker.approve(context.Background())}
+				if err := approve(context.Background()); err != nil {
+					return ToolResultMsg{Err: err}
+				}
+				return ToolResultMsg{Content: "Manual gate approved."}
 			},
 			m.chat.SpinnerTick(),
 		)
@@ -895,9 +899,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			LoadingText: "Rejecting manual gate...",
 		})
 		m.toolPlaceholderAt = m.chat.MessageCount() - 1
+		reject := m.activeBroker.reject
 		return m, tea.Batch(
 			func() tea.Msg {
-				return ToolResultMsg{Err: m.activeBroker.reject(context.Background())}
+				if err := reject(context.Background()); err != nil {
+					return ToolResultMsg{Err: err}
+				}
+				return ToolResultMsg{Content: "Manual gate rejected. Stage routing will apply."}
 			},
 			m.chat.SpinnerTick(),
 		)
@@ -947,6 +955,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.overlay != nil {
 			var cmd tea.Cmd
 			m.overlay, cmd = updateOverlay(m.overlay, msg)
+			return m, cmd
+		}
+
+		// Global a/r routing for manual gates. The pipeline sub-model owns
+		// the key handler — route the key there regardless of which panel
+		// has focus, so the user can approve/reject without first switching
+		// to the pipeline panel.
+		if (msg.String() == "a" || msg.String() == "r") && m.pipeline != nil && m.pipeline.ManualGateActive() {
+			var cmd tea.Cmd
+			p := *m.pipeline
+			p, cmd = p.Update(msg)
+			m.pipeline = &p
 			return m, cmd
 		}
 
@@ -1098,10 +1118,12 @@ func (m Model) deriveHints() []string {
 			hints = append(hints, "Tab: pipeline")
 		} else {
 			hints = append(hints, "Tab: chat")
-			if m.pipeline.ManualGateActive() {
-				hints = append(hints, "a: approve", "r: reject")
-			}
 		}
+	}
+	// Manual-gate hints surface regardless of which panel has focus —
+	// the root Update routes a/r to the pipeline sub-model globally.
+	if m.pipeline != nil && m.pipeline.ManualGateActive() {
+		hints = append(hints, "a: approve", "r: reject")
 	}
 	hints = append(hints,
 		"Ctrl+L: logs",

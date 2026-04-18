@@ -265,13 +265,21 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		case broker.EventGateApproved:
 			s.State = StateCompleted
 			s.GateState = GateApproved
-			s.GateMode = msg.Event.GateMode
+			// Only update GateMode when the event carries it — the broker
+			// doesn't populate GateMode on Approved/Rejected events today,
+			// so an unconditional assignment would clobber the "manual"
+			// mode set by EventGateStarted.
+			if msg.Event.GateMode != "" {
+				s.GateMode = msg.Event.GateMode
+			}
 			if msg.Event.GateMessageID != "" {
 				s.GateMessageID = msg.Event.GateMessageID
 			}
 		case broker.EventGateRejected:
 			s.GateState = GateRejected
-			s.GateMode = msg.Event.GateMode
+			if msg.Event.GateMode != "" {
+				s.GateMode = msg.Event.GateMode
+			}
 			if msg.Event.GateMessageID != "" {
 				s.GateMessageID = msg.Event.GateMessageID
 			}

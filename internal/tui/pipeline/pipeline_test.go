@@ -170,22 +170,26 @@ func TestUpdate_BrokerEventUpdatesStageState(t *testing.T) {
 			},
 		},
 		{
-			name: "EventGateApproved updates GateMode",
+			// The broker emits EventGateApproved without populating GateMode
+			// today; the prior manual mode (set by EventGateStarted) must
+			// persist so the view still knows the gate was manual.
+			name: "EventGateApproved with empty mode preserves prior manual mode",
 			setup: func(m *Model) {
 				m.stages[0].State = StateGated
 				m.stages[0].GateState = GateWaiting
 				m.stages[0].GateMode = "manual"
 			},
 			event: broker.BrokerEvent{
-				Type:      broker.EventGateApproved,
-				Stage:     protocol.StageRefine,
-				GateMode:  "manual",
+				Type:  broker.EventGateApproved,
+				Stage: protocol.StageRefine,
+				// GateMode intentionally empty — matches production broker.
 				Timestamp: now,
 			},
 			wantState: StateCompleted,
 			wantGate:  GateApproved,
 			checkExtra: func(t *testing.T, s StageInfo) {
-				assert.Equal(t, "manual", s.GateMode)
+				assert.Equal(t, "manual", s.GateMode,
+					"mode must persist when the approve event doesn't carry it")
 			},
 		},
 		{

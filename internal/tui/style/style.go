@@ -191,9 +191,9 @@ var (
 	StageSelectedStyle  lipgloss.Style
 
 	// Gate indicators.
-	GateApprovedStyle lipgloss.Style
-	GateRejectedStyle lipgloss.Style
-	GateWaitingStyle  lipgloss.Style
+	GateApprovedStyle      lipgloss.Style
+	GateRejectedStyle      lipgloss.Style
+	GateWaitingStyle       lipgloss.Style
 	GateWaitingManualStyle lipgloss.Style
 
 	// Log levels.
