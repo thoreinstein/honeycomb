@@ -754,6 +754,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Overlay dismiss: close overlay and return focus to underlying panels.
 	case overlay.OverlayDismissMsg:
+		slog.Debug("overlay dismissed",
+			"had_overlay", m.overlay != nil,
+		)
 		m.overlay = nil
 		return m, nil
 
@@ -807,12 +810,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// closed on its own.
 		resized := msg.Width != m.width || msg.Height != m.height
 		if resized {
+			hadOverlay := m.overlay != nil
 			m.width = msg.Width
 			m.height = msg.Height
 			m.recalcSizes()
 			// Dismiss overlay on a real resize — its panel was sized for
 			// the old dimensions so the user reopens at the new size.
 			m.overlay = nil
+			slog.Debug("window resized",
+				"width", m.width,
+				"height", m.height,
+				"dismissed_overlay", hadOverlay,
+			)
 		}
 		if !m.ready {
 			m.ready = true
@@ -1275,15 +1284,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Ctrl+L opens logs overlay (no-op if already showing logs).
 		if isCtrlKey(msg, 'l', 0x0c, "ctrl+l") {
+			slog.Debug("Ctrl+L handler entered",
+				"overlay_nil", m.overlay == nil,
+				"ring_nil", m.ring == nil,
+				"width", m.width,
+				"height", m.height,
+			)
 			if _, ok := m.overlay.(*overlay.LogsModel); ok {
+				slog.Debug("Ctrl+L no-op: logs overlay already active")
 				return m, nil
 			}
 			if m.ring != nil {
 				w, h := m.overlayDimensions()
 				lm := overlay.NewLogs(m.ring, w, h)
 				m.overlay = &lm
+				slog.Debug("Ctrl+L overlay assigned",
+					"overlay_w", w,
+					"overlay_h", h,
+				)
 				return m, lm.Init()
 			}
+			slog.Debug("Ctrl+L no-op: ring handler unavailable")
 			return m, nil
 		}
 
