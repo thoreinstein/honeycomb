@@ -3,36 +3,52 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/defaults"
 )
+
+// readStdin drains a command's staged stdin into a string. Tests use this to
+// verify the prompt/input actually reaches the subprocess — otherwise a
+// missing prompt would silently pass a build-command assertion that only
+// checks argv.
+func readStdin(t *testing.T, r io.Reader) string {
+	t.Helper()
+	require.NotNil(t, r, "command stdin should be wired")
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+	return string(buf)
+}
 
 func TestBuildAgentCommand_Claude(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
 	t.Run("no model", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "claude", "", promptPath, "spec input")
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "claude", "", promptPath, "spec input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "claude")
 		assert.Contains(t, cmd.Args, "-p")
 		assert.Contains(t, cmd.Args, "--system-prompt-file")
 		assert.Contains(t, cmd.Args, promptPath)
 		assert.Contains(t, cmd.Args, "--dangerously-skip-permissions")
 		assert.NotContains(t, cmd.Args, "--model")
-		assert.NotNil(t, cmd.Stdin, "claude should receive input on stdin")
+		assert.Equal(t, "spec input", readStdin(t, cmd.Stdin),
+			"claude should receive the raw input (prompt goes through --system-prompt-file)")
 	})
 
 	t.Run("with model", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "claude", "opus", promptPath, "spec input")
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "claude", "opus", promptPath, "spec input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "claude")
 		assert.Contains(t, cmd.Args, "--model")
 		assert.Contains(t, cmd.Args, "opus")
@@ -44,17 +60,21 @@ func TestBuildAgentCommand_Gemini(t *testing.T) {
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
 	t.Run("no model", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "gemini", "", promptPath, "spec input")
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "gemini", "", promptPath, "spec input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "gemini")
 		assert.Contains(t, cmd.Args, "--yolo")
 		assert.NotContains(t, cmd.Args, "--model")
-		assert.NotNil(t, cmd.Stdin, "gemini should receive combined input on stdin")
+		stdin := readStdin(t, cmd.Stdin)
+		assert.Equal(t, "test prompt\n\nspec input", stdin,
+			"gemini should receive prompt + input concatenated on stdin")
 	})
 
 	t.Run("with model", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "gemini", "pro", promptPath, "spec input")
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "gemini", "pro", promptPath, "spec input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "gemini")
 		assert.Contains(t, cmd.Args, "--model")
 		assert.Contains(t, cmd.Args, "pro")
@@ -66,17 +86,21 @@ func TestBuildAgentCommand_Codex(t *testing.T) {
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
 	t.Run("no model", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "codex", "", promptPath, "spec input")
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "codex", "", promptPath, "spec input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "codex")
 		assert.Contains(t, cmd.Args, "exec")
 		assert.NotContains(t, cmd.Args, "--model")
-		assert.NotNil(t, cmd.Stdin, "codex should receive combined input on stdin")
+		stdin := readStdin(t, cmd.Stdin)
+		assert.Equal(t, "test prompt\n\nspec input", stdin,
+			"codex should receive prompt + input concatenated on stdin")
 	})
 
 	t.Run("with model", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "codex", "gpt-4", promptPath, "spec input")
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "codex", "gpt-4", promptPath, "spec input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "codex")
 		assert.Contains(t, cmd.Args, "--model")
 		assert.Contains(t, cmd.Args, "gpt-4")
@@ -88,16 +112,19 @@ func TestBuildAgentCommand_Ollama(t *testing.T) {
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
 	t.Run("with model", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "ollama", "llama3.1:8b", promptPath, "spec input")
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "ollama", "llama3.1:8b", promptPath, "spec input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "ollama")
 		assert.Contains(t, cmd.Args, "run")
 		assert.Contains(t, cmd.Args, "llama3.1:8b")
-		assert.NotNil(t, cmd.Stdin, "ollama should receive combined input on stdin")
+		stdin := readStdin(t, cmd.Stdin)
+		assert.Equal(t, "test prompt\n\nspec input", stdin,
+			"ollama should receive prompt + input concatenated on stdin")
 	})
 
 	t.Run("no model returns error", func(t *testing.T) {
-		_, err := buildAgentCommand(context.Background(), "ollama", "", promptPath, "spec input")
+		_, _, err := buildAgentCommand(context.Background(), "ollama", "", promptPath, "spec input")
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "requires a model")
 	})
@@ -107,26 +134,50 @@ func TestBuildAgentCommand_Unknown_ReturnsError(t *testing.T) {
 	promptPath := filepath.Join(t.TempDir(), "test.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("test prompt"), 0644))
 
-	_, err := buildAgentCommand(context.Background(), "unknown-runner", "", promptPath, "spec input")
+	_, _, err := buildAgentCommand(context.Background(), "unknown-runner", "", promptPath, "spec input")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported runner")
 }
 
 func TestBuildAgentCommand_MissingPromptFile(t *testing.T) {
-	_, err := buildAgentCommand(context.Background(), "gemini", "", "/nonexistent/prompt.md", "input")
+	_, _, err := buildAgentCommand(context.Background(), "gemini", "", "/nonexistent/prompt.md", "input")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "read prompt")
 }
 
 func TestBuildAgentCommand_EmbeddedPrompt(t *testing.T) {
-	t.Run("Gemini with embedded prompt", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "gemini", "", "embedded://refine.md", "input")
+	// Load the canonical embedded prompt so assertions can check the
+	// exact content rather than a loose "not empty" signal. If this read
+	// fails the embed declaration itself is broken — surface that loudly.
+	wantPrompt, err := defaults.FS.ReadFile("prompts/refine.md")
+	require.NoError(t, err, "embedded refine.md must load for the test")
+	wantPromptStr := string(wantPrompt)
+
+	t.Run("Gemini with embedded prompt injects content on stdin", func(t *testing.T) {
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "gemini", "", "embedded://refine.md", "input")
 		require.NoError(t, err)
+		defer cleanup()
 		assert.Contains(t, cmd.Args, "gemini")
+
+		stdin := readStdin(t, cmd.Stdin)
+		// The embedded prompt must be on stdin, followed by the
+		// separator and input. Asserting on exact equality catches any
+		// regression that bypasses readPrompt() for the embedded case.
+		assert.Equal(t, wantPromptStr+"\n\ninput", stdin,
+			"gemini stdin must contain the embedded prompt followed by the input")
 	})
 
-	t.Run("Claude with embedded prompt (temp file)", func(t *testing.T) {
-		cmd, err := buildAgentCommand(context.Background(), "claude", "", "embedded://refine.md", "input")
+	t.Run("Codex with embedded prompt injects content on stdin", func(t *testing.T) {
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "codex", "", "embedded://refine.md", "input")
+		require.NoError(t, err)
+		defer cleanup()
+		stdin := readStdin(t, cmd.Stdin)
+		assert.Equal(t, wantPromptStr+"\n\ninput", stdin,
+			"codex stdin must contain the embedded prompt followed by the input")
+	})
+
+	t.Run("Claude with embedded prompt (temp file) is cleaned up", func(t *testing.T) {
+		cmd, cleanup, err := buildAgentCommand(context.Background(), "claude", "", "embedded://refine.md", "input")
 		require.NoError(t, err)
 		assert.Contains(t, cmd.Args, "claude")
 		assert.Contains(t, cmd.Args, "--system-prompt-file")
@@ -140,14 +191,25 @@ func TestBuildAgentCommand_EmbeddedPrompt(t *testing.T) {
 			}
 		}
 		require.NotEmpty(t, finalPath)
-		assert.True(t, strings.Contains(finalPath, "hc-prompt-"))
+		assert.Contains(t, finalPath, "hc-prompt-")
 
-		// Verify temp file exists and has content.
+		// Verify temp file exists and contains the exact embedded prompt.
 		_, err = os.Stat(finalPath)
-		assert.NoError(t, err)
+		require.NoError(t, err, "temp prompt must exist before cleanup runs")
 		content, err := os.ReadFile(finalPath)
-		assert.NoError(t, err)
-		assert.NotEmpty(t, content)
+		require.NoError(t, err)
+		assert.Equal(t, wantPromptStr, string(content),
+			"temp file must hold the embedded prompt content verbatim")
+
+		// Claude receives the raw input on stdin; the prompt is read via
+		// --system-prompt-file, so stdin carries only the user input.
+		assert.Equal(t, "input", readStdin(t, cmd.Stdin))
+
+		// The cleanup function must remove the staged temp file so repeated
+		// runs don't leak prompts into /tmp on the success path.
+		cleanup()
+		_, err = os.Stat(finalPath)
+		assert.True(t, os.IsNotExist(err), "cleanup should remove the staged prompt (stat err: %v)", err)
 	})
 }
 

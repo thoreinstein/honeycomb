@@ -127,11 +127,15 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		}
 		output = stripHookNoise(result)
 	} else {
-		cmd, cerr := buildAgentCommand(ctx, runner, model, promptPath, input)
+		cmd, cleanup, cerr := buildAgentCommand(ctx, runner, model, promptPath, input)
 		if cerr != nil {
 			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
 			return fmt.Errorf("build command: %w", cerr)
 		}
+		// Cleanup must run on both success and failure paths so any
+		// staged temp prompt (e.g. for claude's --system-prompt-file) is
+		// removed once the subprocess has finished reading it.
+		defer cleanup()
 		out, cerr := cmd.Output()
 		if cerr != nil {
 			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
@@ -330,35 +334,48 @@ func readPrompt(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
-// and input wired appropriately. Each runner has its own invocation pattern.
-func buildAgentCommand(ctx context.Context, runner, model, promptPath, input string) (*exec.Cmd, error) {
+// noopCleanup is a zero-cost cleanup used when a runner has no temporary
+// resources to reclaim. Returned (rather than a nil func) so callers can
+// always defer cleanup() without a nil check.
+var noopCleanup = func() {}
+
+// buildAgentCommand constructs an exec.Cmd for the given runner with the
+// prompt and input wired appropriately. Each runner has its own invocation
+// pattern. The returned cleanup function must be called after the command
+// exits (success or failure) to release any temporary files staged for the
+// runner; it is a no-op for runners that don't need staging. Callers should
+// `defer cleanup()` immediately after a successful build.
+func buildAgentCommand(ctx context.Context, runner, model, promptPath, input string) (*exec.Cmd, func(), error) {
 	switch runner {
 	case "claude":
 		finalPath := promptPath
+		cleanup := noopCleanup
 		if strings.HasPrefix(promptPath, "embedded://") {
 			tmp, err := os.CreateTemp("", "hc-prompt-*.md")
 			if err != nil {
-				return nil, fmt.Errorf("create temp prompt: %w", err)
+				return nil, noopCleanup, fmt.Errorf("create temp prompt: %w", err)
 			}
 			content, rerr := readPrompt(promptPath)
 			if rerr != nil {
 				tmp.Close()           //nolint:errcheck
 				os.Remove(tmp.Name()) //nolint:errcheck
-				return nil, rerr
+				return nil, noopCleanup, rerr
 			}
 			if _, werr := tmp.Write(content); werr != nil {
 				tmp.Close()           //nolint:errcheck
 				os.Remove(tmp.Name()) //nolint:errcheck
-				return nil, fmt.Errorf("write temp prompt: %w", werr)
+				return nil, noopCleanup, fmt.Errorf("write temp prompt: %w", werr)
 			}
 			if cerr := tmp.Close(); cerr != nil {
 				os.Remove(tmp.Name()) //nolint:errcheck
-				return nil, fmt.Errorf("close temp prompt: %w", cerr)
+				return nil, noopCleanup, fmt.Errorf("close temp prompt: %w", cerr)
 			}
 			finalPath = tmp.Name()
-			// We don't remove the temp file here because the command needs it.
-			// Since hc-agent is a short-lived process, we let the OS reap it.
+			// Capture the name for cleanup; the caller must invoke this
+			// after the command finishes so the temp file lives long enough
+			// for claude to read it via --system-prompt-file.
+			tmpName := finalPath
+			cleanup = func() { os.Remove(tmpName) } //nolint:errcheck
 		}
 		// Claude reads the prompt file itself via --system-prompt-file.
 		args := []string{
@@ -372,12 +389,12 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 		cmd := exec.CommandContext(ctx, "claude", args...)
 		cmd.Stdin = strings.NewReader(input)
 		cmd.Stderr = os.Stderr
-		return cmd, nil
+		return cmd, cleanup, nil
 
 	case "gemini":
 		prompt, err := readPrompt(promptPath)
 		if err != nil {
-			return nil, fmt.Errorf("read prompt for gemini: %w", err)
+			return nil, noopCleanup, fmt.Errorf("read prompt for gemini: %w", err)
 		}
 		combined := string(prompt) + "\n\n" + input
 		args := []string{"--yolo"}
@@ -387,12 +404,12 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 		cmd := exec.CommandContext(ctx, "gemini", args...)
 		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
-		return cmd, nil
+		return cmd, noopCleanup, nil
 
 	case "codex":
 		prompt, err := readPrompt(promptPath)
 		if err != nil {
-			return nil, fmt.Errorf("read prompt for codex: %w", err)
+			return nil, noopCleanup, fmt.Errorf("read prompt for codex: %w", err)
 		}
 		combined := string(prompt) + "\n\n" + input
 		args := []string{"exec"}
@@ -402,25 +419,25 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 		cmd := exec.CommandContext(ctx, "codex", args...)
 		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
-		return cmd, nil
+		return cmd, noopCleanup, nil
 
 	case "ollama":
 		prompt, err := readPrompt(promptPath)
 		if err != nil {
-			return nil, fmt.Errorf("read prompt for ollama: %w", err)
+			return nil, noopCleanup, fmt.Errorf("read prompt for ollama: %w", err)
 		}
 		combined := string(prompt) + "\n\n" + input
 		if model == "" {
-			return nil, fmt.Errorf("ollama runner requires a model")
+			return nil, noopCleanup, fmt.Errorf("ollama runner requires a model")
 		}
 		args := []string{"run", model}
 		cmd := exec.CommandContext(ctx, "ollama", args...)
 		cmd.Stdin = strings.NewReader(combined)
 		cmd.Stderr = os.Stderr
-		return cmd, nil
+		return cmd, noopCleanup, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported runner: %s", runner)
+		return nil, noopCleanup, fmt.Errorf("unsupported runner: %s", runner)
 	}
 }
 
