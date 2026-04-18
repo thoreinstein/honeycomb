@@ -24,6 +24,14 @@ type RunCommandMsg struct {
 // pipeline panel.
 type PipelineCommandMsg struct{}
 
+// ChangesCommandMsg is emitted when the user types /changes <text> to reject
+// the currently gated stage with actionable feedback. The Feedback field holds
+// the operator's free-text message, already trimmed; the root TUI is
+// responsible for formatting the final VERDICT: FAIL article body around it.
+type ChangesCommandMsg struct {
+	Feedback string
+}
+
 // ChatRequestMsg is emitted when the user sends a normal (non-slash-command) message.
 // The TUI root handles this by dispatching to the coordinator LLM.
 type ChatRequestMsg struct {
@@ -127,7 +135,7 @@ func hintText() string {
 	if !style.SupportsUTF8() {
 		sep = " . "
 	}
-	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "ctrl+l logs" + sep + "ctrl+s status"
+	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status"
 }
 
 // New creates a new chat Model with a focused textarea and empty viewport.
@@ -429,6 +437,20 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					return m, func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
 				case "/pipeline":
 					return m, func() tea.Msg { return PipelineCommandMsg{} }
+				case "/changes":
+					// The feedback body must carry some content — an empty
+					// rejection would give the retry agent nothing to act on.
+					// TrimSpace first so "/changes    " still fails fast,
+					// then preserve any internal whitespace the operator
+					// typed.
+					feedback := strings.TrimSpace(strings.TrimPrefix(input, "/changes"))
+					if feedback == "" {
+						m = m.AddMessage(Message{
+							Role: "system", Content: "usage: /changes <feedback text>", Time: time.Now(),
+						})
+						return m, nil
+					}
+					return m, func() tea.Msg { return ChangesCommandMsg{Feedback: feedback} }
 				default:
 					m = m.AddMessage(Message{
 						Role: "system", Content: "unknown command: " + parts[0], Time: time.Now(),

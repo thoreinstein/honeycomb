@@ -54,6 +54,73 @@ func TestUpdate_RunCommandNoArgs(t *testing.T) {
 	assert.Contains(t, m.messages[1].Content, "usage: /run")
 }
 
+func TestUpdate_ChangesCommand(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/changes please tighten the spec scope")
+
+	m, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd, "should return a command for /changes")
+	msg := cmd()
+	changesMsg, ok := msg.(ChangesCommandMsg)
+	require.True(t, ok, "cmd should produce a ChangesCommandMsg, got %T", msg)
+	assert.Equal(t, "please tighten the spec scope", changesMsg.Feedback,
+		"feedback should carry the free-text argument verbatim (minus the command prefix)")
+
+	// The user's input should appear in messages.
+	require.NotEmpty(t, m.messages)
+	assert.Equal(t, "/changes please tighten the spec scope", m.messages[0].Content)
+	assert.Equal(t, "user", m.messages[0].Role)
+}
+
+func TestUpdate_ChangesCommandNoArgs(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/changes")
+
+	m, cmd := m.Update(enterKey())
+
+	assert.Nil(t, cmd, "should not return a command for /changes without feedback")
+
+	// Should have user message and system usage message.
+	require.Len(t, m.messages, 2)
+	assert.Equal(t, "user", m.messages[0].Role)
+	assert.Equal(t, "/changes", m.messages[0].Content)
+	assert.Equal(t, "system", m.messages[1].Role)
+	assert.Contains(t, m.messages[1].Content, "usage: /changes")
+}
+
+func TestUpdate_ChangesCommandWhitespaceOnly(t *testing.T) {
+	// Whitespace-only arguments should be treated the same as missing args —
+	// the retry agent would otherwise receive a blank feedback block, which
+	// is worse than surfacing the usage hint to the operator.
+	m := New()
+	m.textarea.SetValue("/changes    ")
+
+	m, cmd := m.Update(enterKey())
+
+	assert.Nil(t, cmd, "whitespace-only feedback should not emit a command")
+	require.Len(t, m.messages, 2)
+	assert.Contains(t, m.messages[1].Content, "usage: /changes")
+}
+
+func TestUpdate_ChangesCommandPreservesInternalWhitespace(t *testing.T) {
+	// Multiple spaces between words in the feedback body are operator
+	// intent, not stray input — a regression that collapses them via
+	// strings.Fields would destroy readable formatting in the posted
+	// article.
+	m := New()
+	m.textarea.SetValue("/changes  tighten    the  spec")
+
+	_, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd)
+	msg := cmd()
+	changesMsg, ok := msg.(ChangesCommandMsg)
+	require.True(t, ok)
+	assert.Equal(t, "tighten    the  spec", changesMsg.Feedback,
+		"internal whitespace in the feedback body must be preserved")
+}
+
 func TestUpdate_PipelineCommand(t *testing.T) {
 	m := New()
 	m.textarea.SetValue("/pipeline")
