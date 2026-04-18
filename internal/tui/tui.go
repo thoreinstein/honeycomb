@@ -635,6 +635,35 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// isCtrlKey reports whether a key-press event represents the given
+// Ctrl+<letter> combination. Different terminal emulators and bubbletea
+// transport paths populate tea.KeyPressMsg differently — some set Text so
+// String() resolves to "ctrl+l", some set Mod+Code with no Text, and some
+// deliver the raw ASCII control byte in Code with neither Mod nor Text.
+// A single String() check misses the latter two cases, so this matcher
+// accepts any of the three representations:
+//
+//  1. msg.String() == str (Text populated, or Mod+Code round-trips through
+//     Keystroke() to the same literal)
+//  2. msg.Mod carries ModCtrl and Code carries the lowercase letter
+//  3. msg.Code carries the raw ASCII control byte (e.g. 0x0c for Ctrl+L)
+//
+// The letter argument is the lowercase rune ('l', 's', 'c'); rawCode is the
+// matching control byte (0x0c, 0x13, 0x03); str is the canonical stringified
+// form ("ctrl+l", "ctrl+s", "ctrl+c") used for the fast path.
+func isCtrlKey(msg tea.KeyPressMsg, letter rune, rawCode rune, str string) bool {
+	if msg.String() == str {
+		return true
+	}
+	if msg.Mod.Contains(tea.ModCtrl) && msg.Code == letter {
+		return true
+	}
+	if msg.Code == rawCode {
+		return true
+	}
+	return false
+}
+
 // Update handles messages.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -1036,7 +1065,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		// Ctrl+C always quits, regardless of overlay state.
 		// Cancel any running pipeline so the broker goroutine exits.
-		if msg.String() == "ctrl+c" {
+		if isCtrlKey(msg, 'c', 0x03, "ctrl+c") {
 			if m.cancelChat != nil {
 				m.cancelChat()
 			}
@@ -1047,7 +1076,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Ctrl+L opens logs overlay (no-op if already showing logs).
-		if msg.String() == "ctrl+l" {
+		if isCtrlKey(msg, 'l', 0x0c, "ctrl+l") {
 			if _, ok := m.overlay.(*overlay.LogsModel); ok {
 				return m, nil
 			}
@@ -1061,7 +1090,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Ctrl+S opens status overlay (no-op if already showing status or no manager).
-		if msg.String() == "ctrl+s" {
+		if isCtrlKey(msg, 's', 0x13, "ctrl+s") {
 			if _, ok := m.overlay.(*overlay.StatusModel); ok {
 				return m, nil
 			}

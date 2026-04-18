@@ -11,10 +11,12 @@ import (
 	"github.com/theappiary/honeycomb/internal/tui/overlay"
 )
 
-// ctrlLKey returns a tea.KeyPressMsg whose String() resolves to "ctrl+l".
-// The TUI's overlay trigger branches on msg.String(), which returns the Text
-// field verbatim when non-empty.
-func ctrlLKey() tea.KeyPressMsg { return tea.KeyPressMsg{Text: "ctrl+l"} }
+// ctrlLKey returns a tea.KeyPressMsg shaped like what bubbletea v2 actually
+// emits for Ctrl+L on a typical terminal — Mod carries ModCtrl and Code
+// carries the lowercase letter. The defensive matcher in Update branches on
+// Mod/Code as well as String(), so this is the realistic production shape
+// rather than the synthetic Text-populated form the earlier tests used.
+func ctrlLKey() tea.KeyPressMsg { return tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'l'} }
 
 func TestCtrlL_Repro(t *testing.T) {
 	ring := log.NewRingHandler(nil, 100)
