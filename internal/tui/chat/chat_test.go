@@ -838,8 +838,8 @@ func TestView_HintFooterPresent(t *testing.T) {
 	m = m.SetSize(80, 20)
 	// Strip ANSI so we can assert on visible text without fighting color codes.
 	plain := ansi.Strip(m.View())
-	assert.Contains(t, plain, "tab: chat/pipeline/events",
-		"hint footer should name the three-panel focus cycle so users discover the events log")
+	assert.Contains(t, plain, "tab: switch panel",
+		"hint footer should advertise the Tab keybinding with a size-agnostic label — the contextual next-target hint lives in the root statusbar")
 	assert.Contains(t, plain, "/run",
 		"hint footer should advertise the /run command")
 }
@@ -911,14 +911,19 @@ func TestHintText_LocaleFallback(t *testing.T) {
 		assert.Contains(t, hintText(), " . /run",
 			"POSIX locale should use ASCII period separator")
 	})
-	t.Run("names the three-panel cycle", func(t *testing.T) {
-		// Guard the user-facing contract: the footer should enumerate the
-		// three panels so the events log is discoverable without docs.
+	t.Run("uses size-agnostic Tab label", func(t *testing.T) {
+		// Guard against regressing to a hardcoded enumeration of panels —
+		// the number of reachable panels depends on terminal size, so the
+		// chat footer stays non-committal and the root statusbar names the
+		// specific next target (via deriveHints).
 		t.Setenv("LC_ALL", "en_US.UTF-8")
 		t.Setenv("LC_CTYPE", "")
 		t.Setenv("LANG", "")
-		assert.Contains(t, hintText(), "tab: chat/pipeline/events",
-			"hint text should enumerate the focus cycle's three panels")
+		hint := hintText()
+		assert.Contains(t, hint, "tab: switch panel",
+			"hint text should advertise a size-agnostic Tab label")
+		assert.NotContains(t, hint, "chat/pipeline/events",
+			"hint text must not hardcode the three-panel cycle — that would lie on short terminals where events is hidden")
 	})
 }
 

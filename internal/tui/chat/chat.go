@@ -118,15 +118,16 @@ func spinnerByName(name string) spinner.Spinner {
 // non-UTF-8 locales, symmetric with promptGlyph's fallback so the whole
 // bottom row stays legible under minimal locales.
 //
-// The "tab: chat/pipeline/events" wording names the three-panel cycle rather
-// than a vague "switch panel" so users discover the events log without
-// having to tab into it blind.
+// The Tab wording stays non-committal ("switch panel") because the number of
+// reachable panels depends on terminal size — the events panel drops out
+// below minEventsSplitHeight. The root model's contextual statusbar hint
+// (deriveHints) names the specific next target.
 func hintText() string {
 	sep := " · "
 	if !style.SupportsUTF8() {
 		sep = " . "
 	}
-	return "tab: chat/pipeline/events" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "ctrl+l logs" + sep + "ctrl+s status"
+	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "ctrl+l logs" + sep + "ctrl+s status"
 }
 
 // New creates a new chat Model with a focused textarea and empty viewport.
