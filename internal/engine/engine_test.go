@@ -468,6 +468,28 @@ func TestConvertPipeline_EmbeddedPromptFallback(t *testing.T) {
 	assert.Equal(t, "embedded://refine.md", pc.Stages["a"].Prompt)
 }
 
+// TestConvertPipeline_WindowsSeparatorsMatchLayout guards the Windows-authored
+// path case: resolvePrompt normalizes backslashes to forward slashes before
+// both the layout comparison and the basename extraction. Without using
+// path.Base on the normalized form, filepath.Base on non-Windows would keep
+// the entire string as the basename and the embedded fallback would never
+// trigger for a Windows-formatted TOML path.
+func TestConvertPipeline_WindowsSeparatorsMatchLayout(t *testing.T) {
+	pt := &pipelineTOML{
+		Pipeline: pipelineSection{Entry: "a"},
+		Defaults: defaultsSection{Runner: "claude"},
+		Stages: map[string]stageTOML{
+			"a": {Prompt: `.honeycomb\prompts\refine.md`},
+		},
+	}
+
+	pc, err := convertPipeline(pt, t.TempDir())
+	require.NoError(t, err)
+
+	assert.Equal(t, "embedded://refine.md", pc.Stages["a"].Prompt,
+		"Windows-style separators must still resolve to the canonical embedded prompt")
+}
+
 // TestConvertPipeline_CustomPathDoesNotFallBackToEmbedded guards against the
 // earlier basename-only fallback bug: a user-defined prompt path outside the
 // conventional .honeycomb/prompts/ layout must NOT silently resolve to an

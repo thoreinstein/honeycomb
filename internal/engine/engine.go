@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	slashpath "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -95,10 +96,20 @@ func resolvePrompt(path string, rootDir string) string {
 	}
 
 	// Not on disk. Only fall back to an embedded default when the caller
-	// referenced the conventional per-repo layout. Normalize to forward
-	// slashes so Windows-style separators in TOML resolve the same way.
-	base := filepath.Base(path)
-	if filepath.ToSlash(path) == defaultPromptDir+"/"+base {
+	// referenced the conventional per-repo layout.
+	//
+	// Normalize explicitly to forward slashes regardless of OS. filepath.ToSlash
+	// only rewrites the host separator, so a Windows-authored TOML like
+	// ".honeycomb\prompts\refine.md" stays unchanged on macOS/Linux and
+	// would never match the defaultPromptDir comparison. Using
+	// strings.ReplaceAll on both the layout and basename operations keeps
+	// behavior consistent cross-OS. slashpath.Base must run on the same
+	// normalized value — filepath.Base on non-Windows treats "\" as a
+	// regular character and would return the whole string for a
+	// backslash-separated entry.
+	normalized := strings.ReplaceAll(path, `\`, "/")
+	base := slashpath.Base(normalized)
+	if normalized == defaultPromptDir+"/"+base {
 		embeddedPath := "prompts/" + base
 		// fs.Stat rather than FS.Open so we don't leak a file handle for a
 		// presence check.

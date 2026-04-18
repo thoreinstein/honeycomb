@@ -179,6 +179,11 @@ func TestBuildAgentCommand_EmbeddedPrompt(t *testing.T) {
 	t.Run("Claude with embedded prompt (temp file) is cleaned up", func(t *testing.T) {
 		cmd, cleanup, err := buildAgentCommand(context.Background(), "claude", "", "embedded://refine.md", "input")
 		require.NoError(t, err)
+		// Register cleanup with t.Cleanup so the temp prompt is removed
+		// even if a later assertion fails. The explicit cleanup() call at
+		// the end still runs so we can assert the file was removed — a
+		// double-remove is a no-op.
+		t.Cleanup(cleanup)
 		assert.Contains(t, cmd.Args, "claude")
 		assert.Contains(t, cmd.Args, "--system-prompt-file")
 
