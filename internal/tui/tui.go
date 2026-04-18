@@ -990,10 +990,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// (auto-approve, etc.) don't need this — only "manual" requires
 		// operator input.
 		if msg.Event.Type == broker.EventGateStarted && msg.Event.GateMode == "manual" {
+			// Fallback to ASCII "->" on non-UTF-8 locales so the prompt
+			// stays legible — consistent with the chat hint footer's
+			// glyph handling (see chat.hintText).
+			arrow := "→"
+			if !style.SupportsUTF8() {
+				arrow = "->"
+			}
+			// Prefer the event's Timestamp so the chat message aligns
+			// with the gate-start time the broker recorded; only fall
+			// back to time.Now() if the event didn't carry a timestamp.
+			ts := msg.Event.Timestamp
+			if ts.IsZero() {
+				ts = time.Now()
+			}
 			m.chat = m.chat.AddMessage(chat.Message{
 				Role:    "system",
-				Content: fmt.Sprintf("Gate waiting for approval on %s. Type yes/no or use Tab → a/r.", string(msg.Event.Stage)),
-				Time:    time.Now(),
+				Content: fmt.Sprintf("Gate waiting for approval on %s. Type yes/no or use Tab %s a/r.", string(msg.Event.Stage), arrow),
+				Time:    ts,
 			})
 		}
 		// Route stage progress to the Events Log panel instead of chat so
