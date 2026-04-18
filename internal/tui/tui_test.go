@@ -71,6 +71,7 @@ func TestTab_SwitchesFocusAndUpdatesChildBorders(t *testing.T) {
 	// Precondition: chat owns focus so its border renders focused.
 	assert.True(t, m.chat.Focused(), "chat should start focused after attachPipeline")
 	assert.False(t, m.pipeline.Focused(), "pipeline should start unfocused")
+	assert.False(t, m.events.Focused(), "events should start unfocused")
 
 	// First tab: focus moves to pipeline.
 	next, _ := m.Update(tabKey())
@@ -78,13 +79,53 @@ func TestTab_SwitchesFocusAndUpdatesChildBorders(t *testing.T) {
 	assert.Equal(t, FocusPipeline, m.focus)
 	assert.False(t, m.chat.Focused(), "chat should be blurred after tab to pipeline")
 	assert.True(t, m.pipeline.Focused(), "pipeline should be focused after tab")
+	assert.False(t, m.events.Focused(), "events should remain unfocused after tab to pipeline")
 
-	// Second tab: focus returns to chat.
+	// Second tab: focus moves to events (sizeModel terminal is tall enough
+	// for the vertical split).
+	next, _ = m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusEvents, m.focus, "second tab should land on events when the vertical split is active")
+	assert.False(t, m.pipeline.Focused(), "pipeline should be blurred after tab to events")
+	assert.True(t, m.events.Focused(), "events should be focused after tab from pipeline")
+
+	// Third tab: focus wraps back to chat.
 	next, _ = m.Update(tabKey())
 	m = asModel(t, next)
 	assert.Equal(t, FocusChat, m.focus)
-	assert.True(t, m.chat.Focused(), "chat should be focused after tab back")
-	assert.False(t, m.pipeline.Focused(), "pipeline should be blurred after tab back")
+	assert.True(t, m.chat.Focused(), "chat should be focused after wrapping back")
+	assert.False(t, m.events.Focused(), "events should be blurred after wrapping back to chat")
+}
+
+// TestTab_CollapsesToTwoPanelsWhenShort is the regression guard for the
+// vertical-split collapse: when the main workspace has room for chat +
+// pipeline but not for the events log, Tab must cycle only chat ↔ pipeline
+// so focus never stops on an off-screen panel.
+func TestTab_CollapsesToTwoPanelsWhenShort(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+	// Width is wide enough for the horizontal split; height is below
+	// minEventsSplitHeight so the events panel is hidden.
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 6})
+	m = asModel(t, updated)
+
+	require.True(t, m.canSplit(), "precondition: chat + pipeline should still split horizontally")
+	mainHeight := m.height - m.statusbar.Height()
+	require.False(t, m.canSplitEvents(mainHeight),
+		"precondition: events panel should be hidden when the workspace is too short")
+
+	// Tab: chat → pipeline.
+	next, _ := m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusPipeline, m.focus)
+
+	// Tab: pipeline → chat (skip events because it's hidden).
+	next, _ = m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusChat, m.focus,
+		"Tab must wrap straight to chat when the events panel is off screen")
+	assert.False(t, m.events.Focused(),
+		"events panel must stay blurred when it's off screen")
 }
 
 func TestTab_NoOpWhenPipelineHidden(t *testing.T) {
@@ -346,12 +387,44 @@ func TestDeriveHints_WithPipeline_TabHintReflectsFocus(t *testing.T) {
 	assert.Contains(t, m.deriveHints(), "Tab: pipeline",
 		"Tab hint should advertise pipeline as the target when chat is focused")
 
-	// After tabbing, the hint flips to describe where Tab will go next.
+	// After tabbing into pipeline, the hint should advertise the next target
+	// in the three-panel cycle — events — since sizeModel uses a tall
+	// terminal where the vertical split is active.
 	next, _ := m.Update(tabKey())
 	m = asModel(t, next)
 	assert.Equal(t, FocusPipeline, m.focus)
-	assert.Contains(t, m.deriveHints(), "Tab: chat",
-		"Tab hint should advertise chat as the target when pipeline is focused")
+	assert.Contains(t, m.deriveHints(), "Tab: events",
+		"Tab hint should advertise events as the next target when pipeline is focused and the split is active")
+
+	// One more tab: events focused — Tab wraps back to chat.
+	next, _ = m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusEvents, m.focus)
+	hints := m.deriveHints()
+	assert.Contains(t, hints, "Tab: chat",
+		"Tab hint should advertise chat as the target when events is focused")
+	assert.Contains(t, hints, "j/k: scroll",
+		"scroll-key hint should appear while events has focus")
+}
+
+// TestDeriveHints_CollapsedEventsSkipsEventsTarget pins the collapsed Tab
+// target when the events panel is hidden: pipeline → chat, not pipeline →
+// events. Without this, a user on a short terminal would see a lying hint.
+func TestDeriveHints_CollapsedEventsSkipsEventsTarget(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 6})
+	m = asModel(t, updated)
+
+	next, _ := m.Update(tabKey())
+	m = asModel(t, next)
+	require.Equal(t, FocusPipeline, m.focus)
+
+	hints := m.deriveHints()
+	assert.Contains(t, hints, "Tab: chat",
+		"with the events panel hidden, pipeline-focused hint should advertise chat as the Tab target")
+	assert.NotContains(t, hints, "Tab: events",
+		"Tab hint must not claim events is reachable when the events panel is off screen")
 }
 
 func TestDeriveHints_OverlayActive_ShowsEsc(t *testing.T) {

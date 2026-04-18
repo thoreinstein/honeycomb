@@ -17,6 +17,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
+	"github.com/theappiary/honeycomb/internal/tui/events"
 	"github.com/theappiary/honeycomb/internal/tui/overlay"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 	"github.com/theappiary/honeycomb/internal/tui/statusbar"
@@ -132,6 +133,7 @@ type Focus int
 const (
 	FocusChat Focus = iota
 	FocusPipeline
+	FocusEvents
 )
 
 // Model is the root TUI model. It owns the chat sub-model and an optional
@@ -139,6 +141,7 @@ const (
 type Model struct {
 	chat              chat.Model
 	pipeline          *pipeline.Model // pipeline state, retained even when dismissed
+	events            events.Model    // append-only broker events log
 	pipeVisible       bool            // true if the pipeline panel is shown in View
 	focus             Focus
 	width             int
@@ -166,6 +169,7 @@ type Model struct {
 func New() Model {
 	return Model{
 		chat:              chat.New(),
+		events:            events.New(),
 		chatPlaceholderAt: -1,
 		toolPlaceholderAt: -1,
 		statusbar:         statusbar.New(),
@@ -180,6 +184,7 @@ func New() Model {
 func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter, coordinatorModel string) Model {
 	return Model{
 		chat:              chat.New(),
+		events:            events.New(),
 		ring:              ring,
 		subMgr:            mgr,
 		setupPipeline:     setupFn,
@@ -492,6 +497,46 @@ func brokerEventLoadingText(e broker.BrokerEvent) string {
 	}
 }
 
+// minEventsSplitHeight is the smallest main-workspace height at which the
+// pipeline column can be split vertically into pipeline + events panels
+// without either panel rendering illegibly. Each panel needs border (2) plus
+// a header (2 for the events panel, 2 for pipeline) plus at least one row of
+// content, so ~10 rows is the floor. Below this we collapse back to a
+// pipeline-only column and route events elsewhere (the events panel still
+// holds its accumulated log; it just isn't rendered until the terminal grows
+// tall enough to show it again).
+const minEventsSplitHeight = 10
+
+// canSplitEvents reports whether the pipeline column can be split vertically
+// to show both the pipeline overview and the events log. This is a stricter
+// gate than canSplit — it additionally requires enough vertical room for
+// both panels to carry a header, border, and viewport content.
+func (m Model) canSplitEvents(mainHeight int) bool {
+	return m.canSplit() && mainHeight >= minEventsSplitHeight
+}
+
+// eventsHeights returns the pipeline and events panel heights when the
+// pipeline column is split vertically. The events panel is capped at the
+// upper half so tall pipelines with many stages still have room to breathe;
+// the pipeline takes the remainder so its header + stage list never clip.
+//
+// The two heights always sum to mainHeight — the shared border columns form
+// the seam between them exactly like the chat/pipeline horizontal split.
+func eventsHeights(mainHeight int) (pipelineH, eventsH int) {
+	eventsH = mainHeight / 2
+	// Keep the events panel between 4 rows (legible min) and half the column
+	// so pipeline details aren't squeezed on taller terminals.
+	if eventsH < 4 {
+		eventsH = 4
+	}
+	pipelineH = mainHeight - eventsH
+	if pipelineH < 1 {
+		pipelineH = 1
+		eventsH = mainHeight - pipelineH
+	}
+	return
+}
+
 // recalcSizes sets child model sizes based on current dimensions and whether
 // the pipeline panel is visible. Focus state is reconciled alongside sizing so
 // the borders stay consistent with m.focus after every window-size or
@@ -514,20 +559,79 @@ func (m *Model) recalcSizes() {
 		// Pipeline hidden, missing, or terminal too narrow — chat owns the
 		// full width. Force focus back to chat so keystrokes don't continue
 		// routing to an invisible pipeline panel, and blur the pipeline
-		// sub-model (if any) so it doesn't retain focused-border state when
-		// the terminal is later widened.
+		// and events sub-models so they don't retain focused-border state
+		// when the terminal is later widened.
 		m.focus = FocusChat
 		if m.pipeline != nil {
 			p := m.pipeline.SetFocus(false)
 			m.pipeline = &p
 		}
+		m.events = m.events.SetFocus(false)
 		m.chat = m.chat.SetSize(m.width, mainHeight).SetFocus(true)
 		return
 	}
 	cw, pw := m.splitWidths()
 	m.chat = m.chat.SetSize(cw, mainHeight).SetFocus(m.focus == FocusChat)
-	p := m.pipeline.SetSize(pw, mainHeight).SetFocus(m.focus == FocusPipeline)
-	m.pipeline = &p
+
+	// Split the pipeline column vertically when the terminal has room for
+	// both the pipeline overview and the events log. Below minEventsSplitHeight
+	// the events panel is hidden (but still holds its accumulated log) and the
+	// pipeline takes the full column — same pattern as the horizontal collapse.
+	if m.canSplitEvents(mainHeight) {
+		pipelineH, eventsH := eventsHeights(mainHeight)
+		p := m.pipeline.SetSize(pw, pipelineH).SetFocus(m.focus == FocusPipeline)
+		m.pipeline = &p
+		m.events = m.events.SetSize(pw, eventsH).SetFocus(m.focus == FocusEvents)
+	} else {
+		// Events panel doesn't fit — snap focus off it so Tab doesn't drop
+		// into an invisible panel, and let the pipeline own the full column.
+		if m.focus == FocusEvents {
+			m.focus = FocusPipeline
+		}
+		p := m.pipeline.SetSize(pw, mainHeight).SetFocus(m.focus == FocusPipeline)
+		m.pipeline = &p
+		m.events = m.events.SetFocus(false)
+	}
+}
+
+// cycleFocus advances keyboard focus to the next visible panel and returns
+// the updated model plus any cursor-blink command the newly-focused panel
+// produces. The cycle order is Chat → Pipeline → Events → Chat; Events is
+// skipped when eventsVisible is false so the focus ring never stops on an
+// off-screen panel.
+//
+// Each branch reconciles the three sub-models' focus flags so only one
+// renders the focused border at a time.
+func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
+	switch m.focus {
+	case FocusChat:
+		m.focus = FocusPipeline
+		m.chat.Blur()
+		p := m.pipeline.SetFocus(true)
+		m.pipeline = &p
+		m.events = m.events.SetFocus(false)
+		return m, nil
+	case FocusPipeline:
+		if eventsVisible {
+			m.focus = FocusEvents
+			p := m.pipeline.SetFocus(false)
+			m.pipeline = &p
+			m.events = m.events.SetFocus(true)
+			return m, nil
+		}
+		// Events not visible — wrap straight back to chat.
+		m.focus = FocusChat
+		cmd := m.chat.Focus()
+		p := m.pipeline.SetFocus(false)
+		m.pipeline = &p
+		return m, cmd
+	case FocusEvents:
+		m.focus = FocusChat
+		cmd := m.chat.Focus()
+		m.events = m.events.SetFocus(false)
+		return m, cmd
+	}
+	return m, nil
 }
 
 // Update handles messages.
@@ -982,23 +1086,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// surface the shortcut only in that focus state.
 		switch msg.String() {
 		case "tab":
-			// Tab only toggles focus when both panels are actually visible.
-			// canSplit() gates on pipeVisible, pipeline != nil, AND terminal
-			// width — so a narrow terminal that collapsed to chat-only won't
-			// let Tab silently shift focus into an invisible pipeline pane.
+			// Tab only toggles focus when at least the chat + pipeline split
+			// is on screen. canSplit() gates on pipeVisible, pipeline != nil,
+			// AND terminal width — so a narrow terminal that collapsed to
+			// chat-only won't let Tab silently shift focus into an invisible
+			// pipeline pane. When the events panel is also visible, Tab
+			// cycles Chat → Pipeline → Events → Chat.
 			if m.canSplit() {
-				if m.focus == FocusChat {
-					m.focus = FocusPipeline
-					m.chat.Blur()
-					p := m.pipeline.SetFocus(true)
-					m.pipeline = &p
-					return m, nil
+				mainHeight := m.height - m.statusbar.Height()
+				if mainHeight < 1 {
+					mainHeight = 1
 				}
-				m.focus = FocusChat
-				cmd := m.chat.Focus()
-				p := m.pipeline.SetFocus(false)
-				m.pipeline = &p
-				return m, cmd
+				eventsVisible := m.canSplitEvents(mainHeight)
+				return m.cycleFocus(eventsVisible)
 			}
 		}
 
@@ -1012,6 +1112,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			p, cmd = p.Update(msg)
 			m.pipeline = &p
 			return m, cmd
+		}
+		// Events panel is only a keystroke target when it's actually on
+		// screen — the vertical-split gate also checks main-workspace height.
+		if m.focus == FocusEvents {
+			mainHeight := m.height - m.statusbar.Height()
+			if mainHeight < 1 {
+				mainHeight = 1
+			}
+			if m.canSplitEvents(mainHeight) {
+				var cmd tea.Cmd
+				m.events, cmd = m.events.Update(msg)
+				return m, cmd
+			}
 		}
 	}
 
@@ -1121,12 +1234,24 @@ func (m Model) deriveHints() []string {
 	var hints []string
 	// Tab only does something meaningful when both panels are actually on
 	// screen. canSplit() also checks terminal width, so a narrow terminal
-	// that collapsed to chat-only won't advertise a no-op Tab hint.
+	// that collapsed to chat-only won't advertise a no-op Tab hint. When
+	// the events panel is also visible, Tab cycles Chat → Pipeline → Events
+	// → Chat, so the hint describes the next target in that cycle.
 	if m.canSplit() {
-		if m.focus == FocusChat {
+		mainHeight := m.height - m.statusbar.Height()
+		if mainHeight < 1 {
+			mainHeight = 1
+		}
+		eventsVisible := m.canSplitEvents(mainHeight)
+		switch m.focus {
+		case FocusChat:
 			hints = append(hints, "Tab: pipeline")
-		} else {
-			hints = append(hints, "Tab: chat")
+		case FocusPipeline:
+			if eventsVisible {
+				hints = append(hints, "Tab: events")
+			} else {
+				hints = append(hints, "Tab: chat")
+			}
 			// a/r only fire through the pipeline sub-model's handler, so
 			// advertise the shortcut only when the pipeline panel is focused —
 			// otherwise the letters would look actionable while actually
@@ -1134,6 +1259,8 @@ func (m Model) deriveHints() []string {
 			if m.pipeline != nil && m.pipeline.ManualGateActive() {
 				hints = append(hints, "a: approve", "r: reject")
 			}
+		case FocusEvents:
+			hints = append(hints, "Tab: chat", "j/k: scroll")
 		}
 	}
 	hints = append(hints,
@@ -1217,9 +1344,16 @@ func (m Model) View() tea.View {
 	content := "loading..."
 	if m.ready {
 		if m.canSplit() {
-			// Each child renders its own rounded border — join directly and
-			// the adjacent border columns form the visual seam between panels.
-			content = lipgloss.JoinHorizontal(lipgloss.Top, m.chat.View(), m.pipeline.View())
+			// Pipeline column may split vertically into pipeline + events log
+			// when the workspace has room. Each child renders its own rounded
+			// border so the adjacent border rows/columns form the visual seam.
+			var rightCol string
+			if m.canSplitEvents(workspaceHeight) {
+				rightCol = lipgloss.JoinVertical(lipgloss.Left, m.pipeline.View(), m.events.View())
+			} else {
+				rightCol = m.pipeline.View()
+			}
+			content = lipgloss.JoinHorizontal(lipgloss.Top, m.chat.View(), rightCol)
 		} else {
 			content = m.chat.View()
 		}
