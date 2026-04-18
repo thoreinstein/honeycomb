@@ -495,8 +495,15 @@ func (m *Model) recalcSizes() {
 
 	if !m.canSplit() {
 		// Pipeline hidden, missing, or terminal too narrow — chat owns the
-		// full width. The pipeline model (if any) retains its own focus/size
-		// state so it can be re-shown later without reset.
+		// full width. Force focus back to chat so keystrokes don't continue
+		// routing to an invisible pipeline panel, and blur the pipeline
+		// sub-model (if any) so it doesn't retain focused-border state when
+		// the terminal is later widened.
+		m.focus = FocusChat
+		if m.pipeline != nil {
+			p := m.pipeline.SetFocus(false)
+			m.pipeline = &p
+		}
 		m.chat = m.chat.SetSize(m.width, mainHeight).SetFocus(true)
 		return
 	}
@@ -883,7 +890,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Normal key handling (no overlay active).
 		switch msg.String() {
 		case "tab":
-			if m.pipeVisible && m.pipeline != nil {
+			// Tab only toggles focus when both panels are actually visible.
+			// canSplit() gates on pipeVisible, pipeline != nil, AND terminal
+			// width — so a narrow terminal that collapsed to chat-only won't
+			// let Tab silently shift focus into an invisible pipeline pane.
+			if m.canSplit() {
 				if m.focus == FocusChat {
 					m.focus = FocusPipeline
 					m.chat.Blur()
@@ -899,8 +910,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Route to focused model.
-		if m.focus == FocusPipeline && m.pipeVisible && m.pipeline != nil {
+		// Route to focused model. Guard on canSplit() rather than pipeVisible
+		// alone: if the terminal shrank below minSplitWidth the pipeline
+		// panel is not on screen, and keystrokes must fall through to chat
+		// regardless of the stored focus value.
+		if m.focus == FocusPipeline && m.canSplit() {
 			var cmd tea.Cmd
 			p := *m.pipeline
 			p, cmd = p.Update(msg)
@@ -1013,8 +1027,10 @@ func (m Model) deriveHints() []string {
 	}
 
 	var hints []string
-	// Tab only does something meaningful when both panels are visible.
-	if m.pipeVisible && m.pipeline != nil {
+	// Tab only does something meaningful when both panels are actually on
+	// screen. canSplit() also checks terminal width, so a narrow terminal
+	// that collapsed to chat-only won't advertise a no-op Tab hint.
+	if m.canSplit() {
 		if m.focus == FocusChat {
 			hints = append(hints, "Tab: pipeline")
 		} else {

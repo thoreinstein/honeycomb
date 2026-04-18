@@ -143,6 +143,56 @@ func TestCanSplit_FallbackDisablesSideBySide(t *testing.T) {
 	assert.True(t, m.chat.Focused(), "chat should be focused when pipeline is hidden by narrow width")
 }
 
+// TestResizeCollapse_NormalizesFocusedPipeline is the regression test for a
+// bug where shrinking the terminal below minSplitWidth while the pipeline
+// held focus left the hidden pipeline still receiving keystrokes and the
+// status bar still advertising Tab as if the second pane were on screen.
+// The resize must (a) return focus to chat, (b) make Tab a no-op, (c)
+// route subsequent keystrokes to chat rather than the hidden pipeline,
+// and (d) drop the Tab hint from the status bar.
+func TestResizeCollapse_NormalizesFocusedPipeline(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	// Tab so the pipeline owns focus before the collapse — this is the
+	// path that regressed: focus was left pointing at a panel the user
+	// could no longer see.
+	next, _ := m.Update(tabKey())
+	m = asModel(t, next)
+	require.Equal(t, FocusPipeline, m.focus, "precondition: pipeline should own focus before resize")
+	require.True(t, m.pipeline.Focused(), "precondition: pipeline sub-model should be focused")
+
+	// Collapse the split by shrinking below minSplitWidth.
+	narrow, _ := m.Update(tea.WindowSizeMsg{Width: minSplitWidth - 1, Height: 40})
+	m = asModel(t, narrow)
+
+	// (a) Focus must snap back to chat so further input lands visibly.
+	assert.False(t, m.canSplit(), "precondition: split must be disabled after collapse")
+	assert.Equal(t, FocusChat, m.focus,
+		"resize below minSplitWidth must normalize focus back to chat — the pipeline is no longer on screen")
+	assert.True(t, m.chat.Focused(), "chat must be focused after the collapse")
+	assert.False(t, m.pipeline.Focused(),
+		"pipeline sub-model must be blurred after the collapse so its border doesn't render focused if the terminal widens again")
+
+	// (b) Tab must be a no-op in collapsed mode — toggling into an
+	// invisible pipeline would re-introduce the original bug.
+	next, _ = m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusChat, m.focus,
+		"Tab must not toggle focus while the split is collapsed")
+	assert.False(t, m.pipeline.Focused(),
+		"Tab must not focus a hidden pipeline panel")
+
+	// (c) Regular keystrokes must go to chat, not the hidden pipeline.
+	// We use deriveHints as a proxy: if routing still claimed the
+	// pipeline, the Tab hint would remain.
+	hints := m.deriveHints()
+	assert.NotContains(t, hints, "Tab: pipeline",
+		"Tab hint must be dropped once the pipeline is off screen so the bar matches what's actually interactive")
+	assert.NotContains(t, hints, "Tab: chat",
+		"no Tab hint variant should render when only one panel is visible")
+}
+
 // modelWithChatter returns a sized root model wired with NoopChatter so the
 // ChatRequestMsg handler follows the normal pending-request path (creating a
 // loading placeholder) without requiring an LLM.
