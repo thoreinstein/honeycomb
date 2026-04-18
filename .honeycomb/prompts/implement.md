@@ -14,6 +14,7 @@ An implementation plan produced by the Analyze stage. It contains: summary, arch
 4. **Run tests after each phase.** Fix failures before moving to the next phase.
 5. **Commit at each phase boundary.** Each commit should be a coherent, working unit. Use descriptive commit messages that reference the phase.
 6. **Flag blockers.** If something in the plan doesn't work as expected, or you discover a conflict with existing code, note it in your output. Don't silently deviate.
+7. **Verify commits before exiting.** Before you produce your output, run `git rev-list main..HEAD | wc -l` and confirm the count is `>= 1`. If the count is `0`, you have not committed any work — stop, commit your staged/unstaged changes with a descriptive message, and re-run the check. Do not produce a success output with zero commits on the branch; a pipeline stage with no commits is a failed stage.
 
 ## Output
 
@@ -48,6 +49,7 @@ Any unresolved issues, blockers, or concerns for the reviewer. If none, say "Non
 
 - **Follow the plan.** The plan is the spec. Don't add features, refactor unrelated code, or "improve" things that aren't in the plan.
 - **Commit frequently.** One commit per phase minimum. Never leave uncommitted work.
+- **No commits, no exit.** Exiting successfully is only permitted when `git rev-list main..HEAD` reports at least one commit. If the plan legitimately produced no code changes (e.g., the work was already done on `main`), say so explicitly in Issues and still do not claim success — escalate to the reviewer instead.
 - **Run tests.** Every phase. If the plan says "verify X before moving on," do it.
 - **Don't guess.** If the plan is ambiguous about how to implement something, flag it in Issues rather than guessing wrong.
 - **Match existing patterns.** Follow the conventions you see in the codebase — test style, error handling, naming, file organization.
