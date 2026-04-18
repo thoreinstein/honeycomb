@@ -348,15 +348,10 @@ func placeOverlay(bg, fg string, width, height int) string {
 	if startX < 0 {
 		startX = 0
 	}
-	slog.Debug("placeOverlay centering",
-		"width", width,
-		"height", height,
-		"fg_width", fgWidth,
-		"fg_height", fgHeight,
-		"bg_lines", len(bgLines),
-		"start_x", startX,
-		"start_y", startY,
-	)
+	// Per-render centering log removed — placeOverlay fires every frame
+	// while an overlay is active, which buried the once-per-keypress
+	// diagnostics and could evict relevant entries from the log ring
+	// buffer. If centering math becomes suspect, prefer a unit test.
 
 	// Overwrite background lines with overlay lines, preserving bg prefix and suffix.
 	for i, fgLine := range fgLines {
@@ -723,14 +718,14 @@ func isCtrlKey(msg tea.KeyPressMsg, letter rune, rawCode rune, str string) bool 
 	// tell whether a missed Ctrl+<letter> is due to unexpected msg.Mod /
 	// msg.Code / msg.String() values from a particular terminal transport.
 	if msg.String() == str {
-		slog.Debug("isCtrlKey match",
+		slog.Info("isCtrlKey match",
 			"branch", "string",
 			"want", str,
 		)
 		return true
 	}
 	if msg.Mod == tea.ModCtrl && msg.Code == letter {
-		slog.Debug("isCtrlKey match",
+		slog.Info("isCtrlKey match",
 			"branch", "mod+code",
 			"letter", string(letter),
 			"mod", int(msg.Mod),
@@ -739,14 +734,14 @@ func isCtrlKey(msg tea.KeyPressMsg, letter rune, rawCode rune, str string) bool 
 		return true
 	}
 	if msg.Mod == 0 && msg.Code == rawCode {
-		slog.Debug("isCtrlKey match",
+		slog.Info("isCtrlKey match",
 			"branch", "raw-code",
 			"rawCode", int(rawCode),
 			"code", msg.Code,
 		)
 		return true
 	}
-	slog.Debug("isCtrlKey no match",
+	slog.Info("isCtrlKey no match",
 		"want_str", str,
 		"got_str", msg.String(),
 		"letter", string(letter),
@@ -763,7 +758,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Overlay dismiss: close overlay and return focus to underlying panels.
 	case overlay.OverlayDismissMsg:
-		slog.Debug("overlay dismissed",
+		slog.Info("overlay dismissed",
 			"had_overlay", m.overlay != nil,
 		)
 		m.overlay = nil
@@ -826,7 +821,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Dismiss overlay on a real resize — its panel was sized for
 			// the old dimensions so the user reopens at the new size.
 			m.overlay = nil
-			slog.Debug("window resized",
+			slog.Info("window resized",
 				"width", m.width,
 				"height", m.height,
 				"dismissed_overlay", hadOverlay,
@@ -1269,15 +1264,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 
 	case tea.KeyPressMsg:
-		// Diagnostic: capture every raw key event attribute so we can tell
-		// whether a missed Ctrl+<letter> is due to terminal-specific key
-		// encoding (unexpected Code/Mod/Text) rather than our matcher logic.
-		slog.Debug("tea.KeyPressMsg",
-			"code", msg.Code,
-			"mod", int(msg.Mod),
-			"text", msg.Text,
-			"string", msg.String(),
-		)
+		// Diagnostic: capture modifier / non-printable key events only. We
+		// deliberately skip plain typed/pasted characters (Mod == 0 and
+		// Code in the printable range) so verbose logs don't end up
+		// recording chat content. msg.Text is intentionally omitted for
+		// the same reason — text content never appears in the diagnostic.
+		if msg.Mod != 0 || msg.Code < 0x20 || msg.Code == 0x7f {
+			slog.Info("tea.KeyPressMsg",
+				"code", msg.Code,
+				"mod", int(msg.Mod),
+				"string", msg.String(),
+			)
+		}
 
 		// Ctrl+C always quits, regardless of overlay state.
 		// Cancel any running pipeline so the broker goroutine exits.
@@ -1293,27 +1291,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Ctrl+L opens logs overlay (no-op if already showing logs).
 		if isCtrlKey(msg, 'l', 0x0c, "ctrl+l") {
-			slog.Debug("Ctrl+L handler entered",
+			// Info-level so the diagnostic lands in the default log
+			// output without requiring --verbose. Fires at most once per
+			// operator keypress, so volume isn't a concern.
+			slog.Info("Ctrl+L handler entered",
 				"overlay_nil", m.overlay == nil,
 				"ring_nil", m.ring == nil,
 				"width", m.width,
 				"height", m.height,
 			)
 			if _, ok := m.overlay.(*overlay.LogsModel); ok {
-				slog.Debug("Ctrl+L no-op: logs overlay already active")
+				slog.Info("Ctrl+L no-op: logs overlay already active")
 				return m, nil
 			}
 			if m.ring != nil {
 				w, h := m.overlayDimensions()
 				lm := overlay.NewLogs(m.ring, w, h)
 				m.overlay = &lm
-				slog.Debug("Ctrl+L overlay assigned",
+				slog.Info("Ctrl+L overlay assigned",
 					"overlay_w", w,
 					"overlay_h", h,
 				)
 				return m, lm.Init()
 			}
-			slog.Debug("Ctrl+L no-op: ring handler unavailable")
+			slog.Info("Ctrl+L no-op: ring handler unavailable")
 			return m, nil
 		}
 
@@ -1782,11 +1783,17 @@ func (m Model) View() tea.View {
 	// status bar — the user should always be able to see substrate health.
 	if m.overlay != nil {
 		overlayContent := viewOverlay(m.overlay)
-		slog.Debug("View compositing overlay",
-			"width", m.width,
-			"workspace_height", workspaceHeight,
-			"overlay_empty", overlayContent == "",
-		)
+		// Only log when the overlay rendered empty — View() fires every
+		// frame so an unconditional log would flood the ring and evict
+		// keypress diagnostics. An empty overlayContent with a non-nil
+		// m.overlay is the bug signature we care about (overlay installed
+		// but rendering nothing).
+		if overlayContent == "" {
+			slog.Info("View overlay empty",
+				"width", m.width,
+				"workspace_height", workspaceHeight,
+			)
+		}
 		content = placeOverlay(content, overlayContent, m.width, workspaceHeight)
 	}
 
