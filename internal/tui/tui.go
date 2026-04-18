@@ -1329,8 +1329,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // rejectFeedbackDialTimeout caps how long the NNTP dial for /changes may
 // wait before the command bails. 5s is generous for a local substrate; a
 // wedged server gets surfaced to the operator promptly rather than
-// silently wedging the tea.Cmd goroutine.
-const rejectFeedbackDialTimeout = 5 * time.Second
+// silently wedging the tea.Cmd goroutine. Declared as var (not const) so
+// tests can shorten it per-case without patching every call site.
+var rejectFeedbackDialTimeout = 5 * time.Second
 
 // postingClient is the subset of *nntp.Client rejectWithFeedbackCmd
 // actually calls. Narrowing the dependency makes the command testable
@@ -1342,22 +1343,29 @@ type postingClient interface {
 }
 
 // nntpDialer is the hook point tests use to stand in a scripted client.
-// Production delegates to nntp.Dial; tests in the same package overwrite
-// it per-case (via stubNNTPDialer) and restore it in a cleanup. Access is
-// guarded by nntpDialerMu so goroutines reading the hook race-free even
-// while another test's cleanup restores the production value.
+// Production delegates to nntp.DialContext; tests in the same package
+// overwrite it per-case (via stubNNTPDialer) and restore it in a cleanup.
+// Access is guarded by nntpDialerMu so callers reading the hook are
+// synchronized against concurrent test cleanup that restores the
+// production value.
+//
+// The ctx parameter is honoured: production (net.Dialer.DialContext)
+// aborts the in-flight handshake on cancellation so no goroutine is
+// left waiting for a wedged server. Test stubs are expected to either
+// return promptly or respect ctx.Done() themselves.
 var (
 	nntpDialerMu sync.RWMutex
-	nntpDialer   = func(addr string) (postingClient, error) {
-		return nntp.Dial(addr)
+	nntpDialer   = func(ctx context.Context, addr string) (postingClient, error) {
+		return nntp.DialContext(ctx, addr)
 	}
 )
 
 // currentNNTPDialer returns the currently-installed dialer under the
-// read lock. Used by rejectWithFeedbackCmd to pin the dialer before the
-// background goroutine reads the package-level var — prevents a race
-// with test cleanup that restores the production value.
-func currentNNTPDialer() func(string) (postingClient, error) {
+// read lock. Callers pin the hook before invoking so concurrent test
+// cleanup can't race the read — the race detector won't synthesise a
+// happens-before edge between "test replaced the hook" and "caller
+// observed the old value" on its own.
+func currentNNTPDialer() func(context.Context, string) (postingClient, error) {
 	nntpDialerMu.RLock()
 	defer nntpDialerMu.RUnlock()
 	return nntpDialer
@@ -1400,56 +1408,19 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 			return ToolResultMsg{Err: fmt.Errorf("no stage result message-id available for %s", stage.Name)}
 		}
 
-		// net.Dial doesn't honour deadlines by itself on some platforms;
-		// wrap the whole command in a timeout so a wedged substrate can't
-		// hold the tea.Cmd goroutine indefinitely.
-		//
-		// Leak note: if the dial eventually succeeds *after* the timeout
-		// fires, the goroutine below sends its *nntp.Client into dialCh,
-		// which is buffered (cap=1) so the send never blocks. Without an
-		// explicit consumer, that client would sit in the channel forever
-		// with an open TCP connection. The drain goroutine below consumes
-		// the late success and closes the connection cleanly.
-		dialCh := make(chan postingClient, 1)
-		errCh := make(chan error, 1)
-		// Pin the dialer under the read lock BEFORE spawning the
-		// goroutine so the goroutine's read is synchronized against any
-		// subsequent stubNNTPDialer cleanup — the race detector won't see
-		// a happens-before edge between "goroutine finished" and "test
-		// cleanup wrote" otherwise, even if the writes are temporally
-		// ordered.
+		// Bound the dial with a context deadline. net.Dialer.DialContext
+		// aborts the in-flight TCP handshake when the context expires, so
+		// we don't leak a goroutine to a wedged server (which the previous
+		// time.After-based timeout did, per its own comment).
 		dialer := currentNNTPDialer()
-		go func() {
-			c, err := dialer(nntpAddr)
-			if err != nil {
-				errCh <- err
-				return
+		dialCtx, cancel := context.WithTimeout(context.Background(), rejectFeedbackDialTimeout)
+		defer cancel()
+		client, err := dialer(dialCtx, nntpAddr)
+		if err != nil {
+			if dialCtx.Err() == context.DeadlineExceeded {
+				return ToolResultMsg{Err: fmt.Errorf("nntp dial timed out after %s: %w", rejectFeedbackDialTimeout, err)}
 			}
-			dialCh <- c
-		}()
-		var client postingClient
-		select {
-		case client = <-dialCh:
-		case err := <-errCh:
 			return ToolResultMsg{Err: fmt.Errorf("nntp dial: %w", err)}
-		case <-time.After(rejectFeedbackDialTimeout):
-			// Drain a late dial success so the buffered client channel
-			// can't park a live connection with no receiver. Run the
-			// drain in a background goroutine so the TUI isn't blocked
-			// waiting for a hung dial that might never return.
-			go func() {
-				select {
-				case c := <-dialCh:
-					_ = c.Close()
-				case <-errCh:
-					// late failure — nothing to close.
-				case <-time.After(30 * time.Second):
-					// Give up; the dial goroutine will still terminate
-					// when its own net.Dial returns, but we've long
-					// since moved on.
-				}
-			}()
-			return ToolResultMsg{Err: fmt.Errorf("nntp dial timed out after %s", rejectFeedbackDialTimeout)}
 		}
 		defer client.Close() //nolint:errcheck // best-effort cleanup
 

@@ -2,6 +2,7 @@ package nntp
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -14,9 +15,20 @@ type Client struct {
 	writer *bufio.Writer
 }
 
-// Dial connects to an NNTP server and reads the greeting.
+// Dial connects to an NNTP server and reads the greeting. Uses a background
+// context with no deadline — callers that need a timeout should use
+// DialContext with context.WithTimeout instead.
 func Dial(addr string) (*Client, error) {
-	conn, err := net.Dial("tcp", addr)
+	return DialContext(context.Background(), addr)
+}
+
+// DialContext connects to an NNTP server using the given context, which can
+// carry a deadline or cancellation signal. When the context is cancelled,
+// the underlying net.Dialer aborts the in-flight TCP handshake so no
+// goroutine is left waiting for a wedged server.
+func DialContext(ctx context.Context, addr string) (*Client, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("nntp dial %s: %w", addr, err)
 	}

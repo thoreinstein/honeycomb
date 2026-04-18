@@ -1731,7 +1731,16 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	}
 
 	rejectedIndex := t.GateIndex
-	gateID := b.gateResultIDs[t.ID]
+	// Feedback article threading depends on the gate slot being allocated
+	// before /changes runs — without it, retry-in-place would set
+	// ParentMsgID to an empty string and the retry agent would never see
+	// the operator's feedback as input, silently breaking the whole
+	// request-changes contract. Fail fast with a clear error instead of
+	// enqueuing a broken retry.
+	gateID, ok := b.gateResultIDs[t.ID]
+	if !ok || gateID == "" {
+		return fmt.Errorf("task %s has no gate-result Message-ID — caller must post the feedback article before calling RequestChanges", taskID)
+	}
 
 	// Synthetic exit code identifies operator request-changes in logs and
 	// events; kept stable so downstream consumers can recognise the path.

@@ -1064,14 +1064,6 @@ func (f *fakePostingClient) Close() error {
 	return nil
 }
 
-// isClosed reports whether Close() has been called, under the mutex so
-// polling tests don't race with the command's deferred Close.
-func (f *fakePostingClient) isClosed() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.closed
-}
-
 // posted returns the raw article last written to the client, under the
 // mutex so test-thread reads don't race with the cmd-goroutine's write.
 func (f *fakePostingClient) posted() string {
@@ -1093,7 +1085,7 @@ func (f *fakePostingClient) fetchID() string {
 // simple while letting tests inject scripted clients. All access is under
 // the nntpDialerMu RWMutex so background dial goroutines from one test
 // can't race with the cleanup of another.
-func stubNNTPDialer(t *testing.T, fn func(addr string) (postingClient, error)) {
+func stubNNTPDialer(t *testing.T, fn func(ctx context.Context, addr string) (postingClient, error)) {
 	t.Helper()
 	nntpDialerMu.Lock()
 	orig := nntpDialer
@@ -1139,7 +1131,7 @@ func TestRejectWithFeedbackCmd_PostsBeforeRequestingChanges(t *testing.T) {
 		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
 			"honeycomb.myapp.pipeline.refine", "myapp"),
 	}
-	stubNNTPDialer(t, func(_ string) (postingClient, error) {
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
 		return client, nil
 	})
 
@@ -1230,7 +1222,7 @@ func TestRejectWithFeedbackCmd_ExtendsExistingReferencesChain(t *testing.T) {
 	require.NoError(t, err)
 
 	client := &fakePostingClient{stageRaw: stageRaw}
-	stubNNTPDialer(t, func(_ string) (postingClient, error) { return client, nil })
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) { return client, nil })
 
 	stage := pipeline.StageInfo{
 		Name:          protocol.StageRefine,
@@ -1263,7 +1255,7 @@ func TestRejectWithFeedbackCmd_PostFailureDoesNotCallBroker(t *testing.T) {
 			"honeycomb.myapp.pipeline.refine", "myapp"),
 		postErr: errors.New("substrate down"),
 	}
-	stubNNTPDialer(t, func(_ string) (postingClient, error) { return client, nil })
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) { return client, nil })
 
 	called := false
 	requestChanges := func(_ context.Context) error {
@@ -1292,7 +1284,7 @@ func TestRejectWithFeedbackCmd_PostFailureDoesNotCallBroker(t *testing.T) {
 // path: dial errors propagate to the operator with a clear message so
 // they can see why the /changes command didn't go through.
 func TestRejectWithFeedbackCmd_DialFailureIsSurfaced(t *testing.T) {
-	stubNNTPDialer(t, func(_ string) (postingClient, error) {
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
 		return nil, errors.New("connection refused")
 	})
 
@@ -1320,7 +1312,7 @@ func TestRejectWithFeedbackCmd_DialFailureIsSurfaced(t *testing.T) {
 // gate MessageID events in order (should be impossible in prod, but cheap
 // to guard).
 func TestRejectWithFeedbackCmd_MissingIDsFailFast(t *testing.T) {
-	stubNNTPDialer(t, func(_ string) (postingClient, error) {
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
 		t.Fatal("dial must not be attempted when pre-flight IDs are missing")
 		return nil, nil
 	})
@@ -1344,42 +1336,30 @@ func TestRejectWithFeedbackCmd_MissingIDsFailFast(t *testing.T) {
 	assert.Contains(t, msg.(ToolResultMsg).Err.Error(), "stage result message-id")
 }
 
-// TestRejectWithFeedbackCmd_DialTimeoutClosesLateClient pins the
-// goroutine-leak fix: when the dial exceeds rejectFeedbackDialTimeout but
-// eventually succeeds, the late *nntp.Client must be drained and closed
-// rather than parked in the buffered channel with an open TCP
-// connection. We verify the drain by releasing the dial goroutine after
-// the command has already returned its timeout error, then confirming
-// the mock client's Close was called.
-func TestRejectWithFeedbackCmd_DialTimeoutClosesLateClient(t *testing.T) {
-	// Shorten the timeout so the test finishes promptly.
-	origTimeout := rejectFeedbackDialTimeout
-	defer func() { _ = origTimeout }() // can't rewrite const; see note below
-	// The timeout is a const so we can't adjust it here — instead we
-	// release the dial goroutine slightly after the (real) 5s would
-	// fire. To keep the test fast we gate the dial behind a channel the
-	// test controls and use a longer-than-timeout wait on the mock side.
-	// In practice, because the test drives nntpDialer directly, the
-	// effective "timeout" is whatever our dialer blocks on.
+// TestRejectWithFeedbackCmd_DialTimeoutReturnsError pins the timeout
+// contract: when the dial exceeds rejectFeedbackDialTimeout, the command
+// must return a ToolResultMsg carrying a "timed out" error. With the
+// DialContext-based implementation the underlying goroutine cancels
+// cleanly via ctx.Done() rather than leaking — so the test simply
+// exercises a dialer stub that respects ctx and returns when the
+// deadline fires.
+func TestRejectWithFeedbackCmd_DialTimeoutReturnsError(t *testing.T) {
+	// Shorten the timeout so the test finishes in ms rather than the
+	// production 5s. Restoring via t.Cleanup so parallel tests aren't
+	// affected even if this one panics midway.
+	orig := rejectFeedbackDialTimeout
+	rejectFeedbackDialTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { rejectFeedbackDialTimeout = orig })
 
-	release := make(chan struct{})
-	lateClient := &fakePostingClient{
-		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
-			"honeycomb.myapp.pipeline.refine", "myapp"),
-	}
-	stubNNTPDialer(t, func(_ string) (postingClient, error) {
-		<-release // block until the test releases us (simulating slow dial)
-		return lateClient, nil
+	// Dialer that respects the context deadline — this is the contract
+	// the production net.Dialer.DialContext honours. Returns ctx.Err()
+	// on deadline so the caller sees a real dial error (wrapped with
+	// "timed out" by rejectWithFeedbackCmd when ctx.Err is DeadlineExceeded).
+	stubNNTPDialer(t, func(ctx context.Context, _ string) (postingClient, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	})
 
-	// We rely on rejectFeedbackDialTimeout firing first. Since that's a
-	// const (5s), this test sleeps about that long; acceptable as a
-	// single correctness pin in exchange for real assurance that the
-	// leak-drain path runs.
-	//
-	// If rejectFeedbackDialTimeout is ever reduced, this test speeds up
-	// automatically.
-	done := make(chan tea.Msg, 1)
 	cmd := rejectWithFeedbackCmd(
 		"localhost:1119", "run-xyz", "ticket-xyz",
 		pipeline.StageInfo{
@@ -1389,24 +1369,11 @@ func TestRejectWithFeedbackCmd_DialTimeoutClosesLateClient(t *testing.T) {
 		},
 		"fb", func(_ context.Context) error { return nil },
 	)
-	go func() { done <- cmd() }()
+	msg := cmd()
 
-	// Wait for the timeout path to fire. The command returns a timeout
-	// ToolResultMsg *before* the dial goroutine returns.
-	msg := <-done
 	result, ok := msg.(ToolResultMsg)
-	require.True(t, ok)
-	require.Error(t, result.Err)
-	assert.Contains(t, strings.ToLower(result.Err.Error()), "timed out")
-
-	// Now let the slow dial finish — the drain goroutine should close
-	// the client, preventing a leaked TCP connection.
-	close(release)
-
-	// Give the drain goroutine a beat to observe the late dial and call
-	// Close. An eventual check is more reliable than a bare sleep.
-	require.Eventually(t, func() bool {
-		return lateClient.isClosed()
-	}, 3*time.Second, 10*time.Millisecond,
-		"late-returning dial client must be closed by the drain goroutine to avoid a leaked TCP connection")
+	require.True(t, ok, "command must return a ToolResultMsg")
+	require.Error(t, result.Err, "dial timeout must surface an error to the caller")
+	assert.Contains(t, strings.ToLower(result.Err.Error()), "timed out",
+		"error must mention the timeout so operators can distinguish it from transport failures")
 }
