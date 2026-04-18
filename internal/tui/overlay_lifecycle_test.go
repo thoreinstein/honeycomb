@@ -272,3 +272,166 @@ func TestCtrlS_NilManager(t *testing.T) {
 		})
 	}
 }
+
+// TestIsCtrlKey_RejectsModifiedCombos pins down the matcher contract: only
+// the bare Ctrl+<letter> chord matches. Ctrl+Shift+<letter> and
+// Ctrl+Alt+<letter> must NOT match the plain combo — they're distinct
+// keystrokes that users expect to bind to different actions. A regression
+// here silently hijacks Ctrl+Shift+C (common "copy in terminal") into the
+// quit path and Ctrl+Shift+L / Ctrl+Alt+S into overlay toggles.
+//
+// This test exercises isCtrlKey directly — decoupled from Model.Update —
+// so any future refactor of the call sites still has to preserve matcher
+// strictness.
+func TestIsCtrlKey_RejectsModifiedCombos(t *testing.T) {
+	tests := []struct {
+		name    string
+		msg     tea.KeyPressMsg
+		letter  rune
+		rawCode rune
+		str     string
+		want    bool
+	}{
+		// Positive cases — bare Ctrl+<letter> through each branch.
+		{"bare ctrl+l via Mod+Code", tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'l'}, 'l', 0x0c, "ctrl+l", true},
+		{"bare ctrl+l via raw byte", tea.KeyPressMsg{Code: 0x0c}, 'l', 0x0c, "ctrl+l", true},
+		{"bare ctrl+l via Text", tea.KeyPressMsg{Text: "ctrl+l"}, 'l', 0x0c, "ctrl+l", true},
+		{"bare ctrl+s via Mod+Code", tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 's'}, 's', 0x13, "ctrl+s", true},
+		{"bare ctrl+c via Mod+Code", tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'}, 'c', 0x03, "ctrl+c", true},
+
+		// Negative cases — Ctrl+Shift+<letter>. Keystroke() stringifies
+		// these as "ctrl+shift+l" etc. (ultraviolet key.go:414-422), so
+		// the String() branch rejects them. The Mod+Code branch must use
+		// strict equality (Mod == ModCtrl) — Contains(ModCtrl) would
+		// return true for Mod == ModCtrl|ModShift and wrongly accept.
+		{"ctrl+shift+l rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 'l'}, 'l', 0x0c, "ctrl+l", false},
+		{"ctrl+shift+s rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 's'}, 's', 0x13, "ctrl+s", false},
+		{"ctrl+shift+c rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 'c'}, 'c', 0x03, "ctrl+c", false},
+
+		// Negative cases — Ctrl+Alt+<letter>. Same rationale.
+		{"ctrl+alt+l rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 'l'}, 'l', 0x0c, "ctrl+l", false},
+		{"ctrl+alt+s rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 's'}, 's', 0x13, "ctrl+s", false},
+		{"ctrl+alt+c rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 'c'}, 'c', 0x03, "ctrl+c", false},
+
+		// Negative case — Ctrl+Meta+<letter>. Covers the full set of
+		// extra-modifier combos Keystroke() can emit.
+		{"ctrl+meta+l rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModMeta, Code: 'l'}, 'l', 0x0c, "ctrl+l", false},
+
+		// Negative case — raw control byte with an extra modifier flag.
+		// The raw-byte branch requires Mod == 0; if some transport sends
+		// {Mod: ModShift, Code: 0x0c}, we do NOT want to treat it as
+		// plain Ctrl+L.
+		{"raw byte with ModShift rejects", tea.KeyPressMsg{Mod: tea.ModShift, Code: 0x0c}, 'l', 0x0c, "ctrl+l", false},
+
+		// Negative case — unrelated key (lowercase 'l' with no Ctrl).
+		{"plain letter rejects", tea.KeyPressMsg{Code: 'l'}, 'l', 0x0c, "ctrl+l", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isCtrlKey(tc.msg, tc.letter, tc.rawCode, tc.str)
+			assert.Equal(t, tc.want, got,
+				"isCtrlKey(%#v, %q, 0x%02x, %q) = %v, want %v",
+				tc.msg, tc.letter, tc.rawCode, tc.str, got, tc.want)
+		})
+	}
+}
+
+// TestCtrlL_ModifiedCombosDoNotOpenOverlay verifies the behavioural
+// consequence of matcher strictness at the Update layer: pressing
+// Ctrl+Shift+L or Ctrl+Alt+L must NOT open the logs overlay. Without
+// this test, a regression that loosened the modifier branch back to
+// Contains would ship green because the positive tests still pass.
+func TestCtrlL_ModifiedCombosDoNotOpenOverlay(t *testing.T) {
+	tests := []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{"ctrl+shift+l", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 'l'}},
+		{"ctrl+alt+l", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 'l'}},
+		{"ctrl+meta+l", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModMeta, Code: 'l'}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ring := log.NewRingHandler(nil, 100)
+			m := NewWithDeps(ring, nil, nil, nil, "")
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			assert.Nil(t, nm.overlay,
+				"overlay must NOT be set for %s — only bare Ctrl+L opens the logs overlay", tc.name)
+		})
+	}
+}
+
+// TestCtrlS_ModifiedCombosDoNotOpenOverlay mirrors the Ctrl+L negative
+// test for the status overlay.
+func TestCtrlS_ModifiedCombosDoNotOpenOverlay(t *testing.T) {
+	tests := []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{"ctrl+shift+s", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 's'}},
+		{"ctrl+alt+s", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 's'}},
+		{"ctrl+meta+s", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModMeta, Code: 's'}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newTestSubstrateManager(t)
+			m := NewWithDeps(nil, mgr, nil, nil, "")
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			assert.Nil(t, nm.overlay,
+				"overlay must NOT be set for %s — only bare Ctrl+S opens the status overlay", tc.name)
+		})
+	}
+}
+
+// TestCtrlC_QuitBehaviour covers both the positive and negative quit paths.
+// The positive case (bare Ctrl+C) must return a command that produces
+// tea.QuitMsg. The negative cases (Ctrl+Shift+C, Ctrl+Alt+C) must NOT
+// return a quit command — those chords should fall through to the
+// overlay-or-normal key-handling paths where they'd be treated as regular
+// input (or ignored). tea.Quit is a function that returns QuitMsg{}, so we
+// invoke the returned cmd and type-assert the result.
+func TestCtrlC_QuitBehaviour(t *testing.T) {
+	tests := []struct {
+		name     string
+		key      tea.KeyPressMsg
+		wantQuit bool
+	}{
+		{"bare ctrl+c quits (Mod+Code)", tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'}, true},
+		{"bare ctrl+c quits (raw byte)", tea.KeyPressMsg{Code: 0x03}, true},
+		{"bare ctrl+c quits (Text)", tea.KeyPressMsg{Text: "ctrl+c"}, true},
+		{"ctrl+shift+c does NOT quit", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 'c'}, false},
+		{"ctrl+alt+c does NOT quit", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 'c'}, false},
+		{"ctrl+meta+c does NOT quit", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModMeta, Code: 'c'}, false},
+		{"plain 'c' does NOT quit", tea.KeyPressMsg{Code: 'c'}, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewWithDeps(nil, nil, nil, nil, "")
+			m = sizeModel(m)
+
+			_, cmd := m.Update(tc.key)
+
+			gotQuit := false
+			if cmd != nil {
+				if _, ok := cmd().(tea.QuitMsg); ok {
+					gotQuit = true
+				}
+			}
+			assert.Equal(t, tc.wantQuit, gotQuit,
+				"quit behaviour mismatch for %s: wantQuit=%v gotQuit=%v",
+				tc.name, tc.wantQuit, gotQuit)
+		})
+	}
+}

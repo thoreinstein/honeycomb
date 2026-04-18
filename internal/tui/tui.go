@@ -635,18 +635,31 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// isCtrlKey reports whether a key-press event represents the given
-// Ctrl+<letter> combination. Different terminal emulators and bubbletea
-// transport paths populate tea.KeyPressMsg differently — some set Text so
-// String() resolves to "ctrl+l", some set Mod+Code with no Text, and some
-// deliver the raw ASCII control byte in Code with neither Mod nor Text.
-// A single String() check misses the latter two cases, so this matcher
-// accepts any of the three representations:
+// isCtrlKey reports whether a key-press event represents the bare
+// Ctrl+<letter> combination (no additional modifiers). Different terminal
+// emulators and bubbletea transport paths populate tea.KeyPressMsg
+// differently — some set Text so String() resolves to "ctrl+l", some set
+// Mod+Code with no Text, and some deliver the raw ASCII control byte in
+// Code with neither Mod nor Text. A single String() check misses the
+// latter two cases, so this matcher accepts any of the three
+// representations:
 //
 //  1. msg.String() == str (Text populated, or Mod+Code round-trips through
-//     Keystroke() to the same literal)
-//  2. msg.Mod carries ModCtrl and Code carries the lowercase letter
+//     Keystroke() to the same literal). Keystroke() prefixes every active
+//     modifier, so "ctrl+shift+l" and "ctrl+alt+c" never compare equal to
+//     the bare "ctrl+l" / "ctrl+c" literals — this branch is already
+//     strict about extra modifiers.
+//  2. msg.Mod is exactly ModCtrl (no Shift/Alt/Meta/etc.) and Code carries
+//     the lowercase letter. Equality — not Contains — because Contains
+//     would accept Ctrl+Shift+<letter> and Ctrl+Alt+<letter> as plain
+//     Ctrl+<letter>, silently quitting or opening overlays on chords the
+//     user didn't intend.
 //  3. msg.Code carries the raw ASCII control byte (e.g. 0x0c for Ctrl+L)
+//     AND no modifier flags are set. The raw-byte path exists for
+//     transports that deliver the byte with Mod cleared; if Mod is
+//     populated we want branch (2) to handle it instead, so requiring
+//     Mod == 0 here prevents a Mod-carrying chord from slipping through
+//     on Code alone.
 //
 // The letter argument is the lowercase rune ('l', 's', 'c'); rawCode is the
 // matching control byte (0x0c, 0x13, 0x03); str is the canonical stringified
@@ -655,10 +668,10 @@ func isCtrlKey(msg tea.KeyPressMsg, letter rune, rawCode rune, str string) bool 
 	if msg.String() == str {
 		return true
 	}
-	if msg.Mod.Contains(tea.ModCtrl) && msg.Code == letter {
+	if msg.Mod == tea.ModCtrl && msg.Code == letter {
 		return true
 	}
-	if msg.Code == rawCode {
+	if msg.Mod == 0 && msg.Code == rawCode {
 		return true
 	}
 	return false
