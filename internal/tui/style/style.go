@@ -122,6 +122,34 @@ func resolveTheme() {
 	StatusBarStyle = lipgloss.NewStyle().
 		Background(currentTheme.BackgroundSecondary).
 		Foreground(currentTheme.Muted)
+
+	// Toast notifications. Each severity reuses the semantic palette so
+	// toasts read at a glance: info stays anchored on the primary color,
+	// warnings pick up the Warning hue, errors/critical pick up Danger.
+	// Rounded borders mirror the panel treatment so toasts feel part of
+	// the same visual family, and horizontal padding keeps the glyph,
+	// severity tag, and message legible without hugging the border.
+	ToastStyle = lipgloss.NewStyle().
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Primary).
+		Foreground(currentTheme.Primary).
+		Padding(0, 1)
+	ToastWarningStyle = lipgloss.NewStyle().
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Warning).
+		Foreground(currentTheme.Warning).
+		Padding(0, 1)
+	ToastErrorStyle = lipgloss.NewStyle().
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Danger).
+		Foreground(currentTheme.Danger).
+		Padding(0, 1)
+	ToastCriticalStyle = lipgloss.NewStyle().
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Danger).
+		Foreground(currentTheme.Danger).
+		Bold(true).
+		Padding(0, 1)
 	// Health dot glyphs inherit the bar background so they sit flush on the
 	// secondary surface and only their foreground signals service state.
 	HealthDotHealthyStyle = lipgloss.NewStyle().
@@ -212,6 +240,15 @@ var (
 	StatusBarStyle          lipgloss.Style
 	HealthDotHealthyStyle   lipgloss.Style
 	HealthDotUnhealthyStyle lipgloss.Style
+
+	// Toast notifications — severity-keyed borders/foregrounds. See the
+	// assignments in resolveTheme for the role-to-color mapping; these
+	// vars are declared here so callers can reference the styles without
+	// reaching into the unexported theme.
+	ToastStyle         lipgloss.Style
+	ToastWarningStyle  lipgloss.Style
+	ToastErrorStyle    lipgloss.Style
+	ToastCriticalStyle lipgloss.Style
 
 	// Spinner.
 	SpinnerStyle     lipgloss.Style
