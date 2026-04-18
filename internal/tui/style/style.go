@@ -68,10 +68,13 @@ func resolveTheme() {
 	// surrounding system messages without changing the spinner color.
 	LoadingTextStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary).Bold(true)
 
-	// Message roles.
-	UserStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
+	// Message roles. Colors follow the role-to-color mapping in the chat
+	// framing spec: coordinator output is the Primary anchor, user input is
+	// the Accent counterpoint, and system chatter stays Muted so it never
+	// competes with the conversation for attention.
+	UserStyle = lipgloss.NewStyle().Foreground(currentTheme.Accent)
 	SystemStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
-	CoordinatorStyle = lipgloss.NewStyle().Foreground(currentTheme.Accent)
+	CoordinatorStyle = lipgloss.NewStyle().Foreground(currentTheme.Primary)
 
 	// Input area.
 	SeparatorStyle = lipgloss.NewStyle().Foreground(currentTheme.Muted)
