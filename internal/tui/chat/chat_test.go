@@ -386,14 +386,68 @@ func TestRenderSystemMessage_WidthClampedToRenderer(t *testing.T) {
 
 	// A Renderer narrower than the content's intrinsic width should clamp the
 	// box so the surrounding frameMessage prefix still has room on the right.
-	// The visual width of each rendered line must not exceed the Renderer's
-	// outer width minus the frame prefix overhead.
-	r := NewRenderer(40)
+	// The box's outer width must be exactly outerWidth - systemBoxFrameOverhead
+	// so the frame prefix (border + space + icon + space) can sit to its left
+	// without pushing the right edge off the viewport.
+	const outerWidth = 40
+	wantBoxWidth := outerWidth - systemBoxFrameOverhead
+
+	r := NewRenderer(outerWidth)
 	rendered := r.RenderSystemMessage(strings.Repeat("x", 200))
-	for _, line := range strings.Split(rendered, "\n") {
-		assert.LessOrEqual(t, lipgloss.Width(line), 40-1,
-			"box width should fit within renderer's outer width minus frame overhead")
+	lines := strings.Split(rendered, "\n")
+	require.NotEmpty(t, lines, "boxed output should produce at least one line")
+
+	for i, line := range lines {
+		assert.Equal(t, wantBoxWidth, lipgloss.Width(line),
+			"line %d: box width must equal outerWidth (%d) - systemBoxFrameOverhead (%d)",
+			i, outerWidth, systemBoxFrameOverhead)
 	}
+}
+
+// TestMarkdownStyle_CoordinatorColorsMatchCoordinatorStyle pins the invariant
+// that glamour-rendered coordinator markdown uses the same Primary color as
+// the plain-text CoordinatorStyle frame. Without this, the body of a
+// coordinator message would render in Accent while its frame is Primary —
+// the half-swap bug that the framing spec explicitly forbids.
+func TestMarkdownStyle_CoordinatorColorsMatchCoordinatorStyle(t *testing.T) {
+	style.Init()
+
+	cfg := MarkdownStyle()
+	theme := style.CurrentTheme()
+	wantPrimary := style.ColorToHex(theme.Primary)
+	wantAccent := style.ColorToHex(theme.Accent)
+
+	// Body text elements must resolve to the theme's Primary color so the
+	// markdown output sits under the same Primary-colored coordinator frame.
+	primaryCases := []struct {
+		name string
+		got  *string
+	}{
+		{"Document", cfg.Document.Color},
+		{"Heading", cfg.Heading.Color},
+		{"H1", cfg.H1.Color},
+		{"H2", cfg.H2.Color},
+		{"H3", cfg.H3.Color},
+		{"Text", cfg.Text.Color},
+		{"Emph", cfg.Emph.Color},
+		{"Strong", cfg.Strong.Color},
+		{"Code", cfg.Code.Color},
+		{"LinkText", cfg.LinkText.Color},
+	}
+	for _, tc := range primaryCases {
+		t.Run(tc.name+"_Primary", func(t *testing.T) {
+			require.NotNil(t, tc.got, "%s.Color must be set", tc.name)
+			assert.Equal(t, wantPrimary, *tc.got,
+				"%s should use theme.Primary (%s) to match CoordinatorStyle",
+				tc.name, wantPrimary)
+		})
+	}
+
+	// Links themselves stay on Accent so they remain visually distinct from
+	// the surrounding Primary body text.
+	require.NotNil(t, cfg.Link.Color, "Link.Color must be set")
+	assert.Equal(t, wantAccent, *cfg.Link.Color,
+		"Link.Color should use theme.Accent to contrast the Primary body text")
 }
 
 func TestRenderSystemMessage_ShortContentNotTruncated(t *testing.T) {

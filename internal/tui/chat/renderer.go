@@ -246,14 +246,19 @@ func (r *Renderer) rebuild() {
 	r.renderer = tr
 }
 
-// MarkdownStyle builds a glamour ansi.StyleConfig that uses the theme's
-// Accent color for primary text elements, consistent with CoordinatorStyle.
+// MarkdownStyle builds a glamour ansi.StyleConfig for coordinator messages.
+// Body text (document, headings, emphasis, strong, inline code, link labels)
+// uses the theme's Primary color so glamour-rendered coordinator output sits
+// under the same Primary-colored frame that CoordinatorStyle applies to
+// plain-text coordinator lines. Links themselves fall back to Accent so they
+// remain visually distinct from the surrounding body text.
+//
 // Exported so other packages (e.g. pipeline) can reuse the same styling.
 func MarkdownStyle() ansi.StyleConfig {
 	theme := style.CurrentTheme()
+	primary := style.ColorToHex(theme.Primary)
 	accent := style.ColorToHex(theme.Accent)
 	muted := style.ColorToHex(theme.Muted)
-	primary := style.ColorToHex(theme.Primary)
 
 	boolTrue := true
 	margin := uint(0)
@@ -265,7 +270,7 @@ func MarkdownStyle() ansi.StyleConfig {
 		Document: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
 				BlockSuffix: "\n",
-				Color:       &accent,
+				Color:       &primary,
 			},
 			Margin: &margin,
 		},
@@ -282,13 +287,13 @@ func MarkdownStyle() ansi.StyleConfig {
 		Heading: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
 				BlockSuffix: "\n",
-				Color:       &accent,
+				Color:       &primary,
 				Bold:        &boolTrue,
 			},
 		},
 		H1: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				Color:     &accent,
+				Color:     &primary,
 				Bold:      &boolTrue,
 				Underline: &boolUnderline,
 				Upper:     &boolTrue,
@@ -296,26 +301,26 @@ func MarkdownStyle() ansi.StyleConfig {
 		},
 		H2: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				Color: &accent,
+				Color: &primary,
 				Bold:  &boolTrue,
 			},
 		},
 		H3: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				Color:  &accent,
+				Color:  &primary,
 				Italic: &boolTrue,
 			},
 		},
 		Text: ansi.StylePrimitive{
-			Color: &accent,
+			Color: &primary,
 		},
 		Emph: ansi.StylePrimitive{
 			Italic: &boolTrue,
-			Color:  &accent,
+			Color:  &primary,
 		},
 		Strong: ansi.StylePrimitive{
 			Bold:  &boolTrue,
-			Color: &accent,
+			Color: &primary,
 		},
 		Strikethrough: ansi.StylePrimitive{
 			CrossedOut: &boolTrue,
@@ -336,15 +341,15 @@ func MarkdownStyle() ansi.StyleConfig {
 			Unticked:       "[ ] ",
 		},
 		Link: ansi.StylePrimitive{
-			Color:     &primary,
+			Color:     &accent,
 			Underline: &boolTrue,
 		},
 		LinkText: ansi.StylePrimitive{
-			Color: &accent,
+			Color: &primary,
 		},
 		Code: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{
-				Color: &accent,
+				Color: &primary,
 			},
 		},
 		CodeBlock: ansi.StyleCodeBlock{
