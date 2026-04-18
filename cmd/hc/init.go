@@ -49,17 +49,22 @@ func runInit(out io.Writer, workDir string) error {
 	targetDir := filepath.Join(workDir, ".honeycomb")
 	promptsDir := filepath.Join(targetDir, "prompts")
 
+	writePipeline := !initPromptsOnly
+	writePrompts := !initPipelineOnly
+
 	// Safety: refuse to clobber an existing .honeycomb/ unless --force is set.
+	// With --force, remove the relevant paths entirely so stale files from
+	// older defaults do not linger after renames or removals upstream.
 	if _, err := os.Stat(targetDir); err == nil {
 		if !initForce {
 			return fmt.Errorf(".honeycomb/ already exists; pass --force to overwrite")
 		}
+		if err := removeForRewrite(targetDir, promptsDir, writePipeline, writePrompts); err != nil {
+			return err
+		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("stat %s: %w", targetDir, err)
 	}
-
-	writePipeline := !initPromptsOnly
-	writePrompts := !initPipelineOnly
 
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", targetDir, err)
@@ -98,6 +103,44 @@ func runInit(out io.Writer, workDir string) error {
 	}
 
 	printNextSteps(out)
+	return nil
+}
+
+// removeForRewrite wipes whichever parts of an existing .honeycomb/ directory
+// we are about to rewrite, so that stale files from older defaults do not
+// survive a --force re-scaffold.
+//
+//   - default (pipeline + prompts): remove the entire .honeycomb/ directory.
+//   - --pipeline-only: remove only the top-level files so a stale pipeline.toml
+//     or sibling file goes away, but preserve prompts/ the user may have
+//     edited outside the scope of this run.
+//   - --prompts-only: remove the prompts/ subdirectory so obsolete prompt
+//     files are dropped, but leave pipeline.toml alone.
+func removeForRewrite(targetDir, promptsDir string, writePipeline, writePrompts bool) error {
+	switch {
+	case writePipeline && writePrompts:
+		if err := os.RemoveAll(targetDir); err != nil {
+			return fmt.Errorf("remove %s: %w", targetDir, err)
+		}
+	case writePipeline:
+		entries, err := os.ReadDir(targetDir)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", targetDir, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			p := filepath.Join(targetDir, e.Name())
+			if err := os.Remove(p); err != nil {
+				return fmt.Errorf("remove %s: %w", p, err)
+			}
+		}
+	case writePrompts:
+		if err := os.RemoveAll(promptsDir); err != nil {
+			return fmt.Errorf("remove %s: %w", promptsDir, err)
+		}
+	}
 	return nil
 }
 

@@ -95,6 +95,68 @@ func TestRunInit_ForceOverwrites(t *testing.T) {
 	assert.Equal(t, want, got, "--force should replace the sentinel with the embedded default")
 }
 
+// TestRunInit_ForceRemovesStaleFiles proves --force wipes files left over from
+// previous scaffolds — obsolete prompts, renamed config, sibling files — so
+// the on-disk directory matches the currently embedded defaults exactly. This
+// guards the advertised "Overwrite an existing .honeycomb/ directory"
+// semantic against regressions that only rewrite known paths.
+func TestRunInit_ForceRemovesStaleFiles(t *testing.T) {
+	resetInitFlags(t)
+	dir := t.TempDir()
+
+	honeycombDir := filepath.Join(dir, ".honeycomb")
+	promptsDir := filepath.Join(honeycombDir, "prompts")
+	require.NoError(t, os.MkdirAll(promptsDir, 0o755))
+
+	// Pre-seed with files that are not part of the current embedded defaults.
+	// These stand in for prompts that were renamed or removed upstream, and
+	// for unrelated files the user dropped into .honeycomb/.
+	obsoletePrompt := filepath.Join(promptsDir, "obsolete-stage.md")
+	staleRootFile := filepath.Join(honeycombDir, "legacy.toml")
+	staleNested := filepath.Join(honeycombDir, "vendor-junk", "cruft.txt")
+	require.NoError(t, os.WriteFile(obsoletePrompt, []byte("# obsolete prompt\n"), 0o644))
+	require.NoError(t, os.WriteFile(staleRootFile, []byte("# legacy config\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Dir(staleNested), 0o755))
+	require.NoError(t, os.WriteFile(staleNested, []byte("cruft"), 0o644))
+
+	initForce = true
+
+	var out bytes.Buffer
+	require.NoError(t, runInit(&out, dir))
+
+	// Every stale artifact must be gone — the directory should look like a
+	// fresh scaffold, not a merge of old and new.
+	for _, p := range []string{obsoletePrompt, staleRootFile, staleNested} {
+		_, err := os.Stat(p)
+		assert.Truef(t, os.IsNotExist(err), "stale artifact %s should have been removed (err=%v)", p, err)
+	}
+
+	// The nested junk directory itself should also be gone.
+	_, err := os.Stat(filepath.Join(honeycombDir, "vendor-junk"))
+	assert.True(t, os.IsNotExist(err), "stale nested directory should have been removed (err=%v)", err)
+
+	// Sanity: the freshly embedded defaults are present.
+	_, err = os.Stat(filepath.Join(honeycombDir, "pipeline.toml"))
+	assert.NoError(t, err, "pipeline.toml should exist after --force")
+
+	// And on-disk prompts match the embedded set exactly — no extras, no missing.
+	embeddedPrompts, err := defaults.FS.ReadDir("prompts")
+	require.NoError(t, err)
+	wantNames := make(map[string]struct{}, len(embeddedPrompts))
+	for _, e := range embeddedPrompts {
+		if !e.IsDir() {
+			wantNames[e.Name()] = struct{}{}
+		}
+	}
+	diskEntries, err := os.ReadDir(promptsDir)
+	require.NoError(t, err)
+	gotNames := make(map[string]struct{}, len(diskEntries))
+	for _, e := range diskEntries {
+		gotNames[e.Name()] = struct{}{}
+	}
+	assert.Equal(t, wantNames, gotNames, "prompts/ on disk should match embedded set exactly after --force")
+}
+
 func TestRunInit_PipelineOnly(t *testing.T) {
 	resetInitFlags(t)
 	dir := t.TempDir()
