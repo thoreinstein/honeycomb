@@ -232,10 +232,10 @@ func decodeStringOrStrings(v interface{}) (stringOrStrings, error) {
 //   - single inline table ([stages.X.gate])   → one-element slice
 //   - array of tables ([[stages.X.gate]])     → slice in declaration order
 //
-// go-toml/v2 decodes the first into map[string]interface{} and the second into
-// []map[string]interface{}; we round-trip each map through a second decode so
-// the untyped map materialises as a strongly-typed gateTOML without hand-rolled
-// field mapping.
+// go-toml/v2 decodes a single table into map[string]interface{} and an
+// array-of-tables into either []map[string]interface{} or []interface{} of
+// maps. decodeGates converts each decoded map into a strongly-typed gateTOML
+// by delegating the field extraction and validation to gateFromMap.
 func decodeGates(v interface{}) ([]gateTOML, error) {
 	switch val := v.(type) {
 	case nil:
@@ -277,9 +277,10 @@ func decodeGates(v interface{}) ([]gateTOML, error) {
 }
 
 // gateFromMap converts an untyped table (as produced by go-toml/v2 when
-// decoding into interface{}) into a typed gateTOML. Unknown keys are ignored
-// silently — go-toml's direct decoder already validates structure; here we
-// only care about the fields gateTOML declares.
+// decoding into interface{}) into a typed gateTOML. Validation is strict:
+// non-string values and unknown keys return an error. Catching typos like
+// `mdoe` at parse time beats silently dropping them and debugging why the
+// gate didn't behave as written.
 func gateFromMap(m map[string]interface{}) (gateTOML, error) {
 	var g gateTOML
 	for k, v := range m {

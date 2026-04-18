@@ -32,9 +32,9 @@ type BrokerEvent struct {
 	State     task.State
 	Stage     protocol.Stage
 	FromStage protocol.Stage // set on routing events
-	// GateIndex is the 0-based position of the gate this event pertains to
-	// within a stage's serial gate sequence. Zero for non-gate events and
-	// single-gate stages.
+	// GateIndex is the 0-based current gate index for the task within its
+	// stage's serial gate sequence. It may also be set on non-gate events
+	// like EventTaskCancelled when a task is cancelled mid gate-chain.
 	GateIndex     int
 	ExitCode      int
 	RetryCount    int

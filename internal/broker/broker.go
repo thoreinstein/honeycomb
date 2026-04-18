@@ -1582,9 +1582,10 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 }
 
 // ApproveGate approves the gate for the given task. If more gates remain in
-// the stage's serial sequence, the task stays in StateGated and the next
-// gate is dispatched on the next event-loop cycle; otherwise the task
-// advances to its on_success successor.
+// the stage's serial sequence, the task stays in StateGated while this call
+// synchronously dispatches the next gate and/or auto-approves additional
+// remaining gates inline (via driveGates) before returning; otherwise the
+// task advances to its on_success successor.
 func (b *Broker) ApproveGate(ctx context.Context, taskID string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
