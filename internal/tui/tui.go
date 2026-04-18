@@ -22,6 +22,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 	"github.com/theappiary/honeycomb/internal/tui/statusbar"
 	"github.com/theappiary/honeycomb/internal/tui/style"
+	"github.com/theappiary/honeycomb/internal/tui/toast"
 )
 
 // PipelineRun holds the state needed to display and manage a running pipeline.
@@ -163,6 +164,7 @@ type Model struct {
 	statusbar         statusbar.Model              // persistent bottom status row
 	coordinatorModel  string                       // coordinator model name surfaced in the status bar
 	gateActionPending bool                         // single-flight guard for approve/reject dispatch
+	toasts            toast.Model                  // transient severity-tagged overlay notifications
 }
 
 // New creates the root model.
@@ -173,6 +175,7 @@ func New() Model {
 		chatPlaceholderAt: -1,
 		toolPlaceholderAt: -1,
 		statusbar:         statusbar.New(),
+		toasts:            toast.New(),
 	}
 }
 
@@ -193,6 +196,7 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		toolPlaceholderAt: -1,
 		statusbar:         statusbar.New(),
 		coordinatorModel:  coordinatorModel,
+		toasts:            toast.New(),
 	}
 }
 
@@ -202,7 +206,11 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 // health dots light up within one fetch window without further plumbing.
 func (m Model) Init() tea.Cmd {
 	style.Init()
-	cmds := []tea.Cmd{m.chat.Init()}
+	// Start the toast-expiration tick alongside the chat and substrate
+	// fetch commands. The tick re-arms itself from toast.TickMsg so this
+	// single Init schedule keeps the expiration loop alive for the whole
+	// TUI session without further plumbing.
+	cmds := []tea.Cmd{m.chat.Init(), toast.TickCmd()}
 	if c := fetchHealthCmd(m.subMgr); c != nil {
 		cmds = append(cmds, c)
 	}
@@ -715,6 +723,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case HealthFetchedMsg:
 		m.statusbar = m.statusbar.SetServices(msg.Services)
 		return m, healthTickCmd(m.subMgr)
+
+	// Toast expiration tick: forward to the sub-model, which prunes
+	// expired toasts and returns the next TickCmd. Re-arming from here
+	// keeps the loop alive even when the stack is empty — an empty
+	// Update is cheap, and we don't want to lose the tick cadence and
+	// then need to bootstrap it again when a toast is added.
+	case toast.TickMsg:
+		var cmd tea.Cmd
+		m.toasts, cmd = m.toasts.Update(msg)
+		return m, cmd
 
 	case tea.WindowSizeMsg:
 		// Terminals emit WindowSizeMsg unconditionally at startup and on
@@ -1437,6 +1455,15 @@ func (m Model) View() tea.View {
 	if m.overlay != nil {
 		overlayContent := viewOverlay(m.overlay)
 		content = placeOverlay(content, overlayContent, m.width, workspaceHeight)
+	}
+
+	// Composite toasts on top of the workspace content, anchored to the
+	// bottom-right. Clipping to workspaceHeight (not full height) keeps
+	// the stack above the status bar so health dots stay visible even
+	// when a burst of notifications fills the overlay area. When no
+	// toasts are active PlaceToasts returns the background unchanged.
+	if toastView := m.toasts.View(); toastView != "" {
+		content = toast.PlaceToasts(content, toastView, m.width, workspaceHeight)
 	}
 
 	full := lipgloss.JoinVertical(lipgloss.Left, content, m.deriveStatusBar().View())
