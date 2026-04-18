@@ -265,6 +265,88 @@ func TestRequestChanges_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found")
 }
 
+// TestRequestChanges_RouteEvaluatorMatches pins the reroute branch: when a
+// route evaluator is configured and its rule matches the operator exit
+// code, /changes must divert to the target stage (emitting EventRouting
+// and EventRouteDecided) rather than retry-in-place. This mirrors the
+// automated gate-reject path at broker.go handleGateReject, so /changes
+// and an automated reject with the same rule set behave symmetrically.
+func TestRequestChanges_RouteEvaluatorMatches(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, []protocol.Stage{"refine", "analyze", "review"})
+	b = b.WithMaxRetries(func(_ protocol.Stage) int { return 2 })
+	b = b.WithRouteEvaluator(&mockEvaluator{
+		target:  protocol.Stage("refine"),
+		reason:  "operator requested changes → back to refine",
+		matched: true,
+	})
+	obs := NewObserver(16)
+	b = b.WithObserver(obs)
+
+	ctx := context.Background()
+	taskID, err := b.Submit(ctx, "ticket-route")
+	require.NoError(t, err)
+
+	// Advance the task through refine → analyze → review so the gated
+	// stage is review (giving the router a concrete prior stage to jump
+	// back to) and the feedback article is threaded on the gate slot.
+	b.mu.Lock()
+	tsk := b.tasks[taskID]
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	b.gateResultIDs[taskID] = "<reroute-feedback@honeycomb.local>"
+	b.mu.Unlock()
+
+	err = b.RequestChanges(ctx, taskID)
+	require.NoError(t, err)
+
+	// Drain the observer and look for the three-event signature the
+	// routing branch emits: rejected → routing → route decided.
+	var sawRejected, sawRouting, sawRouteDecided bool
+	var routedTarget protocol.Stage
+	for i := 0; i < 16; i++ {
+		select {
+		case ev := <-obs.Events():
+			switch ev.Type {
+			case EventGateRejected:
+				sawRejected = true
+				assert.Equal(t, "<reroute-feedback@honeycomb.local>", ev.GateMessageID,
+					"reject event must carry the feedback article's Message-ID")
+			case EventRouting:
+				sawRouting = true
+			case EventRouteDecided:
+				sawRouteDecided = true
+				routedTarget = ev.Stage
+			}
+		default:
+			// Drained; stop scanning.
+			i = 16
+		}
+	}
+	assert.True(t, sawRejected, "routing branch must emit EventGateRejected first")
+	assert.True(t, sawRouting, "routing branch must emit EventRouting")
+	assert.True(t, sawRouteDecided, "routing branch must emit EventRouteDecided after transition")
+	assert.Equal(t, protocol.Stage("refine"), routedTarget,
+		"route target must match the evaluator's matched stage")
+
+	// The task itself must now be queued against the target stage (not
+	// the gated stage), carrying the feedback Message-ID so the rerouted
+	// agent reads the operator's text.
+	b.mu.RLock()
+	tsk = b.tasks[taskID]
+	stageName := tsk.Stage
+	state := tsk.State
+	b.mu.RUnlock()
+	assert.Equal(t, protocol.Stage("refine"), stageName,
+		"reroute must land the task on the router's target stage, not the original gated stage")
+	assert.Equal(t, task.StateQueued, state,
+		"reroute must queue the target stage, not fail the task")
+}
+
 func TestRetryStage(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, []protocol.Stage{"refine", "review"})

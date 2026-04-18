@@ -1692,22 +1692,25 @@ func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
 // article already posted at gateResultIDs[taskID], then drives the same
 // retry/reroute loop the automated non-zero-exit-code gate-reject path
 // takes. Semantic difference from RejectGate: this never terminates the
-// task unless retries are exhausted (or no evaluator/coord match applies
-// and retries are exhausted) — the operator is explicitly asking for
-// another attempt informed by the feedback.
+// task unless retries are exhausted — the operator is explicitly asking
+// for another attempt informed by the feedback.
 //
-// Evaluator/coordinator routing is NOT invoked here: RequestChanges is an
-// explicit operator instruction and should retry-in-place against the
-// feedback, not divert to a different stage via rule match. Operators who
-// want cross-stage routing use /reroute, not /changes.
+// Flow mirrors handleGateReject's branch at broker.go:1314-1356:
+//  1. If retries remain AND a route evaluator is configured, evaluate
+//     routing rules against the stage + operator exit code. If a rule
+//     matches, transition through EventRouteDecision, emit EventRouting +
+//     EventRouteDecided, restore the target stage's input, and carry the
+//     feedback Message-ID forward. Cross-stage reroute path.
+//  2. Otherwise (no match, no evaluator, or retries exhausted and router
+//     would have matched): retry in place with the feedback article as
+//     the new stage ParentMsgID so the retry reads the operator's text
+//     as input, OR fall through to terminal failure when the retry
+//     budget is exhausted — bounding a runaway /changes loop.
 //
 // Caller contract: before invoking, the caller MUST post the feedback
 // article at the pre-generated gateResultIDs[taskID] Message-ID slot.
 // The broker assumes the article exists and threads retry's ParentMsgID
-// to it so the retry reads the feedback as input.
-//
-// When RetryCount has hit maxRetries, falls back to RejectGate semantics
-// (terminal fail) so a runaway /changes loop still bounds itself.
+// (or the routing target's input restoration) to it.
 func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1734,7 +1737,43 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	// events; kept stable so downstream consumers can recognise the path.
 	const operatorExitCode = 1
 
-	if t.RetryCount < maxRetries {
+	// Deterministic routing rules: check on operator-requested rejection
+	// before retry-in-place, mirroring handleGateReject so /changes can
+	// drive a reroute when a rule matches (not just retry-in-place).
+	routed := false
+	if t.RetryCount < maxRetries && b.evaluator != nil {
+		target, reason, matched := b.evaluator.Evaluate(t.Stage, operatorExitCode)
+		if matched {
+			fromStage := t.Stage
+			if err := t.Transition(task.EventRouteDecision); err == nil {
+				b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
+					State: t.State, Stage: fromStage, GateIndex: rejectedIndex,
+					GateResult: "rejected", GateMessageID: gateID, ExitCode: operatorExitCode,
+					RetryCount: t.RetryCount, Timestamp: time.Now()})
+				b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID,
+					State: t.State, Stage: t.Stage, FromStage: fromStage,
+					ExitCode: operatorExitCode, Timestamp: time.Now()})
+				if err := t.Transition(task.EventRouteDecision, task.WithTargetStage(target)); err == nil {
+					// Backward routing: restore target stage's original input
+					// and carry the feedback forward so the target agent sees
+					// the operator's text.
+					b.restoreStageInput(t, target, gateID)
+					b.emit(BrokerEvent{Type: EventRouteDecided, TaskID: t.ID, TicketID: t.TicketID,
+						State: t.State, Stage: t.Stage, FromStage: fromStage, Timestamp: time.Now()})
+					logger.InfoContext(ctx, "operator requested changes, routing rule matched",
+						hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
+						"from_stage", string(fromStage), "to_stage", string(target), "reason", reason)
+					routed = true
+				}
+			}
+		}
+	}
+
+	if routed {
+		// Routing path already emitted EventGateRejected + EventRouting +
+		// EventRouteDecided and transitioned the task. Fall through to the
+		// store upsert and event-loop wakeup below.
+	} else if t.RetryCount < maxRetries {
 		// Retry-in-place with feedback article as the parent so the retry
 		// dispatch reads the operator's text as input. Mirrors the
 		// automated reject path at the !routed branch.
