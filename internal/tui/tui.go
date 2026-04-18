@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -709,15 +710,41 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 // matching control byte (0x0c, 0x13, 0x03); str is the canonical stringified
 // form ("ctrl+l", "ctrl+s", "ctrl+c") used for the fast path.
 func isCtrlKey(msg tea.KeyPressMsg, letter rune, rawCode rune, str string) bool {
+	// Diagnostic logging: capture which branch (if any) matched so we can
+	// tell whether a missed Ctrl+<letter> is due to unexpected msg.Mod /
+	// msg.Code / msg.String() values from a particular terminal transport.
 	if msg.String() == str {
+		slog.Debug("isCtrlKey match",
+			"branch", "string",
+			"want", str,
+		)
 		return true
 	}
 	if msg.Mod == tea.ModCtrl && msg.Code == letter {
+		slog.Debug("isCtrlKey match",
+			"branch", "mod+code",
+			"letter", string(letter),
+			"mod", int(msg.Mod),
+			"code", msg.Code,
+		)
 		return true
 	}
 	if msg.Mod == 0 && msg.Code == rawCode {
+		slog.Debug("isCtrlKey match",
+			"branch", "raw-code",
+			"rawCode", int(rawCode),
+			"code", msg.Code,
+		)
 		return true
 	}
+	slog.Debug("isCtrlKey no match",
+		"want_str", str,
+		"got_str", msg.String(),
+		"letter", string(letter),
+		"rawCode", int(rawCode),
+		"mod", int(msg.Mod),
+		"code", msg.Code,
+	)
 	return false
 }
 
@@ -1224,6 +1251,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 
 	case tea.KeyPressMsg:
+		// Diagnostic: capture every raw key event attribute so we can tell
+		// whether a missed Ctrl+<letter> is due to terminal-specific key
+		// encoding (unexpected Code/Mod/Text) rather than our matcher logic.
+		slog.Debug("tea.KeyPressMsg",
+			"code", msg.Code,
+			"mod", int(msg.Mod),
+			"text", msg.Text,
+			"string", msg.String(),
+		)
+
 		// Ctrl+C always quits, regardless of overlay state.
 		// Cancel any running pipeline so the broker goroutine exits.
 		if isCtrlKey(msg, 'c', 0x03, "ctrl+c") {
