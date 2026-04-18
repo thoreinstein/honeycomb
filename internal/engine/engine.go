@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,9 +81,16 @@ func resolvePrompt(path string, rootDir string) string {
 		return path
 	}
 
-	// Check if it exists on disk.
+	// Check if it exists on disk. Only a NotExist error is permitted to
+	// trigger the embedded fallback below — permission-denied, transient
+	// I/O errors, etc. must return the disk path so the real failure
+	// surfaces to the caller instead of being masked by a silent default.
 	abs := filepath.Join(rootDir, path)
-	if _, err := os.Stat(abs); err == nil {
+	_, statErr := os.Stat(abs)
+	if statErr == nil {
+		return abs
+	}
+	if !os.IsNotExist(statErr) {
 		return abs
 	}
 
@@ -92,7 +100,9 @@ func resolvePrompt(path string, rootDir string) string {
 	base := filepath.Base(path)
 	if filepath.ToSlash(path) == defaultPromptDir+"/"+base {
 		embeddedPath := "prompts/" + base
-		if _, err := defaults.FS.Open(embeddedPath); err == nil {
+		// fs.Stat rather than FS.Open so we don't leak a file handle for a
+		// presence check.
+		if _, err := fs.Stat(defaults.FS, embeddedPath); err == nil {
 			return "embedded://" + base
 		}
 	}

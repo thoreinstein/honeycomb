@@ -459,8 +459,10 @@ func TestConvertPipeline_EmbeddedPromptFallback(t *testing.T) {
 		},
 	}
 
-	// File doesn't exist at this path, but refine.md is embedded.
-	pc, err := convertPipeline(pt, "/tmp/empty")
+	// t.TempDir is empty — the on-disk prompt is absent, so resolvePrompt
+	// must fall back to the embedded default. Using a hard-coded path like
+	// /tmp/empty would make this test environment-dependent.
+	pc, err := convertPipeline(pt, t.TempDir())
 	require.NoError(t, err)
 
 	assert.Equal(t, "embedded://refine.md", pc.Stages["a"].Prompt)
@@ -487,7 +489,8 @@ func TestConvertPipeline_CustomPathDoesNotFallBackToEmbedded(t *testing.T) {
 		},
 	}
 
-	pc, err := convertPipeline(pt, "/tmp/empty")
+	root := t.TempDir()
+	pc, err := convertPipeline(pt, root)
 	require.NoError(t, err)
 
 	for _, stage := range []protocol.Stage{"a", "b", "c"} {
@@ -495,9 +498,9 @@ func TestConvertPipeline_CustomPathDoesNotFallBackToEmbedded(t *testing.T) {
 		assert.NotContains(t, got, "embedded://",
 			"stage %q: custom path must not resolve to an embedded default (got %q)", stage, got)
 	}
-	assert.Equal(t, "/tmp/empty/custom/review.md", pc.Stages["a"].Prompt)
-	assert.Equal(t, "/tmp/empty/team/review-gate.md", pc.Stages["b"].Prompt)
-	assert.Equal(t, "/tmp/empty/.honeycomb/custom/refine.md", pc.Stages["c"].Prompt)
+	assert.Equal(t, filepath.Join(root, "custom/review.md"), pc.Stages["a"].Prompt)
+	assert.Equal(t, filepath.Join(root, "team/review-gate.md"), pc.Stages["b"].Prompt)
+	assert.Equal(t, filepath.Join(root, ".honeycomb/custom/refine.md"), pc.Stages["c"].Prompt)
 }
 
 // TestConvertPipeline_GateCustomPathDoesNotFallBackToEmbedded mirrors the
@@ -517,13 +520,14 @@ func TestConvertPipeline_GateCustomPathDoesNotFallBackToEmbedded(t *testing.T) {
 		},
 	}
 
-	pc, err := convertPipeline(pt, "/tmp/empty")
+	root := t.TempDir()
+	pc, err := convertPipeline(pt, root)
 	require.NoError(t, err)
 
 	got := pc.Stages["review"].Gates[0].Prompt
 	assert.NotContains(t, got, "embedded://",
 		"gate custom path must not resolve to an embedded default (got %q)", got)
-	assert.Equal(t, "/tmp/empty/team/review-gate.md", got)
+	assert.Equal(t, filepath.Join(root, "team/review-gate.md"), got)
 }
 
 func TestConvertPipeline_ExitCodes(t *testing.T) {

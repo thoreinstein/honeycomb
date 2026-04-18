@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
@@ -104,7 +105,9 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 	if strings.HasPrefix(promptPath, "embedded://") {
 		name := strings.TrimPrefix(promptPath, "embedded://")
-		if _, err := defaults.FS.Open("prompts/" + name); err != nil {
+		// fs.Stat rather than FS.Open so we don't leak a file handle for a
+		// presence check.
+		if _, err := fs.Stat(defaults.FS, "prompts/"+name); err != nil {
 			return fmt.Errorf("embedded prompt %s not found: %w", name, err)
 		}
 	} else if _, err := os.Stat(promptPath); err != nil {
@@ -359,7 +362,7 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 			if rerr != nil {
 				tmp.Close()           //nolint:errcheck
 				os.Remove(tmp.Name()) //nolint:errcheck
-				return nil, noopCleanup, rerr
+				return nil, noopCleanup, fmt.Errorf("read prompt for %s (%s): %w", runner, promptPath, rerr)
 			}
 			if _, werr := tmp.Write(content); werr != nil {
 				tmp.Close()           //nolint:errcheck
