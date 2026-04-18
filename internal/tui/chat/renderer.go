@@ -79,10 +79,10 @@ const (
 )
 
 // systemBoxFrameOverhead is the number of columns the frameMessage prefix
-// (vertical border + space + role icon + space) steals from the viewport
-// width when computing how wide the boxed content can be. Kept in sync with
-// the prefix assembled in frameMessage.
-const systemBoxFrameOverhead = 4
+// steals from the viewport width when computing how wide the boxed content
+// can be. Aliased to framePrefixWidth so the system box and the frame share
+// a single source of truth for the reserved gutter.
+const systemBoxFrameOverhead = framePrefixWidth
 
 // RenderSystemMessage wraps system content in a muted, rounded box and
 // truncates long payloads. The box visually quarantines pipeline chatter and
@@ -267,7 +267,9 @@ func frameMessage(content, role string, outerWidth int) string {
 // theme-derived style. Callers must either hold r.mu or guarantee exclusive
 // access (e.g. during construction in NewRenderer).
 func (r *Renderer) rebuild() {
-	wrapWidth := r.width - 4
+	// Glamour wraps markdown to the space available under the frame gutter,
+	// matching frameMessage's pre-wrap budget so the two layers don't argue.
+	wrapWidth := r.width - framePrefixWidth
 	if wrapWidth < 20 {
 		wrapWidth = 20
 	}
