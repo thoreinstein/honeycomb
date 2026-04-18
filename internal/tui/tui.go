@@ -348,6 +348,15 @@ func placeOverlay(bg, fg string, width, height int) string {
 	if startX < 0 {
 		startX = 0
 	}
+	slog.Debug("placeOverlay centering",
+		"width", width,
+		"height", height,
+		"fg_width", fgWidth,
+		"fg_height", fgHeight,
+		"bg_lines", len(bgLines),
+		"start_x", startX,
+		"start_y", startY,
+	)
 
 	// Overwrite background lines with overlay lines, preserving bg prefix and suffix.
 	for i, fgLine := range fgLines {
@@ -1773,6 +1782,11 @@ func (m Model) View() tea.View {
 	// status bar — the user should always be able to see substrate health.
 	if m.overlay != nil {
 		overlayContent := viewOverlay(m.overlay)
+		slog.Debug("View compositing overlay",
+			"width", m.width,
+			"workspace_height", workspaceHeight,
+			"overlay_empty", overlayContent == "",
+		)
 		content = placeOverlay(content, overlayContent, m.width, workspaceHeight)
 	}
 
