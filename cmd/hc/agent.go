@@ -8,10 +8,11 @@ import (
 	"strings"
 	"time"
 
-	openai "github.com/openai/openai-go"
+	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/spf13/cobra"
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/defaults"
 	"github.com/theappiary/honeycomb/internal/irc"
 	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
@@ -97,11 +98,16 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		return fmt.Errorf("%s (parent %s)", msg, parentMsgID)
 	}
 
-	// 3. Verify prompt file exists.
+	// 3. Verify prompt exists (on disk or embedded).
 	if promptPath == "" {
 		return fmt.Errorf("assignment has no prompt path")
 	}
-	if _, err := os.Stat(promptPath); err != nil {
+	if strings.HasPrefix(promptPath, "embedded://") {
+		name := strings.TrimPrefix(promptPath, "embedded://")
+		if _, err := defaults.FS.Open("prompts/" + name); err != nil {
+			return fmt.Errorf("embedded prompt %s not found: %w", name, err)
+		}
+	} else if _, err := os.Stat(promptPath); err != nil {
 		return fmt.Errorf("prompt %s: %w", promptPath, err)
 	}
 
@@ -314,15 +320,50 @@ func stripHookNoise(output string) string {
 	return strings.TrimRight(strings.Join(clean, "\n"), "\r\n")
 }
 
+// readPrompt handles reading a prompt from either the filesystem or the
+// embedded defaults.
+func readPrompt(path string) ([]byte, error) {
+	if strings.HasPrefix(path, "embedded://") {
+		name := strings.TrimPrefix(path, "embedded://")
+		return defaults.FS.ReadFile("prompts/" + name)
+	}
+	return os.ReadFile(path)
+}
+
 // buildAgentCommand constructs an exec.Cmd for the given runner with the prompt
 // and input wired appropriately. Each runner has its own invocation pattern.
 func buildAgentCommand(ctx context.Context, runner, model, promptPath, input string) (*exec.Cmd, error) {
 	switch runner {
 	case "claude":
+		finalPath := promptPath
+		if strings.HasPrefix(promptPath, "embedded://") {
+			tmp, err := os.CreateTemp("", "hc-prompt-*.md")
+			if err != nil {
+				return nil, fmt.Errorf("create temp prompt: %w", err)
+			}
+			content, rerr := readPrompt(promptPath)
+			if rerr != nil {
+				tmp.Close()           //nolint:errcheck
+				os.Remove(tmp.Name()) //nolint:errcheck
+				return nil, rerr
+			}
+			if _, werr := tmp.Write(content); werr != nil {
+				tmp.Close()           //nolint:errcheck
+				os.Remove(tmp.Name()) //nolint:errcheck
+				return nil, fmt.Errorf("write temp prompt: %w", werr)
+			}
+			if cerr := tmp.Close(); cerr != nil {
+				os.Remove(tmp.Name()) //nolint:errcheck
+				return nil, fmt.Errorf("close temp prompt: %w", cerr)
+			}
+			finalPath = tmp.Name()
+			// We don't remove the temp file here because the command needs it.
+			// Since hc-agent is a short-lived process, we let the OS reap it.
+		}
 		// Claude reads the prompt file itself via --system-prompt-file.
 		args := []string{
 			"-p",
-			"--system-prompt-file", promptPath,
+			"--system-prompt-file", finalPath,
 			"--dangerously-skip-permissions",
 		}
 		if model != "" {
@@ -334,7 +375,7 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 		return cmd, nil
 
 	case "gemini":
-		prompt, err := os.ReadFile(promptPath)
+		prompt, err := readPrompt(promptPath)
 		if err != nil {
 			return nil, fmt.Errorf("read prompt for gemini: %w", err)
 		}
@@ -349,7 +390,7 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 		return cmd, nil
 
 	case "codex":
-		prompt, err := os.ReadFile(promptPath)
+		prompt, err := readPrompt(promptPath)
 		if err != nil {
 			return nil, fmt.Errorf("read prompt for codex: %w", err)
 		}
@@ -364,7 +405,7 @@ func buildAgentCommand(ctx context.Context, runner, model, promptPath, input str
 		return cmd, nil
 
 	case "ollama":
-		prompt, err := os.ReadFile(promptPath)
+		prompt, err := readPrompt(promptPath)
 		if err != nil {
 			return nil, fmt.Errorf("read prompt for ollama: %w", err)
 		}
@@ -394,7 +435,7 @@ func callOpenAI(ctx context.Context, endpoint, model, promptPath, input string) 
 		return "", fmt.Errorf("openai runner requires a model")
 	}
 
-	prompt, err := os.ReadFile(promptPath)
+	prompt, err := readPrompt(promptPath)
 	if err != nil {
 		return "", fmt.Errorf("read prompt for openai: %w", err)
 	}

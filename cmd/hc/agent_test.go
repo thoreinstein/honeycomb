@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -115,6 +116,39 @@ func TestBuildAgentCommand_MissingPromptFile(t *testing.T) {
 	_, err := buildAgentCommand(context.Background(), "gemini", "", "/nonexistent/prompt.md", "input")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "read prompt")
+}
+
+func TestBuildAgentCommand_EmbeddedPrompt(t *testing.T) {
+	t.Run("Gemini with embedded prompt", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "gemini", "", "embedded://refine.md", "input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "gemini")
+	})
+
+	t.Run("Claude with embedded prompt (temp file)", func(t *testing.T) {
+		cmd, err := buildAgentCommand(context.Background(), "claude", "", "embedded://refine.md", "input")
+		require.NoError(t, err)
+		assert.Contains(t, cmd.Args, "claude")
+		assert.Contains(t, cmd.Args, "--system-prompt-file")
+
+		// Find the temp file path in args.
+		var finalPath string
+		for i, arg := range cmd.Args {
+			if arg == "--system-prompt-file" && i+1 < len(cmd.Args) {
+				finalPath = cmd.Args[i+1]
+				break
+			}
+		}
+		require.NotEmpty(t, finalPath)
+		assert.True(t, strings.Contains(finalPath, "hc-prompt-"))
+
+		// Verify temp file exists and has content.
+		_, err = os.Stat(finalPath)
+		assert.NoError(t, err)
+		content, err := os.ReadFile(finalPath)
+		assert.NoError(t, err)
+		assert.NotEmpty(t, content)
+	})
 }
 
 func TestVerdictFailed(t *testing.T) {
