@@ -311,6 +311,19 @@ func (m Model) MessageCount() int {
 	return len(m.messages)
 }
 
+// LastMessageForTest returns the most recently appended message. Exported
+// for cross-package tests in the root TUI that need to inspect the role and
+// content of system messages emitted by command handlers — the renderer
+// path would otherwise force assertions to grep through ANSI-escaped view
+// output, which is brittle and adds noise to failure diagnostics. Returns
+// the zero Message when history is empty.
+func (m Model) LastMessageForTest() Message {
+	if len(m.messages) == 0 {
+		return Message{}
+	}
+	return m.messages[len(m.messages)-1]
+}
+
 // buildChatHistory extracts the last `limit` user and coordinator messages
 // for LLM context. System messages (pipeline status noise) are excluded.
 func buildChatHistory(msgs []Message, limit int) []ChatHistory {

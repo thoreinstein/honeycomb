@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -818,6 +819,111 @@ func TestPipelineCompleteMsg_ToastsNotChat(t *testing.T) {
 		"completion toast must name the ticket so the operator can correlate the run")
 	assert.Equal(t, toast.SeverityInfo, got.Severity,
 		"successful completion should use Info severity — non-error, short TTL")
+}
+
+// TestChangesCommand_NoPipeline_ShowsSystemMessage pins the guard rail for
+// /changes when there's no active pipeline at all. Without this, the handler
+// would dereference a nil pipeline pointer while checking for an active gate.
+func TestChangesCommand_NoPipeline_ShowsSystemMessage(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.ChangesCommandMsg{Feedback: "scope is too broad"})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd, "/changes without a pipeline must not dispatch an NNTP post")
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount(),
+		"a single system message should explain why /changes is unavailable")
+	latest := m.chat.LastMessageForTest()
+	assert.Equal(t, "system", latest.Role)
+	assert.Contains(t, latest.Content, "no pipeline active")
+}
+
+// TestChangesCommand_NoActiveGate_ShowsSystemMessage pins the guard rail when
+// a pipeline is running but no manual gate is waiting. The plan explicitly
+// limits /changes to gated states so the reject callback can't be invoked
+// against a running or completed stage.
+func TestChangesCommand_NoActiveGate_ShowsSystemMessage(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	// Mark activeBroker so the handler doesn't exit on the callback check
+	// before reaching the gate guard — the gate guard is what we're testing.
+	m.activeBroker = &pipelineActions{reject: func(_ context.Context) error { return nil }}
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.ChangesCommandMsg{Feedback: "tighten the spec"})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd, "/changes outside a waiting manual gate must be a no-op")
+	assert.False(t, m.gateActionPending,
+		"single-flight flag must stay clear when no post is dispatched")
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount(),
+		"the guard should surface exactly one system message")
+	latest := m.chat.LastMessageForTest()
+	assert.Equal(t, "system", latest.Role)
+	assert.Contains(t, latest.Content, "manual gate")
+}
+
+// TestChangesCommand_WaitingGate_DispatchesLoadingPlaceholder pins the happy
+// path's pre-post side effects: a loading placeholder lands in chat, the
+// single-flight flag is set, and a non-nil command is returned so the
+// downstream ToolResultMsg can replace the placeholder. The actual NNTP
+// post isn't exercised here (no substrate available in unit tests) — the
+// integration-level behaviour is covered by the command-composition test
+// downstream.
+func TestChangesCommand_WaitingGate_DispatchesLoadingPlaceholder(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	m.activeBroker = &pipelineActions{reject: func(_ context.Context) error { return nil }}
+
+	// Drive the pipeline into a waiting manual gate so ActiveGatedStage
+	// returns ok=true.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-tui-test",
+		GateMode:      "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+	// Also set the stage's MessageID so the handler has a parent to thread
+	// the feedback article under.
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageCompleted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-tui-test",
+		MessageID: "<stage-result@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+	// Put the gate back into waiting — EventStageCompleted didn't touch
+	// GateState but moved the stage out of Gated. Re-emit GateStarted so
+	// the stage is in the waiting-manual-gate state the handler needs.
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-tui-test",
+		GateMode:      "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}})
+	m = asModel(t, next)
+
+	beforeChat := m.chat.MessageCount()
+	next, cmd := m.Update(chat.ChangesCommandMsg{Feedback: "needs more detail"})
+	m = asModel(t, next)
+
+	require.NotNil(t, cmd,
+		"waiting-gate /changes must return a batched post + spinner-tick command")
+	assert.True(t, m.gateActionPending,
+		"single-flight flag must block concurrent a/r/changes until ToolResultMsg resolves")
+	assert.Equal(t, beforeChat+1, m.chat.MessageCount(),
+		"a loading placeholder should be appended so ToolResultMsg can replace it in-place")
+	require.GreaterOrEqual(t, m.toolPlaceholderAt, 0,
+		"toolPlaceholderAt must track the placeholder index so ReplaceMessageAt targets it")
+	loading := m.chat.LastMessageForTest()
+	assert.True(t, loading.IsLoading,
+		"the appended placeholder must be flagged as loading so the spinner renders")
+	assert.Contains(t, loading.LoadingText, "refine",
+		"loading text should name the stage under review")
 }
 
 // TestPipelineErrorMsg_ToastsNotChat pins the same routing for the error

@@ -562,6 +562,80 @@ func TestUpdate_BrokerEventTracksGateMessageID(t *testing.T) {
 	assert.Equal(t, "<gate-approved@honeycomb.local>", m.stages[0].GateMessageID)
 }
 
+func TestActiveGatedStage_ReturnsMetadataForWaitingManualGate(t *testing.T) {
+	m := testModel()
+
+	// No gate active yet — must report absent.
+	_, ok := m.ActiveGatedStage()
+	assert.False(t, ok, "no gated stage before any gate event")
+
+	// Running + completed stages must not count — only a waiting manual gate.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		Timestamp: time.Now(),
+	}})
+	_, ok = m.ActiveGatedStage()
+	assert.False(t, ok, "running stage is not a gated stage")
+
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageCompleted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		MessageID: "<stage-result@honeycomb.local>",
+		Timestamp: time.Now(),
+	}})
+	_, ok = m.ActiveGatedStage()
+	assert.False(t, ok, "completed stage without a gate is not gated")
+
+	// Manual gate starts — now ActiveGatedStage should return the refine
+	// stage with the gate and stage message IDs populated so the /changes
+	// handler can thread the feedback article correctly.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:          broker.EventGateStarted,
+		Stage:         protocol.StageRefine,
+		TicketID:      "ticket-1",
+		GateMode:      "manual",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+		Timestamp:     time.Now(),
+	}})
+	s, ok := m.ActiveGatedStage()
+	require.True(t, ok, "manual gate waiting should be reported as active")
+	assert.Equal(t, protocol.StageRefine, s.Name)
+	assert.Equal(t, "<gate-slot@honeycomb.local>", s.GateMessageID,
+		"pre-generated gate slot must be surfaced so /changes can post into it")
+	assert.Equal(t, "<stage-result@honeycomb.local>", s.MessageID,
+		"stage result message-id must be surfaced so /changes can thread under it")
+
+	// Rejection flips GateState away from waiting — lookup should stop
+	// returning the stage even though StateGated is retained.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventGateRejected,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		Timestamp: time.Now(),
+	}})
+	_, ok = m.ActiveGatedStage()
+	assert.False(t, ok, "a rejected gate is no longer awaiting a decision")
+}
+
+func TestActiveGatedStage_IgnoresAutomatedGates(t *testing.T) {
+	// Only manual gates wait on human input; /changes must not short-circuit
+	// an automated gate that's in flight, so ActiveGatedStage must require
+	// GateMode=="manual" regardless of waiting state.
+	m := testModel()
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventGateStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		GateMode:  "", // default/automated
+		Timestamp: time.Now(),
+	}})
+	_, ok := m.ActiveGatedStage()
+	assert.False(t, ok, "automated gate must not be reported as active for /changes")
+}
+
 func TestBuildRows_MatchesPipelineConfig(t *testing.T) {
 	m := testModel()
 

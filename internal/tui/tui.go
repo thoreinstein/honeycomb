@@ -15,6 +15,8 @@ import (
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/nntp"
+	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/events"
@@ -872,6 +874,55 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat.Blur()
 		return m, nil
 
+	case chat.ChangesCommandMsg:
+		// /changes is only meaningful against a waiting manual gate — there
+		// is nowhere to post feedback against a running or completed stage.
+		// Guard on the pipeline model's own record of active gates so the
+		// command can't silently no-op into a broker call that would fail
+		// with a "not gated" error.
+		if m.pipeline == nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "no pipeline active", Time: time.Now(),
+			})
+			return m, nil
+		}
+		stage, ok := m.pipeline.ActiveGatedStage()
+		if !ok {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "/changes is only available when a manual gate is waiting", Time: time.Now(),
+			})
+			return m, nil
+		}
+		if m.activeBroker == nil || m.activeBroker.reject == nil {
+			// Defensive: the pipeline reports a waiting gate but we have no
+			// reject callback wired through. This should be impossible in a
+			// production setup (broker callbacks are installed alongside the
+			// pipeline observer) but surfacing a clear error beats silently
+			// posting an article the broker can't act on.
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "/changes: reject callback unavailable", Time: time.Now(),
+			})
+			return m, nil
+		}
+		if m.gateActionPending {
+			// Single-flight: same guard as a/r so a second /changes while the
+			// first is still in-flight doesn't double-post the article.
+			return m, nil
+		}
+		m.gateActionPending = true
+		m.chat = m.chat.AddMessage(chat.Message{
+			Role:        "system",
+			Time:        time.Now(),
+			IsLoading:   true,
+			LoadingText: "Requesting changes on " + string(stage.Name) + "...",
+		})
+		m.toolPlaceholderAt = m.chat.MessageCount() - 1
+		reject := m.activeBroker.reject
+		return m, tea.Batch(
+			rejectWithFeedbackCmd(m.pipeline.NNTPAddr(), m.pipeline.TaskID(), m.pipeline.TicketID(), stage, msg.Feedback, reject),
+			m.chat.SpinnerTick(),
+		)
+
 	case PipelineCompleteMsg:
 		if m.cancelRun != nil {
 			m.cancelRun() // release context resources
@@ -1269,6 +1320,117 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.chat, cmd = m.chat.Update(msg)
 	return m, cmd
+}
+
+// rejectFeedbackDialTimeout caps how long the NNTP dial for /changes may
+// block the tea.Cmd goroutine. Substrate availability is normally
+// instantaneous on localhost, so a short ceiling here surfaces a hung or
+// down substrate as a visible error rather than a silently wedged TUI.
+const rejectFeedbackDialTimeout = 5 * time.Second
+
+// rejectWithFeedbackCmd posts an operator feedback article into the gate's
+// pre-generated Message-ID slot and, on success, calls the broker reject
+// callback so the task transitions to its routing/retry path with the
+// feedback article wired in.
+//
+// The Message-ID of the posted article is the stage's GateMessageID — the
+// same ID the broker pre-allocated when it emitted EventGateStarted. Using
+// it lets the broker and retry agents address the feedback through the
+// exact slot they already know about. Parent is set to the stage's result
+// article so the feedback threads under the output being rejected, and
+// Feedback self-references so downstream assignment articles can propagate
+// X-Honeycomb-Feedback into the retry's context without an additional
+// round trip.
+//
+// We fetch the stage result article first so Newsgroups and Repo come
+// straight from the record the feedback is threading under — the TUI
+// doesn't otherwise know the repo, and threading the article into the
+// wrong newsgroup would defeat the whole backward-routing contract.
+//
+// On any failure (dial, fetch, format, post) the command returns a
+// ToolResultMsg with the error and RejectGate is NOT invoked — the task
+// must stay gated so the operator can try again after fixing the
+// substrate.
+func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.StageInfo, feedback string, reject func(context.Context) error) tea.Cmd {
+	return func() tea.Msg {
+		// Pre-flight: we need both the pre-generated gate slot (target
+		// Message-ID) and the stage result (parent + newsgroup source) or
+		// we can't form a well-formed article. Bail early rather than
+		// posting something the broker can't route.
+		if stage.GateMessageID == "" {
+			return ToolResultMsg{Err: fmt.Errorf("no gate message-id available for %s", stage.Name)}
+		}
+		if stage.MessageID == "" {
+			return ToolResultMsg{Err: fmt.Errorf("no stage result message-id available for %s", stage.Name)}
+		}
+
+		// net.Dial doesn't honour deadlines by itself on some platforms;
+		// wrap the whole command in a timeout so a wedged substrate can't
+		// hold the tea.Cmd goroutine indefinitely.
+		dialCh := make(chan *nntp.Client, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			c, err := nntp.Dial(nntpAddr)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			dialCh <- c
+		}()
+		var client *nntp.Client
+		select {
+		case client = <-dialCh:
+		case err := <-errCh:
+			return ToolResultMsg{Err: fmt.Errorf("nntp dial: %w", err)}
+		case <-time.After(rejectFeedbackDialTimeout):
+			return ToolResultMsg{Err: fmt.Errorf("nntp dial timed out after %s", rejectFeedbackDialTimeout)}
+		}
+		defer client.Close() //nolint:errcheck // best-effort cleanup
+
+		raw, err := client.ArticleByID(stage.MessageID)
+		if err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("fetch stage result: %w", err)}
+		}
+		stageArticle, err := protocol.ParseArticle(raw)
+		if err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("parse stage result: %w", err)}
+		}
+
+		// Build the feedback article. VERDICT: FAIL is the wire-level
+		// signal the engine's verdict scanner picks up; the operator's
+		// free text follows so the retry agent has actionable context.
+		body := "VERDICT: FAIL\n\n" + feedback
+		feedbackArticle := protocol.Article{
+			From:       fmt.Sprintf("operator@%s", protocol.MessageIDDomain),
+			Newsgroups: stageArticle.Newsgroups,
+			Subject:    fmt.Sprintf("[%s] %s gate-review", stage.Name, runID),
+			MessageID:  stage.GateMessageID,
+			Date:       time.Now().Format(time.RFC1123Z),
+			Stage:      stage.Name,
+			RunID:      runID,
+			TicketID:   ticketID,
+			Status:     protocol.StatusComplete,
+			Parent:     stage.MessageID,
+			Repo:       stageArticle.Repo,
+			Feedback:   stage.GateMessageID,
+			Body:       body,
+		}
+		formatted, err := protocol.FormatArticle(feedbackArticle)
+		if err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("format feedback article: %w", err)}
+		}
+		if err := client.Post(formatted); err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("post feedback article: %w", err)}
+		}
+
+		// Only call RejectGate after the feedback is durably posted — if
+		// the broker fails the task before the article is queryable,
+		// downstream routing can't chain the retry off the feedback.
+		if err := reject(context.Background()); err != nil {
+			return ToolResultMsg{Err: fmt.Errorf("reject gate: %w", err)}
+		}
+		return ToolResultMsg{Content: fmt.Sprintf("Changes requested on %s.", stage.Name)}
+	}
 }
 
 // executeProposalCmd runs a confirmed tool proposal against the broker.

@@ -563,6 +563,11 @@ func (m *Model) TaskID() string { return m.runID }
 // TicketID returns the pipeline's ticket ID.
 func (m *Model) TicketID() string { return m.ticketID }
 
+// NNTPAddr returns the NNTP server address the pipeline is using so callers
+// that need to post feedback articles (e.g. the root TUI's /changes handler)
+// don't have to thread the address through PipelineRun a second time.
+func (m *Model) NNTPAddr() string { return m.nntpAddr }
+
 // ManualGateActive returns true if any stage is currently gated with a
 // manual gate in the waiting state.
 func (m Model) ManualGateActive() bool {
@@ -572,6 +577,26 @@ func (m Model) ManualGateActive() bool {
 		}
 	}
 	return false
+}
+
+// ActiveGatedStage returns a copy of the stage that is currently awaiting a
+// manual gate decision, along with ok=true. Returns a zero-valued StageInfo
+// and ok=false when no manual gate is waiting — callers must branch on ok
+// before reading the StageInfo fields.
+//
+// This is the lookup backing the /changes command: the root TUI needs the
+// pre-generated GateMessageID (to post the feedback article into the
+// reviewer's slot) and the stage result MessageID (to thread the feedback
+// under the output being rejected). Returning a StageInfo keeps that
+// coupling in one place so callers can't drift out of sync with the
+// pipeline's own record of what's gated.
+func (m Model) ActiveGatedStage() (StageInfo, bool) {
+	for _, s := range m.stages {
+		if s.State == StateGated && s.GateState == GateWaiting && s.GateMode == "manual" {
+			return s, true
+		}
+	}
+	return StageInfo{}, false
 }
 
 // SetFocus toggles the panel's focus state so the next View uses the focused
