@@ -19,6 +19,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/overlay"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
+	"github.com/theappiary/honeycomb/internal/tui/statusbar"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
@@ -112,6 +113,8 @@ type Model struct {
 	pendingProposal   *coordinator.ToolProposal    // held during action confirmation
 	activeBroker      *pipelineActions             // action callbacks from current pipeline run
 	pipelineState     *coordinator.PipelineContext // pipeline state for coordinator, independent of UI panel
+	statusbar         statusbar.Model              // persistent bottom status row
+	coordinatorModel  string                       // coordinator model name surfaced in the status bar
 }
 
 // New creates the root model.
@@ -120,13 +123,16 @@ func New() Model {
 		chat:              chat.New(),
 		chatPlaceholderAt: -1,
 		toolPlaceholderAt: -1,
+		statusbar:         statusbar.New(),
 	}
 }
 
 // NewWithDeps creates the root model with optional dependencies for overlay
 // panels and pipeline execution. ring, mgr, setupFn, and chatter may be nil
 // (e.g. in tests); the corresponding features will simply not activate.
-func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter) Model {
+// coordinatorModel is the human-readable name surfaced in the status bar —
+// pass an empty string when chat is disabled so the bar omits the label.
+func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter, coordinatorModel string) Model {
 	return Model{
 		chat:              chat.New(),
 		ring:              ring,
@@ -135,6 +141,8 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		chatter:           chatter,
 		chatPlaceholderAt: -1,
 		toolPlaceholderAt: -1,
+		statusbar:         statusbar.New(),
+		coordinatorModel:  coordinatorModel,
 	}
 }
 
@@ -420,17 +428,30 @@ func brokerEventLoadingText(e broker.BrokerEvent) string {
 // the pipeline panel is visible. Focus state is reconciled alongside sizing so
 // the borders stay consistent with m.focus after every window-size or
 // visibility change.
+//
+// The bottom row is reserved for the persistent status bar, so the main
+// workspace renders into mainHeight rows — one less than the terminal. The
+// status bar always spans the full width even when the workspace is split.
 func (m *Model) recalcSizes() {
+	mainHeight := m.height - m.statusbar.Height()
+	if mainHeight < 1 {
+		// Degenerate terminal — give the main workspace one row and let the
+		// status bar clamp to whatever remains. This keeps layout math safe
+		// when the terminal momentarily reports height=0 during resize.
+		mainHeight = 1
+	}
+	m.statusbar = m.statusbar.SetWidth(m.width)
+
 	if !m.canSplit() {
 		// Pipeline hidden, missing, or terminal too narrow — chat owns the
 		// full width. The pipeline model (if any) retains its own focus/size
 		// state so it can be re-shown later without reset.
-		m.chat = m.chat.SetSize(m.width, m.height).SetFocus(true)
+		m.chat = m.chat.SetSize(m.width, mainHeight).SetFocus(true)
 		return
 	}
 	cw, pw := m.splitWidths()
-	m.chat = m.chat.SetSize(cw, m.height).SetFocus(m.focus == FocusChat)
-	p := m.pipeline.SetSize(pw, m.height).SetFocus(m.focus == FocusPipeline)
+	m.chat = m.chat.SetSize(cw, mainHeight).SetFocus(m.focus == FocusChat)
+	p := m.pipeline.SetSize(pw, mainHeight).SetFocus(m.focus == FocusPipeline)
 	m.pipeline = &p
 }
 
@@ -896,7 +917,17 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 // View renders the TUI. In bubbletea v2, View() returns a tea.View struct.
 // AltScreen is set declaratively so the TUI always runs in the alternate
 // screen buffer, including the initial loading state.
+//
+// Layout is stacked vertically: the main workspace (chat and optional
+// pipeline panel) occupies all but the last row, and the status bar anchors
+// to the bottom. Overlays composite on top of the workspace only so the
+// status bar remains visible while logs/status overlays are open.
 func (m Model) View() tea.View {
+	workspaceHeight := m.height - m.statusbar.Height()
+	if workspaceHeight < 0 {
+		workspaceHeight = 0
+	}
+
 	content := "loading..."
 	if m.ready {
 		if m.canSplit() {
@@ -908,13 +939,17 @@ func (m Model) View() tea.View {
 		}
 	}
 
-	// Composite overlay on top of base content when active.
+	// Composite overlay on top of base content when active. Overlay sizing
+	// uses the workspace height (not full height) so it never occludes the
+	// status bar — the user should always be able to see substrate health.
 	if m.overlay != nil {
 		overlayContent := viewOverlay(m.overlay)
-		content = placeOverlay(content, overlayContent, m.width, m.height)
+		content = placeOverlay(content, overlayContent, m.width, workspaceHeight)
 	}
 
-	v := tea.NewView(content)
+	full := lipgloss.JoinVertical(lipgloss.Left, content, m.statusbar.View())
+
+	v := tea.NewView(full)
 	v.AltScreen = true
 	return v
 }

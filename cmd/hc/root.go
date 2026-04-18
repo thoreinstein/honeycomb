@@ -231,7 +231,7 @@ func cmdTUI(ctx context.Context) error {
 		}, nil
 	}
 
-	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter))
+	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter, cfg.Coordinator.Model))
 
 	// Translate SIGTERM into a graceful bubbletea quit so deferred
 	// cleanup (mgr.Down) runs.

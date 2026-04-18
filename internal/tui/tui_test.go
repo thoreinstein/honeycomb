@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -225,6 +226,55 @@ func TestBrokerEvent_NoLoadingUpdate_WhenChatIdle(t *testing.T) {
 	// want to ensure it's a new append, not a placeholder mutation.
 	assert.Equal(t, before+1, m.chat.MessageCount(),
 		"broker event should append exactly one system status line")
+}
+
+// renderedLines returns the number of newline-separated lines in the root
+// view, ANSI-stripped so styled regions don't affect the count. Useful for
+// asserting that the status bar occupies exactly one of the terminal rows.
+func renderedLines(m Model) int {
+	view := ansi.Strip(m.View().Content)
+	// An empty view returns 1 (strings.Split of "" yields [""]); that case
+	// only arises before the first WindowSizeMsg so tests drive the size
+	// first.
+	return strings.Count(view, "\n") + 1
+}
+
+func TestStatusBar_ReservesBottomRow(t *testing.T) {
+	// After a WindowSizeMsg the rendered view should span exactly the
+	// reported height, including a single row reserved for the status bar.
+	// If recalcSizes forgot to shrink the chat height, the chat panel would
+	// render its own bottom row plus the status bar would push total height
+	// over msg.Height — the terminal would scroll unexpectedly.
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = asModel(t, updated)
+
+	assert.Equal(t, 40, renderedLines(m),
+		"root View must span exactly the terminal height after WindowSizeMsg; "+
+			"status bar must come out of the main workspace, not in addition to it")
+}
+
+func TestStatusBar_RendersOnBottomRow(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = asModel(t, updated)
+
+	// Exercise the Set* surface so the status bar has visible content —
+	// otherwise we'd only be asserting against an empty padding row.
+	m.statusbar = m.statusbar.
+		SetHints([]string{"Tab: switch"}).
+		SetCoordinatorModel("gpt-4o-mini")
+	m.recalcSizes()
+
+	view := ansi.Strip(m.View().Content)
+	lines := strings.Split(view, "\n")
+	require.Len(t, lines, 40, "view must render 40 lines for a 40-row terminal")
+
+	lastLine := lines[len(lines)-1]
+	assert.Contains(t, lastLine, "Tab: switch",
+		"status bar content must land on the final row so it's visually pinned to the terminal bottom")
+	assert.Contains(t, lastLine, "gpt-4o-mini",
+		"status bar content must land on the final row so it's visually pinned to the terminal bottom")
 }
 
 func TestChatResponse_ReplacesLoadingPlaceholder(t *testing.T) {
