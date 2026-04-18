@@ -270,7 +270,8 @@ func TestBrokerEvent_UpdatesActivePlaceholderLoadingText(t *testing.T) {
 	next, _ := m.Update(chat.ChatRequestMsg{Input: "status?"})
 	m = asModel(t, next)
 	require.True(t, m.chatPending, "precondition: chat should be pending")
-	beforeCount := m.chat.MessageCount()
+	beforeChatCount := m.chat.MessageCount()
+	beforeEventsCount := m.events.Count()
 
 	// Dispatch a broker event for a started stage while the placeholder
 	// is still loading. The placeholder's LoadingText should update to
@@ -287,11 +288,15 @@ func TestBrokerEvent_UpdatesActivePlaceholderLoadingText(t *testing.T) {
 	assert.Contains(t, view, "Running stage: refine",
 		"active loading placeholder should pick up pipeline progress text")
 
-	// And no duplicate "stage started: refine" system message should be
-	// appended when the same event already updated the placeholder, so the
-	// total message count must not grow.
-	assert.Equal(t, beforeCount, m.chat.MessageCount(),
-		"redundant system message must be suppressed when placeholder updates with the same event")
+	// The chat history must not grow — the event is logged to the Events
+	// Log panel rather than appended as a system message.
+	assert.Equal(t, beforeChatCount, m.chat.MessageCount(),
+		"broker events must not append to the chat history when the events panel is available")
+
+	// The event should have landed in the Events Log panel so users can
+	// scroll back through run progress without losing the chat thread.
+	assert.Equal(t, beforeEventsCount+1, m.events.Count(),
+		"broker event with a status line should land in the Events Log panel")
 }
 
 func TestBrokerEvent_NoLoadingUpdate_WhenChatIdle(t *testing.T) {
@@ -299,25 +304,24 @@ func TestBrokerEvent_NoLoadingUpdate_WhenChatIdle(t *testing.T) {
 
 	// No chat request in flight — broker events must not invent a placeholder
 	// or touch an unrelated slot.
-	before := m.chat.MessageCount()
+	beforeChat := m.chat.MessageCount()
+	beforeEvents := m.events.Count()
 	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
 		Type:  broker.EventStageStarted,
 		Stage: protocol.StageRefine,
 	}})
 	m = asModel(t, next)
 
-	// brokerEventChatMessage still appends a "stage started: refine" system
-	// message — that's existing behaviour and unrelated to the loading
-	// indicator. We just assert chatPending stayed false and no loading
-	// placeholder was introduced.
 	assert.False(t, m.chatPending,
 		"broker events must not set chatPending when no request is in flight")
 	assert.Equal(t, -1, m.chatPlaceholderAt,
 		"no placeholder index should be tracked when chat is idle")
-	// The system message for stage started still lands in chat; we only
-	// want to ensure it's a new append, not a placeholder mutation.
-	assert.Equal(t, before+1, m.chat.MessageCount(),
-		"broker event should append exactly one system status line")
+	// With the Events Log panel taking over, broker events no longer
+	// pollute the chat history — they land in the events panel instead.
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"broker events must not append to the chat history; they belong in the events panel")
+	assert.Equal(t, beforeEvents+1, m.events.Count(),
+		"broker event should be recorded in the events panel even when chat is idle")
 }
 
 // renderedLines returns the number of newline-separated lines in the root
@@ -594,6 +598,30 @@ func TestHealthTick_NoManager_NoFetch(t *testing.T) {
 	_, cmd := m.Update(HealthTickMsg{})
 	assert.Nil(t, cmd,
 		"HealthTickMsg without a manager must not dispatch a fetch command")
+}
+
+// TestPipelineStartMsg_ClearsEventsLog pins the ephemerality contract: when
+// a new pipeline run starts (via the pipeline.PipelineStartMsg path used by
+// coordinator-driven starts), any accumulated events from prior runs must
+// be cleared so the panel only shows progress for the active task.
+func TestPipelineStartMsg_ClearsEventsLog(t *testing.T) {
+	m := sizeModel(New())
+	// Seed a few events from a prior run.
+	m.events = m.events.AddEvent("stage started: refine").AddEvent("stage completed: refine")
+	require.Equal(t, 2, m.events.Count(), "precondition: prior events exist")
+
+	obs := broker.NewObserver(16)
+	next, _ := m.Update(pipeline.PipelineStartMsg{
+		Config:   testPipelineConfig(),
+		Observer: obs,
+		RunID:    "run-2",
+		TicketID: "ticket-2",
+		NNTPAddr: "localhost:119",
+	})
+	m = asModel(t, next)
+
+	assert.Zero(t, m.events.Count(),
+		"a new pipeline run must wipe the events log so old stage messages don't bleed across tasks")
 }
 
 func TestChatResponse_ReplacesLoadingPlaceholder(t *testing.T) {

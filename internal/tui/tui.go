@@ -730,6 +730,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chat = m.chat.AddMessage(chat.Message{
 			Role: "system", Content: "pipeline started: " + run.TaskID, Time: time.Now(),
 		})
+		// Reset the events log so the panel reflects only the new run's
+		// broker events — stale stage-started/completed lines from prior
+		// runs would otherwise confuse what progress belongs to what task.
+		m.events = m.events.Clear()
 		// Close old pipeline listener before replacing to prevent goroutine leak.
 		if m.pipeline != nil {
 			m.pipeline.Close()
@@ -907,6 +911,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.pipeline != nil {
 			m.pipeline.Close()
 		}
+		// Reset the events log for the new run — same rationale as the
+		// /run path, so stale events don't bleed across task boundaries.
+		m.events = m.events.Clear()
 		p := pipeline.New(msg.Config, msg.RunID, msg.TicketID, msg.NNTPAddr, msg.Observer)
 		m.pipeline = &p
 		m.pipeVisible = true
@@ -933,16 +940,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if progress != "" && m.chatPending {
 			m.chat = m.chat.UpdateLoadingTextAt(m.chatPlaceholderAt, progress)
 		}
-		// Post stage progress to chat as a permanent system message — but
-		// skip it when the same event already updated the active loading
-		// placeholder, otherwise the user sees the same status twice.
+		// Route stage progress to the Events Log panel instead of chat so
+		// the chat history stays conversational. Empty strings (events that
+		// aren't worth surfacing) are dropped by AddEvent itself.
 		if statusMsg := brokerEventChatMessage(msg); statusMsg != "" {
-			redundant := progress != "" && m.chatPending
-			if !redundant {
-				m.chat = m.chat.AddMessage(chat.Message{
-					Role: "system", Content: statusMsg, Time: time.Now(),
-				})
-			}
+			m.events = m.events.AddEvent(statusMsg)
 		}
 		// Update pipeline state for coordinator (independent of UI panel).
 		m.updatePipelineState(msg.Event)
