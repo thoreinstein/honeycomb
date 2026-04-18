@@ -378,6 +378,40 @@ func TestDerivePipelineProgress_NoPipeline(t *testing.T) {
 		"without a pipeline, the centre section must fully collapse so the bar shows no stale metadata")
 }
 
+func TestDerivePipelineProgress_AllPendingReturnsNoStage(t *testing.T) {
+	// Regression: when a pipeline is attached but no stage has actually
+	// started yet (all stages in the Pending state), the status bar must not
+	// claim the first stage is active. The centre section's contract is to
+	// show just the ticket id until a broker event promotes a stage.
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	// attachPipeline wires the pipeline in place without driving a
+	// StageStarted event, so every stage is still Pending at this point.
+	ticketID, stage, idx, total := m.derivePipelineProgress()
+	assert.Equal(t, "ticket-tui-test", ticketID,
+		"ticket id should surface as soon as a pipeline is attached")
+	assert.Empty(t, stage,
+		"no stage has started, so the centre section must not label one as active")
+	assert.Zero(t, idx,
+		"progress index must stay zero until a stage leaves pending")
+	assert.Zero(t, total,
+		"progress total must stay zero so the renderer collapses the counter")
+
+	// The rendered status bar should only carry the ticket id — no stage
+	// label and no "(n/m)" progress counter.
+	view := ansi.Strip(m.View().Content)
+	lines := strings.Split(view, "\n")
+	require.NotEmpty(t, lines)
+	lastLine := lines[len(lines)-1]
+	assert.Contains(t, lastLine, "ticket-tui-test",
+		"status bar must still show the ticket id while stages are pending")
+	assert.NotContains(t, lastLine, "refine",
+		"status bar must not label a pending stage as active")
+	assert.NotContains(t, lastLine, "(1/",
+		"status bar must not show a progress counter before any stage has started")
+}
+
 func TestDerivePipelineProgress_PrefersRunningStage(t *testing.T) {
 	m := sizeModel(New())
 	m = attachPipeline(m)

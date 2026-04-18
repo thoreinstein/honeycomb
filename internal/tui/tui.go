@@ -1091,9 +1091,11 @@ func (m Model) derivePipelineProgress() (ticketID, stageLabel string, stageIndex
 	case lastAdvanced >= 0:
 		active = lastAdvanced
 	default:
-		// All pending — show the first stage as the one about to run so the
-		// user sees forward-looking context rather than a blank progress.
-		active = 0
+		// All pending — no stage has actually started yet, so the status bar
+		// must not claim one is active. Return just the ticket id and let the
+		// centre section collapse its stage label/progress counter until a
+		// broker event moves a stage out of pending.
+		return ticketID, "", 0, 0
 	}
 
 	return ticketID, stages[active].Name, active + 1, total
