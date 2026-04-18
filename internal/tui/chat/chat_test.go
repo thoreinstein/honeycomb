@@ -404,11 +404,60 @@ func TestRenderSystemMessage_WidthClampedToRenderer(t *testing.T) {
 	}
 }
 
+// styleForegroundHex returns the hex-encoded foreground of a lipgloss style.
+// Used to assert on the concrete role-to-color binding without reaching into
+// lipgloss internals.
+func styleForegroundHex(s lipgloss.Style) string {
+	fg := s.GetForeground()
+	r, g, b, _ := fg.RGBA()
+	return fmt.Sprintf("#%02X%02X%02X", r>>8, g>>8, b>>8)
+}
+
+// TestRoleStyles_ColorMapping pins the chat-framing spec's role-to-color
+// mapping directly on the style package vars:
+//
+//	coordinator -> Primary
+//	user        -> Accent
+//	system      -> Muted
+//
+// This is the canonical regression guard for the swap: any future change to
+// CoordinatorStyle / UserStyle / SystemStyle that drifts from this mapping
+// leaves the markdown-color invariant (TestMarkdownStyle_CoordinatorColorsMatchCoordinatorStyle)
+// free to render green while this test fires red.
+func TestRoleStyles_ColorMapping(t *testing.T) {
+	style.Init()
+	theme := style.CurrentTheme()
+
+	cases := []struct {
+		name    string
+		got     lipgloss.Style
+		wantHex string
+		wantTag string
+	}{
+		{"CoordinatorStyle", style.CoordinatorStyle, style.ColorToHex(theme.Primary), "Primary"},
+		{"UserStyle", style.UserStyle, style.ColorToHex(theme.Accent), "Accent"},
+		{"SystemStyle", style.SystemStyle, style.ColorToHex(theme.Muted), "Muted"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantHex, styleForegroundHex(tc.got),
+				"%s must use theme.%s (%s) per the framing spec",
+				tc.name, tc.wantTag, tc.wantHex)
+		})
+	}
+}
+
 // TestMarkdownStyle_CoordinatorColorsMatchCoordinatorStyle pins the invariant
 // that glamour-rendered coordinator markdown uses the same Primary color as
 // the plain-text CoordinatorStyle frame. Without this, the body of a
 // coordinator message would render in Accent while its frame is Primary —
 // the half-swap bug that the framing spec explicitly forbids.
+//
+// This test proves the markdown side of the invariant by comparing glamour's
+// style config against theme.Primary. The other side — that CoordinatorStyle
+// itself actually uses theme.Primary — is pinned in TestRoleStyles_ColorMapping
+// above. Both sides are needed: a regression that flipped CoordinatorStyle
+// back to Accent would leave this test green on its own.
 func TestMarkdownStyle_CoordinatorColorsMatchCoordinatorStyle(t *testing.T) {
 	style.Init()
 
@@ -416,6 +465,13 @@ func TestMarkdownStyle_CoordinatorColorsMatchCoordinatorStyle(t *testing.T) {
 	theme := style.CurrentTheme()
 	wantPrimary := style.ColorToHex(theme.Primary)
 	wantAccent := style.ColorToHex(theme.Accent)
+
+	// Anchor: the coordinator role must actually map to Primary at the style
+	// level. If this ever flips, the per-element assertions below still pass
+	// against theme.Primary but the frame colour no longer matches —
+	// catching that requires asserting the role-to-style binding explicitly.
+	assert.Equal(t, wantPrimary, styleForegroundHex(style.CoordinatorStyle),
+		"CoordinatorStyle must use theme.Primary so the glamour body colour matches the frame")
 
 	// Body text elements must resolve to the theme's Primary color so the
 	// markdown output sits under the same Primary-colored coordinator frame.
@@ -448,6 +504,73 @@ func TestMarkdownStyle_CoordinatorColorsMatchCoordinatorStyle(t *testing.T) {
 	require.NotNil(t, cfg.Link.Color, "Link.Color must be set")
 	assert.Equal(t, wantAccent, *cfg.Link.Color,
 		"Link.Color should use theme.Accent to contrast the Primary body text")
+}
+
+// TestRenderSystemMessage_NarrowWidthDegradesSafely pins the overflow
+// regression: at very narrow renderer widths the box can no longer sit
+// inside the surrounding frame, so renderSystemMessage falls back to
+// unboxed muted content instead of forcing a guaranteed-overflowing box.
+// This is the behaviour the previous clamp violated by pinning maxBox
+// at a minimum of 5 columns — a fixed-width box of 5 plus the frame
+// prefix of 4 can never fit inside a viewport of 8 or below.
+//
+// The overflow that matters is fixed-width rendering: a plain muted
+// content string wraps via the viewport's soft-wrap, but a lipgloss box
+// with an explicit Width() set cannot be soft-wrapped and will spill off
+// the right edge. We assert that no box glyphs render in the narrow path
+// so no fixed-width element can overflow.
+func TestRenderSystemMessage_NarrowWidthDegradesSafely(t *testing.T) {
+	style.Init()
+
+	// Widths below systemBoxFrameOverhead + systemBoxMinWidth (= 9) cannot
+	// accommodate a legible box after the frame prefix has taken its 4
+	// columns. The renderer must therefore skip the box entirely so the
+	// surrounding frame-prefix can still fit on the narrow viewport.
+	for _, w := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
+		t.Run(fmt.Sprintf("width-%d", w), func(t *testing.T) {
+			r := NewRenderer(w)
+			rendered := r.RenderSystemMessage("hello world")
+			plain := ansi.Strip(rendered)
+
+			// No rounded-corner glyphs means no box was drawn — the fall-back
+			// branch fired as expected. The absence of a fixed-width box is
+			// what actually prevents the forced overflow.
+			assert.NotContains(t, plain, "╭",
+				"width %d should not draw a box; got %q", w, plain)
+			assert.NotContains(t, plain, "╰",
+				"width %d should not draw a box; got %q", w, plain)
+			assert.NotContains(t, plain, "╮",
+				"width %d should not draw a box; got %q", w, plain)
+			assert.NotContains(t, plain, "╯",
+				"width %d should not draw a box; got %q", w, plain)
+
+			// Content must still survive so the surrounding frame has
+			// something to wrap via soft-wrap.
+			assert.Contains(t, plain, "hello world",
+				"width %d should preserve system content in the fall-back path", w)
+		})
+	}
+
+	// At exactly the threshold the box should render again, sized so the
+	// outer dimensions fit inside the frame budget. This is the boundary the
+	// previous clamp's minimum-5 pin violated.
+	t.Run("threshold-9", func(t *testing.T) {
+		const w = 9
+		r := NewRenderer(w)
+		rendered := r.RenderSystemMessage("hi")
+		plain := ansi.Strip(rendered)
+		assert.Contains(t, plain, "╭",
+			"width %d should draw a box (threshold case)", w)
+		// Each rendered line must stay within outerWidth - frame overhead so
+		// the surrounding frameMessage prefix can sit to its left without
+		// pushing the right edge off the viewport.
+		wantBoxWidth := w - systemBoxFrameOverhead
+		for i, line := range strings.Split(rendered, "\n") {
+			assert.Equal(t, wantBoxWidth, lipgloss.Width(line),
+				"threshold line %d: box width must equal %d, got %d (%q)",
+				i, wantBoxWidth, lipgloss.Width(line), line)
+		}
+	})
 }
 
 func TestRenderSystemMessage_ShortContentNotTruncated(t *testing.T) {

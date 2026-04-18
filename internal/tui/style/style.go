@@ -14,9 +14,15 @@ import (
 )
 
 // Theme holds the semantic colors for the TUI.
+//
+// The role-to-color mapping for chat messages (see the *Style package vars
+// below) is: coordinator -> Primary, user -> Accent, system -> Muted. Keep
+// these comments in sync with the CoordinatorStyle / UserStyle / SystemStyle
+// assignments in resolveTheme — they're the canonical reference for any
+// future role swap.
 type Theme struct {
-	Primary             color.Color // user messages, focused borders
-	Accent              color.Color // success, coordinators, approved gates
+	Primary             color.Color // coordinator messages, focused borders, spinners
+	Accent              color.Color // user messages, success, approved gates, links
 	Warning             color.Color // running stages, waiting gates
 	Danger              color.Color // failures, rejected gates
 	Muted               color.Color // system messages, separators, pending

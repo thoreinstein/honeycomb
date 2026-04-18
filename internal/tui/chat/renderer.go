@@ -107,6 +107,13 @@ func (r *Renderer) RenderSystemMessage(content string) string {
 	return renderSystemMessage(content, width)
 }
 
+// systemBoxMinWidth is the smallest outer-width a rounded system box can be
+// drawn at without truncating below a single content column: two border
+// columns + two padding columns + one content column. Below this the box
+// cannot render legibly, so renderSystemMessage falls back to unboxed
+// content instead of forcing an overflow.
+const systemBoxMinWidth = 5
+
 func renderSystemMessage(content string, outerWidth int) string {
 	lines := strings.Split(content, "\n")
 	if len(lines) > SystemMessageMaxLines {
@@ -117,25 +124,33 @@ func renderSystemMessage(content string, outerWidth int) string {
 	boxed := strings.Join(lines, "\n")
 
 	theme := style.CurrentTheme()
-	box := lipgloss.NewStyle().
+
+	// Cap the box's outer width so the surrounding frameMessage prefix
+	// doesn't push the right edge off the viewport. When the available width
+	// cannot fit a legible box (border + padding + at least one content
+	// column) the box is skipped entirely and the content is returned
+	// unboxed — the surrounding frame still wraps it, but we refuse to draw
+	// a guaranteed-overflowing box just to preserve the visual.
+	if outerWidth > 0 {
+		maxBox := outerWidth - systemBoxFrameOverhead
+		if maxBox < systemBoxMinWidth {
+			return lipgloss.NewStyle().Foreground(theme.Muted).Render(boxed)
+		}
+		return lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(theme.Muted).
+			Foreground(theme.Muted).
+			Padding(0, 1).
+			Width(maxBox).
+			Render(boxed)
+	}
+
+	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(theme.Muted).
 		Foreground(theme.Muted).
-		Padding(0, 1)
-
-	// Cap the box's outer width so the surrounding frameMessage prefix
-	// doesn't push the right edge off the viewport. The minimum width keeps
-	// the box legible (two border columns + two padding columns + one
-	// content column) under very narrow terminals.
-	if outerWidth > 0 {
-		maxBox := outerWidth - systemBoxFrameOverhead
-		if maxBox < 5 {
-			maxBox = 5
-		}
-		box = box.Width(maxBox)
-	}
-
-	return box.Render(boxed)
+		Padding(0, 1).
+		Render(boxed)
 }
 
 // roleGlyphs resolves the vertical border, leading icon, and color for a
