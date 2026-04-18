@@ -794,7 +794,7 @@ func TestBrokerEvent_StageFailedUsesErrorSeverity(t *testing.T) {
 		"failed stages must toast with Error severity so they carry the 30s TTL")
 }
 
-// TestPipelineCompleteMsg_TostsNotChat pins the PipelineCompleteMsg
+// TestPipelineCompleteMsg_ToastsNotChat pins the PipelineCompleteMsg
 // routing: the lifecycle event must go to the toast stack, not the chat
 // history. A previous implementation added a "pipeline complete for X"
 // system message to chat — that message now belongs in a toast.

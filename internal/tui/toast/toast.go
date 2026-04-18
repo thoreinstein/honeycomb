@@ -162,30 +162,40 @@ func TickCmd() tea.Cmd {
 	})
 }
 
-// Update handles TickMsg by pruning expired toasts. It returns an updated
-// model and a command that schedules the next tick. Other messages are
-// ignored — the model is otherwise a pure value holder.
+// Update handles TickMsg by pruning expired toasts using the tick's own
+// timestamp as "now" — so the pruning cutoff matches the tick's wall clock
+// even if Update processing is briefly delayed. It returns an updated model
+// and a command that schedules the next tick. Other messages are ignored —
+// the model is otherwise a pure value holder.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
-	switch msg.(type) {
+	switch msg := msg.(type) {
 	case TickMsg:
-		m = m.pruneExpired()
+		now := msg.Time
+		if now.IsZero() {
+			// Defensive: a tick without a timestamp falls back to the
+			// model's clock so expiry still advances. tea.Tick always
+			// populates Time, so this branch is for synthetic messages
+			// (e.g. tests constructing TickMsg{} directly).
+			clock := m.now
+			if clock == nil {
+				clock = time.Now
+			}
+			now = clock()
+		}
+		m = m.pruneExpired(now)
 		return m, TickCmd()
 	}
 	return m, nil
 }
 
-// pruneExpired drops toasts whose ExpiresAt has passed. Toasts with a zero
-// ExpiresAt (persistent) are always kept. Returns a new Model so callers
-// use the value-return idiom consistent with the rest of the TUI.
-func (m Model) pruneExpired() Model {
+// pruneExpired drops toasts whose ExpiresAt is at or before the supplied
+// cutoff. Toasts with a zero ExpiresAt (persistent) are always kept. Returns
+// a new Model so callers use the value-return idiom consistent with the rest
+// of the TUI.
+func (m Model) pruneExpired(now time.Time) Model {
 	if len(m.toasts) == 0 {
 		return m
 	}
-	clock := m.now
-	if clock == nil {
-		clock = time.Now
-	}
-	now := clock()
 	kept := m.toasts[:0]
 	for _, t := range m.toasts {
 		if t.ExpiresAt.IsZero() || t.ExpiresAt.After(now) {
@@ -220,21 +230,34 @@ func renderToast(t Toast) string {
 	return styleForSeverity(t.Severity).Render(body)
 }
 
-// severityGlyph returns the leading character for a toast. The bullet/warning
-// glyphs are in the BMP so they render on virtually every terminal font;
-// callers that need an ASCII fallback should route through style.SupportsUTF8
-// (not done at render time here to keep View deterministic — the fallback is
-// a future refinement when a problematic locale is reported).
+// severityGlyph returns the leading character for a toast. On UTF-8 locales
+// we use BMP shapes (●/▲/✖) that render on virtually every terminal font; on
+// non-UTF-8 locales we fall back to ASCII ([i]/[!]/[x]) so the stack stays
+// legible without depending on glyph support. Symmetric with chat.promptGlyph
+// and the chat hint footer's middle-dot fallback.
 func severityGlyph(s Severity) string {
+	utf8 := style.SupportsUTF8()
 	switch s {
 	case SeverityInfo:
-		return "●"
+		if utf8 {
+			return "●"
+		}
+		return "[i]"
 	case SeverityWarning:
-		return "▲"
+		if utf8 {
+			return "▲"
+		}
+		return "[!]"
 	case SeverityError, SeverityCritical:
-		return "✖"
+		if utf8 {
+			return "✖"
+		}
+		return "[x]"
 	default:
-		return "●"
+		if utf8 {
+			return "●"
+		}
+		return "[i]"
 	}
 }
 
@@ -276,6 +299,21 @@ func PlaceToasts(bg, fg string, width, height int) string {
 		bgLines = append(bgLines, "")
 	}
 
+	// Clip any foreground line that would exceed the available width so a
+	// long toast message can't push past the right edge and trigger
+	// terminal wrapping, which would corrupt the row count and blow out
+	// the layout. Leaves rightMargin columns free on the right.
+	const rightMargin = 1
+	maxLineWidth := width - rightMargin
+	if maxLineWidth < 1 {
+		maxLineWidth = 1
+	}
+	for i, l := range fgLines {
+		if ansi.StringWidth(l) > maxLineWidth {
+			fgLines[i] = ansi.Truncate(l, maxLineWidth, "…")
+		}
+	}
+
 	fgHeight := len(fgLines)
 	fgWidth := 0
 	for _, l := range fgLines {
@@ -284,11 +322,10 @@ func PlaceToasts(bg, fg string, width, height int) string {
 		}
 	}
 
-	// Anchor bottom-right. A 1-column inset from the right keeps toasts off
+	// Anchor bottom-right. The rightMargin inset above keeps toasts off
 	// the extreme edge so their border doesn't visually merge with any
 	// panel border to the right; the bottom stays flush so the stack
 	// doesn't float above the status bar.
-	const rightMargin = 1
 	startY := max(height-fgHeight, 0)
 	startX := max(width-fgWidth-rightMargin, 0)
 

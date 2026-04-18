@@ -492,9 +492,11 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 // event as a transient toast. Returns an empty message when the event isn't
 // worth surfacing so callers can skip the Add call unconditionally.
 //
-// The severity mapping matches the status-bar conventions: running/started
-// uses Info, approved/completed uses Info, failures use Error so operators
-// get extra time to read them (30s TTL) before the stack auto-dismisses.
+// The severity mapping matches the status-bar conventions: started,
+// completed, and gate-approved events use Info; stage failures use Error
+// (30s TTL) so operators have extra time to read them before the stack
+// auto-dismisses; gate rejections use Warning — a rejection is a routine
+// retry signal, not a crash, so it doesn't warrant the longer Error TTL.
 // Task-level events (TaskCompleted/TaskFailed) are deliberately excluded —
 // they're already delivered via PipelineCompleteMsg/PipelineErrorMsg and
 // routing them here would double-toast the outcome.
