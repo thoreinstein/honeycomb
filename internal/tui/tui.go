@@ -488,6 +488,35 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 	}
 }
 
+// brokerEventToast returns a message + severity pair for surfacing a broker
+// event as a transient toast. Returns an empty message when the event isn't
+// worth surfacing so callers can skip the Add call unconditionally.
+//
+// The severity mapping matches the status-bar conventions: running/started
+// uses Info, approved/completed uses Info, failures use Error so operators
+// get extra time to read them (30s TTL) before the stack auto-dismisses.
+// Task-level events (TaskCompleted/TaskFailed) are deliberately excluded —
+// they're already delivered via PipelineCompleteMsg/PipelineErrorMsg and
+// routing them here would double-toast the outcome.
+func brokerEventToast(msg pipeline.BrokerEventMsg) (string, toast.Severity, bool) {
+	e := msg.Event
+	stage := string(e.Stage)
+	switch e.Type {
+	case broker.EventStageStarted:
+		return "stage started: " + stage, toast.SeverityInfo, true
+	case broker.EventStageCompleted:
+		return "stage completed: " + stage, toast.SeverityInfo, true
+	case broker.EventStageFailed:
+		return "stage failed: " + stage, toast.SeverityError, true
+	case broker.EventGateApproved:
+		return "gate approved: " + stage, toast.SeverityInfo, true
+	case broker.EventGateRejected:
+		return "gate rejected: " + stage, toast.SeverityWarning, true
+	default:
+		return "", toast.SeverityInfo, false
+	}
+}
+
 // brokerEventLoadingText returns a progress-style status string suitable for
 // the animated loading placeholder. Returns empty for events that don't
 // represent forward progress worth surfacing in-place.
@@ -788,9 +817,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cancelRun = cancel
-		m.chat = m.chat.AddMessage(chat.Message{
-			Role: "system", Content: "pipeline started: " + run.TaskID, Time: time.Now(),
-		})
+		// Pipeline lifecycle events go to the toast system instead of
+		// chat so the conversation stays focused on operator/coordinator
+		// exchanges. Toasts carry the same information with a shorter
+		// visual lifetime.
+		m.toasts = m.toasts.Add("pipeline started: "+run.TaskID, toast.SeverityInfo)
 		// Reset the events log so the panel reflects only the new run's
 		// broker events — stale stage-started/completed lines from prior
 		// runs would otherwise confuse what progress belongs to what task.
@@ -847,9 +878,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeBroker = nil
 		m.pendingProposal = nil
 		m.pipelineState = nil
-		m.chat = m.chat.AddMessage(chat.Message{
-			Role: "system", Content: "pipeline complete for " + msg.TicketID, Time: time.Now(),
-		})
+		// Completion goes to the toast system (Info severity) instead of
+		// chat; operators get a transient cue without the chat history
+		// accumulating one line per pipeline run.
+		m.toasts = m.toasts.Add("pipeline complete for "+msg.TicketID, toast.SeverityInfo)
 		return m, nil
 
 	case PipelineErrorMsg:
@@ -860,9 +892,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeBroker = nil
 		m.pendingProposal = nil
 		m.pipelineState = nil
-		m.chat = m.chat.AddMessage(chat.Message{
-			Role: "system", Content: "pipeline failed: " + msg.Err.Error(), Time: time.Now(),
-		})
+		// Failures get Error severity so operators have the longer 30s
+		// TTL to read the message before it dismisses — pipeline errors
+		// are typically the cue to decide whether to retry or abandon.
+		m.toasts = m.toasts.Add("pipeline failed: "+msg.Err.Error(), toast.SeverityError)
 		return m, nil
 
 	case chat.ChatRequestMsg:
@@ -1033,6 +1066,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// aren't worth surfacing) are dropped by AddEvent itself.
 		if statusMsg := brokerEventStatusMessage(msg); statusMsg != "" {
 			m.events = m.events.AddEvent(statusMsg)
+		}
+		// Parallel toast: surface the same transition as a transient
+		// overlay so the user sees progress at a glance without scrolling
+		// the events log. Toasts dismiss automatically, so a busy pipeline
+		// doesn't leave a trail of stale notifications behind.
+		if toastMsg, severity, ok := brokerEventToast(msg); ok {
+			m.toasts = m.toasts.Add(toastMsg, severity)
 		}
 		// Update pipeline state for coordinator (independent of UI panel).
 		m.updatePipelineState(msg.Event)

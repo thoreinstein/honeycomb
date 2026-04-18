@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
+	"github.com/theappiary/honeycomb/internal/tui/toast"
 )
 
 // testPipelineConfig returns a minimal pipeline config used to spin up a
@@ -713,4 +715,97 @@ func TestChatResponse_ReplacesLoadingPlaceholder(t *testing.T) {
 		"final response should replace the loading placeholder in the viewport")
 	assert.NotContains(t, view, "Thinking...",
 		"loading text should no longer render after the response replaces it")
+}
+
+// TestBrokerEvent_AddsToastWithoutChatPollution pins the toast routing
+// contract: a stage-progress broker event must land in both the events log
+// AND the toast stack, but must NOT add a chat message. This keeps the
+// chat history focused on conversational content while operators still get
+// a transient visual cue for pipeline progress.
+func TestBrokerEvent_AddsToastWithoutChatPollution(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+	beforeToasts := m.toasts.Count()
+	beforeEvents := m.events.Count()
+
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:  broker.EventStageStarted,
+		Stage: protocol.StageRefine,
+	}})
+	m = asModel(t, next)
+
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"broker events must not append to the chat history — toasts carry the cue instead")
+	assert.Equal(t, beforeToasts+1, m.toasts.Count(),
+		"broker event should land as a transient toast")
+	assert.Equal(t, beforeEvents+1, m.events.Count(),
+		"broker event should still land in the events log for scroll-back")
+}
+
+// TestBrokerEvent_StageFailedUsesErrorSeverity ensures failed stages pick
+// up the longer-TTL Error severity so operators have time to read the
+// message before it dismisses. This is the toast-layer analogue of the
+// existing brokerEventStatusMessage pinning — it guarantees severity
+// doesn't silently flip to Info on a refactor.
+func TestBrokerEvent_StageFailedUsesErrorSeverity(t *testing.T) {
+	m := sizeModel(New())
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:  broker.EventStageFailed,
+		Stage: protocol.StageRefine,
+	}})
+	m = asModel(t, next)
+
+	require.Equal(t, 1, m.toasts.Count(),
+		"failed stage should toast")
+	assert.Equal(t, toast.SeverityError, m.toasts.Toasts()[0].Severity,
+		"failed stages must toast with Error severity so they carry the 30s TTL")
+}
+
+// TestPipelineCompleteMsg_TostsNotChat pins the PipelineCompleteMsg
+// routing: the lifecycle event must go to the toast stack, not the chat
+// history. A previous implementation added a "pipeline complete for X"
+// system message to chat — that message now belongs in a toast.
+func TestPipelineCompleteMsg_ToastsNotChat(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+	beforeToasts := m.toasts.Count()
+
+	next, _ := m.Update(PipelineCompleteMsg{TaskID: "task-1", TicketID: "ticket-42"})
+	m = asModel(t, next)
+
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"pipeline completion must not append to chat history — it belongs in the toast overlay")
+	assert.Equal(t, beforeToasts+1, m.toasts.Count(),
+		"pipeline completion should add exactly one toast")
+
+	// The toast content must reference the ticket id so the operator can
+	// correlate the completion with the run they kicked off.
+	got := m.toasts.Toasts()[0]
+	assert.Contains(t, got.Message, "ticket-42",
+		"completion toast must name the ticket so the operator can correlate the run")
+	assert.Equal(t, toast.SeverityInfo, got.Severity,
+		"successful completion should use Info severity — non-error, short TTL")
+}
+
+// TestPipelineErrorMsg_ToastsNotChat pins the same routing for the error
+// path. Errors should carry Error severity so their 30s TTL gives the
+// operator time to read the failure text before it dismisses.
+func TestPipelineErrorMsg_ToastsNotChat(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+	beforeToasts := m.toasts.Count()
+
+	next, _ := m.Update(PipelineErrorMsg{TicketID: "ticket-42", Err: errors.New("broker: stage failed")})
+	m = asModel(t, next)
+
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"pipeline error must not append to chat history — it belongs in the toast overlay")
+	assert.Equal(t, beforeToasts+1, m.toasts.Count(),
+		"pipeline error should add exactly one toast")
+
+	got := m.toasts.Toasts()[0]
+	assert.Contains(t, got.Message, "broker: stage failed",
+		"error toast must include the underlying error so the operator knows what failed")
+	assert.Equal(t, toast.SeverityError, got.Severity,
+		"pipeline errors should use Error severity so the 30s TTL gives operators time to read the message")
 }
