@@ -161,13 +161,19 @@ func cmdTUI(ctx context.Context) error {
 	var chatter coordinator.Chatter
 	var toolSet *coordinator.ToolSet
 
-	// Connect to Dolt for pipeline state persistence.
+	// Connect to Dolt for pipeline state persistence. If either Open or Ping
+	// fails, fall back to the no-op store and make sure any partially-opened
+	// handle is closed — otherwise it would leak for the life of the TUI.
 	var store broker.RunStore = &broker.NoopRunStore{}
 	dbConn, err := sql.Open("mysql", mgr.DoltDSN())
 	if err == nil {
 		if pingErr := dbConn.PingContext(ctx); pingErr == nil {
 			store = broker.NewDoltStore(dbConn)
 			defer dbConn.Close() //nolint:errcheck
+		} else {
+			dbConn.Close() //nolint:errcheck
+			logger.WarnContext(ctx, "Dolt unavailable, using in-memory store",
+				hclog.KeyError, pingErr)
 		}
 	}
 
@@ -218,7 +224,7 @@ func cmdTUI(ctx context.Context) error {
 	}
 
 	setupFunc := func(ctx context.Context, ticketID string) (*tui.PipelineRun, error) {
-		setup, err := SetupPipelineWithDeps(ctx, cfg, mgr, logFile, store, poster)
+		setup, err := SetupPipelineWithDeps(ctx, cfg, mgr, logFile, store, poster, poster)
 		if err != nil {
 			return nil, err
 		}

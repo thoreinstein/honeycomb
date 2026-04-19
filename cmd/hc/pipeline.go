@@ -57,7 +57,7 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
 	poster := &brokerPoster{addr: nntpAddr}
 
-	setup, err := SetupPipelineWithDeps(ctx, cfg, mgr, logFile, store, poster)
+	setup, err := SetupPipelineWithDeps(ctx, cfg, mgr, logFile, store, poster, poster)
 	if err != nil {
 		if db != nil {
 			db.Close() //nolint:errcheck
@@ -78,8 +78,11 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 }
 
 // SetupPipelineWithDeps is a variant of SetupPipeline that uses the provided
-// store and fetcher instead of creating new ones.
-func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substrate.Manager, logFile *os.File, store broker.RunStore, fetcher broker.NNTPFetcher) (*PipelineSetup, error) {
+// store, poster, and fetcher instead of creating new ones. The poster and
+// fetcher are passed separately (rather than via a single dual-interface
+// parameter) so the helper honors both halves of the broker's NNTP contract
+// explicitly and cannot be misused with a read-only or write-only backend.
+func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substrate.Manager, logFile *os.File, store broker.RunStore, poster broker.NNTPPoster, fetcher broker.NNTPFetcher) (*PipelineSetup, error) {
 	// Resolve pipeline from .honeycomb/pipeline.toml or embedded default.
 	eng := engine.New(cfg)
 	workDir, err := os.Getwd()
@@ -122,7 +125,6 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	if logFile != nil {
 		procMgr = procMgr.WithOutput(logFile)
 	}
-	poster := fetcher.(broker.NNTPPoster) // brokerPoster implements both
 	ticketFetcher := beads.NewClient(nil)
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).

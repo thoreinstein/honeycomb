@@ -28,6 +28,34 @@ func Register(g *genkit.Genkit, store broker.RunStore, fetcher broker.NNTPFetche
 	}
 }
 
+// Envelope contract:
+//
+// Every tool handler returns a map with exactly one of two keys:
+//   - "result": set on success, carries the tool's output payload.
+//   - "error":  set on failure, carries a single human-readable message string.
+//
+// Handlers never return a non-nil Go error from their closure. Errors are
+// encoded into the envelope so callers get a consistent shape regardless of
+// outcome and the model can reason about failures on the next turn.
+
+// okResult wraps a success value in the standard envelope.
+func okResult(v any) any {
+	return map[string]any{"result": v}
+}
+
+// errResult wraps an error in the standard envelope, prefixing it with the
+// operation name so callers (and logs) see the context of the failure rather
+// than a bare underlying error.
+func errResult(op string, err error) any {
+	return map[string]any{"error": fmt.Errorf("%s: %w", op, err).Error()}
+}
+
+// errMsg wraps a formatted message (no underlying error) in the standard
+// envelope.
+func errMsg(format string, args ...any) any {
+	return map[string]any{"error": fmt.Sprintf(format, args...)}
+}
+
 // --- list_runs ---
 
 type listRunsInput struct {
@@ -52,9 +80,9 @@ func defineListRuns(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 
 			records, err := store.List(ctx.Context, filter)
 			if err != nil {
-				return nil, err
+				return errResult("list runs", err), nil
 			}
-			return map[string]any{"result": records}, nil
+			return okResult(records), nil
 		},
 	)
 }
@@ -75,20 +103,18 @@ func defineGetRun(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 		func(ctx *ai.ToolContext, in *getRunInput) (any, error) {
 			rec, err := store.Get(ctx.Context, in.RunID)
 			if err != nil {
-				return nil, err
+				return errResult(fmt.Sprintf("get run %q", in.RunID), err), nil
 			}
 
 			history, err := store.StageHistory(ctx.Context, in.RunID)
 			if err != nil {
-				return nil, err
+				return errResult(fmt.Sprintf("stage history for run %q", in.RunID), err), nil
 			}
 
-			return map[string]any{
-				"result": &runDetails{
-					Record:  rec,
-					History: history,
-				},
-			}, nil
+			return okResult(&runDetails{
+				Record:  rec,
+				History: history,
+			}), nil
 		},
 	)
 }
@@ -104,12 +130,12 @@ func defineGetStageOutput(g *genkit.Genkit, store broker.RunStore, fetcher broke
 	return genkit.DefineTool(g, "get_stage_output", "Retrieve the full output (NNTP article body) of a completed stage.",
 		func(ctx *ai.ToolContext, in *getStageOutputInput) (any, error) {
 			if fetcher == nil {
-				return nil, fmt.Errorf("NNTP fetcher not configured")
+				return errMsg("NNTP fetcher not configured"), nil
 			}
 
 			history, err := store.StageHistory(ctx.Context, in.RunID)
 			if err != nil {
-				return nil, err
+				return errResult(fmt.Sprintf("stage history for run %q", in.RunID), err), nil
 			}
 
 			var msgID string
@@ -121,12 +147,12 @@ func defineGetStageOutput(g *genkit.Genkit, store broker.RunStore, fetcher broke
 			}
 
 			if msgID == "" {
-				return nil, fmt.Errorf("no output found for stage %q in run %q", in.Stage, in.RunID)
+				return errMsg("no output found for stage %q in run %q", in.Stage, in.RunID), nil
 			}
 
 			art, err := fetcher.Fetch(ctx.Context, msgID)
 			if err != nil {
-				return nil, err
+				return errResult(fmt.Sprintf("fetch article %s", msgID), err), nil
 			}
 
 			// Truncate at 10,000 characters to protect context window.
@@ -136,7 +162,7 @@ func defineGetStageOutput(g *genkit.Genkit, store broker.RunStore, fetcher broke
 				body = body[:maxLen] + "\n\n[... TRUNCATED ...]"
 			}
 
-			return map[string]any{"result": body}, nil
+			return okResult(body), nil
 		},
 	)
 }
@@ -154,7 +180,7 @@ func defineGetGateVerdict(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 			// Find the current or most recent gate index for this stage.
 			rec, err := store.Get(ctx.Context, in.RunID)
 			if err != nil {
-				return nil, err
+				return errResult(fmt.Sprintf("get run %q", in.RunID), err), nil
 			}
 
 			gateIndex := rec.GateIndex
@@ -166,7 +192,7 @@ func defineGetGateVerdict(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 				// Search history for the highest gate index for this stage.
 				history, err := store.StageHistory(ctx.Context, in.RunID)
 				if err != nil {
-					return nil, err
+					return errResult(fmt.Sprintf("stage history for run %q", in.RunID), err), nil
 				}
 				found := false
 				for _, h := range history {
@@ -177,16 +203,16 @@ func defineGetGateVerdict(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 					}
 				}
 				if !found {
-					return nil, fmt.Errorf("stage %q not found in run %q", in.Stage, in.RunID)
+					return errMsg("stage %q not found in run %q", in.Stage, in.RunID), nil
 				}
 			}
 
 			verdict, err := store.GateVerdict(ctx.Context, in.RunID, protocol.Stage(in.Stage), gateIndex)
 			if err != nil {
-				return nil, err
+				return errResult(fmt.Sprintf("gate verdict for run %q stage %q index %d", in.RunID, in.Stage, gateIndex), err), nil
 			}
 
-			return map[string]any{"result": &verdict}, nil
+			return okResult(&verdict), nil
 		},
 	)
 }
@@ -203,7 +229,7 @@ func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
 	return genkit.DefineTool(g, "tail_logs", "Retrieve the most recent log entries, optionally filtered by run ID or level.",
 		func(ctx *ai.ToolContext, in *tailLogsInput) (any, error) {
 			if ring == nil {
-				return nil, fmt.Errorf("log ring handler not configured")
+				return errMsg("log ring handler not configured"), nil
 			}
 
 			minLevel := slog.LevelInfo
@@ -245,7 +271,7 @@ func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
 				records = records[len(records)-limit:]
 			}
 
-			return map[string]any{"result": records}, nil
+			return okResult(records), nil
 		},
 	)
 }
