@@ -424,3 +424,77 @@ func TestDoltStore_MultiStagePersistence(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "PASS", refineVerdict.Result)
 }
+
+// TestDoltStore_StageHistory_SameSecondRetry guards the primary key on
+// pipeline_stages against second-precision truncation. Two RecordStage
+// calls for the same (run_id, stage) pair inside one wall-clock second
+// — the broker's cascading auto-approve/failure-routing paths can fire
+// this fast — must both persist. A TIMESTAMP-typed started_at would
+// collide on insert; DATETIME(6) preserves microsecond resolution so
+// both rows survive.
+func TestDoltStore_StageHistory_SameSecondRetry(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	// Anchor the pair inside a known second so the test is deterministic
+	// regardless of wall-clock drift during execution.
+	base := time.Date(2026, 4, 19, 12, 0, 0, 0, time.UTC)
+
+	require.NoError(t, store.RecordStage(ctx, broker.StageRecord{
+		RunID: "run-fast", Stage: protocol.StageImplement,
+		ResultMessageID: "<fast-1@honeycomb.local>",
+		ExitCode:        1,
+		StartedAt:       base.Add(10 * time.Millisecond),
+		EndedAt:         base.Add(100 * time.Millisecond),
+	}))
+	require.NoError(t, store.RecordStage(ctx, broker.StageRecord{
+		RunID: "run-fast", Stage: protocol.StageImplement,
+		ResultMessageID: "<fast-2@honeycomb.local>",
+		ExitCode:        0,
+		StartedAt:       base.Add(200 * time.Millisecond),
+		EndedAt:         base.Add(900 * time.Millisecond),
+	}))
+
+	got, err := store.StageHistory(ctx, "run-fast")
+	require.NoError(t, err)
+	require.Len(t, got, 2, "both same-second dispatches must persist")
+	// DESC by StartedAt — the later (200ms) row comes first.
+	assert.Equal(t, "<fast-2@honeycomb.local>", got[0].ResultMessageID)
+	assert.Equal(t, "<fast-1@honeycomb.local>", got[1].ResultMessageID)
+}
+
+// TestDoltStore_GateVerdict_SameSecondRetry is the same-second guard for
+// gate_verdicts. Two verdicts for the same (run_id, stage, gate_index)
+// with sub-second RecordedAt spacing must both persist, and GateVerdict
+// must still resolve to the latter.
+func TestDoltStore_GateVerdict_SameSecondRetry(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	base := time.Date(2026, 4, 19, 12, 0, 0, 0, time.UTC)
+
+	require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+		RunID: "run-gv", Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<gv-1@honeycomb.local>",
+		Result:          "FAIL",
+		Rationale:       "initial",
+		RecordedAt:      base.Add(50 * time.Millisecond),
+	}))
+	require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+		RunID: "run-gv", Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<gv-2@honeycomb.local>",
+		Result:          "PASS",
+		Rationale:       "override",
+		RecordedAt:      base.Add(750 * time.Millisecond),
+	}))
+
+	got, err := store.GateVerdict(ctx, "run-gv", protocol.StageReview, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", got.Result, "latest same-second verdict must win")
+	assert.Equal(t, "<gv-2@honeycomb.local>", got.ResultMessageID)
+	assert.Equal(t, "override", got.Rationale)
+}

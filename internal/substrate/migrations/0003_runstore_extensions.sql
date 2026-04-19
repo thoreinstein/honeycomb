@@ -30,14 +30,20 @@ ALTER TABLE pipeline_runs ADD COLUMN current_stage_result_id VARCHAR(255) NULL;
 
 ALTER TABLE pipeline_runs ADD COLUMN current_gate_result_id VARCHAR(255) NULL;
 
+-- Timestamp columns use DATETIME(6) (microsecond precision) rather than
+-- TIMESTAMP (second precision) because they participate in the primary
+-- key of both tables. A fast retry or a cascading auto-approve can issue
+-- two writes for the same (run_id, stage[, gate_index]) inside a single
+-- wall-clock second; second-precision keys would collide and silently
+-- drop one of the rows, breaking the append-only history contract.
 CREATE TABLE IF NOT EXISTS pipeline_stages (
     run_id            VARCHAR(36)  NOT NULL,
     stage             VARCHAR(50)  NOT NULL,
     gate_index        INT          NOT NULL DEFAULT 0,
     result_message_id VARCHAR(255) NOT NULL DEFAULT '',
     exit_code         INT          NOT NULL DEFAULT -1,
-    started_at        TIMESTAMP    NOT NULL,
-    ended_at          TIMESTAMP    NULL,
+    started_at        DATETIME(6)  NOT NULL,
+    ended_at          DATETIME(6)  NULL,
     PRIMARY KEY (run_id, stage, started_at)
 );
 
@@ -50,7 +56,7 @@ CREATE TABLE IF NOT EXISTS gate_verdicts (
     result_message_id VARCHAR(255) NOT NULL DEFAULT '',
     result            VARCHAR(16)  NOT NULL DEFAULT '',
     rationale         TEXT         NOT NULL,
-    recorded_at       TIMESTAMP    NOT NULL,
+    recorded_at       DATETIME(6)  NOT NULL,
     PRIMARY KEY (run_id, stage, gate_index, recorded_at)
 );
 

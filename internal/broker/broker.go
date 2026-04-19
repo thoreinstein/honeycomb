@@ -827,6 +827,10 @@ func (b *Broker) recordRun(ctx context.Context, t *task.Task) {
 // state — by the time we're here, t.Stage and t.GateIndex reflect the task's
 // next position, not the stage/gate that just exited. The gate verdict
 // helper uses the same capture-before-transition pattern for the same reason.
+//
+// Persistence failures are logged at WARN and not returned: a failed
+// history write shouldn't stop the event loop, but it also shouldn't
+// vanish — operators need to see schema/DB issues when they occur.
 func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, stage protocol.Stage, gateIndex int, exitCode int) {
 	startedAt, ok := b.stageStartedAt[t.ID]
 	if !ok || startedAt.IsZero() {
@@ -836,7 +840,7 @@ func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, stage protoc
 		// history still reflects the exit signal.
 		startedAt = time.Now()
 	}
-	b.store.RecordStage(ctx, StageRecord{ //nolint:errcheck
+	if err := b.store.RecordStage(ctx, StageRecord{
 		RunID:           t.ID,
 		Stage:           stage,
 		GateIndex:       gateIndex,
@@ -844,7 +848,10 @@ func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, stage protoc
 		ExitCode:        exitCode,
 		StartedAt:       startedAt,
 		EndedAt:         time.Now(),
-	})
+	}); err != nil {
+		hclog.FromContext(ctx).WarnContext(ctx, "record stage exit failed",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, stage, hclog.KeyError, err)
+	}
 	// Clear the per-dispatch start time so a later retry gets its own row.
 	delete(b.stageStartedAt, t.ID)
 }
@@ -857,10 +864,12 @@ func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, stage protoc
 // when auto-approvals cascade from a real gate dispatch. result is the
 // normalized PASS/FAIL string (or empty when no verdict was observed);
 // rationale is operator-supplied free text or the parsed body from the
-// gate article. Called with b.mu held; swallows Upsert errors for the
-// same reason as recordRun.
+// gate article. Called with b.mu held.
+//
+// Persistence failures are logged at WARN and not returned: see
+// recordStageExit for the rationale.
 func (b *Broker) recordGateVerdict(ctx context.Context, t *task.Task, stage protocol.Stage, gateIndex int, resultMessageID, result, rationale string) {
-	b.store.RecordVerdict(ctx, Verdict{ //nolint:errcheck
+	if err := b.store.RecordVerdict(ctx, Verdict{
 		RunID:           t.ID,
 		Stage:           stage,
 		GateIndex:       gateIndex,
@@ -868,7 +877,10 @@ func (b *Broker) recordGateVerdict(ctx context.Context, t *task.Task, stage prot
 		Result:          result,
 		Rationale:       rationale,
 		RecordedAt:      time.Now(),
-	})
+	}); err != nil {
+		hclog.FromContext(ctx).WarnContext(ctx, "record gate verdict failed",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, stage, hclog.KeyError, err)
+	}
 }
 
 // parseVerdictRationale pulls everything other than the VERDICT: line out
