@@ -34,6 +34,60 @@ func TestLoadChatPrompt_Default(t *testing.T) {
 	assert.NotEmpty(t, text)
 }
 
+// TestLoadChatPrompt_ToolContract locks in the behavioral contract introduced
+// for the observability tool integration. If any of these substrings drifts
+// out of the prompt, the coordinator silently loses the matching capability —
+// this test forces an intentional update instead.
+func TestLoadChatPrompt_ToolContract(t *testing.T) {
+	text, err := LoadChatPrompt("")
+	require.NoError(t, err)
+
+	// The five read tools must each be enumerated by name.
+	for _, tool := range []string{
+		"list_runs",
+		"get_run",
+		"get_stage_output",
+		"get_gate_verdict",
+		"tail_logs",
+	} {
+		assert.Contains(t, text, tool, "prompt must enumerate read tool %q", tool)
+	}
+
+	// The verify-before-answering mandate must be present.
+	assert.Contains(t, text, "verify live state",
+		"prompt must mandate live-state verification before answering")
+
+	// The read-vs-action separation must be explicit so the model does not
+	// confuse direct tool calls with the TOOL_PROPOSAL action format.
+	assert.Contains(t, text, "TOOL_PROPOSAL",
+		"prompt must reference the TOOL_PROPOSAL action format")
+	assert.Contains(t, text, "Read tools (call them directly)",
+		"prompt must label read tools as directly callable")
+	assert.Contains(t, text, "Actions (propose via TOOL_PROPOSAL",
+		"prompt must label state-changing operations as proposed actions")
+
+	// Gate verdict categories must match the review-gate taxonomy in
+	// .honeycomb/prompts/review.md so the coordinator reasons in terms the
+	// reviewer actually emits.
+	for _, category := range []string{
+		"spec_issues",
+		"test_issues",
+		"style_issues",
+		"security_issues",
+		"design_issues",
+	} {
+		assert.Contains(t, text, category,
+			"prompt must reference real gate verdict category %q", category)
+	}
+
+	// Categories the system does NOT emit must not appear — guards against
+	// regressing to invented names like spec_drift/test_gaps.
+	for _, bogus := range []string{"spec_drift", "test_gaps"} {
+		assert.NotContains(t, text, bogus,
+			"prompt must not reference invented category %q", bogus)
+	}
+}
+
 func TestLoadChatPrompt_CustomPath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "custom.prompt")
 	require.NoError(t, os.WriteFile(path, []byte("custom prompt"), 0600))
