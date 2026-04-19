@@ -35,7 +35,7 @@ func TestLoadChatPrompt_Default(t *testing.T) {
 }
 
 // TestLoadChatPrompt_ToolContract locks in the behavioral contract introduced
-// for the observability tool integration. If any of these substrings drifts
+// for the observability tool integration. If any of these substrings drift
 // out of the prompt, the coordinator silently loses the matching capability —
 // this test forces an intentional update instead.
 func TestLoadChatPrompt_ToolContract(t *testing.T) {
