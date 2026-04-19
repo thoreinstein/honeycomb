@@ -110,6 +110,7 @@ type Broker struct {
 	maxRetries      func(protocol.Stage) int             // optional: max gate retries per stage
 	gateResultIDs   map[string]string                    // taskID → pre-generated result message-ID for current gate
 	stageResultIDs  map[string]string                    // taskID → pre-generated result message-ID for current stage
+	stageStartedAt  map[string]time.Time                 // taskID → wall-clock time of current stage's most recent dispatch
 	stageInputIDs   map[string]map[protocol.Stage]string // taskID → stage → parent msg-ID used as input (first dispatch only)
 	stageRunner     func(protocol.Stage) string          // resolves runner name per stage
 	stageModel      func(protocol.Stage) string          // resolves model name per stage
@@ -149,6 +150,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		worktrees:      make(map[string]string),
 		gateResultIDs:  make(map[string]string),
 		stageResultIDs: make(map[string]string),
+		stageStartedAt: make(map[string]time.Time),
 		stageInputIDs:  make(map[string]map[protocol.Stage]string),
 	}
 }
@@ -560,6 +562,7 @@ func (b *Broker) Run(ctx context.Context) error {
 					delete(b.tasks, id)
 					delete(b.stageResultIDs, id)
 					delete(b.gateResultIDs, id)
+					delete(b.stageStartedAt, id)
 					delete(b.stageInputIDs, id)
 				}
 			}
@@ -780,6 +783,96 @@ func gateParentMsgID(stageResult, taskParent string) string {
 	return taskParent
 }
 
+// recordRun persists the task's current in-memory snapshot to the RunStore.
+// Populates CurrentStageResultID and CurrentGateResultID from the broker's
+// pre-generated NNTP slot maps so observers can locate the in-flight stage
+// and gate result articles without consulting b.stageResultIDs directly.
+// Must be called with b.mu held; errors are intentionally swallowed — an
+// upstream Upsert failure should log inside the store but not stop the
+// broker event loop.
+func (b *Broker) recordRun(ctx context.Context, t *task.Task) {
+	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+		RunID:                t.ID,
+		TicketID:             t.TicketID,
+		State:                t.State,
+		Stage:                t.Stage,
+		GateIndex:            t.GateIndex,
+		RetryCount:           t.RetryCount,
+		CurrentStageResultID: b.stageResultIDs[t.ID],
+		CurrentGateResultID:  b.gateResultIDs[t.ID],
+		CreatedAt:            t.CreatedAt,
+		UpdatedAt:            time.Now(),
+	})
+}
+
+// recordStageExit appends a StageRecord for a just-completed stage dispatch.
+// Reads stageStartedAt (populated in dispatchStage) for the dispatch's start
+// time, falling back to now if the start wasn't tracked — that shouldn't
+// happen in steady state, but guarding prevents a zero timestamp from
+// making the row unsortable. Called with b.mu held.
+func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, exitCode int) {
+	startedAt, ok := b.stageStartedAt[t.ID]
+	if !ok || startedAt.IsZero() {
+		// Missing start time means the stage bypassed the normal dispatch
+		// path (e.g., an error in postAssignment before the process ran).
+		// Record something rather than silently dropping the event so the
+		// history still reflects the exit signal.
+		startedAt = time.Now()
+	}
+	b.store.RecordStage(ctx, StageRecord{ //nolint:errcheck
+		RunID:           t.ID,
+		Stage:           t.Stage,
+		GateIndex:       t.GateIndex,
+		ResultMessageID: b.stageResultIDs[t.ID],
+		ExitCode:        exitCode,
+		StartedAt:       startedAt,
+		EndedAt:         time.Now(),
+	})
+	// Clear the per-dispatch start time so a later retry gets its own row.
+	delete(b.stageStartedAt, t.ID)
+}
+
+// recordGateVerdict appends a Verdict for a just-concluded gate. stage is
+// the stage whose gate just ran (callers pass it explicitly because gate
+// approval transitions may have already advanced t.Stage before this
+// helper fires). result is the normalized PASS/FAIL string (or empty
+// when no verdict was observed); rationale is operator-supplied free
+// text or the parsed body from the gate article. Called with b.mu held;
+// swallows Upsert errors for the same reason as recordRun.
+func (b *Broker) recordGateVerdict(ctx context.Context, t *task.Task, stage protocol.Stage, gateIndex int, result, rationale string) {
+	b.store.RecordVerdict(ctx, Verdict{ //nolint:errcheck
+		RunID:           t.ID,
+		Stage:           stage,
+		GateIndex:       gateIndex,
+		ResultMessageID: b.gateResultIDs[t.ID],
+		Result:          result,
+		Rationale:       rationale,
+		RecordedAt:      time.Now(),
+	})
+}
+
+// parseVerdictRationale pulls everything other than the VERDICT: line out
+// of a gate article body so the rationale column captures the reviewer's
+// commentary without the structured verdict header.
+//
+// Handles the common markdown variations seen in the existing agent
+// prompts: a single VERDICT: line anywhere in the body, possibly
+// surrounded by blank lines, and possibly inside a code fence that the
+// prompt templates occasionally wrap it in. The returned string is
+// trimmed but line breaks inside the rationale are preserved so future
+// renderers can keep the reviewer's structure.
+func parseVerdictRationale(body string) string {
+	var out []string
+	for _, line := range strings.Split(body, "\n") {
+		upper := strings.ToUpper(strings.TrimSpace(line))
+		if strings.HasPrefix(upper, "VERDICT:") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
 // driveGates advances a task through its stage's serial gate sequence,
 // auto-approving any gate whose gateCmd returns "" and dispatching the
 // first gate that requires a real process. Must be called with b.mu held
@@ -832,6 +925,12 @@ func (b *Broker) driveGates(ctx context.Context, t *task.Task, event process.Eve
 			GateResult: "auto-approved",
 			Timestamp:  time.Now(),
 		})
+		// Auto-approvals never post a gate article, so the rationale stays
+		// empty — there is nothing for a reviewer to have written. Pass
+		// approvedStage explicitly because Transition(EventGateApproved) has
+		// already moved t.Stage on to the successor when this is the final
+		// gate in the sequence.
+		b.recordGateVerdict(ctx, t, approvedStage, approvedIndex, "PASS", "")
 		logger.InfoContext(ctx, "gate auto-approved",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage,
 			"gate_index", approvedIndex)
@@ -999,16 +1098,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 
 	// Persist state changes on every exit from this method.
 	defer func() {
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			GateIndex:  t.GateIndex,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
+		b.recordRun(ctx, t)
 	}()
 
 	name := processName(t.ID, t.Stage)
@@ -1068,10 +1158,19 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 	}
 
 	if t.State == task.StateRunning {
+		// Record the dispatch start time BEFORE Start so recordStageExit
+		// can produce a non-zero StartedAt even if the process dies in its
+		// first scheduling slice. Overwritten per retry since each dispatch
+		// is a separate pipeline_stages row.
+		b.stageStartedAt[t.ID] = time.Now()
 		if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 			t.Transition(task.EventStageFailed) //nolint:errcheck
 			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			// Record the failed dispatch as a stage history row so observers
+			// can see the "started but never ran" state reflected in
+			// pipeline_stages, not just in-memory events.
+			b.recordStageExit(ctx, t, -1)
 			// Clean up worktree on process start failure to prevent leaks.
 			b.cleanupWorktree(ctx, t.ID)
 		} else {
@@ -1154,19 +1253,14 @@ func (b *Broker) pruneTask(ctx context.Context, taskID string) {
 	}
 
 	if t.State == task.StateCompleted || t.State == task.StateFailed || t.State == task.StateCancelled {
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			GateIndex:  t.GateIndex,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
+		// Persist the terminal snapshot BEFORE clearing the slot maps so
+		// readers can still see the last stage/gate result IDs on the
+		// final row — the delete below erases them from memory.
+		b.recordRun(ctx, t)
 		delete(b.tasks, taskID)
 		delete(b.stageResultIDs, taskID)
 		delete(b.gateResultIDs, taskID)
+		delete(b.stageStartedAt, taskID)
 		delete(b.stageInputIDs, taskID)
 		delete(b.worktrees, taskID)
 		// NOTE: we DO NOT call cleanupWorktree here because project convention
@@ -1248,6 +1342,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					if fetchErr == nil && art.Verdict() == "FAIL" {
 						logger.InfoContext(ctx, "gate approved a FAIL verdict, triggering failure routing",
 							hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+						// The gate process itself approved (exit 0) but the
+						// stage article embedded VERDICT: FAIL. Record the
+						// gate's verdict as PASS — that's what the process
+						// said — and carry the stage article's body (minus
+						// the VERDICT line) as rationale so operators can see
+						// why the override fired without re-fetching NNTP.
+						b.recordGateVerdict(ctx, t, t.Stage, completedGateIndex, "PASS",
+							parseVerdictRationale(art.Body))
 						event.ExitCode = 1 // synthetic non-zero for routing rule consistency
 
 						// Transition to failed first, then try routing inline
@@ -1306,6 +1408,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					t.Transition(task.EventGateApproved) //nolint:errcheck
 				}
 				b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateIndex: completedGateIndex, GateResult: "approved", GateMessageID: gateID, Timestamp: time.Now()})
+				// Durable PASS verdict for the gate the process just approved.
+				// approvedStage is passed explicitly because the transition
+				// above may have moved t.Stage on to the successor when this
+				// was the final gate in the sequence.
+				b.recordGateVerdict(ctx, t, approvedStage, completedGateIndex, "PASS", "")
 				logger.InfoContext(ctx, "gate approved",
 					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage,
 					"gate_index", completedGateIndex, "total_gates", totalGates)
@@ -1313,6 +1420,13 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		} else {
 			routed := false
 			gateID := b.gateResultIDs[t.ID]
+			rejectedStage := t.Stage
+			// Record FAIL verdict once per gate rejection regardless of
+			// whether the task routes, retries, or terminates — capture the
+			// stage here before transitions mutate it. Rationale is empty;
+			// readers can fetch the gate article via ResultMessageID if they
+			// need the reviewer's text.
+			b.recordGateVerdict(ctx, t, rejectedStage, completedGateIndex, "FAIL", "")
 			// Deterministic routing rules: check on gate failure before retry-in-place.
 			if t.RetryCount < maxRetries && b.evaluator != nil {
 				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
@@ -1373,18 +1487,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 			logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
 		}
+		// Append a stage history row once per stage process exit (only when
+		// the event came from a stage, not a gate). This runs AFTER the
+		// transition so the captured exit code reflects the outcome the
+		// state machine just observed.
+		b.recordStageExit(ctx, t, event.ExitCode)
 	}
 
-	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-		RunID:      t.ID,
-		TicketID:   t.TicketID,
-		State:      t.State,
-		Stage:      t.Stage,
-		GateIndex:  t.GateIndex,
-		RetryCount: t.RetryCount,
-		CreatedAt:  t.CreatedAt,
-		UpdatedAt:  time.Now(),
-	})
+	b.recordRun(ctx, t)
 
 	// Deterministic routing rules: try before coordinator LLM.
 	// Skip routing for gate rejections — a rejected gate means stop, not reroute.
@@ -1418,16 +1528,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				}
 			}
 
-			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-				RunID:      t.ID,
-				TicketID:   t.TicketID,
-				State:      t.State,
-				Stage:      t.Stage,
-				GateIndex:  t.GateIndex,
-				RetryCount: t.RetryCount,
-				CreatedAt:  t.CreatedAt,
-				UpdatedAt:  time.Now(),
-			})
+			b.recordRun(ctx, t)
 		}
 	}
 
@@ -1452,16 +1553,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			}
 			savedTaskID := taskID
 
-			b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-				RunID:      t.ID,
-				TicketID:   t.TicketID,
-				State:      t.State,
-				Stage:      t.Stage,
-				GateIndex:  t.GateIndex,
-				RetryCount: t.RetryCount,
-				CreatedAt:  t.CreatedAt,
-				UpdatedAt:  time.Now(),
-			})
+			b.recordRun(ctx, t)
 
 			go b.routeAsync(ctx, req, savedTaskID)
 		}
@@ -1492,16 +1584,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		// gate that requires a real process.
 		b.driveGates(ctx, t, event, logger)
 
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			GateIndex:  t.GateIndex,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
+		b.recordRun(ctx, t)
 	}
 
 	// If task is now QUEUED at next stage, dispatch it.
@@ -1563,16 +1646,7 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 		)
 	}
 
-	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-		RunID:      t.ID,
-		TicketID:   t.TicketID,
-		State:      t.State,
-		Stage:      t.Stage,
-		GateIndex:  t.GateIndex,
-		RetryCount: t.RetryCount,
-		CreatedAt:  t.CreatedAt,
-		UpdatedAt:  time.Now(),
-	})
+	b.recordRun(ctx, t)
 
 	// Signal the event loop to dispatch the re-queued task or prune failed.
 	select {
@@ -1642,6 +1716,10 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) erro
 	b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID,
 		State: t.State, Stage: gatedStage, GateIndex: approvedIndex,
 		GateResult: "approved", GateMessageID: b.gateResultIDs[t.ID], Timestamp: time.Now()})
+	// Durable PASS verdict tied to the gate the operator just approved.
+	// rationale carries the operator's justification so reviewers can
+	// correlate the decision without fetching the NNTP article separately.
+	b.recordGateVerdict(ctx, t, gatedStage, approvedIndex, "PASS", rationale)
 
 	// If more gates remain (task stayed gated), signal Run so the event
 	// loop picks the task up and dispatches the next gate via the normal
@@ -1661,16 +1739,7 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) erro
 	// dispatchQueued, which picks up the now-queued task.
 	if t.State == task.StateGated {
 		b.driveGates(ctx, t, process.Event{}, logger)
-		b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-			RunID:      t.ID,
-			TicketID:   t.TicketID,
-			State:      t.State,
-			Stage:      t.Stage,
-			GateIndex:  t.GateIndex,
-			RetryCount: t.RetryCount,
-			CreatedAt:  t.CreatedAt,
-			UpdatedAt:  time.Now(),
-		})
+		b.recordRun(ctx, t)
 	}
 	return nil
 }
@@ -1691,12 +1760,17 @@ func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
 		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
 	}
 	rejectedIndex := t.GateIndex
+	rejectedStage := t.Stage
 	if err := t.Transition(task.EventGateRejected); err != nil {
 		return fmt.Errorf("reject gate: %w", err)
 	}
 	b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
 		State: t.State, Stage: t.Stage, GateIndex: rejectedIndex,
 		GateResult: "rejected", GateMessageID: b.gateResultIDs[t.ID], Timestamp: time.Now()})
+	// Durable FAIL verdict — operator rejected the gate. Rationale is empty
+	// because the terse RejectGate path carries none; use RequestChanges
+	// for feedback-carrying rejections.
+	b.recordGateVerdict(ctx, t, rejectedStage, rejectedIndex, "FAIL", "")
 
 	// Signal event loop to prune the failed task.
 	select {
@@ -1749,6 +1823,7 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	}
 
 	rejectedIndex := t.GateIndex
+	rejectedStage := t.Stage
 	// Feedback article threading depends on the gate slot being allocated
 	// before /changes runs — without it, retry-in-place would set
 	// ParentMsgID to an empty string and the retry agent would never see
@@ -1759,6 +1834,12 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	if !ok || gateID == "" {
 		return fmt.Errorf("task %s has no gate-result Message-ID — caller must post the feedback article before calling RequestChanges", taskID)
 	}
+	// Durable FAIL verdict — operator requested changes. Record it once
+	// at the top of the call so routed/retry/exhausted paths all reflect
+	// the same gate decision. Rationale stays empty; the full feedback
+	// text lives in the NNTP article at gateID and is discoverable via
+	// Verdict.ResultMessageID.
+	b.recordGateVerdict(ctx, t, rejectedStage, rejectedIndex, "FAIL", "")
 
 	// Synthetic exit code identifies operator request-changes in logs and
 	// events; kept stable so downstream consumers can recognise the path.
@@ -1830,16 +1911,7 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 			"retry_count", t.RetryCount, "max_retries", maxRetries)
 	}
 
-	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
-		RunID:      t.ID,
-		TicketID:   t.TicketID,
-		State:      t.State,
-		Stage:      t.Stage,
-		GateIndex:  t.GateIndex,
-		RetryCount: t.RetryCount,
-		CreatedAt:  t.CreatedAt,
-		UpdatedAt:  time.Now(),
-	})
+	b.recordRun(ctx, t)
 
 	// Wake the event loop so dispatchQueued picks up the retry (or prunes
 	// the failed task, when retries exhausted).
