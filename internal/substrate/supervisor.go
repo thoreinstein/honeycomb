@@ -175,8 +175,6 @@ func (s *Supervisor) restart(ctx context.Context, name string) {
 	switch name {
 	case "dolt":
 		svc = s.mgr.dolt
-	case "ngircd":
-		svc = s.mgr.ngircd
 	case "leafnode":
 		svc = s.mgr.leafnode
 	default:

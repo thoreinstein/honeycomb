@@ -15,17 +15,14 @@ func TestMergeFromTOML_AllFields(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(`
 [substrate]
 data_dir = "/custom/data"
-irc_port = 7667
 nntp_port = 2119
 dolt_port = 4307
-ngircd_bin = "/opt/ngircd"
 leafnode_bin = "/opt/leafnode"
 dolt_bin = "/opt/dolt"
 `), 0600))
 
 	cfg := &Config{
 		DataDir:  "/original",
-		IRCPort:  6667,
 		NNTPPort: 1119,
 		DoltPort: 3307,
 	}
@@ -34,10 +31,8 @@ dolt_bin = "/opt/dolt"
 	require.NoError(t, err)
 
 	assert.Equal(t, "/custom/data", cfg.DataDir)
-	assert.Equal(t, 7667, cfg.IRCPort)
 	assert.Equal(t, 2119, cfg.NNTPPort)
 	assert.Equal(t, 4307, cfg.DoltPort)
-	assert.Equal(t, "/opt/ngircd", cfg.NGIRCdBin)
 	assert.Equal(t, "/opt/leafnode", cfg.LeafnodeBin)
 	assert.Equal(t, "/opt/dolt", cfg.DoltBin)
 }
@@ -47,12 +42,11 @@ func TestMergeFromTOML_PartialOverride(t *testing.T) {
 	path := filepath.Join(dir, "config.toml")
 	require.NoError(t, os.WriteFile(path, []byte(`
 [substrate]
-irc_port = 9999
+nntp_port = 9999
 `), 0600))
 
 	cfg := &Config{
 		DataDir:  "/original",
-		IRCPort:  6667,
 		NNTPPort: 1119,
 		DoltPort: 3307,
 	}
@@ -60,17 +54,16 @@ irc_port = 9999
 	err := mergeFromTOML(cfg, path)
 	require.NoError(t, err)
 
-	assert.Equal(t, 9999, cfg.IRCPort)
+	assert.Equal(t, 9999, cfg.NNTPPort)
 	assert.Equal(t, "/original", cfg.DataDir, "unset fields should not be overwritten")
-	assert.Equal(t, 1119, cfg.NNTPPort, "unset fields should not be overwritten")
 	assert.Equal(t, 3307, cfg.DoltPort, "unset fields should not be overwritten")
 }
 
 func TestMergeFromTOML_MissingFile(t *testing.T) {
-	cfg := &Config{IRCPort: 6667}
+	cfg := &Config{NNTPPort: 1119}
 	err := mergeFromTOML(cfg, "/no/such/file.toml")
 	require.NoError(t, err, "missing file should be silently skipped")
-	assert.Equal(t, 6667, cfg.IRCPort, "config should be unchanged")
+	assert.Equal(t, 1119, cfg.NNTPPort, "config should be unchanged")
 }
 
 func TestMergeFromTOML_InvalidTOML(t *testing.T) {
@@ -89,10 +82,10 @@ func TestMergeFromTOML_EmptyFile(t *testing.T) {
 	path := filepath.Join(dir, "config.toml")
 	require.NoError(t, os.WriteFile(path, []byte(""), 0600))
 
-	cfg := &Config{IRCPort: 6667}
+	cfg := &Config{NNTPPort: 1119}
 	err := mergeFromTOML(cfg, path)
 	require.NoError(t, err)
-	assert.Equal(t, 6667, cfg.IRCPort, "empty file should not change anything")
+	assert.Equal(t, 1119, cfg.NNTPPort, "empty file should not change anything")
 }
 
 func TestResolve_InvalidPortInTOML(t *testing.T) {
@@ -101,7 +94,7 @@ func TestResolve_InvalidPortInTOML(t *testing.T) {
 	require.NoError(t, os.MkdirAll(configDir, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(`
 [substrate]
-irc_port = 99999
+nntp_port = 99999
 `), 0600))
 
 	_, err := Resolve(
@@ -119,7 +112,7 @@ func TestResolve_UserConfigOverridesDefaults(t *testing.T) {
 	require.NoError(t, os.MkdirAll(configDir, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(`
 [substrate]
-irc_port = 8888
+nntp_port = 8888
 `), 0600))
 
 	cfg, err := Resolve(
@@ -128,8 +121,8 @@ irc_port = 8888
 		WithEnvFunc(noEnv),
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 8888, cfg.IRCPort)
-	assert.Equal(t, 1119, cfg.NNTPPort, "non-overridden field keeps default")
+	assert.Equal(t, 8888, cfg.NNTPPort)
+	assert.Equal(t, 3307, cfg.DoltPort, "non-overridden field keeps default")
 }
 
 func TestResolve_RepoOverridesUser(t *testing.T) {
@@ -138,8 +131,8 @@ func TestResolve_RepoOverridesUser(t *testing.T) {
 	require.NoError(t, os.MkdirAll(configDir, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(`
 [substrate]
-irc_port = 8888
-nntp_port = 2222
+nntp_port = 8888
+dolt_port = 2222
 `), 0600))
 
 	workDir := t.TempDir()
@@ -147,7 +140,7 @@ nntp_port = 2222
 	require.NoError(t, os.MkdirAll(repoDir, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "config.toml"), []byte(`
 [substrate]
-irc_port = 9999
+nntp_port = 9999
 `), 0600))
 
 	cfg, err := Resolve(
@@ -156,8 +149,8 @@ irc_port = 9999
 		WithEnvFunc(noEnv),
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 9999, cfg.IRCPort, "repo overrides user")
-	assert.Equal(t, 2222, cfg.NNTPPort, "user override preserved when repo doesn't set it")
+	assert.Equal(t, 9999, cfg.NNTPPort, "repo overrides user")
+	assert.Equal(t, 2222, cfg.DoltPort, "user override preserved when repo doesn't set it")
 }
 
 func TestMergeFromTOML_Coordinator(t *testing.T) {
@@ -218,11 +211,11 @@ func TestResolve_EnvOverridesEverything(t *testing.T) {
 	require.NoError(t, os.MkdirAll(configDir, 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(`
 [substrate]
-irc_port = 8888
+nntp_port = 8888
 `), 0600))
 
 	envFunc := func(key string) string {
-		if key == "HONEYCOMB_IRC_PORT" {
+		if key == "HONEYCOMB_NNTP_PORT" {
 			return "5555"
 		}
 		return ""
@@ -234,5 +227,5 @@ irc_port = 8888
 		WithEnvFunc(envFunc),
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 5555, cfg.IRCPort, "env overrides TOML")
+	assert.Equal(t, 5555, cfg.NNTPPort, "env overrides TOML")
 }

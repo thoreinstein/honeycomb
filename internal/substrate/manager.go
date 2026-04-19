@@ -14,11 +14,10 @@ import (
 )
 
 // Manager orchestrates the lifecycle of all substrate services.
-// Up starts services in order (Dolt → ngircd → leafnode).
+// Up starts services in order (Dolt → leafnode).
 // Down stops them in reverse order.
 type Manager struct {
 	cfg      *config.Config
-	ngircd   *NGIRCd
 	leafnode *Leafnode
 	dolt     *DoltServer
 
@@ -31,7 +30,6 @@ type Manager struct {
 func NewManager(cfg *config.Config) *Manager {
 	return &Manager{
 		cfg:      cfg,
-		ngircd:   &NGIRCd{cfg: cfg},
 		leafnode: &Leafnode{cfg: cfg},
 		dolt:     &DoltServer{cfg: cfg},
 	}
@@ -51,7 +49,7 @@ func (m *Manager) WithLogOutput(f *os.File) *Manager {
 	return m
 }
 
-// Up starts all substrate services in order: Dolt → ngircd → leafnode.
+// Up starts all substrate services in order: Dolt → leafnode.
 // Each service is health-checked after starting. If any service fails,
 // already-started services are rolled back (stopped in reverse order).
 func (m *Manager) Up(ctx context.Context) error {
@@ -75,7 +73,6 @@ func (m *Manager) Up(ctx context.Context) error {
 
 	services := []service{
 		{"dolt", m.dolt.Start, m.dolt.Stop, m.dolt.HealthCheck},
-		{"ngircd", m.ngircd.Start, m.ngircd.Stop, m.ngircd.HealthCheck},
 		{"leafnode", m.leafnode.Start, m.leafnode.Stop, m.leafnode.HealthCheck},
 	}
 
@@ -141,7 +138,7 @@ func (m *Manager) Up(ctx context.Context) error {
 	return nil
 }
 
-// Down stops all substrate services in reverse order: leafnode → ngircd → Dolt.
+// Down stops all substrate services in reverse order: leafnode → Dolt.
 // Safe to call multiple times.
 func (m *Manager) Down(ctx context.Context) error {
 	m.mu.Lock()
@@ -159,7 +156,6 @@ func (m *Manager) Down(ctx context.Context) error {
 		stop func() error
 	}{
 		{"leafnode", m.leafnode.Stop},
-		{"ngircd", m.ngircd.Stop},
 		{"dolt", m.dolt.Stop},
 	} {
 		logger.InfoContext(ctx, "stopping service", hclog.KeyService, svc.name)
@@ -199,7 +195,6 @@ func (m *Manager) Status() []ServiceStatus {
 		check func(context.Context) error
 	}{
 		{"dolt", m.dolt.HealthCheck},
-		{"ngircd", m.ngircd.HealthCheck},
 		{"leafnode", m.leafnode.HealthCheck},
 	}
 

@@ -22,12 +22,9 @@ type CoordinatorConfig struct {
 // Config holds all settings for honeycomb services.
 type Config struct {
 	DataDir     string // Base directory for runtime data (~/.honeycomb)
-	IRCPort     int    // ngircd listen port
 	NNTPPort    int    // leafnode listen port
 	DoltPort    int    // Dolt SQL server listen port
-	User        string // OS username (for ngircd ServerUID)
-	Group       string // OS group name (for ngircd ServerGID)
-	NGIRCdBin   string // Path to ngircd binary
+	User        string // OS username (for leafnode run_as_user)
 	LeafnodeBin string // Path to leafnode binary
 	DoltBin     string // Path to dolt binary
 	Coordinator CoordinatorConfig
@@ -120,18 +117,12 @@ func Resolve(opts ...Option) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get current user: %w", err)
 	}
-	grp, err := user.LookupGroupId(u.Gid)
-	if err != nil {
-		return nil, fmt.Errorf("lookup group: %w", err)
-	}
 
 	cfg := &Config{
 		DataDir:  filepath.Join(home, ".honeycomb"),
-		IRCPort:  6667,
 		NNTPPort: 1119,
 		DoltPort: 3307,
 		User:     u.Username,
-		Group:    grp.Name,
 	}
 	cfg.Coordinator.TimeoutSeconds = 30
 
@@ -155,9 +146,6 @@ func Resolve(opts ...Option) (*Config, error) {
 	}
 
 	// Resolve binary paths (env override or PATH lookup).
-	if cfg.NGIRCdBin == "" {
-		cfg.NGIRCdBin = resolveBin("ngircd", "HONEYCOMB_NGIRCD_BIN", o.envFunc)
-	}
 	if cfg.LeafnodeBin == "" {
 		cfg.LeafnodeBin = resolveBin("leafnode", "HONEYCOMB_LEAFNODE_BIN", o.envFunc)
 	}
@@ -166,9 +154,6 @@ func Resolve(opts ...Option) (*Config, error) {
 	}
 
 	// Validate ports after all layers have merged.
-	if err := validatePort("irc_port", cfg.IRCPort); err != nil {
-		return nil, err
-	}
 	if err := validatePort("nntp_port", cfg.NNTPPort); err != nil {
 		return nil, err
 	}
@@ -187,17 +172,11 @@ func validatePort(name string, port int) error {
 }
 
 func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
-	if err := envPort("HONEYCOMB_IRC_PORT", &cfg.IRCPort, getenv); err != nil {
-		return err
-	}
 	if err := envPort("HONEYCOMB_NNTP_PORT", &cfg.NNTPPort, getenv); err != nil {
 		return err
 	}
 	if err := envPort("HONEYCOMB_DOLT_PORT", &cfg.DoltPort, getenv); err != nil {
 		return err
-	}
-	if v := getenv("HONEYCOMB_NGIRCD_BIN"); v != "" {
-		cfg.NGIRCdBin = v
 	}
 	if v := getenv("HONEYCOMB_LEAFNODE_BIN"); v != "" {
 		cfg.LeafnodeBin = v

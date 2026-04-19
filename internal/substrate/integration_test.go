@@ -27,7 +27,6 @@ func testConfig(t *testing.T) *config.Config {
 	require.NoError(t, err)
 
 	cfg.DataDir = t.TempDir()
-	cfg.IRCPort = 16667
 	cfg.NNTPPort = 11119
 	cfg.DoltPort = 13307
 
@@ -61,27 +60,6 @@ func TestIntegration_DoltServer_Lifecycle(t *testing.T) {
 
 	// After stop, health check should fail
 	assert.Error(t, d.HealthCheck(ctx))
-}
-
-func TestIntegration_NGIRCd_Lifecycle(t *testing.T) {
-	cfg := testConfig(t)
-	testutil.RequireNGIRCd(t)
-	require.NoError(t, cfg.EnsureDataDirs())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	n := &NGIRCd{cfg: cfg}
-
-	require.NoError(t, n.Start(ctx))
-
-	err := waitForHealthy(ctx, "ngircd", n.HealthCheck, 10*time.Second)
-	require.NoError(t, err)
-
-	require.NoError(t, n.Stop())
-
-	// After stop, health check should fail
-	assert.Error(t, n.HealthCheck(ctx))
 }
 
 func TestIntegration_Leafnode_Lifecycle(t *testing.T) {

@@ -13,7 +13,6 @@ func testSupervisorConfig(t *testing.T) *config.Config {
 	t.Helper()
 	return &config.Config{
 		DataDir:  t.TempDir(),
-		IRCPort:  16667,
 		NNTPPort: 11119,
 		DoltPort: 13307,
 	}
@@ -79,9 +78,9 @@ func TestSupervisor_DetectsCrashedServices(t *testing.T) {
 		done <- sup.Run(ctx)
 	}()
 
-	// Should get crashed events for all three services.
-	events := collectEvents(t, sup.Events(), 3, 5*time.Second)
-	assert.Len(t, events, 3)
+	// Should get crashed events for both services (dolt, leafnode).
+	events := collectEvents(t, sup.Events(), 2, 5*time.Second)
+	assert.Len(t, events, 2)
 
 	for _, e := range events {
 		assert.Equal(t, EventServiceCrashed, e.Type)
@@ -111,10 +110,10 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 		done <- sup.Run(ctx)
 	}()
 
-	// First tick: 3 crashed events + restart attempts (which fail → restarting cleared).
-	// Second tick: 3 more crashes within window → 3 circuit_open events.
-	// Total: 6 crashed + 3 circuit_open = 9 events.
-	events := collectEvents(t, sup.Events(), 9, 25*time.Second)
+	// First tick: 2 crashed events + restart attempts (which fail → restarting cleared).
+	// Second tick: 2 more crashes within window → 2 circuit_open events.
+	// Total: 4 crashed + 2 circuit_open = 6 events.
+	events := collectEvents(t, sup.Events(), 6, 25*time.Second)
 
 	crashedCount := 0
 	circuitCount := 0
@@ -127,8 +126,8 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 		}
 	}
 
-	assert.Equal(t, 3, circuitCount, "all three services should trip circuit breaker")
-	assert.GreaterOrEqual(t, crashedCount, 3, "should have at least initial crash events")
+	assert.Equal(t, 2, circuitCount, "both services should trip circuit breaker")
+	assert.GreaterOrEqual(t, crashedCount, 2, "should have at least initial crash events")
 
 	cancel()
 	<-done

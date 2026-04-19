@@ -17,10 +17,8 @@ type tomlConfig struct {
 
 type tomlSubstrate struct {
 	DataDir     *string `toml:"data_dir"`
-	IRCPort     *int    `toml:"irc_port"`
 	NNTPPort    *int    `toml:"nntp_port"`
 	DoltPort    *int    `toml:"dolt_port"`
-	NGIRCdBin   *string `toml:"ngircd_bin"`
 	LeafnodeBin *string `toml:"leafnode_bin"`
 	DoltBin     *string `toml:"dolt_bin"`
 }
@@ -54,17 +52,11 @@ func mergeFromTOML(cfg *Config, path string) error {
 		if s.DataDir != nil {
 			cfg.DataDir = *s.DataDir
 		}
-		if s.IRCPort != nil {
-			cfg.IRCPort = *s.IRCPort
-		}
 		if s.NNTPPort != nil {
 			cfg.NNTPPort = *s.NNTPPort
 		}
 		if s.DoltPort != nil {
 			cfg.DoltPort = *s.DoltPort
-		}
-		if s.NGIRCdBin != nil {
-			cfg.NGIRCdBin = *s.NGIRCdBin
 		}
 		if s.LeafnodeBin != nil {
 			cfg.LeafnodeBin = *s.LeafnodeBin
