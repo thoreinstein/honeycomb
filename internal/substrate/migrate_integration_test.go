@@ -200,17 +200,17 @@ func TestIntegration_Migrate_InterruptedUpgrade(t *testing.T) {
 	assert.Contains(t, versions, 3, "version 3 should be applied on top of the recovered schema")
 }
 
-// TestIntegration_Migrate_InterruptedUpgrade_0003 simulates a crash
-// mid-way through 0003: the first ALTER TABLE committed
-// (current_stage_result_id exists), but recordApplied for version 3
-// never fired. detectBootstrapVersion keys on the first 0003 column,
-// so it must conclude the schema already reflects version 3 and
-// backfill schema_migrations rather than replaying the ALTER — a
-// replay would hit a duplicate-column error and wedge startup.
+// TestIntegration_Migrate_InterruptedUpgrade_0003_Complete simulates a
+// crash after every 0003 DDL statement committed but before
+// recordApplied fired. On disk we end up with the post-0003 schema
+// (both new columns on pipeline_runs and both sibling tables) and
+// schema_migrations stopped at version 2.
 //
-// This is the same recovery contract 0002 has; the test codifies it
-// for 0003 so future migrations know the pattern.
-func TestIntegration_Migrate_InterruptedUpgrade_0003(t *testing.T) {
+// ApplyMigrations must observe that every 0003 artifact is already
+// present (via detectBootstrapVersion) and backfill schema_migrations
+// rather than replaying the ALTER — a replay would hit a
+// duplicate-column error and wedge startup permanently.
+func TestIntegration_Migrate_InterruptedUpgrade_0003_Complete(t *testing.T) {
 	db := dolttest.DoltDBBare(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -258,26 +258,10 @@ func TestIntegration_Migrate_InterruptedUpgrade_0003(t *testing.T) {
 
 	// Stand up schema_migrations with only versions 1 and 2 recorded —
 	// exactly the state after an interrupted 0003.
-	_, err = db.ExecContext(ctx, `CREATE TABLE schema_migrations (
-		version    INT PRIMARY KEY,
-		name       VARCHAR(255) NOT NULL,
-		applied_at TIMESTAMP NOT NULL
-	)`)
-	require.NoError(t, err)
-	now := time.Now().UTC()
-	for _, row := range []struct {
-		v    int
-		name string
-	}{
-		{1, "0001_initial"},
-		{2, "0002_add_gate_index"},
-	} {
-		_, err = db.ExecContext(ctx,
-			`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
-			row.v, row.name, now,
-		)
-		require.NoError(t, err)
-	}
+	seedSchemaMigrations(t, ctx, db,
+		migrationRow{1, "0001_initial"},
+		migrationRow{2, "0002_add_gate_index"},
+	)
 
 	// The crux: must not return a duplicate-column error from replaying
 	// the 0003 ALTER.
@@ -287,6 +271,178 @@ func TestIntegration_Migrate_InterruptedUpgrade_0003(t *testing.T) {
 	assert.Contains(t, versions, 1)
 	assert.Contains(t, versions, 2)
 	assert.Contains(t, versions, 3, "0003 should be backfilled, not re-applied")
+}
+
+// TestIntegration_Migrate_InterruptedUpgrade_0003_PartialDDL simulates
+// the more pernicious partial-commit case: 0003's ALTER TABLE ADD
+// COLUMN statements committed (both slot columns are present on
+// pipeline_runs), but neither sibling table was created before the
+// crash. On disk we end up with:
+//
+//   - pipeline_runs carrying both 0003 columns (ALTERs succeeded),
+//   - no pipeline_stages table,
+//   - no gate_verdicts table,
+//   - schema_migrations recording only versions 1 and 2.
+//
+// Before the detectBootstrapVersion tightening this test guards,
+// ApplyMigrations would look only at current_stage_result_id, conclude
+// "version 3 is fully applied", backfill schema_migrations, and exit
+// successfully — leaving both history tables missing forever and the
+// broker crashing the next time it tried to write to them.
+//
+// With the tightened detector plus idempotent 0003, ApplyMigrations
+// must instead:
+//
+//  1. detect that 0003 is NOT fully applied (tables missing),
+//  2. replay 0003 — the duplicate ADD COLUMN errors are tolerated,
+//     the CREATE TABLE IF NOT EXISTS statements create the tables,
+//     and recordApplied lands version 3.
+func TestIntegration_Migrate_InterruptedUpgrade_0003_PartialDDL(t *testing.T) {
+	db := dolttest.DoltDBBare(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Post-ALTER, pre-CREATE-TABLE state: pipeline_runs has the two new
+	// 0003 columns but neither sibling table exists.
+	_, err := db.ExecContext(ctx, `CREATE TABLE pipeline_runs (
+		run_id                  VARCHAR(36) PRIMARY KEY,
+		ticket_id               VARCHAR(255) NOT NULL,
+		state                   VARCHAR(20) NOT NULL,
+		stage                   VARCHAR(50) NOT NULL,
+		gate_index              INT NOT NULL DEFAULT 0,
+		retry_count             INT NOT NULL DEFAULT 0,
+		current_stage_result_id VARCHAR(255) NULL,
+		current_gate_result_id  VARCHAR(255) NULL,
+		created_at              TIMESTAMP NOT NULL,
+		updated_at              TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+
+	// Sanity: the sibling tables are not present before recovery runs.
+	require.False(t, tablePresent(t, ctx, db, "pipeline_stages"),
+		"sanity: pipeline_stages must not exist before recovery")
+	require.False(t, tablePresent(t, ctx, db, "gate_verdicts"),
+		"sanity: gate_verdicts must not exist before recovery")
+
+	seedSchemaMigrations(t, ctx, db,
+		migrationRow{1, "0001_initial"},
+		migrationRow{2, "0002_add_gate_index"},
+	)
+
+	// The crux: ApplyMigrations must recover the missing tables and
+	// record version 3. The duplicate ADD COLUMN on replay must be
+	// tolerated rather than wedging startup.
+	require.NoError(t, substrate.ApplyMigrations(ctx, db))
+
+	assert.True(t, tablePresent(t, ctx, db, "pipeline_stages"),
+		"pipeline_stages must be created by the replay")
+	assert.True(t, tablePresent(t, ctx, db, "gate_verdicts"),
+		"gate_verdicts must be created by the replay")
+
+	versions := appliedVersionSet(t, ctx, db)
+	assert.Contains(t, versions, 1)
+	assert.Contains(t, versions, 2)
+	assert.Contains(t, versions, 3, "0003 must be recorded after a successful replay")
+}
+
+// TestIntegration_Migrate_InterruptedUpgrade_0003_FirstAlterOnly is the
+// narrowest partial-DDL variant: only the first ADD COLUMN committed.
+// pipeline_runs has current_stage_result_id but not
+// current_gate_result_id, and neither sibling table exists.
+//
+// Recovery must fill in the missing column, create both tables, and
+// record version 3. This case exercises the path where one ADD COLUMN
+// statement in 0003 is a no-op (tolerated "already exists") while the
+// adjacent one genuinely needs to run.
+func TestIntegration_Migrate_InterruptedUpgrade_0003_FirstAlterOnly(t *testing.T) {
+	db := dolttest.DoltDBBare(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	_, err := db.ExecContext(ctx, `CREATE TABLE pipeline_runs (
+		run_id                  VARCHAR(36) PRIMARY KEY,
+		ticket_id               VARCHAR(255) NOT NULL,
+		state                   VARCHAR(20) NOT NULL,
+		stage                   VARCHAR(50) NOT NULL,
+		gate_index              INT NOT NULL DEFAULT 0,
+		retry_count             INT NOT NULL DEFAULT 0,
+		current_stage_result_id VARCHAR(255) NULL,
+		created_at              TIMESTAMP NOT NULL,
+		updated_at              TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+
+	require.True(t, columnPresent(t, ctx, db, "pipeline_runs", "current_stage_result_id"),
+		"sanity: first 0003 column must be pre-seeded")
+	require.False(t, columnPresent(t, ctx, db, "pipeline_runs", "current_gate_result_id"),
+		"sanity: second 0003 column must still be missing")
+
+	seedSchemaMigrations(t, ctx, db,
+		migrationRow{1, "0001_initial"},
+		migrationRow{2, "0002_add_gate_index"},
+	)
+
+	require.NoError(t, substrate.ApplyMigrations(ctx, db))
+
+	assert.True(t, columnPresent(t, ctx, db, "pipeline_runs", "current_gate_result_id"),
+		"second 0003 column must be backfilled by the replay")
+	assert.True(t, tablePresent(t, ctx, db, "pipeline_stages"))
+	assert.True(t, tablePresent(t, ctx, db, "gate_verdicts"))
+
+	versions := appliedVersionSet(t, ctx, db)
+	assert.Contains(t, versions, 3, "0003 must be recorded after a successful replay")
+}
+
+// migrationRow is a tiny helper struct used by seedSchemaMigrations to
+// avoid repeating the {version, name} tuple shape at every call site.
+type migrationRow struct {
+	v    int
+	name string
+}
+
+// seedSchemaMigrations creates schema_migrations and inserts the given
+// rows. Used by the interrupted-upgrade tests to simulate the state
+// after a crash mid-migration — schema_migrations exists but is
+// missing some versions.
+func seedSchemaMigrations(t *testing.T, ctx context.Context, db *sql.DB, rows ...migrationRow) {
+	t.Helper()
+	_, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version    INT PRIMARY KEY,
+		name       VARCHAR(255) NOT NULL,
+		applied_at TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	for _, r := range rows {
+		_, err = db.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			r.v, r.name, now,
+		)
+		require.NoError(t, err)
+	}
+}
+
+// tablePresent reports whether a table exists in the current database.
+// SHOW TABLES LIKE treats `_` as a wildcard, which would match far more
+// than intended; we enumerate and compare in Go to avoid that.
+func tablePresent(t *testing.T, ctx context.Context, db *sql.DB, table string) bool {
+	t.Helper()
+	rows, err := db.QueryContext(ctx, "SHOW TABLES")
+	require.NoError(t, err)
+	defer rows.Close() //nolint:errcheck
+
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		if name == table {
+			require.NoError(t, rows.Err())
+			return true
+		}
+	}
+	require.NoError(t, rows.Err())
+	return false
 }
 
 // appliedVersionSet reads schema_migrations and returns the set of

@@ -180,13 +180,26 @@ func appliedVersions(ctx context.Context, db *sql.DB) (map[int]struct{}, error) 
 
 // applyMigration executes a migration script and records its version.
 // Dolt/MySQL DDL typically triggers implicit commits, so we do not wrap
-// the script in a transaction. If a migration crashes between the DDL
-// and recordApplied, ApplyMigrations recovers on the next run via the
-// bootstrap-reconciliation loop: detectBootstrapVersion sees the DDL
-// effect is already present and backfills schema_migrations rather
-// than replaying the DDL (which would fail on e.g. duplicate-column).
-// This means each new migration must also teach detectBootstrapVersion
-// how to recognize its effect.
+// the script in a transaction. If a migration crashes after some DDL
+// has committed but before recordApplied ran, ApplyMigrations recovers
+// via two complementary mechanisms:
+//
+//   - detectBootstrapVersion recognizes a migration's *complete* effect
+//     and backfills schema_migrations when the live schema already
+//     reflects it (avoiding any replay).
+//   - For partial effects, applyMigration replays the script but
+//     tolerates the narrow set of "already exists" errors that Dolt
+//     raises for DDL we know is safe to repeat (see
+//     isAlreadyAppliedDDL). Naturally idempotent statements —
+//     `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS` —
+//     are no-ops on replay by design. The one non-idempotent shape we
+//     cover is `ALTER TABLE ... ADD COLUMN`, because Dolt 1.84 does not
+//     support `ADD COLUMN IF NOT EXISTS`.
+//
+// Each new migration must either (a) use native IF NOT EXISTS for every
+// statement, or (b) ensure any non-idempotent statements fall into the
+// narrowly-defined tolerated-error set below. Otherwise a mid-migration
+// crash can permanently wedge startup.
 //
 // Scripts are split into individual statements and executed one at a
 // time. Dolt's multi-statement parser trips over some combinations of
@@ -199,6 +212,12 @@ func appliedVersions(ctx context.Context, db *sql.DB) (map[int]struct{}, error) 
 func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
 	for i, stmt := range splitSQLStatements(m.sql) {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			if isAlreadyAppliedDDL(stmt, err) {
+				// Partial-apply replay: this statement's effect is
+				// already present. Continue so the remaining statements
+				// (still pending) can finish the job.
+				continue
+			}
 			return fmt.Errorf("exec statement %d: %w", i+1, err)
 		}
 	}
@@ -206,6 +225,38 @@ func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
 		return fmt.Errorf("record: %w", err)
 	}
 	return nil
+}
+
+// isAlreadyAppliedDDL reports whether err indicates that stmt's effect
+// is already present in the database. It is intentionally conservative:
+// only statements whose shape makes a duplicate outcome meaningful as
+// "already done" are tolerated, and only when the error message is one
+// of the known Dolt shapes for that kind of conflict.
+//
+// Tolerated shapes:
+//
+//   - `ALTER TABLE ... ADD COLUMN ...` with a `Column "..." already
+//     exists` error. Dolt 1.84 does not support
+//     `ADD COLUMN IF NOT EXISTS`, so this is the only viable path to
+//     idempotent column additions.
+//
+// `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`
+// already no-op at the SQL layer; they do not need error tolerance
+// and are deliberately excluded here so that an unexpected collision
+// in a non-idempotent CREATE still surfaces as a hard failure.
+func isAlreadyAppliedDDL(stmt string, err error) bool {
+	if err == nil {
+		return false
+	}
+	upper := strings.ToUpper(strings.TrimSpace(stmt))
+	if !strings.HasPrefix(upper, "ALTER TABLE") || !strings.Contains(upper, "ADD COLUMN") {
+		return false
+	}
+	// Dolt 1.84 returns: `Column "<name>" already exists`. Match on the
+	// lowercase substring so minor phrasing drift (capitalization,
+	// quoting) still gets caught. The statement-shape guard above
+	// prevents this from masking unrelated errors.
+	return strings.Contains(strings.ToLower(err.Error()), "already exists")
 }
 
 // splitSQLStatements splits a migration script into individual SQL
@@ -254,24 +305,27 @@ func recordApplied(ctx context.Context, db *sql.DB, version int, name string) er
 }
 
 // detectBootstrapVersion inspects the database and reports how many
-// migrations its current schema already satisfies:
+// migrations its current schema *completely* satisfies:
 //
 //	0 — fresh database; no pipeline_runs table yet.
 //	1 — pipeline_runs exists without gate_index (pre-0002 deployment).
-//	2 — pipeline_runs exists with gate_index but without
-//	    current_stage_result_id (post-0002, pre-0003 deployment).
-//	3 — pipeline_runs has current_stage_result_id (post-0003 deployment,
-//	    whether the columns/tables came from a successful 0003 run or an
-//	    interrupted upgrade that committed the ALTER/CREATE before
-//	    schema_migrations was updated).
+//	2 — pipeline_runs has gate_index, but 0003's effect is not fully
+//	    present (at minimum, one of its columns or tables is missing).
+//	3 — every 0003 artifact is present: both new columns on
+//	    pipeline_runs AND both sibling tables (pipeline_stages,
+//	    gate_verdicts).
 //
-// The check is conservative: if pipeline_runs is missing we assume 0
-// and let the migration runner create the table from scratch.
+// The check is conservative: if any part of a migration's effect is
+// missing, we report the previous version. That way ApplyMigrations
+// re-runs the migration — which must be safe to replay against a
+// partial state, either via native `IF NOT EXISTS` or via
+// applyMigration's narrow tolerance for duplicate-artifact errors.
 //
-// Every new migration must extend this function to recognize its
-// effect. Otherwise, a crash between the DDL and recordApplied will
-// wedge startup on the next run when the replay hits a DDL conflict
-// (e.g. duplicate column).
+// Every new migration must extend this function to recognize the
+// *complete* set of its artifacts. Missing any one of them (e.g.
+// checking only a marker column and not the sibling tables it
+// introduced) will cause partially-applied crashes to be misrecorded
+// as fully-applied, leaving orphaned schema forever.
 func detectBootstrapVersion(ctx context.Context, db *sql.DB) (int, error) {
 	hasTable, err := tableExists(ctx, db, "pipeline_runs")
 	if err != nil {
@@ -287,17 +341,27 @@ func detectBootstrapVersion(ctx context.Context, db *sql.DB) (int, error) {
 	if !hasGateIndex {
 		return 1, nil
 	}
-	// 0003 added current_stage_result_id alongside its sibling tables.
-	// Use the column as the marker — it lands first in the migration
-	// script, so its presence is the strongest single signal that the
-	// 0003 DDL ran (in whole or in part). The CREATE TABLE statements
-	// for pipeline_stages/gate_verdicts use IF NOT EXISTS, so a partial
-	// re-run is safe even if those tables drift.
+	// 0003 adds two columns on pipeline_runs AND two sibling tables.
+	// All four must be present to call it fully applied — otherwise a
+	// crash between the ALTER TABLE(s) and the CREATE TABLE(s) would
+	// look like "version 3 is done" when the tables are still missing.
 	hasStageResultID, err := columnExists(ctx, db, "pipeline_runs", "current_stage_result_id")
 	if err != nil {
 		return 0, fmt.Errorf("check current_stage_result_id column: %w", err)
 	}
-	if hasStageResultID {
+	hasGateResultID, err := columnExists(ctx, db, "pipeline_runs", "current_gate_result_id")
+	if err != nil {
+		return 0, fmt.Errorf("check current_gate_result_id column: %w", err)
+	}
+	hasStagesTable, err := tableExists(ctx, db, "pipeline_stages")
+	if err != nil {
+		return 0, fmt.Errorf("check pipeline_stages: %w", err)
+	}
+	hasVerdictsTable, err := tableExists(ctx, db, "gate_verdicts")
+	if err != nil {
+		return 0, fmt.Errorf("check gate_verdicts: %w", err)
+	}
+	if hasStageResultID && hasGateResultID && hasStagesTable && hasVerdictsTable {
 		return 3, nil
 	}
 	return 2, nil

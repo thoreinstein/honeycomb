@@ -10,18 +10,25 @@
 -- until the broker upserts them again, which is consistent with the
 -- "current" semantics of these slots.
 --
--- Dolt's multi-statement runner has two known quirks that shape this
--- script:
---   1. Two ALTER TABLE statements against the same table cannot appear
---      in the same multi-statement script, so both new columns are
---      added in one ALTER.
---   2. CREATE TABLE bodies containing an INDEX clause alongside other
---      statements fail to parse here, so indexes are declared with
---      separate CREATE INDEX statements below.
+-- Idempotency contract: every statement in this file must be safe to
+-- re-run against a database where some (but not all) of 0003's effects
+-- are already applied. Dolt 1.84 does not support
+-- `ALTER TABLE ADD COLUMN IF NOT EXISTS`, so the two ADD COLUMN
+-- statements here may fail with `Column "..." already exists` on a
+-- partial-crash replay. ApplyMigrations tolerates that specific error
+-- shape narrowly for ADD COLUMN statements (see applyMigration). Every
+-- other statement uses native `IF NOT EXISTS` and is naturally
+-- idempotent.
+--
+-- The ADD COLUMN statements are split one-per-ALTER so that a partial
+-- crash between them still lets the survivor replay cleanly — Dolt's
+-- multi-statement parser commits ALTER operations atomically per
+-- statement, so splitting is both safer and gives us finer-grained
+-- recovery.
 
-ALTER TABLE pipeline_runs
-    ADD COLUMN current_stage_result_id VARCHAR(255) NULL,
-    ADD COLUMN current_gate_result_id VARCHAR(255) NULL;
+ALTER TABLE pipeline_runs ADD COLUMN current_stage_result_id VARCHAR(255) NULL;
+
+ALTER TABLE pipeline_runs ADD COLUMN current_gate_result_id VARCHAR(255) NULL;
 
 CREATE TABLE IF NOT EXISTS pipeline_stages (
     run_id            VARCHAR(36)  NOT NULL,
@@ -34,7 +41,7 @@ CREATE TABLE IF NOT EXISTS pipeline_stages (
     PRIMARY KEY (run_id, stage, started_at)
 );
 
-CREATE INDEX idx_pipeline_stages_run ON pipeline_stages (run_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_pipeline_stages_run ON pipeline_stages (run_id, started_at);
 
 CREATE TABLE IF NOT EXISTS gate_verdicts (
     run_id            VARCHAR(36)  NOT NULL,
@@ -47,4 +54,4 @@ CREATE TABLE IF NOT EXISTS gate_verdicts (
     PRIMARY KEY (run_id, stage, gate_index, recorded_at)
 );
 
-CREATE INDEX idx_gate_verdicts_run ON gate_verdicts (run_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_gate_verdicts_run ON gate_verdicts (run_id, recorded_at);
