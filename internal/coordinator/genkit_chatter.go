@@ -106,11 +106,13 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	// finalProposal captures the most recent action-tool proposal seen
-	// across all rounds. If the model invokes an action tool (retry_stage,
-	// approve_gate, etc.) alongside read tools, we still surface the
-	// proposal — the last one wins so the model can refine its choice
-	// before the final text turn.
+	// finalProposal holds the proposal from the round IMMEDIATELY before
+	// the model's terminal text turn. Scoping to the prior round (not the
+	// whole session) prevents a stale confirmation prompt when the model
+	// probes an action tool, then backs away with read-only tool calls or
+	// a direct text answer. Within a round, "latest tool-call wins" still
+	// applies — the model can call retry_stage and reroute in the same
+	// round and the last one will surface.
 	var finalProposal *ToolProposal
 
 	for i := range maxToolRounds {
@@ -156,6 +158,13 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 			messages = append(messages, resp.Message)
 		}
 
+		// thisRoundProposal captures any action-tool proposal emitted in
+		// the current round. It replaces finalProposal at round end so
+		// only the IMMEDIATELY-PRECEDING round's proposal survives into
+		// a terminal text turn. A read-only round resets finalProposal to
+		// nil, which is the correct stale-proposal guard.
+		var thisRoundProposal *ToolProposal
+
 		// Execute each requested tool and collect response parts.
 		toolResponseParts := make([]*ai.Part, 0, len(toolReqs))
 		for _, tr := range toolReqs {
@@ -170,12 +179,12 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 			output := runCoordinatorTool(ctx, toolsByName, tr)
 
 			// Action tools return a proposal payload rather than a read
-			// result. Capture the latest one so we can attach it to the
-			// final ChatResponse; the raw output is still threaded back
-			// into the model's tool-response history so it can compose
-			// a user-facing reply that references the pending proposal.
+			// result. Track only this round's latest proposal; the raw
+			// output is still threaded back into the model's
+			// tool-response history so it can compose a user-facing reply
+			// that references the pending proposal.
 			if p := extractToolProposal(output); p != nil {
-				finalProposal = p
+				thisRoundProposal = p
 			}
 
 			toolResponseParts = append(toolResponseParts, ai.NewToolResponsePart(&ai.ToolResponse{
@@ -184,6 +193,13 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 				Output: output,
 			}))
 		}
+
+		// Promote: if the NEXT round turns out to be terminal, this
+		// round's proposal is the one that surfaces. If the next round
+		// has more tool calls, this value will be overwritten by that
+		// round's outcome, keeping the "last-action-wins" semantic
+		// scoped to the most recent tool round.
+		finalProposal = thisRoundProposal
 
 		messages = append(messages, &ai.Message{
 			Role:    ai.RoleTool,

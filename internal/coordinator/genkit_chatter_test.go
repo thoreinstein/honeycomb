@@ -418,6 +418,50 @@ func TestGenkitChatter_ToolLoop_LatestProposalWins(t *testing.T) {
 	assert.Equal(t, "analyze", resp.ToolProposal.Params["stage"])
 }
 
+// TestGenkitChatter_ToolLoop_ProposalAbandonedByReadRound guards against
+// the stale-proposal bug fixed with this change: when the model probes an
+// action tool in an early round and then runs a read-only tool round
+// before answering with text, the earlier proposal must NOT survive into
+// the final ChatResponse. Otherwise the operator sees a confirmation
+// prompt for an action the model has already backed away from.
+//
+// Intentionally does NOT test the "action tool directly followed by text"
+// case — that's the atomic-proposal shape the feature is designed around
+// (mirrors the legacy TOOL_PROPOSAL behavior), and the proposal should
+// surface there.
+func TestGenkitChatter_ToolLoop_ProposalAbandonedByReadRound(t *testing.T) {
+	action := ai.NewTool("retry_stage", "action tool", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{
+			"action":      "retry_stage",
+			"params":      map[string]any{"stage": "implement"},
+			"description": "retry implement",
+		}, nil
+	})
+	read := ai.NewTool("tail_logs", "read tool", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{"records": []any{}}, nil
+	})
+
+	var round atomic.Int32
+	c := newTestChatter(t, 2*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
+		switch round.Add(1) {
+		case 1:
+			return toolRequestResponse("retry_stage", map[string]any{})
+		case 2:
+			return toolRequestResponse("tail_logs", map[string]any{})
+		default:
+			return textResponse("looks like it's fine actually")
+		}
+	})
+
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "why is this failing?"}},
+	}, &ToolSet{Tools: []ai.Tool{action, read}})
+	require.NoError(t, err)
+	assert.Equal(t, "looks like it's fine actually", resp.Content)
+	assert.Nil(t, resp.ToolProposal,
+		"a proposal that predates a read-only round must not survive into the terminal text turn")
+}
+
 // TestExtractToolProposal directly exercises the extractor so contract
 // drift (missing field, wrong types) shows up without needing to spin up
 // a full Chat round.

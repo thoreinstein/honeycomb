@@ -40,7 +40,7 @@ State-changing operations are also native tool calls, but they do **not** execut
 
 Never emit a free-form "TOOL_PROPOSAL:" line — the system only recognizes proposals produced by these tool calls. If the user has not yet expressed intent to change pipeline state, do not call an action tool. Ask first.
 
-If no pipeline is running and the user asks for a pipeline action, tell them to use /run <ticket-id>.
+If no pipeline is running and the user asks to start one, call `start_pipeline(ticket_id="...")` — the TUI will surface the confirmation. `/run <ticket-id>` is the user's direct alternative if they'd rather skip the chat handoff, but you shouldn't redirect them there when the native action tool is available.
 
 ## Examples
 
