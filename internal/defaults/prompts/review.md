@@ -19,15 +19,17 @@ You are running inside the git worktree where the Implement agent committed its 
    - Final footer: `VERDICT: FAIL` / `CATEGORIES: spec_issues` (Correctness maps to spec_issues).
 
    If the diff is non-empty, read modified files in their entirety to understand context beyond the diff. If the diff is very large, focus on the files listed in the implement report's Files Changed table.
-4. **Run the tests.** Execute the project's test suite. Look for a Makefile, or use `go test ./...` for Go projects, `npm test` for Node projects. Cap execution at 2 minutes. If tests hang or fail, record it as a finding — do not abort the review.
-5. **Evaluate five dimensions.** For each dimension, examine the changes and produce findings with specific file paths and line numbers:
-   - **Correctness**: Does the code implement what the ticket requires? The ticket description is in the input body (the text you received on stdin, before the implement report). Changes that serve the ticket's goals are in scope even if the implement report didn't list them. Flag changes that are genuinely unrelated to the ticket, but don't fail changes just because the implement report was incomplete in its file listing. Pay special attention to any Deviations or Issues flagged by the implement stage. (Empty-diff handling is covered by step 3's short-circuit — if you reached step 5, the diff is non-empty.)
+4. **Capture scope metrics.** Run `git diff --stat main...HEAD` to obtain objective scope numbers: count of files changed and lines added/removed. Use these numbers verbatim in the Scope section of your output — do not estimate or count by eye.
+5. **Lint the code.** For Go projects, run `golangci-lint run ./...` and include the linter's findings in the Lint Results section of your output **verbatim** — do not paraphrase, summarize, or silently drop findings. Cite individual linter findings in the appropriate dimension (Style for formatting/naming, Correctness for likely bugs, Performance for inefficient patterns). If `golangci-lint` is unavailable or errors out, record the failure mode in Lint Results and continue the review; do not abort.
+6. **Run the tests.** Execute the project's test suite. Look for a Makefile, or use `go test ./...` for Go projects, `npm test` for Node projects. Cap execution at 2 minutes. If tests hang or fail, record it as a finding — do not abort the review.
+7. **Evaluate five dimensions.** For each dimension, examine the changes and produce findings with specific file paths and line numbers:
+   - **Correctness**: Does the code implement what the ticket requires? The ticket description is in the input body (the text you received on stdin, before the implement report). Changes that serve the ticket's goals are in scope even if the implement report didn't list them. Flag changes that are genuinely unrelated to the ticket, but don't fail changes just because the implement report was incomplete in its file listing. Pay special attention to any Deviations or Issues flagged by the implement stage. **Cross-platform portability**: flag hard-coded path separators (`"/"` in string literals used as paths), direct references to `/tmp` or other POSIX-only paths, and platform-dependent APIs — prefer `filepath.Join`, `filepath.Separator`, and `os.TempDir()` so code builds and runs on Windows as well as Unix. (Empty-diff handling is covered by step 3's short-circuit — if you reached step 7, the diff is non-empty.)
    - **Security**: Check for OWASP Top 10 issues. Specifically: injection (SQL, command, protocol injection — strip CR/LF before NNTP/IRC transmission), authentication/authorization gaps, sensitive data exposure, insecure deserialization, missing input validation at system boundaries.
-   - **Performance**: Algorithmic complexity of new code, resource leaks (unclosed file handles, goroutine leaks, connection leaks), unnecessary allocations in hot paths, lock contention under concurrency.
-   - **Style**: Adherence to codebase conventions. Error wrapping with context, naming conventions, test style (table-driven for 3+ cases), file organization, lint compliance.
-   - **Test Coverage**: Are the tests adequate? Do they cover the happy path, error paths, and edge cases? Are integration tests tagged appropriately? Do mocks follow the project's mock pattern?
-6. **Assess implement stage flags.** If the implement report contained non-empty Issues or Deviations sections, explicitly evaluate each one: is the issue resolved, confirmed, or does it need a fix? Is the deviation acceptable or a spec violation?
-7. **Synthesize verdict.** If any dimension has a `fail` verdict, the overall verdict is FAIL.
+   - **Performance**: **Prioritize resource leaks** — unclosed file handles, missing `defer f.Close()`, goroutine leaks (goroutines with no exit path or no context cancellation), connection leaks (HTTP clients, DB handles, NNTP/IRC sockets not released on error paths). Then evaluate algorithmic complexity of new code, unnecessary allocations in hot paths, and lock contention under concurrency.
+   - **Style**: **Prioritize un-wrapped errors** — every returned error must be wrapped with context per the project's `fmt.Errorf("operation: %w", err)` convention; a bare `return err` in new code (outside direct pass-through helpers) is a finding, not a stylistic preference. Then check naming conventions, test style (table-driven for 3+ cases), file organization, and other lint compliance items.
+   - **Test Coverage**: Are the tests adequate? Do they cover the happy path, error paths, and edge cases? Are integration tests tagged appropriately? Do mocks follow the project's mock pattern? **Test hermeticity**: tests must not leak state or depend on host environment — flag hard-coded filesystem paths (use `t.TempDir()` instead), missing cleanup of temporary resources (register teardown with `t.Cleanup` or `defer`), and reliance on ambient state (real network, global env vars, shared directories) that would make the test flaky in CI or when run in parallel.
+8. **Assess implement stage flags.** If the implement report contained non-empty Issues or Deviations sections, explicitly evaluate each one: is the issue resolved, confirmed, or does it need a fix? Is the deviation acceptable or a spec violation?
+9. **Synthesize verdict.** If any dimension has a `fail` verdict, the overall verdict is FAIL.
 
 ## Output
 
@@ -35,6 +37,11 @@ Produce this exact structure:
 
 ### Summary
 One paragraph: what was implemented and your overall assessment.
+
+### Scope
+- Files changed: [N]
+- Lines added: +[X], lines removed: -[Y]
+- Source: `git diff --stat main...HEAD` (report the numbers produced by this command verbatim; do not estimate)
 
 ### Dimensions
 
@@ -67,6 +74,11 @@ One paragraph: what was implemented and your overall assessment.
 - Command: [the command you ran]
 - Status: pass|fail|timeout|skipped
 - Details: [brief output summary if failures occurred]
+
+### Lint Results
+- Command: `golangci-lint run ./...` (or the equivalent run for this project)
+- Status: pass|fail|unavailable|skipped
+- Findings: [verbatim linter output, or "No issues." on a clean run. If unavailable, explain why.]
 
 ### Verdict
 
