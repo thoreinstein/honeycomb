@@ -34,10 +34,10 @@ func TestLoadChatPrompt_Default(t *testing.T) {
 	assert.NotEmpty(t, text)
 }
 
-// TestLoadChatPrompt_ToolContract locks in the behavioral contract introduced
-// for the observability tool integration. If any of these substrings drift
-// out of the prompt, the coordinator silently loses the matching capability —
-// this test forces an intentional update instead.
+// TestLoadChatPrompt_ToolContract locks in the behavioral contract for
+// the native tool-calling interface. If any of these substrings drift
+// out of the prompt, the coordinator silently loses the matching
+// capability — this test forces an intentional update instead.
 func TestLoadChatPrompt_ToolContract(t *testing.T) {
 	text, err := LoadChatPrompt("")
 	require.NoError(t, err)
@@ -53,18 +53,40 @@ func TestLoadChatPrompt_ToolContract(t *testing.T) {
 		assert.Contains(t, text, tool, "prompt must enumerate read tool %q", tool)
 	}
 
+	// All six action tools must be enumerated by name — they replace the
+	// legacy TOOL_PROPOSAL strings and are the only way the coordinator
+	// can propose state-changing actions now.
+	for _, action := range []string{
+		"retry_stage",
+		"reroute",
+		"approve_gate",
+		"reject_gate",
+		"cancel_pipeline",
+		"start_pipeline",
+	} {
+		assert.Contains(t, text, action, "prompt must enumerate action tool %q", action)
+	}
+
 	// The verify-before-answering mandate must be present.
 	assert.Contains(t, text, "verify live state",
 		"prompt must mandate live-state verification before answering")
 
-	// The read-vs-action separation must be explicit so the model does not
-	// confuse direct tool calls with the TOOL_PROPOSAL action format.
-	assert.Contains(t, text, "TOOL_PROPOSAL",
-		"prompt must reference the TOOL_PROPOSAL action format")
+	// The read-vs-action separation must be explicit so the model does
+	// not confuse the two families of native tool calls.
 	assert.Contains(t, text, "Read tools (call them directly)",
 		"prompt must label read tools as directly callable")
-	assert.Contains(t, text, "Actions (propose via TOOL_PROPOSAL",
-		"prompt must label state-changing operations as proposed actions")
+	assert.Contains(t, text, "Action tools",
+		"prompt must label state-changing operations as action tools")
+	assert.Contains(t, text, "human confirmation",
+		"prompt must state that action tools require human confirmation")
+
+	// The legacy text-parse proposal format is gone; the prompt must
+	// forbid the model from re-inventing it. Either the explicit "legacy"
+	// phrasing or an anti-pattern note is acceptable, but the bare
+	// "TOOL_PROPOSAL:" affordance without a negative framing would
+	// regress us back to the old path.
+	assert.Contains(t, text, "legacy format is gone",
+		"prompt must explicitly reject the TOOL_PROPOSAL: text format")
 
 	// Gate verdict categories must match the review-gate taxonomy in
 	// .honeycomb/prompts/review.md so the coordinator reasons in terms the
