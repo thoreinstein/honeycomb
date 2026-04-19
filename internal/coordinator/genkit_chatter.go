@@ -137,8 +137,17 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 
 		toolReqs := resp.ToolRequests()
 		if len(toolReqs) == 0 {
+			content := strings.TrimSpace(resp.Text())
+			// An empty terminal response means the model never produced a
+			// user-facing explanation for the action it proposed in the
+			// previous round. Surfacing a confirmation prompt with no
+			// accompanying rationale would be actively misleading, so
+			// discard any carry-over proposal when the text is blank.
+			if content == "" {
+				finalProposal = nil
+			}
 			return &ChatResponse{
-				Content:      strings.TrimSpace(resp.Text()),
+				Content:      content,
 				ToolProposal: finalProposal,
 			}, nil
 		}
@@ -164,6 +173,14 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 		// a terminal text turn. A read-only round resets finalProposal to
 		// nil, which is the correct stale-proposal guard.
 		var thisRoundProposal *ToolProposal
+		// roundHasError flags whether any tool in this round failed.
+		// A proposal formed in a round that also saw a failure was built
+		// on degraded information — the model may have selected the
+		// action precisely because a read it needed came back empty — so
+		// we refuse to promote it. Scoping the flag to a single round
+		// preserves recovery: if the next round re-proposes after seeing
+		// the error in its history, that proposal surfaces normally.
+		roundHasError := false
 
 		// Execute each requested tool and collect response parts.
 		toolResponseParts := make([]*ai.Part, 0, len(toolReqs))
@@ -177,6 +194,10 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 				"input", tr.Input,
 			)
 			output := runCoordinatorTool(ctx, toolsByName, tr)
+
+			if isToolErrorEnvelope(output) {
+				roundHasError = true
+			}
 
 			// Action tools return a proposal payload rather than a read
 			// result. Track only this round's latest proposal; the raw
@@ -192,6 +213,13 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 				Ref:    tr.Ref,
 				Output: output,
 			}))
+		}
+
+		// Drop any proposal formed alongside a failure in the same round.
+		// The error still rides the tool-response history back to the
+		// model so it can reason about recovery on the next turn.
+		if roundHasError {
+			thisRoundProposal = nil
 		}
 
 		// Promote: if the NEXT round turns out to be terminal, this
@@ -249,6 +277,21 @@ func runCoordinatorTool(ctx context.Context, tools map[string]ai.Tool, tr *ai.To
 		"output", result,
 	)
 	return result
+}
+
+// isToolErrorEnvelope reports whether output matches the error envelope
+// that runCoordinatorTool emits for failed or unknown tool calls —
+// specifically `map[string]any{"error": "<non-empty string>"}`. The
+// envelope is internal to runCoordinatorTool, so any map matching that
+// shape originated from a failure the chatter itself translated; it is
+// never the success payload of a well-behaved tool.
+func isToolErrorEnvelope(output any) bool {
+	m, ok := output.(map[string]any)
+	if !ok {
+		return false
+	}
+	msg, ok := m["error"].(string)
+	return ok && msg != ""
 }
 
 // extractToolProposal recognizes an action-tool output payload and
