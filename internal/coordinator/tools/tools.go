@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -377,14 +378,20 @@ func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
 
 			records := ring.Records(minLevel)
 
-			// Filter by RunID if provided.
+			// Filter by RunID if provided. The ring pre-renders with slog's
+			// TextHandler, so attributes appear as `run_id=<id>` (unquoted
+			// when the id has no special chars — always the case for our
+			// run-<hash> format) or `run_id="<id>"` when they do. A plain
+			// substring search would let `R1` match `R10`/`R100`, so anchor
+			// each pattern on whitespace/start/end so the id ends on a real
+			// attribute boundary.
 			if in.RunID != "" {
+				quotedID := regexp.QuoteMeta(in.RunID)
+				unquoted := regexp.MustCompile(`(^|\s)run_id=` + quotedID + `(\s|$)`)
+				quoted := regexp.MustCompile(`(^|\s)run_id="` + quotedID + `"`)
 				var filtered []log.RenderedRecord
 				for _, r := range records {
-					// RingHandler pre-renders logs using TextHandler, which includes
-					// attributes like run_id=...
-					if strings.Contains(r.Message, fmt.Sprintf("run_id=%s", in.RunID)) ||
-						strings.Contains(r.Message, fmt.Sprintf("run_id:\"%s\"", in.RunID)) {
+					if unquoted.MatchString(r.Message) || quoted.MatchString(r.Message) {
 						filtered = append(filtered, r)
 					}
 				}

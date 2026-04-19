@@ -536,6 +536,34 @@ func TestTailLogs(t *testing.T) {
 	assert.Contains(t, records[0].Message, "run_id=R1")
 }
 
+// TestTailLogs_RunIDPrefixCollision pins the fix for the hc-2uj.3 review
+// finding: the previous substring filter would let `R1` match `R10` or
+// `R100` because the rendered record contains `run_id=R10`, which includes
+// `run_id=R1` as a substring. The regex filter must anchor on whitespace
+// or end-of-string so only the exact run_id survives.
+func TestTailLogs_RunIDPrefixCollision(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	ring := log.NewRingHandler(slog.Default().Handler(), 10)
+	tool := defineTailLogs(g, ring)
+
+	logger := slog.New(ring)
+	logger.Info("short run entry", "run_id", "R1")
+	logger.Info("longer run entry", "run_id", "R10")
+	logger.Info("even longer", "run_id", "R100")
+
+	res, err := tool.RunRaw(ctx, tailLogsInput{RunID: "R1"})
+	assert.NoError(t, err)
+
+	raw := assertResultEnvelope(t, res)
+	var records []log.RenderedRecord
+	require.NoError(t, json.Unmarshal(raw, &records))
+	require.Len(t, records, 1, "R1 must not match R10 or R100")
+	assert.Contains(t, records[0].Message, "short run entry")
+	assert.Contains(t, records[0].Message, "run_id=R1")
+	assert.NotContains(t, records[0].Message, "run_id=R10")
+}
+
 // TestTailLogs_Since exercises the `since` parameter from the hc-2uj.3
 // contract: records with Time strictly before the cutoff are dropped,
 // records at or after it are kept.
