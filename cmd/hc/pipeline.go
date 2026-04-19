@@ -142,6 +142,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		WithMaxRetries(eng.MaxRetries(pc)).
 		WithStageRunner(eng.StageRunner(pc)).
 		WithStageModel(eng.StageModel(pc)).
+		WithStageVerbose(eng.StageVerbose(pc)).
 		WithGateRunner(eng.GateRunner(pc)).
 		WithGateModel(eng.GateModel(pc)).
 		WithStageEndpoint(eng.StageEndpoint(pc)).

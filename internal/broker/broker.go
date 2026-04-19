@@ -119,6 +119,7 @@ type Broker struct {
 	gateModel       func(protocol.Stage, int) string     // resolves gate model per (stage, gateIndex)
 	gateEndpoint    func(protocol.Stage, int) string     // resolves gate API endpoint per (stage, gateIndex)
 	stagePrompt     func(protocol.Stage) string          // resolves prompt path per stage
+	stageVerbose    func(protocol.Stage) bool            // resolves verbose capture setting per stage
 	gatePrompt      func(protocol.Stage, int) string     // resolves gate prompt path per (stage, gateIndex)
 	gateMode        func(protocol.Stage, int) string     // resolves gate mode per (stage, gateIndex)
 	gateCount       func(protocol.Stage) int             // number of gates configured per stage
@@ -150,6 +151,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		worktrees:      make(map[string]string),
 		gateResultIDs:  make(map[string]string),
 		stageResultIDs: make(map[string]string),
+		stageVerbose:   func(protocol.Stage) bool { return false },
 		stageStartedAt: make(map[string]time.Time),
 		stageInputIDs:  make(map[string]map[protocol.Stage]string),
 	}
@@ -320,6 +322,12 @@ func (b *Broker) WithGateCount(fn func(protocol.Stage) int) *Broker {
 // WithStagePrompt sets the function that resolves the prompt path per stage.
 func (b *Broker) WithStagePrompt(fn func(protocol.Stage) string) *Broker {
 	b.stagePrompt = fn
+	return b
+}
+
+// WithStageVerbose sets the function that resolves the verbose capture setting per stage.
+func (b *Broker) WithStageVerbose(fn func(protocol.Stage) bool) *Broker {
+	b.stageVerbose = fn
 	return b
 }
 
@@ -640,6 +648,11 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		return "", fmt.Errorf("no prompt configured for stage %s", t.Stage)
 	}
 
+	verbose := false
+	if b.stageVerbose != nil {
+		verbose = b.stageVerbose(t.Stage)
+	}
+
 	branch := ""
 	if wt, ok := b.worktrees[t.ID]; ok {
 		branch = wt
@@ -675,6 +688,7 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 		Endpoint:   endpoint,
 		Branch:     branch,
 		Feedback:   t.FeedbackMsgID,
+		Verbose:    verbose,
 		Body:       body,
 	}
 

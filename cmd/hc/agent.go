@@ -122,12 +122,14 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 
 	// 5. Call runner.
 	var output string
+	var verboseOutput string
 	if runner == "openai" {
 		result, oerr := callOpenAI(ctx, endpoint, model, promptPath, input)
 		if oerr != nil {
 			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+oerr.Error(), protocol.StatusFailed) //nolint:errcheck
 			return fmt.Errorf("runner %s: %w", runner, oerr)
 		}
+		verboseOutput = result
 		output = stripHookNoise(result)
 	} else {
 		cmd, cleanup, cerr := buildAgentCommand(ctx, runner, model, promptPath, input)
@@ -139,12 +141,24 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		// staged temp prompt (e.g. for claude's --system-prompt-file) is
 		// removed once the subprocess has finished reading it.
 		defer cleanup()
-		out, cerr := cmd.Output()
-		if cerr != nil {
-			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
-			return fmt.Errorf("runner %s: %w", runner, cerr)
+
+		if assignment.Verbose {
+			// Capture combined stdout/stderr for verbose article.
+			out, cerr := cmd.CombinedOutput()
+			verboseOutput = string(out)
+			if cerr != nil {
+				postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error()+"\n\nOutput:\n"+verboseOutput, protocol.StatusFailed) //nolint:errcheck
+				return fmt.Errorf("runner %s: %w", runner, cerr)
+			}
+			output = stripHookNoise(verboseOutput)
+		} else {
+			out, cerr := cmd.Output()
+			if cerr != nil {
+				postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
+				return fmt.Errorf("runner %s: %w", runner, cerr)
+			}
+			output = stripHookNoise(string(out))
 		}
-		output = stripHookNoise(string(out))
 	}
 
 	// 6. In gate mode, parse the output for a verdict before posting.
@@ -160,8 +174,52 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		return fmt.Errorf("post result: %w", err)
 	}
 
+	// 8. Optionally post verbose output.
+	if assignment.Verbose && strings.TrimSpace(verboseOutput) != "" {
+		verboseID := protocol.NewMessageID()
+		if err := postVerbose(nntpAddr, verboseID, runID, ticketID, stage, repo, resultID, branch, model, verboseOutput); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to post verbose output: %v\n", err)
+		}
+	}
+
 	if status == protocol.StatusFailed {
 		return errGateRejected
+	}
+
+	return nil
+}
+
+func postVerbose(nntpAddr, verboseMsgID, runID, ticketID string, stage protocol.Stage, repo, primaryMsgID, branch, model, body string) error {
+	article := protocol.Article{
+		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
+		Newsgroups: protocol.VerboseNewsgroup(repo, stage),
+		Subject:    fmt.Sprintf("[%s] %s verbose", stage, runID),
+		MessageID:  verboseMsgID,
+		Date:       time.Now().Format(time.RFC1123Z),
+		Stage:      stage,
+		RunID:      runID,
+		TicketID:   ticketID,
+		Status:     protocol.StatusComplete,
+		Parent:     primaryMsgID, // link to primary
+		Repo:       repo,
+		Branch:     branch,
+		Model:      model,
+		Body:       body,
+	}
+
+	formatted, err := protocol.FormatArticle(article)
+	if err != nil {
+		return fmt.Errorf("format article: %w", err)
+	}
+
+	nc, err := nntp.Dial(nntpAddr)
+	if err != nil {
+		return fmt.Errorf("nntp connect: %w", err)
+	}
+	defer nc.Close() //nolint:errcheck
+
+	if err := nc.Post(formatted); err != nil {
+		return fmt.Errorf("nntp post: %w", err)
 	}
 
 	return nil
