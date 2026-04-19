@@ -1622,7 +1622,8 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 // broker transitions the task) — but emits VERDICT: PASS and carries an
 // optional operator rationale. The rationale may be empty: the article is
 // still posted so every manual gate decision leaves a persistent audit
-// record, and the broker logs the empty case at its side.
+// record, while broker-side logging only occurs when the rationale is
+// non-empty.
 //
 // On any failure (dial, fetch, format, post) the command returns a
 // ToolResultMsg with the error and the broker is NOT invoked — the task
@@ -1641,12 +1642,13 @@ func approveWithRationaleCmd(nntpAddr, runID, ticketID string, stage pipeline.St
 		}
 
 		dialer := currentNNTPDialer()
-		dialCtx, cancel := context.WithTimeout(context.Background(), rejectFeedbackDialTimeout)
+		approveDialTimeout := rejectFeedbackDialTimeout
+		dialCtx, cancel := context.WithTimeout(context.Background(), approveDialTimeout)
 		defer cancel()
 		client, err := dialer(dialCtx, nntpAddr)
 		if err != nil {
 			if dialCtx.Err() == context.DeadlineExceeded {
-				return ToolResultMsg{Err: fmt.Errorf("nntp dial timed out after %s: %w", rejectFeedbackDialTimeout, err)}
+				return ToolResultMsg{Err: fmt.Errorf("nntp dial timed out after %s: %w", approveDialTimeout, err)}
 			}
 			return ToolResultMsg{Err: fmt.Errorf("nntp dial: %w", err)}
 		}
