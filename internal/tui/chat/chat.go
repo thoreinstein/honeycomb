@@ -154,7 +154,7 @@ func hintText() string {
 	if !style.SupportsUTF8() {
 		sep = " . "
 	}
-	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/history" + sep + "/approve [text]" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status" + sep + "ctrl+h history"
+	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/history" + sep + "/approve [text]" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status" + sep + "ctrl+y history"
 }
 
 // New creates a new chat Model with a focused textarea and empty viewport.

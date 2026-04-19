@@ -217,7 +217,7 @@ func New() Model {
 // activate. coordinatorModel is the human-readable name surfaced in the
 // status bar — pass an empty string when chat is disabled so the bar omits
 // the label. runStore feeds the /history overlay; a nil store makes
-// /history and Ctrl+H no-op with a diagnostic log line, mirroring the
+// /history and Ctrl+Y no-op with a diagnostic log line, mirroring the
 // gating pattern used for ring (logs) and subMgr (status).
 func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter, toolSet *coordinator.ToolSet, coordinatorModel string, runStore broker.RunStore) Model {
 	return Model{
@@ -721,7 +721,7 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// openHistoryOverlay is the shared entry point for /history and Ctrl+H.
+// openHistoryOverlay is the shared entry point for /history and Ctrl+Y.
 // Dedup prevents the two UI affordances from drifting apart and lets
 // tests exercise a single code path. Callers must have already
 // null-checked m.runStore. When the history overlay is already active
@@ -845,7 +845,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// History fetched: forward to overlay if active. A history fetch that
 	// lands after the user has dismissed the overlay is simply dropped —
-	// reopening Ctrl+H issues a fresh fetch.
+	// reopening Ctrl+Y issues a fresh fetch.
 	case overlay.HistoryFetchedMsg:
 		if m.overlay != nil {
 			var cmd tea.Cmd
@@ -1018,7 +1018,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case chat.HistoryCommandMsg:
-		// /history and Ctrl+H share the same entry point so the path
+		// /history and Ctrl+Y share the same entry point so the path
 		// taken — slash-command vs. keybinding — can't diverge in
 		// behaviour. See openHistoryOverlay for the gating / dispatch.
 		slog.Info("/history command entered",
@@ -1570,19 +1570,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, overlay.FetchStatusCmd(m.subMgr)
 		}
 
-		// Ctrl+H opens the history overlay (no-op if already showing history
-		// or no run store wired in). The actual overlay creation lands in
-		// Phase 2 — this Phase 1 branch surfaces the intent via slog so the
-		// diagnostic trail mirrors Ctrl+L/Ctrl+S before the viewer exists.
-		if isCtrlKey(msg, 'h', 0x08, "ctrl+h") {
-			slog.Info("Ctrl+H handler entered",
+		// Ctrl+Y opens the history overlay (no-op if already showing
+		// history or no run store wired in). Mnemonic: histor"Y".
+		//
+		// Why not Ctrl+H: Ctrl+H sends ASCII BS (0x08), and the
+		// ultraviolet decoder normalizes BS back to
+		// {Code: 'h', Mod: ModCtrl} (see decoder.go:1133-1134). On
+		// terminals configured to send BS for Backspace (xterm's
+		// backspace-sends-BS mode, some tmux configs), pressing
+		// Backspace becomes indistinguishable from Ctrl+H at the
+		// KeyPressMsg layer — binding Ctrl+H would hijack backspace
+		// in chat/filter inputs and break basic editing. Ctrl+Y's
+		// raw byte is 0x19 (EM), which no common key emits, so the
+		// binding is unambiguous across every terminal transport.
+		if isCtrlKey(msg, 'y', 0x19, "ctrl+y") {
+			slog.Info("Ctrl+Y handler entered",
 				"overlay_nil", m.overlay == nil,
 				"run_store_nil", m.runStore == nil,
 				"width", m.width,
 				"height", m.height,
 			)
 			if m.runStore == nil {
-				slog.Info("Ctrl+H no-op: run store unavailable")
+				slog.Info("Ctrl+Y no-op: run store unavailable")
 				return m, nil
 			}
 			return m.openHistoryOverlay()

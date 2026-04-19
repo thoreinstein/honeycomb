@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/substrate"
@@ -40,6 +41,21 @@ func ctrlLStringKey() tea.KeyPressMsg { return tea.KeyPressMsg{Text: "ctrl+l"} }
 
 // ctrlSStringKey mirrors ctrlLStringKey for Ctrl+S.
 func ctrlSStringKey() tea.KeyPressMsg { return tea.KeyPressMsg{Text: "ctrl+s"} }
+
+// ctrlYKey returns the realistic production shape for Ctrl+Y — the history
+// overlay's root-level keybinding. Parallel to ctrlLKey / ctrlSKey; covers
+// the Mod+Code branch of isCtrlKey.
+func ctrlYKey() tea.KeyPressMsg { return tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'y'} }
+
+// ctrlYRawKey returns the raw-byte shape for Ctrl+Y. 0x19 is ASCII EM (End
+// of Medium). Unlike 0x08 (BS, which doubles as backspace on some
+// terminals), 0x19 is not emitted by any ordinary key — binding this raw
+// byte is safe because no non-Ctrl+Y keystroke produces it.
+func ctrlYRawKey() tea.KeyPressMsg { return tea.KeyPressMsg{Code: 0x19} }
+
+// ctrlYStringKey returns the synthetic Text-populated shape for Ctrl+Y —
+// exercises the matcher's String() branch in isolation.
+func ctrlYStringKey() tea.KeyPressMsg { return tea.KeyPressMsg{Text: "ctrl+y"} }
 
 // newTestSubstrateManager returns a substrate.Manager with minimal config —
 // enough for Ctrl+S tests that only need a non-nil manager pointer to satisfy
@@ -432,6 +448,215 @@ func TestCtrlC_QuitBehaviour(t *testing.T) {
 			assert.Equal(t, tc.wantQuit, gotQuit,
 				"quit behaviour mismatch for %s: wantQuit=%v gotQuit=%v",
 				tc.name, tc.wantQuit, gotQuit)
+		})
+	}
+}
+
+// TestCtrlY_MatcherBranches mirrors TestCtrlL_MatcherBranches for Ctrl+Y.
+// Ctrl+Y opens the history overlay, which requires a non-nil broker.RunStore
+// so the overlay's FetchHistoryCmd has a backing store to list from — we
+// pass a NoopRunStore since the test only cares that the overlay model is
+// installed, not that a real fetch runs.
+func TestCtrlY_MatcherBranches(t *testing.T) {
+	tests := []struct {
+		name   string
+		key    tea.KeyPressMsg
+		branch string
+	}{
+		{
+			name:   "string branch",
+			key:    ctrlYStringKey(),
+			branch: `msg.String() == "ctrl+y" via Text field`,
+		},
+		{
+			name:   "modifier branch",
+			key:    ctrlYKey(),
+			branch: `msg.Mod == tea.ModCtrl && msg.Code == 'y' (no extra modifiers)`,
+		},
+		{
+			name:   "raw-byte branch",
+			key:    ctrlYRawKey(),
+			branch: `msg.Code == 0x19 (no Mod, no Text)`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewWithDeps(nil, nil, nil, nil, nil, "", &broker.NoopRunStore{})
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			require.NotNil(t, nm.overlay,
+				"overlay should open via %s", tc.branch)
+			_, ok := nm.overlay.(*overlay.HistoryModel)
+			assert.True(t, ok,
+				"overlay should be *overlay.HistoryModel (branch: %s)", tc.branch)
+		})
+	}
+}
+
+// TestCtrlY_NilRunStore confirms Ctrl+Y is a no-op when no run store is
+// configured, matching the Ctrl+L+nil-ring and Ctrl+S+nil-manager patterns.
+// Covers all three matcher shapes so the nil-guard is enforced on every
+// transport path, not just the one a particular terminal happens to send.
+func TestCtrlY_NilRunStore(t *testing.T) {
+	tests := []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{"string branch", ctrlYStringKey()},
+		{"modifier branch", ctrlYKey()},
+		{"raw-byte branch", ctrlYRawKey()},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewWithDeps(nil, nil, nil, nil, nil, "", nil)
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			assert.Nil(t, nm.overlay,
+				"overlay should NOT be set if run store is nil")
+		})
+	}
+}
+
+// TestCtrlY_ModifiedCombosDoNotOpenOverlay mirrors the Ctrl+L / Ctrl+S
+// modifier-strictness negatives for Ctrl+Y. Ctrl+Shift+Y, Ctrl+Alt+Y, and
+// Ctrl+Meta+Y are distinct chords users may bind to different actions
+// (terminal copy, window manager shortcuts). Any of them silently opening
+// the history overlay would be a regression — guard it explicitly.
+func TestCtrlY_ModifiedCombosDoNotOpenOverlay(t *testing.T) {
+	tests := []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{"ctrl+shift+y", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 'y'}},
+		{"ctrl+alt+y", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 'y'}},
+		{"ctrl+meta+y", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModMeta, Code: 'y'}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewWithDeps(nil, nil, nil, nil, nil, "", &broker.NoopRunStore{})
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			assert.Nil(t, nm.overlay,
+				"overlay must NOT be set for %s — only bare Ctrl+Y opens the history overlay", tc.name)
+		})
+	}
+}
+
+// TestBackspaceDoesNotOpenHistoryOverlay is the regression test for the
+// Ctrl+H / Backspace collision that motivated choosing Ctrl+Y over Ctrl+H.
+//
+// Context: ASCII BS (0x08) is what Ctrl+H sends. It is ALSO what terminals
+// configured in "backspace sends BS" mode (xterm's default on some Unixes,
+// some tmux configs) send for the Backspace key. The ultraviolet decoder
+// then normalizes raw BS back to {Code: 'h', Mod: ModCtrl} (see
+// decoder.go:1133-1134) — at which point Backspace and Ctrl+H are
+// indistinguishable at the application layer.
+//
+// This test pins down the invariant that none of the event shapes an
+// ordinary Backspace keypress can produce — raw BS (0x08), raw DEL (0x7F),
+// or the decoder-normalized KeyBackspace event — opens the history
+// overlay. The raw-BS case is especially important: the previous Ctrl+H
+// implementation bound raw 0x08 directly, so a Backspace that bypassed
+// the decoder (some Windows / legacy transport paths) hijacked backspace
+// into an overlay-open. The Ctrl+Y binding has no such collision because
+// 0x19 (EM) is not emitted by any ordinary key.
+func TestBackspaceDoesNotOpenHistoryOverlay(t *testing.T) {
+	tests := []struct {
+		name string
+		key  tea.KeyPressMsg
+		why  string
+	}{
+		{
+			name: "raw BS byte (0x08)",
+			key:  tea.KeyPressMsg{Code: 0x08},
+			why:  "raw BS is what backspace emits on terminals in backspace-sends-BS mode",
+		},
+		{
+			name: "raw DEL byte (0x7F)",
+			key:  tea.KeyPressMsg{Code: 0x7f},
+			why:  "raw DEL is what backspace emits on modern terminals (VT220 convention)",
+		},
+		{
+			name: "decoder-normalized KeyBackspace",
+			key:  tea.KeyPressMsg{Code: 0x7f, Text: "backspace"},
+			why:  "what ultraviolet produces after normalizing DEL input",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Use a real RunStore so the only thing preventing the overlay
+			// from opening is the matcher itself — not a nil-guard. If
+			// Ctrl+Y accidentally ever matches on a backspace shape, this
+			// test catches it regardless of store configuration.
+			m := NewWithDeps(nil, nil, nil, nil, nil, "", &broker.NoopRunStore{})
+			m = sizeModel(m)
+
+			next, _ := m.Update(tc.key)
+			nm := next.(Model)
+
+			assert.Nil(t, nm.overlay,
+				"backspace-like input (%s: %s) must NOT open the history overlay",
+				tc.name, tc.why)
+		})
+	}
+}
+
+// TestIsCtrlKey_CtrlYCoverage extends TestIsCtrlKey_RejectsModifiedCombos
+// with the Ctrl+Y cases, and adds an explicit negative for raw 0x08 under
+// the Ctrl+Y matcher call. The latter pins down that Ctrl+Y cannot be
+// triggered by a backspace-shaped event even if something changed the
+// matcher to accept broader Code values.
+func TestIsCtrlKey_CtrlYCoverage(t *testing.T) {
+	tests := []struct {
+		name    string
+		msg     tea.KeyPressMsg
+		letter  rune
+		rawCode rune
+		str     string
+		want    bool
+	}{
+		// Positive cases — bare Ctrl+Y through each branch.
+		{"bare ctrl+y via Mod+Code", tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'y'}, 'y', 0x19, "ctrl+y", true},
+		{"bare ctrl+y via raw byte", tea.KeyPressMsg{Code: 0x19}, 'y', 0x19, "ctrl+y", true},
+		{"bare ctrl+y via Text", tea.KeyPressMsg{Text: "ctrl+y"}, 'y', 0x19, "ctrl+y", true},
+
+		// Modifier-strictness negatives for Ctrl+Y.
+		{"ctrl+shift+y rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModShift, Code: 'y'}, 'y', 0x19, "ctrl+y", false},
+		{"ctrl+alt+y rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModAlt, Code: 'y'}, 'y', 0x19, "ctrl+y", false},
+		{"ctrl+meta+y rejects", tea.KeyPressMsg{Mod: tea.ModCtrl | tea.ModMeta, Code: 'y'}, 'y', 0x19, "ctrl+y", false},
+
+		// Backspace-shape negatives under the Ctrl+Y matcher. None of
+		// these should ever match — raw 0x08 (BS) and raw 0x7F (DEL)
+		// are the byte codes ordinary backspace produces, and neither
+		// shares the 0x19 rawCode the Ctrl+Y matcher is looking for.
+		{"raw BS (0x08) rejects", tea.KeyPressMsg{Code: 0x08}, 'y', 0x19, "ctrl+y", false},
+		{"raw DEL (0x7F) rejects", tea.KeyPressMsg{Code: 0x7f}, 'y', 0x19, "ctrl+y", false},
+
+		// Plain 'y' (no modifier) must not match Ctrl+Y — a user
+		// typing the letter y in chat input would otherwise open the
+		// overlay.
+		{"plain 'y' rejects", tea.KeyPressMsg{Code: 'y'}, 'y', 0x19, "ctrl+y", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isCtrlKey(tc.msg, tc.letter, tc.rawCode, tc.str)
+			assert.Equal(t, tc.want, got,
+				"isCtrlKey(%#v, %q, 0x%02x, %q) = %v, want %v",
+				tc.msg, tc.letter, tc.rawCode, tc.str, got, tc.want)
 		})
 	}
 }
