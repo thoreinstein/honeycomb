@@ -47,15 +47,31 @@ func Register(g *genkit.Genkit, store broker.RunStore, fetcher broker.NNTPFetche
 	}
 }
 
-// Envelope contract:
+// Response contract:
 //
-// Every tool handler returns a map with exactly one of two keys:
-//   - "result": set on success, carries the tool's output payload.
-//   - "error":  set on failure, carries a single human-readable message string.
+// Tools in this package return one of two top-level shapes, chosen by the
+// tool's purpose — read tools use the envelope; action tools use a
+// proposal payload. Handlers never return a non-nil Go error from their
+// closure; failures are encoded into the response so the model can reason
+// about them on the next turn instead of the whole chat aborting.
 //
-// Handlers never return a non-nil Go error from their closure. Errors are
-// encoded into the envelope so callers get a consistent shape regardless of
-// outcome and the model can reason about failures on the next turn.
+// Read-tool envelope (list_runs, get_run, tail_logs, get_metrics, …):
+//
+//	{"result": <payload>}        // on success
+//	{"error":  <human message>}  // on failure
+//
+// Action-tool proposal (retry_stage, approve_gate, cancel_pipeline, …):
+// a side-effect-free structure that the coordinator captures as a
+// ToolProposal and surfaces to the TUI for operator confirmation. The
+// shape is defined by the proposal() helper below and mirrored by
+// coordinator.extractToolProposal — keep the two in sync:
+//
+//	{"action": "<name>", "params": {...}, "description": "<text>"}
+//
+// An action tool that needs to report a validation failure uses the
+// read-tool envelope's "error" key; proposals never carry error fields,
+// so the chatter's extractor won't mistake an error envelope for an
+// action the operator should confirm.
 
 // okResult wraps a success value in the standard envelope.
 func okResult(v any) any {
