@@ -238,8 +238,8 @@ func TestIntegration_Migrate_InterruptedUpgrade_0003_Complete(t *testing.T) {
 		gate_index        INT          NOT NULL DEFAULT 0,
 		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
 		exit_code         INT          NOT NULL DEFAULT -1,
-		started_at        TIMESTAMP    NOT NULL,
-		ended_at          TIMESTAMP    NULL,
+		started_at        DATETIME(6)  NOT NULL,
+		ended_at          DATETIME(6)  NULL,
 		PRIMARY KEY (run_id, stage, started_at)
 	)`)
 	require.NoError(t, err)
@@ -251,7 +251,7 @@ func TestIntegration_Migrate_InterruptedUpgrade_0003_Complete(t *testing.T) {
 		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
 		result            VARCHAR(16)  NOT NULL DEFAULT '',
 		rationale         TEXT         NOT NULL,
-		recorded_at       TIMESTAMP    NOT NULL,
+		recorded_at       DATETIME(6)  NOT NULL,
 		PRIMARY KEY (run_id, stage, gate_index, recorded_at)
 	)`)
 	require.NoError(t, err)

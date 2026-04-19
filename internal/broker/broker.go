@@ -787,9 +787,12 @@ func gateParentMsgID(stageResult, taskParent string) string {
 // Populates CurrentStageResultID and CurrentGateResultID from the broker's
 // pre-generated NNTP slot maps so observers can locate the in-flight stage
 // and gate result articles without consulting b.stageResultIDs directly.
-// Must be called with b.mu held; errors are intentionally swallowed — an
-// upstream Upsert failure should log inside the store but not stop the
-// broker event loop.
+// Must be called with b.mu held.
+//
+// Persistence failures are logged at WARN and not returned: a failed
+// snapshot write shouldn't stop the event loop, but it also shouldn't
+// vanish — operators need to see schema/DB issues when they occur. This
+// matches the pattern in recordStageExit and recordGateVerdict.
 //
 // CurrentGateResultID is only populated when the task is actively awaiting
 // a gate review (StateGated). The gate approval/rejection paths each clear
@@ -802,7 +805,7 @@ func (b *Broker) recordRun(ctx context.Context, t *task.Task) {
 	if t.State == task.StateGated {
 		currentGateID = b.gateResultIDs[t.ID]
 	}
-	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
+	if err := b.store.Upsert(ctx, RunRecord{
 		RunID:                t.ID,
 		TicketID:             t.TicketID,
 		State:                t.State,
@@ -813,7 +816,10 @@ func (b *Broker) recordRun(ctx context.Context, t *task.Task) {
 		CurrentGateResultID:  currentGateID,
 		CreatedAt:            t.CreatedAt,
 		UpdatedAt:            time.Now(),
-	})
+	}); err != nil {
+		hclog.FromContext(ctx).WarnContext(ctx, "record run snapshot failed",
+			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+	}
 }
 
 // recordStageExit appends a StageRecord for a just-completed stage dispatch.

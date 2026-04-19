@@ -107,7 +107,7 @@ type RunStore interface {
 	Active(ctx context.Context) ([]RunRecord, error)
 
 	// Get returns the run record for a given run ID. Returns an error
-	// wrapping sql.ErrNoRows when the run does not exist.
+	// matching ErrRunNotFound (via errors.Is) when the run does not exist.
 	Get(ctx context.Context, runID string) (RunRecord, error)
 
 	// List returns runs matching the filter, ordered by updated_at DESC.
@@ -128,8 +128,8 @@ type RunStore interface {
 	RecordVerdict(ctx context.Context, verdict Verdict) error
 
 	// GateVerdict returns the most recently recorded verdict for the
-	// given (RunID, Stage, GateIndex). Returns an error wrapping
-	// sql.ErrNoRows when no verdict exists.
+	// given (RunID, Stage, GateIndex). Returns an error matching
+	// ErrVerdictNotFound (via errors.Is) when no verdict exists.
 	GateVerdict(ctx context.Context, runID string, stage protocol.Stage, gateIndex int) (Verdict, error)
 }
 
