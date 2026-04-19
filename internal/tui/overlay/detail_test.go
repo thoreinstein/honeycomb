@@ -309,6 +309,42 @@ func TestDiagnosticModel_NavigationKeys(t *testing.T) {
 	assert.Equal(t, 0, m.focusIdx, "p at start should stay clamped")
 }
 
+// TestDiagnosticModel_ScrollToFocus pins the Phase 4 navigation
+// contract: pressing n doesn't just advance focusIdx, it moves the
+// viewport's Y offset so the focused entry becomes visible. A
+// regression that advanced focusIdx without scrolling would leave
+// long chains with n/p silently doing nothing from the operator's
+// point of view.
+func TestDiagnosticModel_ScrollToFocus(t *testing.T) {
+	// Use a deliberately small panel so the rendered content exceeds
+	// the viewport height — otherwise SetYOffset clamps to zero and
+	// the "did we scroll?" assertion is vacuously true.
+	m := NewDiagnostic("run-abc", 60, 8)
+	entries := []DiagnosticEntry{
+		{Stage: fakeStage("run-abc", protocol.StageRefine, 0, 0, 10*time.Minute)},
+		{Stage: fakeStage("run-abc", protocol.StageAnalyze, 0, 0, 5*time.Minute)},
+		{Stage: fakeStage("run-abc", protocol.StageImplement, 0, 0, 1*time.Minute)},
+	}
+	m, _ = m.Update(DiagnosticFetchedMsg{Record: DiagnosticRun{
+		Run:     broker.RunRecord{RunID: "run-abc", TicketID: "T"},
+		Entries: entries,
+	}})
+
+	require.Len(t, m.entryOffsets, 3, "rebuildContent should record an offset per entry")
+	assert.Equal(t, 0, m.entryOffsets[0], "first entry should start at line 0")
+	assert.Greater(t, m.entryOffsets[1], 0, "second entry should be past the first")
+	assert.Greater(t, m.entryOffsets[2], m.entryOffsets[1], "third entry must be past the second")
+
+	// Initial Y offset is 0 (top). After n, it should move away from
+	// the top.
+	require.Equal(t, 0, m.viewport.YOffset(), "viewport should start at the top")
+
+	m, _ = m.Update(tea.KeyPressMsg{Text: "n"})
+	assert.Equal(t, 1, m.focusIdx, "n advances focus")
+	assert.Greater(t, m.viewport.YOffset(), 0,
+		"viewport should scroll past the top when focusing a later entry")
+}
+
 func TestDiagnosticModel_VerboseToggle(t *testing.T) {
 	m := NewDiagnostic("run-abc", 120, 30)
 	entries := []DiagnosticEntry{

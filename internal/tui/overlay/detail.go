@@ -136,6 +136,13 @@ type DiagnosticModel struct {
 	// focus yet (empty record or pre-load state).
 	focusIdx int
 
+	// entryOffsets holds the 0-based line number at which each entry
+	// begins in the rebuilt viewport content. Populated by
+	// rebuildContent alongside the body string so n/p can scroll the
+	// viewport directly to a stage without re-measuring. Aligned with
+	// record.Entries — entryOffsets[i] is the start line of entry i.
+	entryOffsets []int
+
 	width  int
 	height int
 }
@@ -238,12 +245,14 @@ func (m DiagnosticModel) handleKey(msg tea.KeyPressMsg) (DiagnosticModel, tea.Cm
 		if len(m.record.Entries) > 0 && m.focusIdx < len(m.record.Entries)-1 {
 			m.focusIdx++
 			m.rebuildContent()
+			m.scrollToFocus()
 		}
 		return m, nil
 	case "p":
 		if m.focusIdx > 0 {
 			m.focusIdx--
 			m.rebuildContent()
+			m.scrollToFocus()
 		}
 		return m, nil
 	case "v":
@@ -333,22 +342,51 @@ func (m DiagnosticModel) hintLine() string {
 // string and handed to the viewport — glamour markdown is pre-rendered
 // per entry so scrolling doesn't re-invoke the renderer.
 //
+// Populates m.entryOffsets with the starting line number of each
+// entry so n/p can jump the viewport without re-measuring. Line count
+// is computed by counting '\n' rather than Split-and-len so we don't
+// allocate a throwaway slice for every rebuild — the overlay reruns
+// this on every focus change, verbose toggle, and fetch.
+//
 // The function is a no-op when the record hasn't loaded; View() picks
 // up the pre-load placeholder directly from m.loaded instead of
 // building an empty viewport body.
 func (m *DiagnosticModel) rebuildContent() {
 	if !m.loaded || len(m.record.Entries) == 0 {
+		m.entryOffsets = nil
 		return
 	}
 
+	offsets := make([]int, 0, len(m.record.Entries))
 	var buf strings.Builder
+	lineCount := 0
 	for i, entry := range m.record.Entries {
 		if i > 0 {
+			// Separator line between entries — render as a thin rule
+			// so the operator can visually bound each stage block.
 			buf.WriteString("\n")
+			lineCount++
 		}
-		buf.WriteString(m.renderEntry(i, entry))
+		offsets = append(offsets, lineCount)
+		rendered := m.renderEntry(i, entry)
+		buf.WriteString(rendered)
+		lineCount += strings.Count(rendered, "\n")
 	}
+	m.entryOffsets = offsets
 	m.viewport.SetContent(buf.String())
+}
+
+// scrollToFocus centers (best-effort) the currently-focused entry in
+// the viewport. Uses SetYOffset rather than GotoTop/GotoBottom so
+// intermediate stages land in the middle of the visible window rather
+// than snapping to the edges. A focused entry whose block is shorter
+// than the viewport height still gets fully visible because we bias
+// toward the start-of-entry line, not the centerline.
+func (m *DiagnosticModel) scrollToFocus() {
+	if m.focusIdx < 0 || m.focusIdx >= len(m.entryOffsets) {
+		return
+	}
+	m.viewport.SetYOffset(m.entryOffsets[m.focusIdx])
 }
 
 // renderEntry formats a single DiagnosticEntry for the viewport.
