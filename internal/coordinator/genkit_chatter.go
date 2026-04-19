@@ -279,11 +279,13 @@ func runCoordinatorTool(ctx context.Context, tools map[string]ai.Tool, tr *ai.To
 	return result
 }
 
-// isToolErrorEnvelope reports whether output matches the error envelope
-// that runCoordinatorTool emits for failed or unknown tool calls —
-// specifically `map[string]any{"error": "<non-empty string>"}`. The
-// envelope is internal to runCoordinatorTool, so any map matching that
-// shape originated from a failure the chatter itself translated; it is
+// isToolErrorEnvelope reports whether output matches the standard tool
+// error envelope `map[string]any{"error": "<non-empty string>"}`. That
+// envelope has two legitimate sources: runCoordinatorTool translating
+// an unknown-tool lookup or an execution failure, and a tool handler
+// returning the same shape directly on a validation/read failure (see
+// internal/coordinator/tools/tools.go). Either source is a real error
+// signal and should suppress a same-round proposal; the envelope is
 // never the success payload of a well-behaved tool.
 func isToolErrorEnvelope(output any) bool {
 	m, ok := output.(map[string]any)
