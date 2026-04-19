@@ -187,14 +187,60 @@ func appliedVersions(ctx context.Context, db *sql.DB) (map[int]struct{}, error) 
 // than replaying the DDL (which would fail on e.g. duplicate-column).
 // This means each new migration must also teach detectBootstrapVersion
 // how to recognize its effect.
+//
+// Scripts are split into individual statements and executed one at a
+// time. Dolt's multi-statement parser trips over some combinations of
+// ALTER + CREATE in a single Exec (observed in 0003), so authored
+// migration files declare each statement on its own and we let the
+// splitter feed them through separately. Splitting is a simple
+// semicolon scan with line-comment stripping — migration SQL is a
+// controlled input, so we don't need to handle quoted strings or
+// multi-line comments.
 func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
-	if _, err := db.ExecContext(ctx, m.sql); err != nil {
-		return fmt.Errorf("exec: %w", err)
+	for i, stmt := range splitSQLStatements(m.sql) {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("exec statement %d: %w", i+1, err)
+		}
 	}
 	if err := recordApplied(ctx, db, m.version, m.name); err != nil {
 		return fmt.Errorf("record: %w", err)
 	}
 	return nil
+}
+
+// splitSQLStatements splits a migration script into individual SQL
+// statements delimited by ';'. Lines whose first non-whitespace
+// characters are '--' are treated as comments and dropped before the
+// split so the splitter doesn't see any semicolons that might appear
+// inside them.
+//
+// Migration files are authored source (not user input), so this
+// lightweight splitter is sufficient — we do not need to preserve
+// semicolons inside string literals or block comments because the
+// embedded migrations don't contain them.
+func splitSQLStatements(script string) []string {
+	// Strip line comments.
+	var filtered strings.Builder
+	for _, line := range strings.Split(script, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		filtered.WriteString(line)
+		filtered.WriteByte('\n')
+	}
+
+	// Split on ';' and trim each fragment. Empty fragments (trailing
+	// newlines, double semicolons) are dropped.
+	var out []string
+	for _, part := range strings.Split(filtered.String(), ";") {
+		stmt := strings.TrimSpace(part)
+		if stmt == "" {
+			continue
+		}
+		out = append(out, stmt)
+	}
+	return out
 }
 
 // recordApplied inserts a row into schema_migrations. Uses INSERT

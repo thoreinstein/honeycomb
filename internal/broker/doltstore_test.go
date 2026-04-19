@@ -4,6 +4,7 @@ package broker_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,13 +26,15 @@ func TestDoltStore_UpsertAndActive(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().Truncate(time.Second)
 
-	// Write a row with GateIndex=1 so the schema change is exercised — the
-	// column must round-trip alongside RetryCount and the other fields.
+	// Write a row with GateIndex=1 AND the new slot columns populated so
+	// the whole RunRecord surface is exercised on the round-trip.
 	err := store.Upsert(ctx, broker.RunRecord{
 		RunID: "run-abc", TicketID: "ticket-42",
 		State: task.StateGated, Stage: protocol.StageReview,
-		GateIndex: 1,
-		CreatedAt: now, UpdatedAt: now,
+		GateIndex:            1,
+		CurrentStageResultID: "<stage-abc@honeycomb.local>",
+		CurrentGateResultID:  "<gate-abc@honeycomb.local>",
+		CreatedAt:            now, UpdatedAt: now,
 	})
 	require.NoError(t, err)
 
@@ -41,6 +44,8 @@ func TestDoltStore_UpsertAndActive(t *testing.T) {
 	assert.Equal(t, "run-abc", active[0].RunID)
 	assert.Equal(t, task.StateGated, active[0].State)
 	assert.Equal(t, 1, active[0].GateIndex, "gate_index should persist and read back")
+	assert.Equal(t, "<stage-abc@honeycomb.local>", active[0].CurrentStageResultID)
+	assert.Equal(t, "<gate-abc@honeycomb.local>", active[0].CurrentGateResultID)
 
 	err = store.Upsert(ctx, broker.RunRecord{
 		RunID: "run-abc", TicketID: "ticket-42",
@@ -52,4 +57,370 @@ func TestDoltStore_UpsertAndActive(t *testing.T) {
 	active, err = store.Active(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, active)
+}
+
+func TestDoltStore_Get(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	t.Run("missing row returns ErrRunNotFound", func(t *testing.T) {
+		_, err := store.Get(ctx, "run-missing")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, broker.ErrRunNotFound),
+			"expected ErrRunNotFound, got %v", err)
+	})
+
+	t.Run("roundtrips populated record", func(t *testing.T) {
+		require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+			RunID: "run-get", TicketID: "ticket-1",
+			State: task.StateRunning, Stage: protocol.StageImplement,
+			GateIndex:            0,
+			RetryCount:           2,
+			CurrentStageResultID: "<stage-get@honeycomb.local>",
+			CreatedAt:            now, UpdatedAt: now,
+		}))
+
+		got, err := store.Get(ctx, "run-get")
+		require.NoError(t, err)
+		assert.Equal(t, "run-get", got.RunID)
+		assert.Equal(t, "ticket-1", got.TicketID)
+		assert.Equal(t, task.StateRunning, got.State)
+		assert.Equal(t, protocol.StageImplement, got.Stage)
+		assert.Equal(t, 2, got.RetryCount)
+		assert.Equal(t, "<stage-get@honeycomb.local>", got.CurrentStageResultID)
+		assert.Empty(t, got.CurrentGateResultID, "unset gate slot should round-trip as empty string")
+	})
+}
+
+func TestDoltStore_List(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+
+	// Seed three runs with distinct ticket / state / stage / updated_at
+	// so each filter predicate gets an independent assertion target.
+	base := time.Now().Truncate(time.Second)
+	runs := []broker.RunRecord{
+		{
+			RunID: "run-1", TicketID: "ticket-A",
+			State: task.StateRunning, Stage: protocol.StageImplement,
+			CreatedAt: base.Add(-3 * time.Minute), UpdatedAt: base.Add(-3 * time.Minute),
+		},
+		{
+			RunID: "run-2", TicketID: "ticket-A",
+			State: task.StateGated, Stage: protocol.StageReview,
+			CreatedAt: base.Add(-2 * time.Minute), UpdatedAt: base.Add(-2 * time.Minute),
+		},
+		{
+			RunID: "run-3", TicketID: "ticket-B",
+			State: task.StateCompleted, Stage: protocol.StageCompound,
+			CreatedAt: base.Add(-1 * time.Minute), UpdatedAt: base.Add(-1 * time.Minute),
+		},
+	}
+	for _, r := range runs {
+		require.NoError(t, store.Upsert(ctx, r))
+	}
+
+	t.Run("empty filter returns all, newest first", func(t *testing.T) {
+		got, err := store.List(ctx, broker.RunFilter{})
+		require.NoError(t, err)
+		require.Len(t, got, 3)
+		assert.Equal(t, "run-3", got[0].RunID, "updated_at DESC puts run-3 first")
+		assert.Equal(t, "run-2", got[1].RunID)
+		assert.Equal(t, "run-1", got[2].RunID)
+	})
+
+	t.Run("ticket filter", func(t *testing.T) {
+		got, err := store.List(ctx, broker.RunFilter{TicketID: "ticket-A"})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		for _, r := range got {
+			assert.Equal(t, "ticket-A", r.TicketID)
+		}
+	})
+
+	t.Run("state filter with multiple values", func(t *testing.T) {
+		got, err := store.List(ctx, broker.RunFilter{
+			States: []task.State{task.StateRunning, task.StateGated},
+		})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		// Ordering still newest first.
+		assert.Equal(t, "run-2", got[0].RunID)
+		assert.Equal(t, "run-1", got[1].RunID)
+	})
+
+	t.Run("stage filter", func(t *testing.T) {
+		got, err := store.List(ctx, broker.RunFilter{Stage: protocol.StageReview})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "run-2", got[0].RunID)
+	})
+
+	t.Run("since_updated filter", func(t *testing.T) {
+		got, err := store.List(ctx, broker.RunFilter{
+			SinceUpdated: base.Add(-90 * time.Second),
+		})
+		require.NoError(t, err)
+		require.Len(t, got, 1, "only run-3's updated_at is within the last 90s")
+		assert.Equal(t, "run-3", got[0].RunID)
+	})
+
+	t.Run("limit caps returned rows", func(t *testing.T) {
+		got, err := store.List(ctx, broker.RunFilter{Limit: 2})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		// DESC ordering + LIMIT 2 → the two newest runs.
+		assert.Equal(t, "run-3", got[0].RunID)
+		assert.Equal(t, "run-2", got[1].RunID)
+	})
+
+	t.Run("combined filter", func(t *testing.T) {
+		got, err := store.List(ctx, broker.RunFilter{
+			TicketID: "ticket-A",
+			States:   []task.State{task.StateGated},
+		})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "run-2", got[0].RunID)
+	})
+}
+
+func TestDoltStore_StageHistory(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	base := time.Now().Truncate(time.Second)
+
+	// Two dispatches of the same stage (retry scenario) plus a later
+	// stage, so the DESC-by-StartedAt ordering is observable.
+	records := []broker.StageRecord{
+		{
+			RunID: "run-hist", Stage: protocol.StageImplement,
+			ResultMessageID: "<impl-1@honeycomb.local>",
+			ExitCode:        1,
+			StartedAt:       base.Add(-3 * time.Minute),
+			EndedAt:         base.Add(-2*time.Minute - 30*time.Second),
+		},
+		{
+			RunID: "run-hist", Stage: protocol.StageImplement,
+			ResultMessageID: "<impl-2@honeycomb.local>",
+			ExitCode:        0,
+			StartedAt:       base.Add(-2 * time.Minute),
+			EndedAt:         base.Add(-1*time.Minute - 30*time.Second),
+		},
+		{
+			RunID: "run-hist", Stage: protocol.StageReview,
+			ResultMessageID: "<review-1@honeycomb.local>",
+			ExitCode:        0,
+			StartedAt:       base.Add(-1 * time.Minute),
+			EndedAt:         base.Add(-30 * time.Second),
+		},
+	}
+	for _, r := range records {
+		require.NoError(t, store.RecordStage(ctx, r))
+	}
+
+	got, err := store.StageHistory(ctx, "run-hist")
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+
+	// DESC by StartedAt: review, implement#2, implement#1.
+	assert.Equal(t, protocol.StageReview, got[0].Stage)
+	assert.Equal(t, protocol.StageImplement, got[1].Stage)
+	assert.Equal(t, "<impl-2@honeycomb.local>", got[1].ResultMessageID,
+		"second implement dispatch (newer) should come before the first")
+	assert.Equal(t, protocol.StageImplement, got[2].Stage)
+	assert.Equal(t, "<impl-1@honeycomb.local>", got[2].ResultMessageID)
+
+	// Ended-at round-trips for completed dispatches.
+	assert.False(t, got[0].EndedAt.IsZero(), "completed dispatch should carry ended_at")
+
+	// Unknown run returns an empty slice, not an error.
+	none, err := store.StageHistory(ctx, "run-missing")
+	require.NoError(t, err)
+	assert.Empty(t, none)
+}
+
+func TestDoltStore_StageHistory_InFlight(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	base := time.Now().Truncate(time.Second)
+
+	// Only EndedAt-zero case — in-flight dispatches store NULL in
+	// ended_at and should read back as a zero time.
+	require.NoError(t, store.RecordStage(ctx, broker.StageRecord{
+		RunID: "run-inflight", Stage: protocol.StageAnalyze,
+		ResultMessageID: "<analyze@honeycomb.local>",
+		ExitCode:        -1,
+		StartedAt:       base,
+	}))
+
+	got, err := store.StageHistory(ctx, "run-inflight")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, -1, got[0].ExitCode)
+	assert.True(t, got[0].EndedAt.IsZero(), "in-flight dispatch should leave ended_at zero")
+}
+
+func TestDoltStore_GateVerdict(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	base := time.Now().Truncate(time.Second)
+
+	t.Run("missing verdict returns ErrVerdictNotFound", func(t *testing.T) {
+		_, err := store.GateVerdict(ctx, "run-none", protocol.StageReview, 0)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, broker.ErrVerdictNotFound),
+			"expected ErrVerdictNotFound, got %v", err)
+	})
+
+	t.Run("latest-wins on re-dispatched gate", func(t *testing.T) {
+		// First verdict: FAIL with rationale.
+		require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+			RunID: "run-v", Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<v1@honeycomb.local>",
+			Result:          "FAIL",
+			Rationale:       "needs more tests",
+			RecordedAt:      base.Add(-2 * time.Minute),
+		}))
+		// Second verdict on the same gate (retry cycle): PASS with
+		// operator rationale. GateVerdict must return this one.
+		require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+			RunID: "run-v", Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<v2@honeycomb.local>",
+			Result:          "PASS",
+			Rationale:       "tests added, approved",
+			RecordedAt:      base.Add(-1 * time.Minute),
+		}))
+
+		got, err := store.GateVerdict(ctx, "run-v", protocol.StageReview, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "PASS", got.Result)
+		assert.Equal(t, "tests added, approved", got.Rationale)
+		assert.Equal(t, "<v2@honeycomb.local>", got.ResultMessageID)
+	})
+}
+
+// TestDoltStore_MultiStagePersistence simulates a full pipeline run's
+// worth of writes — the broker would emit these over the course of a
+// real task — and then verifies every accessor the plan added returns
+// the expected data. This is the "runs a multi-stage task and verifies
+// all metadata is correctly persisted and retrievable" check that lives
+// here (rather than in substrate) because broker is the producer and
+// pulling substrate into broker's test graph would invert the import
+// direction the test util helpers already establish.
+func TestDoltStore_MultiStagePersistence(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	base := time.Now().Truncate(time.Second)
+	runID := "run-multi"
+
+	// Stage 1: refine succeeds.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: runID, TicketID: "ticket-multi",
+		State: task.StateRunning, Stage: protocol.StageRefine,
+		CurrentStageResultID: "<refine-res@honeycomb.local>",
+		CreatedAt:            base, UpdatedAt: base,
+	}))
+	require.NoError(t, store.RecordStage(ctx, broker.StageRecord{
+		RunID: runID, Stage: protocol.StageRefine,
+		ResultMessageID: "<refine-res@honeycomb.local>",
+		ExitCode:        0,
+		StartedAt:       base,
+		EndedAt:         base.Add(30 * time.Second),
+	}))
+	require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+		RunID: runID, Stage: protocol.StageRefine, GateIndex: 0,
+		ResultMessageID: "<refine-gate@honeycomb.local>",
+		Result:          "PASS",
+		Rationale:       "",
+		RecordedAt:      base.Add(31 * time.Second),
+	}))
+
+	// Stage 2: analyze fails once, succeeds on retry.
+	require.NoError(t, store.RecordStage(ctx, broker.StageRecord{
+		RunID: runID, Stage: protocol.StageAnalyze,
+		ResultMessageID: "<analyze-1@honeycomb.local>",
+		ExitCode:        1,
+		StartedAt:       base.Add(1 * time.Minute),
+		EndedAt:         base.Add(1*time.Minute + 20*time.Second),
+	}))
+	require.NoError(t, store.RecordStage(ctx, broker.StageRecord{
+		RunID: runID, Stage: protocol.StageAnalyze,
+		ResultMessageID: "<analyze-2@honeycomb.local>",
+		ExitCode:        0,
+		StartedAt:       base.Add(2 * time.Minute),
+		EndedAt:         base.Add(2*time.Minute + 30*time.Second),
+	}))
+	// Analyze gate rejected the first attempt, approved the retry.
+	require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+		RunID: runID, Stage: protocol.StageAnalyze, GateIndex: 0,
+		ResultMessageID: "<analyze-gate-1@honeycomb.local>",
+		Result:          "FAIL",
+		Rationale:       "missing edge case",
+		RecordedAt:      base.Add(1*time.Minute + 25*time.Second),
+	}))
+	require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+		RunID: runID, Stage: protocol.StageAnalyze, GateIndex: 0,
+		ResultMessageID: "<analyze-gate-2@honeycomb.local>",
+		Result:          "PASS",
+		Rationale:       "edge case handled",
+		RecordedAt:      base.Add(2*time.Minute + 35*time.Second),
+	}))
+
+	// Task completes on compound.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: runID, TicketID: "ticket-multi",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		CurrentStageResultID: "<compound-res@honeycomb.local>",
+		CreatedAt:            base, UpdatedAt: base.Add(3 * time.Minute),
+	}))
+
+	// Verify Get reflects the terminal snapshot.
+	run, err := store.Get(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, task.StateCompleted, run.State)
+	assert.Equal(t, protocol.StageCompound, run.Stage)
+	assert.Equal(t, "<compound-res@honeycomb.local>", run.CurrentStageResultID)
+
+	// Verify StageHistory ordering + count.
+	history, err := store.StageHistory(ctx, runID)
+	require.NoError(t, err)
+	require.Len(t, history, 3, "one refine + two analyze dispatches")
+	assert.Equal(t, protocol.StageAnalyze, history[0].Stage)
+	assert.Equal(t, "<analyze-2@honeycomb.local>", history[0].ResultMessageID,
+		"newest analyze dispatch comes first")
+	assert.Equal(t, 0, history[0].ExitCode)
+	assert.Equal(t, protocol.StageAnalyze, history[1].Stage)
+	assert.Equal(t, 1, history[1].ExitCode, "first analyze dispatch had exit 1")
+	assert.Equal(t, protocol.StageRefine, history[2].Stage)
+
+	// Verify GateVerdict returns the latest verdict for analyze gate 0.
+	verdict, err := store.GateVerdict(ctx, runID, protocol.StageAnalyze, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", verdict.Result)
+	assert.Equal(t, "edge case handled", verdict.Rationale)
+
+	// Refine's verdict still discoverable.
+	refineVerdict, err := store.GateVerdict(ctx, runID, protocol.StageRefine, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", refineVerdict.Result)
 }
