@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,18 +149,79 @@ func TestGetRun(t *testing.T) {
 	store := new(MockRunStore)
 	tool := defineGetRun(g, store)
 
-	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{RunID: "R1"}, nil)
-	store.On("StageHistory", mock.Anything, "R1").Return([]broker.StageRecord{{RunID: "R1", Stage: protocol.StageRefine}}, nil)
+	// Terminal run so elapsed is deterministic off UpdatedAt, not wall time.
+	started := time.Date(2026, 4, 19, 12, 0, 0, 0, time.UTC)
+	ended := started.Add(90 * time.Second)
+	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{
+		RunID:     "R1",
+		State:     task.StateCompleted,
+		Stage:     protocol.StageAnalyze,
+		CreatedAt: started,
+		UpdatedAt: ended,
+	}, nil)
+	store.On("StageHistory", mock.Anything, "R1").Return([]broker.StageRecord{
+		{RunID: "R1", Stage: protocol.StageRefine},
+	}, nil)
 
 	in := getRunInput{RunID: "R1"}
 	res, err := tool.RunRaw(ctx, in)
 	assert.NoError(t, err)
 
+	// The coordinator contract (hc-2uj.3) is
+	//   get_run(run_id) -> {state, stage, elapsed, started, stage_history}
+	// Decode into the contract shape and assert every field so we catch
+	// any regression that reintroduces a nested {record, history} envelope.
 	raw := assertResultEnvelope(t, res)
-	var details runDetails
+	var details struct {
+		State        string               `json:"state"`
+		Stage        string               `json:"stage"`
+		Started      time.Time            `json:"started"`
+		Elapsed      string               `json:"elapsed"`
+		StageHistory []broker.StageRecord `json:"stage_history"`
+	}
 	require.NoError(t, json.Unmarshal(raw, &details))
-	assert.Equal(t, "R1", details.Record.RunID)
-	assert.Len(t, details.History, 1)
+	assert.Equal(t, string(task.StateCompleted), details.State)
+	assert.Equal(t, string(protocol.StageAnalyze), details.Stage)
+	assert.True(t, details.Started.Equal(started), "started should match CreatedAt")
+	assert.Equal(t, "1m30s", details.Elapsed)
+	assert.Len(t, details.StageHistory, 1)
+	assert.Equal(t, protocol.StageRefine, details.StageHistory[0].Stage)
+}
+
+// TestGetRun_ElapsedForActiveRun verifies that elapsed is computed against
+// the current time (not UpdatedAt) while the run is still in flight, so
+// the coordinator sees a live clock rather than a frozen snapshot.
+func TestGetRun_ElapsedForActiveRun(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	store := new(MockRunStore)
+	tool := defineGetRun(g, store)
+
+	started := time.Now().Add(-2 * time.Minute)
+	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{
+		RunID:     "R1",
+		State:     task.StateRunning,
+		Stage:     protocol.StageImplement,
+		CreatedAt: started,
+		// UpdatedAt intentionally stale to force use of time.Now().
+		UpdatedAt: started,
+	}, nil)
+	store.On("StageHistory", mock.Anything, "R1").Return([]broker.StageRecord(nil), nil)
+
+	res, err := tool.RunRaw(ctx, getRunInput{RunID: "R1"})
+	assert.NoError(t, err)
+
+	raw := assertResultEnvelope(t, res)
+	var details struct {
+		State   string `json:"state"`
+		Elapsed string `json:"elapsed"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &details))
+	assert.Equal(t, string(task.StateRunning), details.State)
+	// Should be around 2m — not 0s (that would indicate UpdatedAt was used).
+	parsed, err := time.ParseDuration(details.Elapsed)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, parsed, 90*time.Second, "elapsed should tick for live runs")
 }
 
 func TestGetRun_NotFound(t *testing.T) {
@@ -227,10 +289,7 @@ func TestGetStageOutput_Truncation(t *testing.T) {
 	fetcher := new(MockNNTPFetcher)
 	tool := defineGetStageOutput(g, store, fetcher)
 
-	longBody := ""
-	for i := 0; i < 11000; i++ {
-		longBody += "a"
-	}
+	longBody := strings.Repeat("a", 11000)
 
 	store.On("StageHistory", mock.Anything, "R1").Return([]broker.StageRecord{
 		{Stage: protocol.StageAnalyze, ResultMessageID: "<msg1>"},
@@ -302,23 +361,85 @@ func TestGetStageOutput_FetchError(t *testing.T) {
 	assert.Contains(t, msg, "connection refused")
 }
 
+// verdictResult mirrors the hc-2uj.3 contract shape:
+//
+//	get_gate_verdict(run_id, stage) -> {verdict, categories, findings, raw}
+//
+// Tests decode into this so a regression that drops a field (or reverts to
+// returning the raw broker.Verdict directly) shows up as a decode/assertion
+// failure, not as a silent shape drift.
+type verdictResult struct {
+	Verdict    string         `json:"verdict"`
+	Categories []string       `json:"categories"`
+	Findings   []string       `json:"findings"`
+	Raw        broker.Verdict `json:"raw"`
+}
+
 func TestGetGateVerdict(t *testing.T) {
 	ctx := context.Background()
 	g := genkit.Init(ctx)
 	store := new(MockRunStore)
 	tool := defineGetGateVerdict(g, store)
 
+	// Reviewer rationale contains both a CATEGORIES footer and bullet
+	// findings, so the parser exercises both code paths on a PASS and a FAIL.
+	rationale := "#### Correctness\n" +
+		"- handler swallows error in doThing\n" +
+		"- wraps with wrong sentinel\n" +
+		"\n" +
+		"CATEGORIES: spec_issues, test_issues\n"
 	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{RunID: "R1", Stage: "review", GateIndex: 1}, nil)
-	store.On("GateVerdict", mock.Anything, "R1", protocol.Stage("review"), 1).Return(broker.Verdict{Result: "PASS"}, nil)
+	store.On("GateVerdict", mock.Anything, "R1", protocol.Stage("review"), 1).
+		Return(broker.Verdict{
+			RunID:     "R1",
+			Stage:     protocol.Stage("review"),
+			GateIndex: 1,
+			Result:    "FAIL",
+			Rationale: rationale,
+		}, nil)
 
 	in := getGateVerdictInput{RunID: "R1", Stage: "review"}
 	res, err := tool.RunRaw(ctx, in)
 	assert.NoError(t, err)
 
 	raw := assertResultEnvelope(t, res)
-	var verdict broker.Verdict
-	require.NoError(t, json.Unmarshal(raw, &verdict))
-	assert.Equal(t, "PASS", verdict.Result)
+	var out verdictResult
+	require.NoError(t, json.Unmarshal(raw, &out))
+
+	// Contract fields — all four are required to be present and populated.
+	assert.Equal(t, "FAIL", out.Verdict)
+	assert.Equal(t, []string{"spec_issues", "test_issues"}, out.Categories)
+	assert.Equal(t, []string{
+		"handler swallows error in doThing",
+		"wraps with wrong sentinel",
+	}, out.Findings)
+	assert.Equal(t, "FAIL", out.Raw.Result)
+	assert.Equal(t, rationale, out.Raw.Rationale)
+	assert.Equal(t, 1, out.Raw.GateIndex)
+}
+
+// TestGetGateVerdict_PassNoCategoriesOrFindings asserts the contract stays
+// quiet on a clean review: no CATEGORIES line means nil/empty categories,
+// no bullet findings means nil/empty findings.
+func TestGetGateVerdict_PassNoCategoriesOrFindings(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	store := new(MockRunStore)
+	tool := defineGetGateVerdict(g, store)
+
+	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{RunID: "R1", Stage: "review", GateIndex: 0}, nil)
+	store.On("GateVerdict", mock.Anything, "R1", protocol.Stage("review"), 0).
+		Return(broker.Verdict{Result: "PASS", Rationale: "All dimensions pass. Ship it."}, nil)
+
+	res, err := tool.RunRaw(ctx, getGateVerdictInput{RunID: "R1", Stage: "review"})
+	assert.NoError(t, err)
+
+	raw := assertResultEnvelope(t, res)
+	var out verdictResult
+	require.NoError(t, json.Unmarshal(raw, &out))
+	assert.Equal(t, "PASS", out.Verdict)
+	assert.Empty(t, out.Categories, "no CATEGORIES line → categories should be empty/nil")
+	assert.Empty(t, out.Findings, "no bullets → findings should be empty/nil")
 }
 
 func TestGetGateVerdict_FromHistory(t *testing.T) {
@@ -333,16 +454,24 @@ func TestGetGateVerdict_FromHistory(t *testing.T) {
 		{Stage: "compound", StartedAt: time.Now()},
 		{Stage: "review", GateIndex: 2, StartedAt: time.Now().Add(-time.Hour)},
 	}, nil)
-	store.On("GateVerdict", mock.Anything, "R1", protocol.Stage("review"), 2).Return(broker.Verdict{Result: "FAIL"}, nil)
+	store.On("GateVerdict", mock.Anything, "R1", protocol.Stage("review"), 2).
+		Return(broker.Verdict{
+			Stage:     protocol.Stage("review"),
+			GateIndex: 2,
+			Result:    "FAIL",
+			Rationale: "CATEGORIES: style_issues\n",
+		}, nil)
 
 	in := getGateVerdictInput{RunID: "R1", Stage: "review"}
 	res, err := tool.RunRaw(ctx, in)
 	assert.NoError(t, err)
 
 	raw := assertResultEnvelope(t, res)
-	var verdict broker.Verdict
-	require.NoError(t, json.Unmarshal(raw, &verdict))
-	assert.Equal(t, "FAIL", verdict.Result)
+	var out verdictResult
+	require.NoError(t, json.Unmarshal(raw, &out))
+	assert.Equal(t, "FAIL", out.Verdict)
+	assert.Equal(t, []string{"style_issues"}, out.Categories)
+	assert.Equal(t, 2, out.Raw.GateIndex, "raw should carry the history-resolved gate index")
 }
 
 func TestGetGateVerdict_StageNotInHistory(t *testing.T) {
@@ -405,6 +534,75 @@ func TestTailLogs(t *testing.T) {
 	assert.Len(t, records, 1)
 	assert.Contains(t, records[0].Message, "test message")
 	assert.Contains(t, records[0].Message, "run_id=R1")
+}
+
+// TestTailLogs_Since exercises the `since` parameter from the hc-2uj.3
+// contract: records with Time strictly before the cutoff are dropped,
+// records at or after it are kept.
+func TestTailLogs_Since(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	ring := log.NewRingHandler(slog.Default().Handler(), 10)
+	tool := defineTailLogs(g, ring)
+
+	logger := slog.New(ring)
+	// Older record, then a newer record. Log them in order so the ring's
+	// timestamps put the "new" one's Time after the "old" one's Time.
+	logger.Info("old message", "idx", 1)
+	time.Sleep(10 * time.Millisecond)
+	cutoff := time.Now()
+	time.Sleep(10 * time.Millisecond)
+	logger.Info("new message", "idx", 2)
+
+	res, err := tool.RunRaw(ctx, tailLogsInput{Since: cutoff.Format(time.RFC3339Nano)})
+	assert.NoError(t, err)
+
+	raw := assertResultEnvelope(t, res)
+	var records []log.RenderedRecord
+	require.NoError(t, json.Unmarshal(raw, &records))
+	require.Len(t, records, 1, "only the post-cutoff record should survive `since` filter")
+	assert.Contains(t, records[0].Message, "new message")
+}
+
+// TestTailLogs_SinceInvalid verifies that a malformed `since` timestamp
+// lands in the error envelope rather than silently being ignored.
+func TestTailLogs_SinceInvalid(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	ring := log.NewRingHandler(slog.Default().Handler(), 10)
+	tool := defineTailLogs(g, ring)
+
+	res, err := tool.RunRaw(ctx, tailLogsInput{Since: "not-a-timestamp"})
+	assert.NoError(t, err)
+
+	msg := assertErrorEnvelope(t, res)
+	assert.Contains(t, msg, "parse since")
+}
+
+// TestTailLogs_DefaultLimit pins the default limit to 50 per the
+// hc-2uj.3 contract. Overfills the ring to force the handler to apply
+// its own cap, then asserts the observed cap matches the contract.
+func TestTailLogs_DefaultLimit(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	// Ring large enough that the handler (not the ring) is the limiter.
+	ring := log.NewRingHandler(slog.Default().Handler(), 200)
+	tool := defineTailLogs(g, ring)
+
+	logger := slog.New(ring)
+	const emitted = 120
+	for i := range emitted {
+		logger.Info("burst message", "seq", i)
+	}
+
+	// No Limit supplied → must default to 50.
+	res, err := tool.RunRaw(ctx, tailLogsInput{})
+	assert.NoError(t, err)
+
+	raw := assertResultEnvelope(t, res)
+	var records []log.RenderedRecord
+	require.NoError(t, json.Unmarshal(raw, &records))
+	assert.Len(t, records, 50, "unspecified limit must default to 50 per contract")
 }
 
 func TestTailLogs_NoRing(t *testing.T) {

@@ -132,7 +132,10 @@ func cmdUp(ctx context.Context) error {
 	return nil
 }
 
-func cmdDown(ctx context.Context) error {
+// cmdDown doesn't need the context — SIGTERM delivery is synchronous —
+// but the signature is fixed by the command dispatcher. Rename to `_` so
+// `revive`'s unused-parameter check stays quiet.
+func cmdDown(_ context.Context) error {
 	cfg, err := config.Resolve()
 	if err != nil {
 		return err

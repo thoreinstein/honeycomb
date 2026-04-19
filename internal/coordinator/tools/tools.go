@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -93,13 +94,33 @@ type getRunInput struct {
 	RunID string `json:"run_id"`
 }
 
+// runDetails is the payload shape for get_run, per the hc-2uj.3 contract:
+// {state, stage, elapsed, started, stage_history}. Elapsed is rendered as
+// a Go duration string (e.g. "5m30s") so the model gets a human-readable
+// span without having to subtract timestamps itself. "started" uses the
+// run's CreatedAt; when a run is still in flight, "elapsed" is computed
+// against time.Now(), otherwise against UpdatedAt.
 type runDetails struct {
-	Record  broker.RunRecord     `json:"record"`
-	History []broker.StageRecord `json:"history"`
+	State        string               `json:"state"`
+	Stage        string               `json:"stage"`
+	Started      time.Time            `json:"started"`
+	Elapsed      string               `json:"elapsed"`
+	StageHistory []broker.StageRecord `json:"stage_history"`
+}
+
+// isTerminal reports whether a task state is a terminal one. Mirrors the
+// broker's own notion of terminality (see task.State) so "elapsed" stops
+// ticking once the run can no longer change.
+func isTerminal(s task.State) bool {
+	switch s {
+	case task.StateCompleted, task.StateFailed, task.StateCancelled:
+		return true
+	}
+	return false
 }
 
 func defineGetRun(g *genkit.Genkit, store broker.RunStore) ai.Tool {
-	return genkit.DefineTool(g, "get_run", "Get the current state and execution history of a specific run.",
+	return genkit.DefineTool(g, "get_run", "Get the current state, stage, elapsed time, and execution history of a specific run.",
 		func(ctx *ai.ToolContext, in *getRunInput) (any, error) {
 			rec, err := store.Get(ctx.Context, in.RunID)
 			if err != nil {
@@ -111,9 +132,21 @@ func defineGetRun(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 				return errResult(fmt.Sprintf("stage history for run %q", in.RunID), err), nil
 			}
 
+			end := rec.UpdatedAt
+			if !isTerminal(rec.State) {
+				end = time.Now()
+			}
+			elapsed := end.Sub(rec.CreatedAt)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+
 			return okResult(&runDetails{
-				Record:  rec,
-				History: history,
+				State:        string(rec.State),
+				Stage:        string(rec.Stage),
+				Started:      rec.CreatedAt,
+				Elapsed:      elapsed.Round(time.Second).String(),
+				StageHistory: history,
 			}), nil
 		},
 	)
@@ -174,8 +207,77 @@ type getGateVerdictInput struct {
 	Stage string `json:"stage"`
 }
 
+// gateVerdictResult is the payload shape for get_gate_verdict, per the
+// hc-2uj.3 contract: {verdict, categories, findings, raw}.
+//
+//   - verdict    — "PASS", "FAIL", or "" when no verdict was recorded.
+//   - categories — parsed from the "CATEGORIES:" footer line in the
+//     reviewer's rationale; empty on PASS or when absent.
+//   - findings   — per-dimension finding lines (bullets beginning with "- ")
+//     extracted from the rationale so the coordinator can quote them
+//     without fetching the full article body.
+//   - raw        — the underlying broker.Verdict, preserved so callers that
+//     need Message-ID, gate index, or the untouched rationale can still
+//     reach them without a second round-trip.
+type gateVerdictResult struct {
+	Verdict    string         `json:"verdict"`
+	Categories []string       `json:"categories"`
+	Findings   []string       `json:"findings"`
+	Raw        broker.Verdict `json:"raw"`
+}
+
+// parseVerdictCategories pulls the "CATEGORIES:" footer out of a reviewer's
+// rationale and returns the category tokens as a trimmed, lower-cased list.
+// Matching is case-insensitive on the leading "CATEGORIES:" marker; tokens
+// are returned in the case the reviewer wrote them. Empty input, an absent
+// line, or an empty list after the colon all yield a nil slice so the
+// payload renders as `"categories": null`/`[]` instead of a noisy `[""]`.
+func parseVerdictCategories(rationale string) []string {
+	for _, line := range strings.Split(rationale, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(trimmed), "CATEGORIES:") {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[len("CATEGORIES:"):])
+		if rest == "" {
+			return nil
+		}
+		var out []string
+		for _, part := range strings.Split(rest, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// parseVerdictFindings extracts bullet-style findings from a reviewer's
+// rationale. The review prompt structure is dimension-level headings
+// followed by "- finding" bullets (see .honeycomb/prompts/review.md);
+// we collect every such bullet across all dimensions. Leading markers
+// ("- " or "* ") are stripped, blank bullets are skipped, and whitespace
+// is trimmed. Returns nil when no findings are present so the payload
+// stays quiet rather than emitting `[""]`.
+func parseVerdictFindings(rationale string) []string {
+	var out []string
+	for _, line := range strings.Split(rationale, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- ") && !strings.HasPrefix(trimmed, "* ") {
+			continue
+		}
+		finding := strings.TrimSpace(trimmed[2:])
+		if finding == "" {
+			continue
+		}
+		out = append(out, finding)
+	}
+	return out
+}
+
 func defineGetGateVerdict(g *genkit.Genkit, store broker.RunStore) ai.Tool {
-	return genkit.DefineTool(g, "get_gate_verdict", "Retrieve the most recent gate verdict (pass/fail and rationale) for a stage.",
+	return genkit.DefineTool(g, "get_gate_verdict", "Retrieve the most recent gate verdict for a stage, returning verdict (PASS/FAIL), parsed categories and findings, plus the raw record.",
 		func(ctx *ai.ToolContext, in *getGateVerdictInput) (any, error) {
 			// Find the current or most recent gate index for this stage.
 			rec, err := store.Get(ctx.Context, in.RunID)
@@ -212,21 +314,39 @@ func defineGetGateVerdict(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 				return errResult(fmt.Sprintf("gate verdict for run %q stage %q index %d", in.RunID, in.Stage, gateIndex), err), nil
 			}
 
-			return okResult(&verdict), nil
+			return okResult(&gateVerdictResult{
+				Verdict:    verdict.Result,
+				Categories: parseVerdictCategories(verdict.Rationale),
+				Findings:   parseVerdictFindings(verdict.Rationale),
+				Raw:        verdict,
+			}), nil
 		},
 	)
 }
 
 // --- tail_logs ---
 
+// tailLogsDefaultLimit is the default cap on records returned when the
+// caller doesn't specify `limit`. Matches the hc-2uj.3 contract.
+const tailLogsDefaultLimit = 50
+
+// tailLogsInput matches the hc-2uj.3 contract:
+//
+//	tail_logs(run_id?, since?, level?=info, limit?=50) → [log record]
+//
+// `Since` is an RFC3339 timestamp string; records with a timestamp strictly
+// before it are filtered out. Parsing happens inside the handler so a
+// malformed value yields a predictable error envelope rather than a
+// validation failure on Genkit's side.
 type tailLogsInput struct {
 	RunID string `json:"run_id,omitempty"`
+	Since string `json:"since,omitempty"`
 	Level string `json:"level,omitempty"`
 	Limit int    `json:"limit,omitempty"`
 }
 
 func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
-	return genkit.DefineTool(g, "tail_logs", "Retrieve the most recent log entries, optionally filtered by run ID or level.",
+	return genkit.DefineTool(g, "tail_logs", "Retrieve the most recent log entries, optionally filtered by run ID, minimum level, or since timestamp (RFC3339).",
 		func(ctx *ai.ToolContext, in *tailLogsInput) (any, error) {
 			if ring == nil {
 				return errMsg("log ring handler not configured"), nil
@@ -246,6 +366,15 @@ func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
 				}
 			}
 
+			var since time.Time
+			if in.Since != "" {
+				parsed, err := time.Parse(time.RFC3339, in.Since)
+				if err != nil {
+					return errResult("parse since", err), nil
+				}
+				since = parsed
+			}
+
 			records := ring.Records(minLevel)
 
 			// Filter by RunID if provided.
@@ -262,10 +391,23 @@ func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
 				records = filtered
 			}
 
-			// Apply limit.
+			// Filter by since if provided. Records before `since` are dropped;
+			// records at or after it are kept. Applied after RunID so the limit
+			// only counts records the caller actually asked for.
+			if !since.IsZero() {
+				var filtered []log.RenderedRecord
+				for _, r := range records {
+					if !r.Time.Before(since) {
+						filtered = append(filtered, r)
+					}
+				}
+				records = filtered
+			}
+
+			// Apply limit — default 50 per the ticket contract.
 			limit := in.Limit
 			if limit <= 0 {
-				limit = 20
+				limit = tailLogsDefaultLimit
 			}
 			if len(records) > limit {
 				records = records[len(records)-limit:]
