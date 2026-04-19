@@ -365,12 +365,20 @@ func TestRunAgent_VerbosePostsBothArticlesOnSuccess(t *testing.T) {
 	assert.Contains(t, primary, "X-Honeycomb-Status: complete")
 	assert.Contains(t, primary, "## Result",
 		"primary body must carry the stripped output from stdout")
+	// The whole point of verbose capture: stderr must NOT leak into the
+	// primary article. stripHookNoise is a line filter, not a stream
+	// separator — so this guarantee only holds if capture keeps stdout
+	// and stderr in distinct buffers.
+	assert.NotContains(t, primary, "internal trace: thinking about the problem",
+		"primary body must be built from stdout only — stderr content belongs in the verbose article")
 
 	verbose, ok := findByNewsgroup(articles, "honeycomb.testrepo.pipeline.verbose.refine")
 	require.True(t, ok, "verbose article must be posted to the verbose newsgroup")
 	assert.Contains(t, verbose, "X-Honeycomb-Parent: "+primaryID)
+	assert.Contains(t, verbose, "## Result",
+		"verbose body must carry stdout alongside stderr")
 	assert.Contains(t, verbose, "internal trace: thinking about the problem",
-		"verbose body must carry the stderr trace captured via CombinedOutput")
+		"verbose body must carry the stderr trace captured from the subprocess")
 }
 
 func TestRunAgent_NonVerboseDoesNotPostVerboseArticle(t *testing.T) {

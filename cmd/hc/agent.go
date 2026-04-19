@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io/fs"
@@ -161,15 +162,26 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		defer cleanup()
 
 		if assignment.Verbose {
-			// Capture combined stdout/stderr for verbose article.
-			// buildAgentCommand wires cmd.Stderr to os.Stderr for live
-			// pass-through; CombinedOutput requires it to be nil so it can
-			// install its own buffer. Clearing it is the whole trade-off of
-			// verbose capture — we lose real-time stderr streaming in
-			// exchange for a persisted artifact.
-			cmd.Stderr = nil
-			out, cerr := cmd.CombinedOutput()
-			verboseOutput = string(out)
+			// Capture stdout and stderr into SEPARATE buffers. This is the
+			// critical invariant: the primary stage artifact must be built
+			// from stdout alone, because stripHookNoise is a line filter —
+			// not a stream separator — and arbitrary stderr text (runner
+			// diagnostics, panics, chain-of-thought traces) would leak
+			// into the canonical stage output if we merged streams first.
+			//
+			// The verbose article gets both streams composed together so
+			// operators still see the complete subprocess trace when
+			// debugging. buildAgentCommand wires cmd.Stderr to os.Stderr
+			// for live pass-through; replacing it with a buffer means we
+			// lose real-time stderr streaming during capture — that's the
+			// trade-off for having a durable verbose artifact.
+			var stdoutBuf, stderrBuf bytes.Buffer
+			cmd.Stdout = &stdoutBuf
+			cmd.Stderr = &stderrBuf
+			cerr := cmd.Run()
+			stdoutStr := stdoutBuf.String()
+			stderrStr := stderrBuf.String()
+			verboseOutput = composeVerboseOutput(stdoutStr, stderrStr)
 			if cerr != nil {
 				// Failure is the case verbose capture is most useful for,
 				// so emit the verbose article even when the runner died.
@@ -184,7 +196,9 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 				}
 				return fmt.Errorf("runner %s: %w", runner, cerr)
 			}
-			output = stripHookNoise(verboseOutput)
+			// Primary body comes from stdout alone so stderr content
+			// cannot contaminate the canonical stage artifact.
+			output = stripHookNoise(stdoutStr)
 		} else {
 			out, cerr := cmd.Output()
 			if cerr != nil {
@@ -417,6 +431,33 @@ func stripHookNoise(output string) string {
 	}
 
 	return strings.TrimRight(strings.Join(clean, "\n"), "\r\n")
+}
+
+// composeVerboseOutput joins captured stdout and stderr into a single
+// verbose-article body with an explicit section marker between them.
+// The marker lets a human (or a later tool) tell where the subprocess's
+// stdout ended and its stderr began — something the flat merge
+// performed by exec.Cmd.CombinedOutput does not preserve.
+//
+// When either stream is empty, the marker is omitted so the output
+// stays clean. A trailing newline is inserted between stdout and the
+// marker when stdout doesn't already end in one, so the marker always
+// starts on its own line.
+func composeVerboseOutput(stdout, stderr string) string {
+	if strings.TrimSpace(stderr) == "" {
+		return stdout
+	}
+	if strings.TrimSpace(stdout) == "" {
+		return "--- stderr ---\n" + stderr
+	}
+	var sb strings.Builder
+	sb.WriteString(stdout)
+	if !strings.HasSuffix(stdout, "\n") {
+		sb.WriteString("\n")
+	}
+	sb.WriteString("--- stderr ---\n")
+	sb.WriteString(stderr)
+	return sb.String()
 }
 
 // readPrompt handles reading a prompt from either the filesystem or the
