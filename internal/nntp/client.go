@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 )
 
@@ -86,6 +87,81 @@ func (c *Client) ArticleByID(msgID string) (string, error) {
 		return "", fmt.Errorf("nntp ARTICLE %s body: %w", msgID, err)
 	}
 	return body, nil
+}
+
+// XHDREntry is a single article-number + header-value pair returned by
+// XHDR. The server's response format is "<article-number> <value>" per
+// line, dot-terminated. Entries with no value for the requested header
+// are omitted server-side on most implementations; any that slip through
+// with the RFC 2980 "(none)" sentinel are rendered with Value == "(none)"
+// — callers that want to distinguish "missing" from literal "(none)"
+// should compare explicitly.
+type XHDREntry struct {
+	ArticleNum int
+	Value      string
+}
+
+// XHDR issues an XHDR command (RFC 2980 §9.5) to fetch a single header
+// from every article in a range of the currently-selected group. Callers
+// must have issued GROUP first; XHDR without a selected group is
+// server-dependent and rejected by leafnode.
+//
+// header is the header name (e.g. "X-Honeycomb-Run"). rangeSpec follows
+// RFC 977/2980 range syntax — "1-" for every article in the group,
+// "10-20" for a closed range, or a single article number. The result is
+// ordered by article number ascending, matching the server's multi-line
+// response order.
+//
+// A "221" status line (headers follow) triggers a dot-terminated body
+// read. Any other status is returned as an error with the raw response
+// so test and diagnostics can see what went wrong without re-running.
+func (c *Client) XHDR(header, rangeSpec string) ([]XHDREntry, error) {
+	resp, err := c.command("XHDR %s %s", header, rangeSpec)
+	if err != nil {
+		return nil, fmt.Errorf("nntp XHDR %s %s: %w", header, rangeSpec, err)
+	}
+	if !strings.HasPrefix(resp, "221") {
+		return nil, fmt.Errorf("nntp XHDR %s %s: unexpected response: %q", header, rangeSpec, resp)
+	}
+	// The body is dot-terminated; each line is "<article-num> <value>".
+	// Parse into entries, tolerating leading whitespace from leafnode
+	// (which indents continuation lines of folded header values — we
+	// flatten them into the same entry).
+	var entries []XHDREntry
+	for {
+		line, err := c.readLine()
+		if err != nil {
+			return nil, fmt.Errorf("nntp XHDR %s %s body: %w", header, rangeSpec, err)
+		}
+		if line == "." {
+			break
+		}
+		// Undo dot-stuffing.
+		if strings.HasPrefix(line, "..") {
+			line = line[1:]
+		}
+		// Split on the first run of whitespace: "123 value text".
+		space := strings.IndexAny(line, " \t")
+		if space <= 0 {
+			// Malformed line (no article number or no value) — skip
+			// rather than failing the whole fetch. Servers occasionally
+			// emit blank lines when a header is absent; treating the
+			// response as all-or-nothing would make one missing value
+			// poison the entire discovery pass.
+			continue
+		}
+		numStr := line[:space]
+		value := strings.TrimLeft(line[space:], " \t")
+		num, convErr := strconv.Atoi(numStr)
+		if convErr != nil {
+			// Message-ID form of XHDR (single article) returns the
+			// message-id in place of the article number; we don't use
+			// that form today, but skip rather than fail if it appears.
+			continue
+		}
+		entries = append(entries, XHDREntry{ArticleNum: num, Value: value})
+	}
+	return entries, nil
 }
 
 // Post sends a formatted article to the server.

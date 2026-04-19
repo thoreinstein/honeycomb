@@ -199,6 +199,116 @@ func TestPost(t *testing.T) {
 	<-errCh
 }
 
+func TestXHDR(t *testing.T) {
+	// Happy path: server returns "221 headers follow" and a multi-line
+	// body with three entries, then dot-terminator. Client should parse
+	// article numbers + values in order, preserving the exact text after
+	// the leading whitespace (including multi-word values).
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		line, err := readLineFrom(rw)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(line, "XHDR ") {
+			return fmt.Errorf("expected XHDR command, got: %q", line)
+		}
+		if err := sendLine(rw, "221 X-Honeycomb-Run headers follow"); err != nil {
+			return err
+		}
+		body := "10 run-abc\r\n11 run-abc\r\n12 run-xyz tail\r\n.\r\n"
+		if _, err := rw.WriteString(body); err != nil {
+			return err
+		}
+		if err := rw.Flush(); err != nil {
+			return err
+		}
+		_, _ = readLineFrom(rw) // QUIT
+		return sendLine(rw, "205 bye")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	entries, err := c.XHDR("X-Honeycomb-Run", "1-")
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+	assert.Equal(t, 10, entries[0].ArticleNum)
+	assert.Equal(t, "run-abc", entries[0].Value)
+	assert.Equal(t, 11, entries[1].ArticleNum)
+	assert.Equal(t, 12, entries[2].ArticleNum)
+	// Multi-word values are preserved verbatim (trimmed of leading
+	// whitespace only — the value itself may contain spaces).
+	assert.Equal(t, "run-xyz tail", entries[2].Value)
+
+	_ = c.Close()
+	<-errCh
+}
+
+func TestXHDR_SkipsMalformedLines(t *testing.T) {
+	// leafnode occasionally emits blank lines when a header is absent
+	// from an article. Ensure the parser skips them rather than failing
+	// the whole fetch, and also tolerates lines whose leading token is
+	// not a valid article number (e.g. the message-id variant which we
+	// don't use but shouldn't crash on).
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		_, _ = readLineFrom(rw) // XHDR
+		if err := sendLine(rw, "221 headers follow"); err != nil {
+			return err
+		}
+		// Line 1: valid. Line 2: blank (missing header). Line 3: valid.
+		// Line 4: non-numeric leading token.
+		body := "1 alpha\r\n\r\n2 beta\r\n<msgid@x> gamma\r\n.\r\n"
+		if _, err := rw.WriteString(body); err != nil {
+			return err
+		}
+		return rw.Flush()
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	entries, err := c.XHDR("X-Honeycomb-Run", "1-")
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	assert.Equal(t, 1, entries[0].ArticleNum)
+	assert.Equal(t, "alpha", entries[0].Value)
+	assert.Equal(t, 2, entries[1].ArticleNum)
+	assert.Equal(t, "beta", entries[1].Value)
+
+	_ = c.Close()
+	<-errCh
+}
+
+func TestXHDR_ErrorStatus(t *testing.T) {
+	// Non-221 status (e.g. 412 "no group selected") must be surfaced as
+	// an error so callers can report it instead of seeing an empty
+	// slice that looks like "no matching articles".
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		_, _ = readLineFrom(rw) // XHDR
+		return sendLine(rw, "412 no newsgroup selected")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	entries, err := c.XHDR("X-Honeycomb-Run", "1-")
+	assert.Nil(t, entries)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected response")
+
+	_ = c.Close()
+	<-errCh
+}
+
 func TestPost_DotStuffing(t *testing.T) {
 	// Article body contains a line starting with "." — must be sent as ".." on the wire.
 	const article = "From: agent@honeycomb.local\r\nSubject: test\r\n\r\n.dotline\r\nnormal line"
