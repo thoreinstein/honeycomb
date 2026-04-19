@@ -522,13 +522,18 @@ func FetchDiagnosticCmd(store broker.RunStore, dial DiagnosticNNTPDialer, runID 
 //     message.
 //  2. Get the stage history. Failure is reported but the run record
 //     is still returned so the title line has context.
-//  3. For each stage, look up the gate verdict (if any), fetch the
-//     result article from NNTP (if a dialer is available), and
-//     discover verbose-output children via XHDR. Per-stage errors
-//     are swallowed — a single missing article shouldn't wipe out
-//     the whole chain; the view renders "(article unavailable)"
-//     for the affected entry.
-//  4. Sort the entries chronologically so the view reads top-down.
+//  3. Pull every verdict for the run (chronological) and bind each
+//     one to the stage dispatch that produced it. Using
+//     GateVerdict per stage would attribute a retry-cycle's final
+//     PASS to the original FAIL attempt, because GateVerdict
+//     collapses to "latest per (stage, gate) tuple"; binding
+//     chronologically within each tuple preserves the retry chain.
+//  4. For each stage, fetch the result article from NNTP (if a
+//     dialer is available) and discover verbose-output children via
+//     XHDR. Per-stage errors are swallowed — a single missing
+//     article shouldn't wipe out the whole chain; the view renders
+//     "(article unavailable)" for the affected entry.
+//  5. Sort the entries chronologically so the view reads top-down.
 //
 // The NNTP connection is reused across all article + XHDR calls for
 // the run so we pay dial latency once, not per stage. It's closed
@@ -548,6 +553,20 @@ func fetchDiagnostic(ctx context.Context, store broker.RunStore, dial Diagnostic
 	if err != nil {
 		return DiagnosticFetchedMsg{Record: DiagnosticRun{Run: run}, Err: fmt.Errorf("stage history: %w", err)}
 	}
+
+	// Pull every verdict the store has for this run. A failure here is
+	// non-fatal: we can still render stage rows, just without the
+	// verdict column. Log at info so operators see the degradation in
+	// the log overlay rather than silently getting a verdict-less view.
+	allVerdicts, verdictsErr := store.RunVerdicts(ctx, runID)
+	if verdictsErr != nil {
+		slog.Info("diagnostic fetch: RunVerdicts failed; proceeding without verdicts",
+			"run_id", runID,
+			"err", verdictsErr,
+		)
+		allVerdicts = nil
+	}
+	verdictByStage := bindVerdictsToStages(stages, allVerdicts)
 
 	// Dial once per fetch. A nil dialer (no NNTP addr configured) or
 	// a dial failure both degrade to RunStore-only — the view still
@@ -571,9 +590,8 @@ func fetchDiagnostic(ctx context.Context, store broker.RunStore, dial Diagnostic
 	for _, s := range stages {
 		entry := DiagnosticEntry{Stage: s}
 
-		verdict, verdictErr := store.GateVerdict(ctx, runID, s.Stage, s.GateIndex)
-		if verdictErr == nil {
-			entry.Verdict = verdict
+		if v, ok := verdictByStage[stageIdentity(s)]; ok {
+			entry.Verdict = v
 			entry.HasVerdict = true
 		}
 
@@ -586,6 +604,89 @@ func fetchDiagnostic(ctx context.Context, store broker.RunStore, dial Diagnostic
 	sortEntries(entries)
 
 	return DiagnosticFetchedMsg{Record: DiagnosticRun{Run: run, Entries: entries}}
+}
+
+// stageBucketKey identifies a single (Stage, GateIndex) tuple. Used to
+// group stage dispatches and verdicts into parallel chronological
+// sequences so the binder can zip them 1:1.
+type stageBucketKey struct {
+	stage     protocol.Stage
+	gateIndex int
+}
+
+// bindVerdictsToStages attaches each verdict to the stage dispatch
+// that produced it. Within each (Stage, GateIndex) bucket, the i-th
+// verdict (by RecordedAt) binds to the i-th dispatch (by StartedAt) —
+// this mirrors how the broker emits them: a dispatch exits, the gate
+// records a verdict, the next retry starts, and so on.
+//
+// Using a plain GateVerdict lookup per stage would collapse all
+// retries to the latest verdict, which is exactly the bug the
+// diagnostic viewer exists to surface. We pay one sort per bucket
+// instead, keyed on two small tuples — cost is negligible for any
+// real run length.
+//
+// Returns a map keyed by stageIdentity(s) so the caller can look up
+// each StageRecord's verdict without re-computing bucket positions.
+// Stages whose bucket has no verdict (non-gate stages, or retries
+// that haven't recorded a verdict yet) simply won't appear in the
+// returned map.
+func bindVerdictsToStages(stages []broker.StageRecord, verdicts []broker.Verdict) map[string]broker.Verdict {
+	if len(stages) == 0 || len(verdicts) == 0 {
+		return map[string]broker.Verdict{}
+	}
+
+	// Bucket verdicts by (Stage, GateIndex), chronological within each
+	// bucket. RunVerdicts is documented to return ascending RecordedAt
+	// already — the sort is belt-and-suspenders against a store impl
+	// that forgets (and gives the stub freedom to feed verdicts in any
+	// order).
+	byBucket := make(map[stageBucketKey][]broker.Verdict)
+	for _, v := range verdicts {
+		k := stageBucketKey{stage: v.Stage, gateIndex: v.GateIndex}
+		byBucket[k] = append(byBucket[k], v)
+	}
+	for k, q := range byBucket {
+		sort.SliceStable(q, func(i, j int) bool {
+			return q[i].RecordedAt.Before(q[j].RecordedAt)
+		})
+		byBucket[k] = q
+	}
+
+	// Walk stages in chronological dispatch order so the i-th dispatch
+	// gets the i-th verdict. StageHistory returns newest-first, so we
+	// copy-and-sort rather than mutate the caller's slice.
+	chrono := make([]broker.StageRecord, len(stages))
+	copy(chrono, stages)
+	sort.SliceStable(chrono, func(i, j int) bool {
+		return chrono[i].StartedAt.Before(chrono[j].StartedAt)
+	})
+
+	out := make(map[string]broker.Verdict, len(stages))
+	for _, s := range chrono {
+		k := stageBucketKey{stage: s.Stage, gateIndex: s.GateIndex}
+		q := byBucket[k]
+		if len(q) == 0 {
+			continue
+		}
+		out[stageIdentity(s)] = q[0]
+		byBucket[k] = q[1:]
+	}
+	return out
+}
+
+// stageIdentity returns a key that uniquely identifies a single stage
+// dispatch within a run. ResultMessageID is unique per dispatch when
+// set (the broker allocates a fresh slot per dispatch); we fall back
+// to (Stage|GateIndex|StartedAt-unixnano) for stages that never posted
+// an article — pre-NNTP error paths can record a StageRecord with an
+// empty ResultMessageID, and two such rows in the same bucket would
+// otherwise collide in the verdict map.
+func stageIdentity(s broker.StageRecord) string {
+	if s.ResultMessageID != "" {
+		return s.ResultMessageID
+	}
+	return fmt.Sprintf("%s|%d|%d", s.Stage, s.GateIndex, s.StartedAt.UnixNano())
 }
 
 // enrichEntryFromNNTP fetches the stage's result article and discovers

@@ -94,6 +94,11 @@ func (m *MockRunStore) GateVerdict(ctx context.Context, runID string, stage prot
 	return args.Get(0).(broker.Verdict), args.Error(1)
 }
 
+func (m *MockRunStore) RunVerdicts(ctx context.Context, runID string) ([]broker.Verdict, error) {
+	args := m.Called(ctx, runID)
+	return args.Get(0).([]broker.Verdict), args.Error(1)
+}
+
 // MockNNTPFetcher is a mock implementation of broker.NNTPFetcher.
 type MockNNTPFetcher struct {
 	mock.Mock

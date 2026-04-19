@@ -316,6 +316,94 @@ func TestDoltStore_GateVerdict(t *testing.T) {
 	})
 }
 
+// TestDoltStore_RunVerdicts pins the chronological-all-rows contract
+// RunVerdicts adds on top of GateVerdict's latest-wins lookup. The
+// diagnostic viewer's retry-binding path needs every verdict in
+// recorded order to attach each to the correct dispatch; this test
+// ensures the store returns both the FAIL and the later PASS, in
+// ascending RecordedAt order, for a gate that re-dispatched.
+func TestDoltStore_RunVerdicts(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	base := time.Now().Truncate(time.Second)
+
+	t.Run("empty run returns nil", func(t *testing.T) {
+		got, err := store.RunVerdicts(ctx, "run-empty")
+		require.NoError(t, err, "missing run is not an error — just no rows")
+		assert.Empty(t, got)
+	})
+
+	t.Run("retried gate returns every row in chronological order", func(t *testing.T) {
+		// First verdict: FAIL.
+		require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+			RunID: "run-rv", Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<rv1@honeycomb.local>",
+			Result:          "FAIL",
+			Rationale:       "needs more tests",
+			RecordedAt:      base.Add(-3 * time.Minute),
+		}))
+		// Second verdict on same tuple (retry cycle): PASS.
+		require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+			RunID: "run-rv", Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<rv2@honeycomb.local>",
+			Result:          "PASS",
+			Rationale:       "tests added, approved",
+			RecordedAt:      base.Add(-1 * time.Minute),
+		}))
+		// Different gate index on the same run: must also appear.
+		require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+			RunID: "run-rv", Stage: protocol.StageReview, GateIndex: 1,
+			ResultMessageID: "<rv3@honeycomb.local>",
+			Result:          "PASS",
+			Rationale:       "",
+			RecordedAt:      base.Add(-30 * time.Second),
+		}))
+
+		got, err := store.RunVerdicts(ctx, "run-rv")
+		require.NoError(t, err)
+		require.Len(t, got, 3, "every verdict row for the run must be returned")
+
+		// Ascending RecordedAt: FAIL (gate 0, -3m), PASS (gate 0, -1m),
+		// PASS (gate 1, -30s).
+		assert.Equal(t, "FAIL", got[0].Result, "earliest verdict must come first")
+		assert.Equal(t, "<rv1@honeycomb.local>", got[0].ResultMessageID)
+		assert.Equal(t, 0, got[0].GateIndex)
+		assert.Equal(t, "PASS", got[1].Result, "middle verdict is the gate 0 retry PASS")
+		assert.Equal(t, "<rv2@honeycomb.local>", got[1].ResultMessageID)
+		assert.Equal(t, 0, got[1].GateIndex)
+		assert.Equal(t, "PASS", got[2].Result, "last verdict is the gate 1 PASS")
+		assert.Equal(t, "<rv3@honeycomb.local>", got[2].ResultMessageID)
+		assert.Equal(t, 1, got[2].GateIndex)
+
+		// Stage round-trips as a protocol.Stage, not a raw string.
+		for i, v := range got {
+			assert.Equal(t, protocol.StageReview, v.Stage,
+				"Stage field must round-trip as protocol.Stage (row %d)", i)
+		}
+	})
+
+	t.Run("scoped to the requested run", func(t *testing.T) {
+		// A second run's verdicts must not leak into RunVerdicts for
+		// the first. We populate a distinct run here and re-query the
+		// original so a missing WHERE clause would fail loudly.
+		require.NoError(t, store.RecordVerdict(ctx, broker.Verdict{
+			RunID: "run-other", Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<other@honeycomb.local>",
+			Result:          "PASS",
+			RecordedAt:      base,
+		}))
+		got, err := store.RunVerdicts(ctx, "run-rv")
+		require.NoError(t, err)
+		for _, v := range got {
+			assert.NotEqual(t, "run-other", v.RunID,
+				"RunVerdicts must not leak rows from a different run")
+		}
+	})
+}
+
 // TestDoltStore_MultiStagePersistence simulates a full pipeline run's
 // worth of writes — the broker would emit these over the course of a
 // real task — and then verifies every accessor the plan added returns

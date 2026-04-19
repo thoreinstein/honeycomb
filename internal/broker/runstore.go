@@ -131,6 +131,17 @@ type RunStore interface {
 	// given (RunID, Stage, GateIndex). Returns an error matching
 	// ErrVerdictNotFound (via errors.Is) when no verdict exists.
 	GateVerdict(ctx context.Context, runID string, stage protocol.Stage, gateIndex int) (Verdict, error)
+
+	// RunVerdicts returns every recorded verdict for a run, ordered by
+	// RecordedAt ascending (oldest first). Re-dispatched gates surface
+	// multiple rows for the same (Stage, GateIndex) tuple so callers
+	// can bind each verdict to the dispatch that produced it; use
+	// GateVerdict when only the latest per-tuple state is needed.
+	//
+	// An empty result is not an error — runs that never resolved a
+	// gate simply return nil. Errors are wrapped with context so
+	// callers can distinguish "no verdicts" from a store failure.
+	RunVerdicts(ctx context.Context, runID string) ([]Verdict, error)
 }
 
 // NoopRunStore discards all writes and returns empty results.
@@ -150,4 +161,7 @@ func (n *NoopRunStore) StageHistory(context.Context, string) ([]StageRecord, err
 func (n *NoopRunStore) RecordVerdict(context.Context, Verdict) error { return nil }
 func (n *NoopRunStore) GateVerdict(context.Context, string, protocol.Stage, int) (Verdict, error) {
 	return Verdict{}, ErrVerdictNotFound
+}
+func (n *NoopRunStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
+	return nil, nil
 }

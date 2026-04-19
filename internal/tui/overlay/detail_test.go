@@ -90,16 +90,25 @@ func buildArticle(stage protocol.Stage, runID, ticketID, msgID, parent, repo, br
 // backs a single method; absent fields return the zero value or an
 // error the test wants to exercise. The stub is deliberately minimal —
 // tests that need richer behaviour can embed or extend it, but most
-// diagnostic scenarios only exercise Get / StageHistory / GateVerdict.
+// diagnostic scenarios only exercise Get / StageHistory / GateVerdict /
+// RunVerdicts.
+//
+// verdicts / verdictErrs drive GateVerdict (latest-per-tuple lookups);
+// runVerdicts / runVerdictsErr drive RunVerdicts (chronological list
+// used by the retry-binding path). Tests that exercise retry verdicts
+// populate runVerdicts directly so the fetcher sees every dispatch's
+// result rather than just the collapsed latest.
 type stubRunStore struct {
-	run          broker.RunRecord
-	getErr       error
-	stages       []broker.StageRecord
-	stagesErr    error
-	verdicts     map[verdictKey]broker.Verdict
-	verdictErrs  map[verdictKey]error
-	activeResult []broker.RunRecord
-	listResult   []broker.RunRecord
+	run            broker.RunRecord
+	getErr         error
+	stages         []broker.StageRecord
+	stagesErr      error
+	verdicts       map[verdictKey]broker.Verdict
+	verdictErrs    map[verdictKey]error
+	runVerdicts    []broker.Verdict
+	runVerdictsErr error
+	activeResult   []broker.RunRecord
+	listResult     []broker.RunRecord
 }
 
 type verdictKey struct {
@@ -139,7 +148,45 @@ func (s *stubRunStore) GateVerdict(_ context.Context, _ string, stage protocol.S
 	if v, ok := s.verdicts[key]; ok {
 		return v, nil
 	}
+	// Fall back to runVerdicts — mirror DoltStore's "latest wins"
+	// semantics by walking in order and keeping the most recent match.
+	// This keeps tests that populate runVerdicts (the retry-binding
+	// scenario) from having to also maintain the map-backed field.
+	var (
+		found  broker.Verdict
+		haveIt bool
+	)
+	for _, v := range s.runVerdicts {
+		if v.Stage == stage && v.GateIndex == gate {
+			if !haveIt || v.RecordedAt.After(found.RecordedAt) {
+				found = v
+				haveIt = true
+			}
+		}
+	}
+	if haveIt {
+		return found, nil
+	}
 	return broker.Verdict{}, broker.ErrVerdictNotFound
+}
+func (s *stubRunStore) RunVerdicts(_ context.Context, _ string) ([]broker.Verdict, error) {
+	if s.runVerdictsErr != nil {
+		return nil, s.runVerdictsErr
+	}
+	// When only the latest-per-tuple map is populated, synthesise a
+	// chronological list from it so existing tests don't have to be
+	// rewritten. Tests that care about retry ordering set
+	// runVerdicts directly.
+	if len(s.runVerdicts) > 0 {
+		out := make([]broker.Verdict, len(s.runVerdicts))
+		copy(out, s.runVerdicts)
+		return out, nil
+	}
+	out := make([]broker.Verdict, 0, len(s.verdicts))
+	for _, v := range s.verdicts {
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 // fakeStage builds a StageRecord for detail-view tests. StartedAt uses
@@ -737,4 +784,243 @@ func TestFetchDiagnostic_BuildsEntriesWithVerdicts(t *testing.T) {
 	assert.True(t, msg.Record.Entries[1].HasVerdict, "review gate should have a verdict attached")
 	assert.Equal(t, "PASS", msg.Record.Entries[1].Verdict.Result)
 	assert.False(t, msg.Record.Entries[0].HasVerdict, "refine without a verdict should stay HasVerdict=false")
+}
+
+// TestFetchDiagnostic_RetryVerdictsBindPerAttempt is the regression
+// guard for the diagnostic viewer's central diagnostic promise: when
+// the same (Stage, GateIndex) tuple re-dispatches with different
+// verdicts — the classic "review failed, operator requested changes,
+// next attempt passed" cycle — each dispatch row must surface the
+// verdict that actually came from that dispatch, not the collapsed
+// "latest" verdict for the tuple.
+//
+// The bug this test pins: RunStore.GateVerdict returns only the most
+// recent verdict per (Run, Stage, GateIndex), so looking up the
+// verdict once per tuple (the pre-fix behaviour) attached the final
+// PASS to both attempts. The viewer then rendered "PASS" twice for a
+// chain that should read "FAIL then PASS". Without this test a
+// regression would slip through silently because the existing
+// retry-ordering test only checks StageRecord positions, not
+// verdicts.
+//
+// Scenario modelled:
+//   - implement stage runs once and posts its result (no verdict).
+//   - review stage gate 0 runs, verdict recorded as FAIL with a
+//     "needs more tests" rationale.
+//   - review stage gate 0 re-dispatches, verdict recorded as PASS
+//     with an "approved" rationale.
+//
+// The chronological output must therefore be:
+//  1. implement — HasVerdict=false
+//  2. review (1st attempt) — HasVerdict=true, FAIL, "needs more tests"
+//  3. review (2nd attempt) — HasVerdict=true, PASS, "approved"
+func TestFetchDiagnostic_RetryVerdictsBindPerAttempt(t *testing.T) {
+	runID := "run-abc"
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	implementStage := broker.StageRecord{
+		RunID:           runID,
+		Stage:           protocol.StageImplement,
+		GateIndex:       0,
+		ResultMessageID: "<implement-1@honeycomb.local>",
+		StartedAt:       t0,
+		EndedAt:         t0.Add(30 * time.Second),
+	}
+	reviewAttempt1 := broker.StageRecord{
+		RunID:           runID,
+		Stage:           protocol.StageReview,
+		GateIndex:       0,
+		ResultMessageID: "<review-1@honeycomb.local>",
+		ExitCode:        1,
+		StartedAt:       t0.Add(1 * time.Minute),
+		EndedAt:         t0.Add(1*time.Minute + 20*time.Second),
+	}
+	reviewAttempt2 := broker.StageRecord{
+		RunID:           runID,
+		Stage:           protocol.StageReview,
+		GateIndex:       0,
+		ResultMessageID: "<review-2@honeycomb.local>",
+		ExitCode:        0,
+		StartedAt:       t0.Add(5 * time.Minute),
+		EndedAt:         t0.Add(5*time.Minute + 20*time.Second),
+	}
+
+	// Two verdicts for the same (review, 0) tuple. The binder must
+	// attach FAIL to the first attempt and PASS to the second.
+	//
+	// NB: the verdict's ResultMessageID is the gate article's ID, not
+	// the stage's result ID — they're independent slots — so the binder
+	// cannot match by ResultMessageID and must rely on chronological
+	// ordering instead.
+	verdictFail := broker.Verdict{
+		RunID:           runID,
+		Stage:           protocol.StageReview,
+		GateIndex:       0,
+		ResultMessageID: "<gate-1@honeycomb.local>",
+		Result:          "FAIL",
+		Rationale:       "needs more tests",
+		RecordedAt:      t0.Add(1*time.Minute + 25*time.Second),
+	}
+	verdictPass := broker.Verdict{
+		RunID:           runID,
+		Stage:           protocol.StageReview,
+		GateIndex:       0,
+		ResultMessageID: "<gate-2@honeycomb.local>",
+		Result:          "PASS",
+		Rationale:       "approved",
+		RecordedAt:      t0.Add(5*time.Minute + 25*time.Second),
+	}
+
+	store := &stubRunStore{
+		run: broker.RunRecord{
+			RunID:    runID,
+			TicketID: "TKT-42",
+			Stage:    protocol.StageReview,
+			State:    task.StateCompleted,
+		},
+		// StageHistory is newest-first per contract. The fetcher is
+		// responsible for reversing into chronological display order.
+		stages: []broker.StageRecord{reviewAttempt2, reviewAttempt1, implementStage},
+		// Populate runVerdicts directly so the binder sees every row.
+		// Using the map-backed `verdicts` field would collapse both
+		// attempts to a single entry per tuple, which is exactly what
+		// the pre-fix lookup did — and is the silent failure this test
+		// must make loud.
+		runVerdicts: []broker.Verdict{verdictFail, verdictPass},
+	}
+
+	msg := fetchDiagnostic(context.Background(), store, nil, runID)
+	require.NoError(t, msg.Err)
+	require.Len(t, msg.Record.Entries, 3,
+		"expected one entry per stage dispatch: implement, review-1, review-2")
+
+	// Chronological order: implement, review attempt 1, review attempt 2.
+	assert.Equal(t, protocol.StageImplement, msg.Record.Entries[0].Stage.Stage)
+	assert.Equal(t, "<implement-1@honeycomb.local>", msg.Record.Entries[0].Stage.ResultMessageID)
+	assert.False(t, msg.Record.Entries[0].HasVerdict,
+		"implement is not a gate stage — no verdict should attach")
+
+	assert.Equal(t, protocol.StageReview, msg.Record.Entries[1].Stage.Stage)
+	assert.Equal(t, "<review-1@honeycomb.local>", msg.Record.Entries[1].Stage.ResultMessageID,
+		"second entry must be the first review attempt")
+	require.True(t, msg.Record.Entries[1].HasVerdict,
+		"first review attempt must have a verdict — the FAIL from gate 0's first resolution")
+	assert.Equal(t, "FAIL", msg.Record.Entries[1].Verdict.Result,
+		"first attempt must surface the original FAIL, not the later PASS")
+	assert.Equal(t, "needs more tests", msg.Record.Entries[1].Verdict.Rationale,
+		"rationale must track with the verdict — mixing them would defeat the viewer's purpose")
+
+	assert.Equal(t, protocol.StageReview, msg.Record.Entries[2].Stage.Stage)
+	assert.Equal(t, "<review-2@honeycomb.local>", msg.Record.Entries[2].Stage.ResultMessageID,
+		"third entry must be the retry")
+	require.True(t, msg.Record.Entries[2].HasVerdict,
+		"second review attempt must have a verdict — the PASS from gate 0's second resolution")
+	assert.Equal(t, "PASS", msg.Record.Entries[2].Verdict.Result,
+		"retry must surface the PASS verdict that actually resolved the gate")
+	assert.Equal(t, "approved", msg.Record.Entries[2].Verdict.Rationale,
+		"rationale must track with the PASS verdict, not inherit the first attempt's text")
+}
+
+// TestFetchDiagnostic_RetryVerdictsRenderInView is the end-to-end
+// counterpart to TestFetchDiagnostic_RetryVerdictsBindPerAttempt: it
+// pushes the fetched record through the DiagnosticModel and asserts
+// the rendered view shows both rationales. A purely data-layer test
+// would pass even if the render path dropped one of the verdicts on
+// the way to the viewport, so we exercise View() here too.
+func TestFetchDiagnostic_RetryVerdictsRenderInView(t *testing.T) {
+	runID := "run-abc"
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	stages := []broker.StageRecord{
+		{RunID: runID, Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<review-2@honeycomb.local>", ExitCode: 0,
+			StartedAt: t0.Add(5 * time.Minute)},
+		{RunID: runID, Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<review-1@honeycomb.local>", ExitCode: 1,
+			StartedAt: t0.Add(1 * time.Minute)},
+	}
+	store := &stubRunStore{
+		run: broker.RunRecord{
+			RunID: runID, TicketID: "TKT-42",
+			Stage: protocol.StageReview, State: task.StateCompleted,
+		},
+		stages: stages,
+		runVerdicts: []broker.Verdict{
+			{Stage: protocol.StageReview, GateIndex: 0,
+				Result: "FAIL", Rationale: "needs more tests",
+				RecordedAt: t0.Add(1*time.Minute + 25*time.Second)},
+			{Stage: protocol.StageReview, GateIndex: 0,
+				Result: "PASS", Rationale: "approved",
+				RecordedAt: t0.Add(5*time.Minute + 25*time.Second)},
+		},
+	}
+
+	msg := fetchDiagnostic(context.Background(), store, nil, runID)
+	require.NoError(t, msg.Err)
+
+	// Render through the real model. Generous panel dimensions so
+	// both entries fit without clipping — a clipped FAIL line could
+	// masquerade as a render bug and give us a false positive.
+	m := NewDiagnostic(runID, 140, 60)
+	m, _ = m.Update(DiagnosticFetchedMsg{Record: msg.Record})
+	view := m.View()
+
+	assert.Contains(t, view, "FAIL",
+		"the first attempt's FAIL verdict must be visible — that's the whole point of the retry view")
+	assert.Contains(t, view, "needs more tests",
+		"the rationale from the FAIL attempt must render, not be replaced by the later attempt's text")
+	assert.Contains(t, view, "PASS",
+		"the second attempt's PASS verdict must also render")
+	assert.Contains(t, view, "approved",
+		"the PASS rationale must render alongside its verdict")
+}
+
+// TestBindVerdictsToStages_EmptyInputs exercises the obvious-but-easy-
+// to-break edges: if either stages or verdicts is empty, we must
+// return an empty map rather than a nil that callers would have to
+// guard against. The production fetchDiagnostic relies on this — a
+// nil map would panic on lookup.
+func TestBindVerdictsToStages_EmptyInputs(t *testing.T) {
+	t.Run("no stages", func(t *testing.T) {
+		out := bindVerdictsToStages(nil, []broker.Verdict{
+			{Stage: protocol.StageReview, GateIndex: 0, Result: "PASS"},
+		})
+		assert.NotNil(t, out, "empty stages must return a non-nil empty map so lookups don't panic")
+		assert.Len(t, out, 0)
+	})
+	t.Run("no verdicts", func(t *testing.T) {
+		out := bindVerdictsToStages(
+			[]broker.StageRecord{{Stage: protocol.StageReview, GateIndex: 0}},
+			nil,
+		)
+		assert.NotNil(t, out, "empty verdicts must return a non-nil empty map")
+		assert.Len(t, out, 0)
+	})
+}
+
+// TestBindVerdictsToStages_MoreVerdictsThanStages covers the scenario
+// where a gate auto-approves (verdict recorded without a stage
+// dispatch — see broker.recordGateVerdict's auto-approval call path).
+// The extra verdicts should simply drop on the floor; stage records
+// get their one-per-attempt verdict in chronological order and no
+// entry should accidentally inherit an orphan verdict.
+func TestBindVerdictsToStages_MoreVerdictsThanStages(t *testing.T) {
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+	stages := []broker.StageRecord{
+		{Stage: protocol.StageReview, GateIndex: 0,
+			ResultMessageID: "<s1@honeycomb.local>", StartedAt: t0},
+	}
+	verdicts := []broker.Verdict{
+		{Stage: protocol.StageReview, GateIndex: 0, Result: "PASS",
+			Rationale: "first", RecordedAt: t0.Add(1 * time.Minute)},
+		// Orphan: no second dispatch exists in stages.
+		{Stage: protocol.StageReview, GateIndex: 0, Result: "FAIL",
+			Rationale: "orphan", RecordedAt: t0.Add(2 * time.Minute)},
+	}
+
+	out := bindVerdictsToStages(stages, verdicts)
+	require.Len(t, out, 1, "only the dispatched stage should bind a verdict")
+	v := out["<s1@honeycomb.local>"]
+	assert.Equal(t, "PASS", v.Result, "the first verdict chronologically must bind to the sole dispatch")
+	assert.Equal(t, "first", v.Rationale, "orphan verdict must not overwrite the bound one")
 }

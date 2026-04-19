@@ -269,6 +269,41 @@ ORDER BY recorded_at DESC LIMIT 1`
 	return v, nil
 }
 
+// RunVerdicts returns every recorded verdict for a run, ordered by
+// RecordedAt ascending. Re-dispatched gates surface multiple rows for
+// the same (Stage, GateIndex); callers that need per-attempt binding
+// (e.g. the diagnostic viewer) consume the chronological list directly,
+// while GateVerdict remains the right call for single-tuple "latest
+// state" lookups.
+func (s *DoltStore) RunVerdicts(ctx context.Context, runID string) ([]Verdict, error) {
+	query := `SELECT run_id, stage, gate_index, result_message_id, result, rationale, recorded_at
+FROM gate_verdicts
+WHERE run_id = ?
+ORDER BY recorded_at ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, runID)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore run verdicts %s: %w", runID, err)
+	}
+	defer rows.Close() //nolint:errcheck
+
+	var verdicts []Verdict
+	for rows.Next() {
+		var v Verdict
+		var stageStr string
+		if err := rows.Scan(&v.RunID, &stageStr, &v.GateIndex, &v.ResultMessageID,
+			&v.Result, &v.Rationale, &v.RecordedAt); err != nil {
+			return nil, fmt.Errorf("doltstore run verdicts scan: %w", err)
+		}
+		v.Stage = protocol.Stage(stageStr)
+		verdicts = append(verdicts, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("doltstore run verdicts %s: %w", runID, err)
+	}
+	return verdicts, nil
+}
+
 // scanRunRecord decodes a single pipeline_runs row from a *sql.Row.
 // Kept private so the column order is enforced in one place; both Get
 // and the row-iteration helpers read the same column layout.
