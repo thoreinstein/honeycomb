@@ -84,7 +84,7 @@ func (m Model) SetCoordinatorModel(name string) Model {
 }
 
 // SetServices updates the health dot list. Dots render in the order provided,
-// matching substrate.Manager.Status() which yields dolt, ngircd, leafnode.
+// matching substrate.Manager.Status() which yields dolt, leafnode.
 func (m Model) SetServices(s []substrate.ServiceStatus) Model {
 	m.services = s
 	return m

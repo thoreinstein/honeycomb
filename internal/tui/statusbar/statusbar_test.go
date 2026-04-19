@@ -99,8 +99,7 @@ func TestView_CoordinatorAndHealthOnRight(t *testing.T) {
 		SetWidth(100).
 		SetCoordinatorModel("gpt-4o-mini").
 		SetServices([]substrate.ServiceStatus{
-			{Name: "dolt", Healthy: true},
-			{Name: "ngircd", Healthy: false, Error: "connection refused"},
+			{Name: "dolt", Healthy: false, Error: "connection refused"},
 			{Name: "leafnode", Healthy: true},
 		})
 
@@ -109,9 +108,9 @@ func TestView_CoordinatorAndHealthOnRight(t *testing.T) {
 
 	assert.Contains(t, got, "gpt-4o-mini", "coordinator model must render on the right")
 	// The renderer is responsible for the dots — we assert the row has
-	// exactly three visible dot glyphs so missing/duplicated services
+	// exactly two visible dot glyphs so missing/duplicated services
 	// become a test failure instead of a silent regression.
-	assert.Equal(t, 3, countDots(got),
+	assert.Equal(t, 2, countDots(got),
 		"health dots must match the number of services supplied")
 }
 

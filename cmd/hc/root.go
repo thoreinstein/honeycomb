@@ -91,7 +91,7 @@ func cmdTUI(ctx context.Context) error {
 	}
 
 	// Redirect stdout/stderr to a log file so substrate child processes
-	// (ngircd, leafnode, dolt) don't bleed into the TUI. The substrate
+	// (leafnode, dolt) don't bleed into the TUI. The substrate
 	// code assigns os.Stdout/os.Stderr to cmd.Stdout/cmd.Stderr at
 	// spawn time, so we must swap the Go-level variables before starting
 	// the substrate and restore them before launching bubbletea.

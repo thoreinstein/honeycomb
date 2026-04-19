@@ -1,5 +1,5 @@
 {
-  description = "The Appiary — multi-agent coordination substrate (NNTP/MCP/IRC)";
+  description = "The Appiary — multi-agent coordination substrate (NNTP/MCP)";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
@@ -47,10 +47,8 @@
             with pkgs;
             [
               dolt
-              irssi
               leafnode # local NNTP for dev/testing (production uses INN2 on chicago)
               lz4
-              ngircd
               openssl.dev
               openssl.out
               zlib

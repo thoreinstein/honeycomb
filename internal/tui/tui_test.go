@@ -622,8 +622,7 @@ func TestHealthFetched_UpdatesStatusBar(t *testing.T) {
 	m := sizeModel(New())
 
 	services := []substrate.ServiceStatus{
-		{Name: "dolt", Healthy: true},
-		{Name: "ngircd", Healthy: false, Error: "connection refused"},
+		{Name: "dolt", Healthy: false, Error: "connection refused"},
 		{Name: "leafnode", Healthy: true},
 	}
 
@@ -636,14 +635,14 @@ func TestHealthFetched_UpdatesStatusBar(t *testing.T) {
 	lines := strings.Split(view, "\n")
 	lastLine := lines[len(lines)-1]
 
-	// Three services → three bullet glyphs.
+	// Two services → two bullet glyphs.
 	dotCount := 0
 	for _, r := range lastLine {
 		if r == '●' {
 			dotCount++
 		}
 	}
-	assert.Equal(t, 3, dotCount,
+	assert.Equal(t, 2, dotCount,
 		"HealthFetchedMsg must push all services into the status bar so each renders as a dot")
 }
 

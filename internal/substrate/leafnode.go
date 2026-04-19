@@ -93,7 +93,7 @@ func (l *Leafnode) Start(ctx context.Context) error {
 	// doesn't cause the old goroutine to read the new struct fields.
 	go l.acceptLoop(l.listener, l.done, confPath)
 
-	// Wire context cancellation to Stop, matching ngircd/dolt behavior.
+	// Wire context cancellation to Stop, matching dolt behavior.
 	// Capture done locally to avoid racing with Stop/Start field replacement.
 	done := l.done
 	go func() {
