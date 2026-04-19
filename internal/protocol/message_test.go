@@ -7,19 +7,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestSignalConstants(t *testing.T) {
-	signals := []Signal{
-		SignalStageStarted,
-		SignalStageComplete,
-		SignalStageFailed,
-		SignalStageRetry,
-		SignalRouteDecision,
-	}
-	for _, s := range signals {
-		assert.NotEmpty(t, string(s))
-	}
-}
-
 func TestStageConstants(t *testing.T) {
 	stages := []Stage{
 		StageRefine,

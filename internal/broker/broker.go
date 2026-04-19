@@ -76,10 +76,8 @@ type RouteEvaluator interface {
 
 // SubstrateConfig holds substrate connection addresses for stage env vars.
 type SubstrateConfig struct {
-	NNTPAddr   string
-	IRCAddr    string
-	IRCChannel string
-	Repo       string
+	NNTPAddr string
+	Repo     string
 }
 
 // Broker is the core event loop that wires the task state machine to the
@@ -236,12 +234,10 @@ func (b *Broker) WithWorktreeManager(mgr *worktree.Manager) *Broker {
 }
 
 // WithSubstrateAddrs sets the substrate addresses passed to stage processes as env vars.
-func (b *Broker) WithSubstrateAddrs(nntpAddr, ircAddr, ircChannel, repo string) *Broker {
+func (b *Broker) WithSubstrateAddrs(nntpAddr, repo string) *Broker {
 	b.substrateConfig = SubstrateConfig{
-		NNTPAddr:   nntpAddr,
-		IRCAddr:    ircAddr,
-		IRCChannel: ircChannel,
-		Repo:       repo,
+		NNTPAddr: nntpAddr,
+		Repo:     repo,
 	}
 	return b
 }

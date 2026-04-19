@@ -119,7 +119,6 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 
 	// Substrate addresses for stage env vars.
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
-	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
 
 	procMgr := process.NewManager()
 	if logFile != nil {
@@ -136,7 +135,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		WithGateCommand(eng.GateCommand(pc)).
 		WithWorktreeStages(eng.WorktreeStages(pc)).
 		WithWorktreeManager(wtMgr).
-		WithSubstrateAddrs(nntpAddr, ircAddr, protocol.IRCChannel, repo).
+		WithSubstrateAddrs(nntpAddr, repo).
 		WithNNTPPoster(poster).
 		WithNNTPFetcher(fetcher).
 		WithMaxRetries(eng.MaxRetries(pc)).

@@ -7,17 +7,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// Signal represents an IRC control signal between stages and the engine.
-type Signal string
-
-const (
-	SignalStageStarted  Signal = "STAGE_STARTED"
-	SignalStageComplete Signal = "STAGE_COMPLETE"
-	SignalStageFailed   Signal = "STAGE_FAILED"
-	SignalStageRetry    Signal = "STAGE_RETRY"
-	SignalRouteDecision Signal = "ROUTE_DECISION"
-)
-
 // Stage represents a pipeline stage.
 type Stage string
 
@@ -28,6 +17,15 @@ const (
 	StageReview    Stage = "review"
 	StageCompound  Stage = "compound"
 )
+
+// validStages maps stage strings to their typed constant for validation.
+var validStages = map[string]Stage{
+	string(StageRefine):    StageRefine,
+	string(StageAnalyze):   StageAnalyze,
+	string(StageImplement): StageImplement,
+	string(StageReview):    StageReview,
+	string(StageCompound):  StageCompound,
+}
 
 // Status represents the lifecycle state of a task or stage article.
 type Status string
@@ -60,18 +58,6 @@ const HeaderVerbose = "X-Honeycomb-Verbose"
 
 // MessageIDDomain is the domain used for locally-generated NNTP Message-IDs.
 const MessageIDDomain = "honeycomb.local"
-
-// IRCChannel is the default IRC channel for pipeline signals.
-const IRCChannel = "#honeycomb"
-
-// IRCMessage represents a parsed IRC control signal.
-type IRCMessage struct {
-	Signal    Signal
-	RunID     string
-	TicketID  string
-	Stage     Stage
-	MessageID string // empty for STAGE_STARTED and STAGE_RETRY
-}
 
 // Article represents a parsed NNTP article with honeycomb routing headers.
 type Article struct {

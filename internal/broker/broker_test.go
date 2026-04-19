@@ -779,7 +779,7 @@ func TestPostAssignment_WithPoster(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
 		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
@@ -807,7 +807,7 @@ func TestPostAssignment_WithModel(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
 		WithStageModel(func(_ protocol.Stage) string { return "opus" }).
@@ -825,7 +825,7 @@ func TestDispatchGate_DoesNotInheritStageRunner(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "codex" }).
 		WithGateRunner(func(_ protocol.Stage, _ int) string { return "claude" }).
@@ -878,7 +878,7 @@ func TestSubmit_PostsInitialArticle(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster)
 
 	taskID, err := b.Submit(context.Background(), "ticket-42")
@@ -1024,7 +1024,7 @@ func TestSubmit_WithTicketFetcher(t *testing.T) {
 	}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster).
 		WithTicketFetcher(fetcher)
 
@@ -1049,7 +1049,7 @@ func TestSubmit_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {
 	}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster).
 		WithTicketFetcher(fetcher)
 
@@ -1065,7 +1065,7 @@ func TestPostAssignment_UsesTaskTicketBody(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
 		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" })
@@ -1085,7 +1085,7 @@ func TestSubmit_NoFetcher_FallbackBody(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster)
 
 	_, err := b.Submit(context.Background(), "ticket-99")
@@ -1107,7 +1107,7 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 	procMgr := process.NewManager()
 	poster := &mockPoster{}
 	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement, protocol.StageReview}).
-		WithSubstrateAddrs("localhost:1119", "localhost:6667", "#honeycomb", "myrepo").
+		WithSubstrateAddrs("localhost:1119", "myrepo").
 		WithNNTPPoster(poster).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return agentPath, nil
@@ -1287,7 +1287,7 @@ func TestDispatchStage_WorktreeCleanup_AssignmentFailure(t *testing.T) {
 		WithNNTPPoster(&errPoster{}).
 		WithStageRunner(func(stage protocol.Stage) string { return "claude" }).
 		WithStagePrompt(func(stage protocol.Stage) string { return "/tmp/prompt.md" }).
-		WithSubstrateAddrs("nntp:119", "irc:6667", "#channel", "repo")
+		WithSubstrateAddrs("nntp:119", "repo")
 
 	_, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)

@@ -15,7 +15,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/defaults"
-	"github.com/theappiary/honeycomb/internal/irc"
 	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
@@ -25,16 +24,16 @@ var (
 )
 
 // Dial function indirection so tests can substitute in-memory fakes (via
-// net.Pipe) without opening real TCP listeners. Keeping these as package-level
-// vars is deliberate: the alternative — threading a dialer argument through
-// every helper — would pollute a lot of call sites for a test-only concern.
+// net.Pipe) without opening real TCP listeners. Keeping this as a
+// package-level var is deliberate: the alternative — threading a dialer
+// argument through every helper — would pollute a lot of call sites for a
+// test-only concern.
 //
-// Production code leaves these at their defaults. Tests override them in a
+// Production code leaves it at its default. Tests override it in a
 // t.Cleanup-guarded block so the process-global state is restored between
 // tests.
 var (
 	dialNNTP = func(addr string) (*nntp.Client, error) { return nntp.Dial(addr) }
-	dialIRC  = func(addr, nick string) (*irc.Client, error) { return irc.Dial(addr, nick) }
 )
 
 // openaiHTTPClient, when non-nil, is installed on the openai-go client so
@@ -68,7 +67,6 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		return fmt.Errorf("resolve config: %w", err)
 	}
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
-	ircAddr := fmt.Sprintf("localhost:%d", cfg.IRCPort)
 
 	// 1. Fetch assignment article from NNTP.
 	assignment, err := fetchArticle(nntpAddr, assignmentMsgID)
@@ -114,7 +112,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	// which would cause this stage to run blind.
 	if parentMsgID != "" && strings.TrimSpace(input) == "" {
 		msg := "prior stage produced empty output"
-		postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+msg, protocol.StatusFailed) //nolint:errcheck
+		postResult(nntpAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+msg, protocol.StatusFailed) //nolint:errcheck
 		return fmt.Errorf("%s (parent %s)", msg, parentMsgID)
 	}
 
@@ -145,7 +143,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	if runner == "openai" {
 		result, oerr := callOpenAI(ctx, endpoint, model, promptPath, input)
 		if oerr != nil {
-			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+oerr.Error(), protocol.StatusFailed) //nolint:errcheck
+			postResult(nntpAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+oerr.Error(), protocol.StatusFailed) //nolint:errcheck
 			return fmt.Errorf("runner %s: %w", runner, oerr)
 		}
 		verboseOutput = result
@@ -153,7 +151,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	} else {
 		cmd, cleanup, cerr := buildAgentCommand(ctx, runner, model, promptPath, input)
 		if cerr != nil {
-			postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
+			postResult(nntpAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
 			return fmt.Errorf("build command: %w", cerr)
 		}
 		// Cleanup must run on both success and failure paths so any
@@ -187,7 +185,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 				// so emit the verbose article even when the runner died.
 				// The primary failure article carries only the error; the
 				// raw output lives in the linked verbose article.
-				postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
+				postResult(nntpAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
 				if strings.TrimSpace(verboseOutput) != "" {
 					verboseID := protocol.NewMessageID()
 					if verr := postVerbose(nntpAddr, verboseID, runID, ticketID, stage, repo, resultID, branch, model, verboseOutput); verr != nil {
@@ -202,7 +200,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		} else {
 			out, cerr := cmd.Output()
 			if cerr != nil {
-				postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
+				postResult(nntpAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
 				return fmt.Errorf("runner %s: %w", runner, cerr)
 			}
 			output = stripHookNoise(string(out))
@@ -218,7 +216,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 
 	// 7. Post result.
-	if err := postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, output, status); err != nil {
+	if err := postResult(nntpAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, output, status); err != nil {
 		return fmt.Errorf("post result: %w", err)
 	}
 
@@ -652,7 +650,7 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 	return article.Body, nil
 }
 
-func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, model, body string, status protocol.Status) error {
+func postResult(nntpAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, model, body string, status protocol.Status) error {
 	article := protocol.Article{
 		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(repo, stage),
@@ -685,44 +683,5 @@ func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol
 		return fmt.Errorf("nntp post: %w", err)
 	}
 
-	signalIRC(ircAddr, runID, ticketID, stage, msgID, status)
-
 	return nil
-}
-
-func signalIRC(ircAddr, runID, ticketID string, stage protocol.Stage, msgID string, status protocol.Status) {
-	sig := protocol.SignalStageComplete
-	if status == protocol.StatusFailed {
-		sig = protocol.SignalStageFailed
-	}
-
-	ircMsg, err := protocol.FormatSignal(protocol.IRCMessage{
-		Signal:    sig,
-		RunID:     runID,
-		TicketID:  ticketID,
-		Stage:     stage,
-		MessageID: msgID,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "hc agent: format signal: %v\n", err)
-		return
-	}
-
-	_, payload, _ := strings.Cut(ircMsg, ":")
-
-	nick := runID
-	if len(nick) > 9 {
-		nick = nick[:9]
-	}
-
-	ic, err := dialIRC(ircAddr, nick)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "hc agent: irc connect: %v\n", err)
-		return
-	}
-	defer ic.Close() //nolint:errcheck
-
-	if err := ic.Privmsg(protocol.IRCChannel, payload); err != nil {
-		fmt.Fprintf(os.Stderr, "hc agent: irc privmsg: %v\n", err)
-	}
 }

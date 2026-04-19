@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/theappiary/honeycomb/internal/irc"
 	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
@@ -134,40 +132,15 @@ func (f *fakeNNTP) handle(conn net.Conn) {
 	}
 }
 
-// fakeIRCDialer returns a dialer that accepts connections over net.Pipe
-// and discards everything written to them. signalIRC is fire-and-forget,
-// so we just need *something* that completes NICK/USER registration and
-// reads bytes.
-func fakeIRCDialer() func(string, string) (*irc.Client, error) {
-	return func(_, nick string) (*irc.Client, error) {
-		serverConn, clientConn := net.Pipe()
-		go func(c net.Conn) {
-			defer c.Close() //nolint:errcheck
-			_, _ = io.Copy(io.Discard, c)
-		}(serverConn)
-		ic, err := irc.NewClient(clientConn, nick)
-		if err != nil {
-			_ = clientConn.Close()
-			_ = serverConn.Close()
-			return nil, err
-		}
-		return ic, nil
-	}
-}
-
-// installFakeDialers overrides the package-level NNTP and IRC dial
-// functions for a single test, restoring them on cleanup. All tests in
-// this file share one process, so leaking a dialer between tests would
-// produce spooky failures.
+// installFakeDialers overrides the package-level NNTP dial function for a
+// single test, restoring it on cleanup. All tests in this file share one
+// process, so leaking a dialer between tests would produce spooky failures.
 func installFakeDialers(t *testing.T, nntpFake *fakeNNTP) {
 	t.Helper()
 	prevNNTP := dialNNTP
-	prevIRC := dialIRC
 	dialNNTP = nntpFake.dial
-	dialIRC = fakeIRCDialer()
 	t.Cleanup(func() {
 		dialNNTP = prevNNTP
-		dialIRC = prevIRC
 	})
 }
 
