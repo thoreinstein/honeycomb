@@ -247,6 +247,23 @@ func TestUpdate_PipelineCommand(t *testing.T) {
 	assert.Equal(t, "user", m.messages[0].Role)
 }
 
+func TestUpdate_HistoryCommand(t *testing.T) {
+	m := New()
+	m.textarea.SetValue("/history")
+
+	m, cmd := m.Update(enterKey())
+
+	require.NotNil(t, cmd, "should return a command for /history")
+	msg := cmd()
+	_, ok := msg.(HistoryCommandMsg)
+	require.True(t, ok, "cmd should produce a HistoryCommandMsg, got %T", msg)
+
+	// The user's input should appear in messages.
+	require.NotEmpty(t, m.messages)
+	assert.Equal(t, "/history", m.messages[0].Content)
+	assert.Equal(t, "user", m.messages[0].Role)
+}
+
 func TestUpdate_UnknownCommand(t *testing.T) {
 	m := New()
 	m.textarea.SetValue("/foo")

@@ -24,6 +24,11 @@ type RunCommandMsg struct {
 // pipeline panel.
 type PipelineCommandMsg struct{}
 
+// HistoryCommandMsg is emitted when the user types /history to open the
+// historical run viewer overlay. Carries no arguments — filtering is done
+// interactively inside the overlay.
+type HistoryCommandMsg struct{}
+
 // ChangesCommandMsg is emitted when the user types /changes <text> to reject
 // the currently gated stage with actionable feedback. The Feedback field holds
 // the operator's free-text message, already trimmed; the root TUI is
@@ -149,7 +154,7 @@ func hintText() string {
 	if !style.SupportsUTF8() {
 		sep = " . "
 	}
-	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/approve [text]" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status"
+	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/history" + sep + "/approve [text]" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status" + sep + "ctrl+h history"
 }
 
 // New creates a new chat Model with a focused textarea and empty viewport.
@@ -464,6 +469,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					return m, func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
 				case "/pipeline":
 					return m, func() tea.Msg { return PipelineCommandMsg{} }
+				case "/history":
+					return m, func() tea.Msg { return HistoryCommandMsg{} }
 				case "/changes":
 					// The feedback body must carry some content — an empty
 					// rejection would give the retry agent nothing to act on.

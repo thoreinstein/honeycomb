@@ -196,6 +196,7 @@ type Model struct {
 	gateActionPending bool                         // single-flight guard for approve/reject dispatch
 	toasts            toast.Model                  // transient severity-tagged overlay notifications
 	toolSet           *coordinator.ToolSet         // optional tools for coordinator
+	runStore          broker.RunStore              // optional run store for /history overlay (may be nil in tests)
 }
 
 // New creates the root model.
@@ -211,11 +212,14 @@ func New() Model {
 }
 
 // NewWithDeps creates the root model with optional dependencies for overlay
-// panels and pipeline execution. ring, mgr, setupFn, and chatter may be nil
-// (e.g. in tests); the corresponding features will simply not activate.
-// coordinatorModel is the human-readable name surfaced in the status bar —
-// pass an empty string when chat is disabled so the bar omits the label.
-func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter, toolSet *coordinator.ToolSet, coordinatorModel string) Model {
+// panels and pipeline execution. ring, mgr, setupFn, chatter, and runStore
+// may be nil (e.g. in tests); the corresponding features will simply not
+// activate. coordinatorModel is the human-readable name surfaced in the
+// status bar — pass an empty string when chat is disabled so the bar omits
+// the label. runStore feeds the /history overlay; a nil store makes
+// /history and Ctrl+H no-op with a diagnostic log line, mirroring the
+// gating pattern used for ring (logs) and subMgr (status).
+func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter, toolSet *coordinator.ToolSet, coordinatorModel string, runStore broker.RunStore) Model {
 	return Model{
 		chat:              chat.New(),
 		events:            events.New(),
@@ -229,6 +233,7 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		statusbar:         statusbar.New(),
 		coordinatorModel:  coordinatorModel,
 		toasts:            toast.New(),
+		runStore:          runStore,
 	}
 }
 
@@ -335,6 +340,10 @@ func updateOverlay(ov any, msg tea.Msg) (any, tea.Cmd) {
 		updated, cmd := o.Update(msg)
 		*o = updated
 		return o, cmd
+	case *overlay.HistoryModel:
+		updated, cmd := o.Update(msg)
+		*o = updated
+		return o, cmd
 	}
 	return ov, nil
 }
@@ -345,6 +354,8 @@ func viewOverlay(ov any) string {
 	case *overlay.LogsModel:
 		return o.View()
 	case *overlay.StatusModel:
+		return o.View()
+	case *overlay.HistoryModel:
 		return o.View()
 	}
 	return ""
@@ -710,6 +721,30 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// openHistoryOverlay is the shared entry point for /history and Ctrl+H.
+// Dedup prevents the two UI affordances from drifting apart and lets
+// tests exercise a single code path. Callers must have already
+// null-checked m.runStore. When the history overlay is already active
+// the call is a no-op so re-triggering the keybind doesn't flicker the
+// panel.
+//
+// Phase 1 only logs — Phase 2 replaces the log line with the actual
+// overlay construction + FetchHistoryCmd dispatch.
+func (m Model) openHistoryOverlay() (tea.Model, tea.Cmd) {
+	if _, ok := m.overlay.(*overlay.HistoryModel); ok {
+		slog.Info("history overlay already active, no-op")
+		return m, nil
+	}
+	w, h := m.overlayDimensions()
+	hm := overlay.NewHistory(w, h)
+	m.overlay = &hm
+	slog.Info("history overlay opened",
+		"overlay_w", w,
+		"overlay_h", h,
+	)
+	return m, overlay.FetchHistoryCmd(m.runStore)
+}
+
 // isCtrlKey reports whether a key-press event represents the bare
 // Ctrl+<letter> combination (no additional modifiers). Different terminal
 // emulators and bubbletea transport paths populate tea.KeyPressMsg
@@ -801,6 +836,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Status fetched: forward to overlay if active.
 	case overlay.StatusFetchedMsg:
+		if m.overlay != nil {
+			var cmd tea.Cmd
+			m.overlay, cmd = updateOverlay(m.overlay, msg)
+			return m, cmd
+		}
+		return m, nil
+
+	// History fetched: forward to overlay if active. A history fetch that
+	// lands after the user has dismissed the overlay is simply dropped —
+	// reopening Ctrl+H issues a fresh fetch.
+	case overlay.HistoryFetchedMsg:
 		if m.overlay != nil {
 			var cmd tea.Cmd
 			m.overlay, cmd = updateOverlay(m.overlay, msg)
@@ -961,6 +1007,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.recalcSizes()
 		m.chat.Blur()
 		return m, nil
+
+	case chat.HistoryCommandMsg:
+		// /history and Ctrl+H share the same entry point so the path
+		// taken — slash-command vs. keybinding — can't diverge in
+		// behaviour. See openHistoryOverlay for the gating / dispatch.
+		slog.Info("/history command entered",
+			"overlay_nil", m.overlay == nil,
+			"run_store_nil", m.runStore == nil,
+		)
+		if m.runStore == nil {
+			m.chat = m.chat.AddMessage(chat.Message{
+				Role: "system", Content: "history unavailable: run store not configured", Time: time.Now(),
+			})
+			return m, nil
+		}
+		return m.openHistoryOverlay()
 
 	case chat.ChangesCommandMsg:
 		// /changes is only meaningful against a waiting manual gate — there
@@ -1497,6 +1559,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			sm := overlay.NewStatus(w, h)
 			m.overlay = &sm
 			return m, overlay.FetchStatusCmd(m.subMgr)
+		}
+
+		// Ctrl+H opens the history overlay (no-op if already showing history
+		// or no run store wired in). The actual overlay creation lands in
+		// Phase 2 — this Phase 1 branch surfaces the intent via slog so the
+		// diagnostic trail mirrors Ctrl+L/Ctrl+S before the viewer exists.
+		if isCtrlKey(msg, 'h', 0x08, "ctrl+h") {
+			slog.Info("Ctrl+H handler entered",
+				"overlay_nil", m.overlay == nil,
+				"run_store_nil", m.runStore == nil,
+				"width", m.width,
+				"height", m.height,
+			)
+			if m.runStore == nil {
+				slog.Info("Ctrl+H no-op: run store unavailable")
+				return m, nil
+			}
+			return m.openHistoryOverlay()
 		}
 
 		// When overlay is active, route all other keys to it.
