@@ -562,6 +562,8 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 		return "pipeline completed: " + e.TicketID
 	case broker.EventTaskFailed:
 		return "pipeline failed: " + e.TicketID
+	case broker.EventTaskCancelled:
+		return "pipeline cancelled: " + e.TicketID
 	default:
 		return ""
 	}
