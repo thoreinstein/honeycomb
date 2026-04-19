@@ -595,13 +595,21 @@ command = "true"
 
 [stages.b]
 command = "true"
+
+[stages.b.capture]
 verbose = false
 `)
 	cfg, err := parsePipelineFile(data)
 	require.NoError(t, err)
 
-	assert.True(t, cfg.Capture.Verbose)
-	assert.Nil(t, cfg.Stages["a"].Verbose)
-	require.NotNil(t, cfg.Stages["b"].Verbose)
-	assert.False(t, *cfg.Stages["b"].Verbose)
+	assert.True(t, cfg.Capture.Verbose,
+		"top-level [capture] verbose = true should parse")
+	assert.Nil(t, cfg.Stages["a"].Capture,
+		"stage with no [capture] sub-table should parse as nil (inherit)")
+	require.NotNil(t, cfg.Stages["b"].Capture,
+		"stage with [stages.b.capture] sub-table should parse a non-nil override")
+	require.NotNil(t, cfg.Stages["b"].Capture.Verbose,
+		"explicit verbose = false inside the capture sub-table should round-trip as a non-nil pointer")
+	assert.False(t, *cfg.Stages["b"].Capture.Verbose,
+		"explicit false should override the top-level default")
 }

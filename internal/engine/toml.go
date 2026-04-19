@@ -25,9 +25,19 @@ type pipelineTOML struct {
 	Stages   map[string]stageTOML `toml:"stages"`
 }
 
-// captureSection provides configuration for capturing artifacts.
+// captureSection provides configuration for capturing artifacts. Used
+// both as the top-level `[capture]` table (where Verbose's zero value
+// means "off") and nested under a stage as `[stages.<name>.capture]`.
 type captureSection struct {
 	Verbose bool `toml:"verbose"`
+}
+
+// stageCaptureOverride is the per-stage form of [capture]. Fields are
+// pointers so that `capture.verbose` being unset inherits from the
+// top-level `[capture]` while an explicit `false` opts the stage out
+// of a globally-enabled verbose default.
+type stageCaptureOverride struct {
+	Verbose *bool `toml:"verbose"`
 }
 
 // pipelineSection identifies the pipeline and its entry point.
@@ -68,10 +78,15 @@ type stageTOML struct {
 	Gates []gateTOML
 	// Worktree is a pointer so callers can distinguish "unset" (nil, resolves
 	// to the default of true) from an explicit opt-out (*false).
-	Worktree   *bool          `toml:"worktree"`
-	Verbose    *bool          `toml:"verbose"`
-	Timeout    durationString `toml:"timeout"`
-	MaxRetries *int           `toml:"max_retries"`
+	Worktree *bool `toml:"worktree"`
+	// Capture is the per-stage [capture] table (nested). Mirrors the
+	// top-level `[capture]` namespace so `capture.verbose` means the same
+	// thing in both scopes. Nil means "inherit top-level"; a non-nil
+	// Capture with Verbose=nil is also "inherit"; a non-nil Capture with
+	// Verbose non-nil is an explicit override.
+	Capture    *stageCaptureOverride `toml:"capture"`
+	Timeout    durationString        `toml:"timeout"`
+	MaxRetries *int                  `toml:"max_retries"`
 }
 
 // gateTOML describes an optional review gate attached to a stage.
@@ -121,11 +136,11 @@ type shadowStage struct {
 	// array of tables ([[stages.X.gate]]). go-toml/v2 decodes the former
 	// as map[string]interface{} and the latter as []map[string]interface{};
 	// decodeGates normalises both shapes.
-	Gate       interface{} `toml:"gate"`
-	Worktree   *bool       `toml:"worktree"`
-	Verbose    *bool       `toml:"verbose"`
-	Timeout    string      `toml:"timeout"`
-	MaxRetries *int        `toml:"max_retries"`
+	Gate       interface{}           `toml:"gate"`
+	Worktree   *bool                 `toml:"worktree"`
+	Capture    *stageCaptureOverride `toml:"capture"`
+	Timeout    string                `toml:"timeout"`
+	MaxRetries *int                  `toml:"max_retries"`
 }
 
 type shadowPipeline struct {
@@ -205,7 +220,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			ExitCodes:   ss.ExitCodes,
 			Gates:       gates,
 			Worktree:    ss.Worktree,
-			Verbose:     ss.Verbose,
+			Capture:     ss.Capture,
 			Timeout:     stageTimeout,
 			MaxRetries:  ss.MaxRetries,
 		}

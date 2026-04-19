@@ -320,15 +320,16 @@ func TestRunAgent_VerbosePostsBothArticlesOnFailure(t *testing.T) {
 		"primary failure body should not inline raw output when verbose capture is on — that lives in the verbose article")
 
 	// Verbose article: routed to verbose newsgroup, linked to primary,
-	// carries BOTH stdout and stderr from CombinedOutput.
+	// carries BOTH stdout and stderr composed by composeVerboseOutput
+	// (stdout verbatim, followed by a `--- stderr ---` section marker).
 	verbose, ok := findByNewsgroup(articles, "honeycomb.testrepo.pipeline.verbose.refine")
 	require.True(t, ok, "verbose article must be posted to the verbose newsgroup")
 	assert.Contains(t, verbose, "X-Honeycomb-Parent: "+primaryID,
 		"verbose article must link back to the primary failure article")
 	assert.Contains(t, verbose, "partial stdout chain of thought",
-		"verbose body must carry stdout captured via CombinedOutput")
+		"verbose body must carry the captured stdout stream")
 	assert.Contains(t, verbose, "fatal stderr trace",
-		"verbose body must carry stderr captured via CombinedOutput — this is the whole point of the feature")
+		"verbose body must carry the captured stderr stream — this is the whole point of the feature")
 }
 
 func TestRunAgent_VerbosePostsBothArticlesOnSuccess(t *testing.T) {

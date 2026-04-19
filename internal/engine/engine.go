@@ -230,10 +230,12 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			worktree = *st.Worktree
 		}
 
-		// Verbose: stage-level overrides global capture.verbose.
+		// Verbose: stage-level `capture.verbose` overrides global
+		// `[capture] verbose`. `[stages.<name>.capture]` being absent or
+		// omitting the field means inherit.
 		verbose := pt.Capture.Verbose
-		if st.Verbose != nil {
-			verbose = *st.Verbose
+		if st.Capture != nil && st.Capture.Verbose != nil {
+			verbose = *st.Capture.Verbose
 		}
 
 		// MaxRetries: stage-level overrides default.
