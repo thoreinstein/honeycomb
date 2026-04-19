@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -526,6 +527,74 @@ func TestGenkitChatter_ToolLoop_DropsProposalWhenRoundHadToolError(t *testing.T)
 		}
 	}
 	assert.True(t, sawError, "failing tool's error envelope must still appear in history")
+}
+
+// TestGenkitChatter_ToolLoop_DropsProposalWhenRoundHadUnknownTool pins
+// the exact failure shape that motivated the ticket: qwen3.5-9b emitted
+// a successful action tool alongside a second tool request whose .Name
+// was a Python-style call signature ("get_run(run_id=...)") that didn't
+// resolve to any registered tool. runCoordinatorTool converts an
+// unknown-tool lookup into the same error envelope used for execution
+// failures, so the suppression path should fire identically. This test
+// exercises that lookup branch (as opposed to the execution-error
+// branch covered above) so the two envelope sources can't regress
+// independently.
+func TestGenkitChatter_ToolLoop_DropsProposalWhenRoundHadUnknownTool(t *testing.T) {
+	action := ai.NewTool("retry_stage", "action tool", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{
+			"action":      "retry_stage",
+			"params":      map[string]any{"stage": "implement"},
+			"description": "retry implement",
+		}, nil
+	})
+
+	const bogusName = `get_run(run_id="run-abc")`
+
+	var round atomic.Int32
+	var seenOutputs []any
+	c := newTestChatter(t, 2*time.Second, func(req *ai.ModelRequest) *ai.ModelResponse {
+		switch round.Add(1) {
+		case 1:
+			// The bogus name is only in the tool request, not in the
+			// ToolSet below — runCoordinatorTool's lookup miss is what
+			// produces the error envelope here.
+			return &ai.ModelResponse{
+				Message: &ai.Message{
+					Role: ai.RoleModel,
+					Content: []*ai.Part{
+						ai.NewToolRequestPart(&ai.ToolRequest{Name: "retry_stage", Input: map[string]any{}, Ref: "r1"}),
+						ai.NewToolRequestPart(&ai.ToolRequest{Name: bogusName, Input: map[string]any{}, Ref: "r2"}),
+					},
+				},
+			}
+		default:
+			seenOutputs = toolResponseOutputs(req)
+			return textResponse("couldn't complete — one of the tools didn't resolve")
+		}
+	})
+
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "why did the last review fail"}},
+	}, &ToolSet{Tools: []ai.Tool{action}})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Nil(t, resp.ToolProposal,
+		"proposal from a round that also had an unknown-tool lookup miss must be suppressed")
+
+	// The unknown-tool envelope must still be threaded back — the
+	// suppression is strictly about not surfacing a confirmation
+	// prompt, not about hiding the error from the model.
+	require.Len(t, seenOutputs, 2, "both tool outputs must reach the model")
+	var sawUnknownToolError bool
+	for _, out := range seenOutputs {
+		if m, ok := out.(map[string]any); ok {
+			if msg, ok := m["error"].(string); ok && strings.Contains(msg, "unknown tool") {
+				sawUnknownToolError = true
+			}
+		}
+	}
+	assert.True(t, sawUnknownToolError,
+		"unknown-tool error envelope must still appear in history for the model to recover")
 }
 
 // TestGenkitChatter_ToolLoop_DropsProposalOnEmptyTerminalText guards the
