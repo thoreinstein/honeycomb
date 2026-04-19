@@ -103,6 +103,81 @@ func TestVerdictRouting_SetsGateRejected(t *testing.T) {
 		"verdict routing should respect maxRetries (expected exactly 2 implement re-routes, got %d)", implementCount)
 }
 
+// TestVerdictRouting_UsesTargetStageMaxRetries pins the hc-5wa fix:
+// when a gate FAIL routes back to implement, the broker must consult
+// the TARGET stage's max_retries (implement), not the source stage's
+// (review). With implement capped at 5 and everything else at 2, the
+// loop must run implement 5 times — proving the stage-level override
+// on the target is what governs, not the default that review would
+// fall back to.
+func TestVerdictRouting_UsesTargetStageMaxRetries(t *testing.T) {
+	stages := []protocol.Stage{
+		protocol.StageRefine,
+		protocol.StageAnalyze,
+		protocol.StageImplement,
+		protocol.StageReview,
+		protocol.StageCompound,
+	}
+	successors := map[protocol.Stage]protocol.Stage{
+		protocol.StageRefine:    protocol.StageAnalyze,
+		protocol.StageAnalyze:   protocol.StageImplement,
+		protocol.StageImplement: protocol.StageReview,
+		protocol.StageReview:    protocol.StageCompound,
+	}
+
+	procMgr := process.NewManager()
+	fetcher := &mockFetcher{} // nil articles = always returns FAIL verdict
+	evaluator := &verdictMockEvaluator{}
+
+	// The bug this fix addresses: the broker used to consult the source
+	// stage (review) for the retry cap, so only the default (2) governed
+	// the loop regardless of implement's explicit override. Setting
+	// implement=5 here while leaving everything else at 2 makes the bug
+	// observable — pre-fix this test would cap at 2 implement re-routes.
+	maxRetriesFor := func(s protocol.Stage) int {
+		if s == protocol.StageImplement {
+			return 5
+		}
+		return 2
+	}
+
+	implementCount := 0
+	b := NewBroker(procMgr, stages).
+		WithSuccessors(successors).
+		WithRouteEvaluator(evaluator).
+		WithNNTPFetcher(fetcher).
+		WithMaxRetries(maxRetriesFor).
+		WithEntry(protocol.StageReview).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			if stage == protocol.StageImplement {
+				implementCount++
+			}
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
+			if stage == protocol.StageReview {
+				return "true", nil // gate approves but verdict fetches as FAIL
+			}
+			return "", nil
+		})
+
+	taskID, err := b.Submit(context.Background(), "ticket-target-cap")
+	require.NoError(t, err)
+
+	resID := protocol.NewMessageID()
+	b.mu.Lock()
+	b.stageResultIDs[taskID] = resID
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	assert.Error(t, err, "should fail after retries exhausted")
+	assert.Equal(t, 5, implementCount,
+		"routing to implement must respect implement's cap (5), not review's default (2)")
+}
+
 func TestVerdictAwareRouting(t *testing.T) {
 	stages := []protocol.Stage{
 		protocol.StageRefine,

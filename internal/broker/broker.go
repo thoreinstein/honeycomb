@@ -1357,9 +1357,17 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 		return
 	}
 
-	maxRetries := 0
-	if b.maxRetries != nil {
-		maxRetries = b.maxRetries(t.Stage)
+	// Retry caps are stage-specific and must be queried against the stage
+	// being re-dispatched — source stage for in-place retries, target
+	// stage for backward routing. Looking up the source stage for a
+	// route-back decision would cap the loop against the REVIEWER's
+	// max_retries instead of the IMPLEMENT stage's, silently ignoring
+	// the operator's `[stages.implement] max_retries = N` override.
+	maxRetriesFor := func(stage protocol.Stage) int {
+		if b.maxRetries == nil {
+			return 0
+		}
+		return b.maxRetries(stage)
 	}
 
 	// Gate process exit: task is in StateGated, process is the gate reviewer.
@@ -1415,9 +1423,13 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 						b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: resultID, ExitCode: event.ExitCode, Timestamp: time.Now()})
 
 						verdictRouted := false
-						if t.RetryCount < maxRetries && b.evaluator != nil {
+						if b.evaluator != nil {
 							target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
-							if matched {
+							// Evaluate first, then gate on the TARGET stage's
+							// max_retries — the target is the stage being
+							// re-dispatched, so its cap is the one that should
+							// govern this loop.
+							if matched && t.RetryCount < maxRetriesFor(target) {
 								fromStage := t.Stage
 								if err := t.Transition(task.EventRouteDecision); err == nil {
 									b.emit(BrokerEvent{Type: EventRouting, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, FromStage: fromStage, ExitCode: event.ExitCode, Timestamp: time.Now()})
@@ -1491,9 +1503,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			// need the reviewer's text.
 			b.recordGateVerdict(ctx, t, rejectedStage, completedGateIndex, gateID, "FAIL", "")
 			// Deterministic routing rules: check on gate failure before retry-in-place.
-			if t.RetryCount < maxRetries && b.evaluator != nil {
+			if b.evaluator != nil {
 				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
-				if matched {
+				// Gate the route on the TARGET stage's max_retries — see
+				// comment on maxRetriesFor at the top of this function.
+				if matched && t.RetryCount < maxRetriesFor(target) {
 					feedbackID := b.gateResultIDs[t.ID]
 					fromStage := t.Stage
 					if err := t.Transition(task.EventRouteDecision); err == nil {
@@ -1514,7 +1528,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			}
 
 			if !routed {
-				if t.RetryCount < maxRetries {
+				if t.RetryCount < maxRetriesFor(t.Stage) {
 					// Set ParentMsgID to gate's feedback article so stage reads feedback on retry.
 					if resultID, ok := b.gateResultIDs[t.ID]; ok {
 						t.ParentMsgID = resultID
@@ -1523,7 +1537,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 					b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateIndex: completedGateIndex, ExitCode: event.ExitCode, GateResult: "rejected", GateMessageID: gateID, RetryCount: t.RetryCount, Timestamp: time.Now()})
 					logger.InfoContext(ctx, "gate rejected, retrying",
 						hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
-						"gate_index", completedGateIndex, "retry_count", t.RetryCount, "max_retries", maxRetries)
+						"gate_index", completedGateIndex, "retry_count", t.RetryCount, "max_retries", maxRetriesFor(t.Stage))
 				} else {
 					t.Transition(task.EventGateRejected) //nolint:errcheck
 					b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, GateIndex: completedGateIndex, ExitCode: event.ExitCode, GateResult: "rejected", GateMessageID: gateID, RetryCount: t.RetryCount, Timestamp: time.Now()})
@@ -1577,9 +1591,11 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Deterministic routing rules: try before coordinator LLM.
 	// Skip routing for gate rejections — a rejected gate means stop, not reroute.
-	if t.State == task.StateFailed && !gateRejected && t.RetryCount < maxRetries && b.evaluator != nil {
+	if t.State == task.StateFailed && !gateRejected && b.evaluator != nil {
 		target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
-		if matched {
+		// Gate the route on the TARGET stage's max_retries — see
+		// maxRetriesFor comment for rationale.
+		if matched && t.RetryCount < maxRetriesFor(target) {
 			fromStage := t.Stage // capture before transitions mutate it
 			if err := t.Transition(task.EventRouteDecision); err != nil {
 				logger.ErrorContext(ctx, "evaluator transition to routing failed",
@@ -1615,7 +1631,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// transition to StateRouting (prevents pruning) then offload the LLM
 	// call to a goroutine so the event loop keeps draining process exits.
 	// Skip for gate rejections — gates are terminal decisions.
-	if t.State == task.StateFailed && !gateRejected && t.RetryCount < maxRetries && b.coord != nil {
+	//
+	// Uses the SOURCE stage's cap as a pre-filter because the coordinator
+	// LLM picks the target asynchronously — we can't gate on the target's
+	// cap here. Operators who need higher retry budgets through coordinator
+	// routing should raise the source stage's max_retries accordingly.
+	if t.State == task.StateFailed && !gateRejected && t.RetryCount < maxRetriesFor(t.Stage) && b.coord != nil {
 		fromStage := t.Stage
 		if err := t.Transition(task.EventRouteDecision); err != nil {
 			logger.ErrorContext(ctx, "transition to routing failed",
@@ -1912,9 +1933,14 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
 	}
 
-	maxRetries := 0
-	if b.maxRetries != nil {
-		maxRetries = b.maxRetries(t.Stage)
+	// Retry caps are stage-specific: source stage for in-place retry,
+	// target stage for backward routing. See the matching helper in
+	// handleProcessExit for the full rationale.
+	maxRetriesFor := func(stage protocol.Stage) int {
+		if b.maxRetries == nil {
+			return 0
+		}
+		return b.maxRetries(stage)
 	}
 
 	rejectedIndex := t.GateIndex
@@ -1944,9 +1970,11 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	// before retry-in-place, mirroring handleGateReject so /changes can
 	// drive a reroute when a rule matches (not just retry-in-place).
 	routed := false
-	if t.RetryCount < maxRetries && b.evaluator != nil {
+	if b.evaluator != nil {
 		target, reason, matched := b.evaluator.Evaluate(t.Stage, operatorExitCode)
-		if matched {
+		// Gate the route on the TARGET stage's max_retries — see
+		// maxRetriesFor comment for rationale.
+		if matched && t.RetryCount < maxRetriesFor(target) {
 			fromStage := t.Stage
 			if err := t.Transition(task.EventRouteDecision); err == nil {
 				b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
@@ -1976,7 +2004,7 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 		// Routing path already emitted EventGateRejected + EventRouting +
 		// EventRouteDecided and transitioned the task. Fall through to the
 		// store upsert and event-loop wakeup below.
-	} else if t.RetryCount < maxRetries {
+	} else if t.RetryCount < maxRetriesFor(t.Stage) {
 		// Retry-in-place with feedback article as the parent so the retry
 		// dispatch reads the operator's text as input. Mirrors the
 		// automated reject path at the !routed branch.
@@ -1990,7 +2018,7 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 			RetryCount: t.RetryCount, Timestamp: time.Now()})
 		logger.InfoContext(ctx, "operator requested changes, retrying",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
-			"gate_index", rejectedIndex, "retry_count", t.RetryCount, "max_retries", maxRetries)
+			"gate_index", rejectedIndex, "retry_count", t.RetryCount, "max_retries", maxRetriesFor(t.Stage))
 	} else {
 		// Retries exhausted — fall through to terminal failure so runaway
 		// /changes loops are bounded by the configured limit.
@@ -2003,7 +2031,7 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 			RetryCount: t.RetryCount, Timestamp: time.Now()})
 		logger.ErrorContext(ctx, "operator requested changes, retries exhausted",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
-			"retry_count", t.RetryCount, "max_retries", maxRetries)
+			"retry_count", t.RetryCount, "max_retries", maxRetriesFor(t.Stage))
 	}
 
 	// Clear the gate slot now that the review is durable and any retry /

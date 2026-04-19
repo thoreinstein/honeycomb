@@ -1124,8 +1124,11 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 			matched: true,
 		}).
 		WithMaxRetries(func(stage protocol.Stage) int {
-			if stage == protocol.StageReview {
-				return 1 // Allow 1 loop
+			// Routing back to implement now consults implement's cap
+			// (the stage being re-dispatched), not review's. Set
+			// implement=1 to allow 1 route-back = 2 implement attempts.
+			if stage == protocol.StageImplement {
+				return 1
 			}
 			return 0
 		}).
