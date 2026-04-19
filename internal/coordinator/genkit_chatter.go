@@ -2,9 +2,9 @@ package coordinator
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 
@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	toolProposalPrefix = "TOOL_PROPOSAL: "
 	// maxToolRounds caps the number of generate/tool-call iterations per
 	// chat turn. Beyond this we refuse to keep calling tools to stop a
 	// malfunctioning model from looping.
@@ -107,6 +106,13 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
+	// finalProposal captures the most recent action-tool proposal seen
+	// across all rounds. If the model invokes an action tool (retry_stage,
+	// approve_gate, etc.) alongside read tools, we still surface the
+	// proposal — the last one wins so the model can refine its choice
+	// before the final text turn.
+	var finalProposal *ToolProposal
+
 	for i := range maxToolRounds {
 		opts := []ai.GenerateOption{
 			ai.WithSystemFn(func(_ context.Context, _ any) (string, error) {
@@ -129,7 +135,10 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 
 		toolReqs := resp.ToolRequests()
 		if len(toolReqs) == 0 {
-			return parseChatResponse(resp.Text()), nil
+			return &ChatResponse{
+				Content:      strings.TrimSpace(resp.Text()),
+				ToolProposal: finalProposal,
+			}, nil
 		}
 
 		// If we're on the last allowed round and the model still wants
@@ -159,6 +168,16 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 				"input", tr.Input,
 			)
 			output := runCoordinatorTool(ctx, toolsByName, tr)
+
+			// Action tools return a proposal payload rather than a read
+			// result. Capture the latest one so we can attach it to the
+			// final ChatResponse; the raw output is still threaded back
+			// into the model's tool-response history so it can compose
+			// a user-facing reply that references the pending proposal.
+			if p := extractToolProposal(output); p != nil {
+				finalProposal = p
+			}
+
 			toolResponseParts = append(toolResponseParts, ai.NewToolResponsePart(&ai.ToolResponse{
 				Name:   tr.Name,
 				Ref:    tr.Ref,
@@ -216,31 +235,48 @@ func runCoordinatorTool(ctx context.Context, tools map[string]ai.Tool, tr *ai.To
 	return result
 }
 
-// parseChatResponse extracts the text content and optional tool proposal
-// from the LLM response. The tool proposal is identified by a TOOL_PROPOSAL:
-// prefix on its own line.
-func parseChatResponse(text string) *ChatResponse {
-	lines := strings.Split(text, "\n")
-	var contentLines []string
-	var proposal *ToolProposal
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, toolProposalPrefix) {
-			jsonStr := strings.TrimPrefix(trimmed, toolProposalPrefix)
-			var tp ToolProposal
-			if err := json.Unmarshal([]byte(jsonStr), &tp); err == nil {
-				proposal = &tp
-				continue
+// extractToolProposal recognizes an action-tool output payload and
+// decodes it into a ToolProposal. Returns nil for any output that isn't
+// shaped like a proposal — read-tool outputs, error envelopes, primitive
+// strings, etc. — so the caller can safely invoke it on every tool
+// response without branching on tool name.
+//
+// The payload contract (see tools.proposal) is a map with three keys:
+//
+//	action:      string (required, non-empty)
+//	description: string (required, non-empty)
+//	params:      map of string→string, possibly empty
+//
+// `params` arrives as map[string]any after a JSON round-trip through
+// Genkit's response marshalling, so we coerce each value back to a
+// string; non-string values are skipped rather than stringified, since
+// the TUI expects string params and a silent Sprintf would let garbage
+// flow through.
+func extractToolProposal(output any) *ToolProposal {
+	m, ok := output.(map[string]any)
+	if !ok {
+		return nil
+	}
+	action, _ := m["action"].(string)
+	description, _ := m["description"].(string)
+	if action == "" || description == "" {
+		return nil
+	}
+	params := map[string]string{}
+	switch p := m["params"].(type) {
+	case map[string]string:
+		maps.Copy(params, p)
+	case map[string]any:
+		for k, v := range p {
+			if s, ok := v.(string); ok {
+				params[k] = s
 			}
 		}
-		contentLines = append(contentLines, line)
 	}
-
-	content := strings.TrimSpace(strings.Join(contentLines, "\n"))
-	return &ChatResponse{
-		Content:      content,
-		ToolProposal: proposal,
+	return &ToolProposal{
+		Action:      action,
+		Params:      params,
+		Description: description,
 	}
 }
 

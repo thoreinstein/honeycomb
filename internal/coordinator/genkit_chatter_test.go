@@ -312,6 +312,194 @@ func TestGenkitChatter_DuplicateToolNameAcrossToolSets(t *testing.T) {
 	assert.Contains(t, err.Error(), "foo")
 }
 
+// TestGenkitChatter_ToolLoop_CapturesActionProposal exercises the
+// native-tool proposal path: when a tool returns an action-shaped payload
+// (action/params/description), the chatter must surface it on the
+// ChatResponse. This replaces the legacy TOOL_PROPOSAL string-parse path
+// and is the integration point the TUI depends on to render confirmation
+// prompts.
+func TestGenkitChatter_ToolLoop_CapturesActionProposal(t *testing.T) {
+	retry := ai.NewTool("retry_stage", "propose a retry", func(_ *ai.ToolContext, input map[string]any) (map[string]any, error) {
+		stage, _ := input["stage"].(string)
+		return map[string]any{
+			"action":      "retry_stage",
+			"params":      map[string]any{"stage": stage},
+			"description": "Retry the " + stage + " stage",
+		}, nil
+	})
+
+	var round atomic.Int32
+	c := newTestChatter(t, 2*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
+		switch round.Add(1) {
+		case 1:
+			return toolRequestResponse("retry_stage", map[string]any{"stage": "implement"})
+		default:
+			return textResponse("Proposing retry of implement — confirm?")
+		}
+	})
+
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "retry implement"}},
+	}, &ToolSet{Tools: []ai.Tool{retry}})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, "Proposing retry of implement — confirm?", resp.Content)
+
+	require.NotNil(t, resp.ToolProposal, "action-shaped tool output must surface as ToolProposal")
+	assert.Equal(t, "retry_stage", resp.ToolProposal.Action)
+	assert.Equal(t, "implement", resp.ToolProposal.Params["stage"])
+	assert.Contains(t, resp.ToolProposal.Description, "implement")
+}
+
+// TestGenkitChatter_ToolLoop_ReadToolDoesNotProduceProposal guards the
+// other direction: an ordinary read-tool response (the wrapping envelope
+// `{"result": ...}`) must not be mistaken for a proposal. If extraction
+// regressed to a lenient shape check, every successful read call would
+// start producing spurious confirmation prompts.
+func TestGenkitChatter_ToolLoop_ReadToolDoesNotProduceProposal(t *testing.T) {
+	echo := ai.NewTool("echo", "read-tool", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{"result": map[string]any{"value": 42}}, nil
+	})
+
+	var round atomic.Int32
+	c := newTestChatter(t, 2*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
+		switch round.Add(1) {
+		case 1:
+			return toolRequestResponse("echo", map[string]any{})
+		default:
+			return textResponse("got 42")
+		}
+	})
+
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "read"}},
+	}, &ToolSet{Tools: []ai.Tool{echo}})
+	require.NoError(t, err)
+	assert.Equal(t, "got 42", resp.Content)
+	assert.Nil(t, resp.ToolProposal, "read-tool envelopes must not be surfaced as proposals")
+}
+
+// TestGenkitChatter_ToolLoop_LatestProposalWins documents the tie-breaker
+// when the model invokes multiple action tools across rounds — the chatter
+// keeps the most recent one so the model can refine its choice.
+func TestGenkitChatter_ToolLoop_LatestProposalWins(t *testing.T) {
+	makeAction := func(name, stage string) ai.Tool {
+		return ai.NewTool(name, "action tool", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+			return map[string]any{
+				"action":      name,
+				"params":      map[string]any{"stage": stage},
+				"description": name + " on " + stage,
+			}, nil
+		})
+	}
+
+	retry := makeAction("retry_stage", "implement")
+	reroute := makeAction("reroute", "analyze")
+
+	var round atomic.Int32
+	c := newTestChatter(t, 2*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
+		switch round.Add(1) {
+		case 1:
+			return toolRequestResponse("retry_stage", map[string]any{})
+		case 2:
+			return toolRequestResponse("reroute", map[string]any{})
+		default:
+			return textResponse("on second thought, reroute to analyze")
+		}
+	})
+
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "fix this"}},
+	}, &ToolSet{Tools: []ai.Tool{retry, reroute}})
+	require.NoError(t, err)
+	require.NotNil(t, resp.ToolProposal)
+	assert.Equal(t, "reroute", resp.ToolProposal.Action,
+		"latest action proposal must win when the model calls several")
+	assert.Equal(t, "analyze", resp.ToolProposal.Params["stage"])
+}
+
+// TestExtractToolProposal directly exercises the extractor so contract
+// drift (missing field, wrong types) shows up without needing to spin up
+// a full Chat round.
+func TestExtractToolProposal(t *testing.T) {
+	tests := []struct {
+		name  string
+		input any
+		want  *ToolProposal
+	}{
+		{
+			name: "full proposal",
+			input: map[string]any{
+				"action":      "retry_stage",
+				"params":      map[string]any{"stage": "implement"},
+				"description": "Retry implement",
+			},
+			want: &ToolProposal{
+				Action:      "retry_stage",
+				Params:      map[string]string{"stage": "implement"},
+				Description: "Retry implement",
+			},
+		},
+		{
+			name: "no params",
+			input: map[string]any{
+				"action":      "approve_gate",
+				"params":      map[string]any{},
+				"description": "Approve the gate",
+			},
+			want: &ToolProposal{
+				Action:      "approve_gate",
+				Params:      map[string]string{},
+				Description: "Approve the gate",
+			},
+		},
+		{
+			name: "missing action",
+			input: map[string]any{
+				"params":      map[string]any{"stage": "implement"},
+				"description": "do the thing",
+			},
+			want: nil,
+		},
+		{
+			name: "missing description",
+			input: map[string]any{
+				"action": "retry_stage",
+				"params": map[string]any{"stage": "implement"},
+			},
+			want: nil,
+		},
+		{
+			name:  "read-tool envelope",
+			input: map[string]any{"result": map[string]any{"value": 1}},
+			want:  nil,
+		},
+		{
+			name:  "error envelope",
+			input: map[string]any{"error": "boom"},
+			want:  nil,
+		},
+		{
+			name:  "non-map output",
+			input: "some string",
+			want:  nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractToolProposal(tc.input)
+			if tc.want == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want.Action, got.Action)
+			assert.Equal(t, tc.want.Description, got.Description)
+			assert.Equal(t, tc.want.Params, got.Params)
+		})
+	}
+}
+
 // TestGenkitChatter_ToolLoop_RoundLimit_SkipsLastRoundExecution guards against
 // firing real tool side effects on the final allowed round only to discard
 // the results. The loop must bail with the round-limit error BEFORE executing
