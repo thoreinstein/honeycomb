@@ -56,6 +56,7 @@ const HeaderModel = "X-Honeycomb-Model"
 const HeaderBranch = "X-Honeycomb-Branch"
 const HeaderFeedback = "X-Honeycomb-Feedback"
 const HeaderEndpoint = "X-Honeycomb-Endpoint"
+const HeaderVerbose = "X-Honeycomb-Verbose"
 
 // MessageIDDomain is the domain used for locally-generated NNTP Message-IDs.
 const MessageIDDomain = "honeycomb.local"
@@ -95,6 +96,7 @@ type Article struct {
 	Endpoint string // API endpoint for openai-compatible runners (assignment articles only)
 	Branch   string // worktree branch for the run, when applicable
 	Feedback string // message-ID of feedback article (backward routing only)
+	Verbose  bool   // optionally persist full agent stdout/stderr as a separate article (assignment articles only)
 
 	// Standard RFC 5322 threading headers. Optional; emitted only when set.
 	// Threading via these headers gives NNTP readers (and any downstream
@@ -150,6 +152,11 @@ func (a Article) Verdict() string {
 // Newsgroup returns the newsgroup name for a repo and pipeline stage.
 func Newsgroup(repo string, stage Stage) string {
 	return fmt.Sprintf("honeycomb.%s.pipeline.%s", repo, stage)
+}
+
+// VerboseNewsgroup returns the newsgroup name for a repo and pipeline stage verbose output.
+func VerboseNewsgroup(repo string, stage Stage) string {
+	return fmt.Sprintf("honeycomb.%s.pipeline.verbose.%s", repo, stage)
 }
 
 // KnowledgeNewsgroup returns the knowledge newsgroup name for a repo.

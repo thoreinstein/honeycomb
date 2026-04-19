@@ -230,6 +230,12 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			worktree = *st.Worktree
 		}
 
+		// Verbose: stage-level overrides global capture.verbose.
+		verbose := pt.Capture.Verbose
+		if st.Verbose != nil {
+			verbose = *st.Verbose
+		}
+
 		// MaxRetries: stage-level overrides default.
 		maxRetries := defaultMaxRetries
 		if st.MaxRetries != nil {
@@ -295,6 +301,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			ExitCodes:   exitCodes,
 			Gates:       gates,
 			Worktree:    worktree,
+			Verbose:     verbose,
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,
 		}
@@ -323,6 +330,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 		DefaultEndpoint:    pt.Defaults.Endpoint,
 		DefaultMaxRetries:  pt.Defaults.MaxRetries,
 		DefaultWorktreeTTL: time.Duration(pt.Defaults.WorktreeTTL),
+		DefaultVerbose:     pt.Capture.Verbose,
 	}, nil
 }
 
@@ -330,6 +338,18 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 // A zero duration means automated reaping is disabled.
 func (e *Engine) WorktreeTTL(pc *PipelineConfig) time.Duration {
 	return pc.DefaultWorktreeTTL
+}
+
+// StageVerbose returns a function that maps a stage to its verbose setting.
+// Falls back to the pipeline default for unknown stages.
+func (e *Engine) StageVerbose(pc *PipelineConfig) func(protocol.Stage) bool {
+	return func(stage protocol.Stage) bool {
+		sc, ok := pc.Stages[stage]
+		if !ok {
+			return pc.DefaultVerbose
+		}
+		return sc.Verbose
+	}
 }
 
 // StageCommand returns a broker.StageCommand function.

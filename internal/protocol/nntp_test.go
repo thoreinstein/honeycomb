@@ -683,7 +683,58 @@ func TestFormatParseArticle_EndpointHeader_OmittedWhenEmpty(t *testing.T) {
 	assert.Empty(t, parsed.Endpoint)
 }
 
+func TestFormatParseArticle_VerboseHeader(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-verbose@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Verbose:    true,
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Verbose: true")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.True(t, parsed.Verbose)
+}
+
+func TestFormatParseArticle_VerboseHeader_OmittedWhenFalse(t *testing.T) {
+	a := Article{
+		From:       "broker@honeycomb.local",
+		Newsgroups: "honeycomb.test.pipeline.refine",
+		Subject:    "Assignment run-abc123",
+		MessageID:  "<test-no-verbose@honeycomb.local>",
+		Date:       "Mon, 04 Apr 2026 12:00:00 +0000",
+		Stage:      StageRefine,
+		RunID:      "run-abc123",
+		TicketID:   "ticket-42",
+		Status:     StatusAssigned,
+		Repo:       "test",
+		Verbose:    false,
+		Body:       "",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.NotContains(t, formatted, "X-Honeycomb-Verbose")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.False(t, parsed.Verbose)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
+
 	a := Article{
 		From:       "refine@honeycomb.local",
 		Newsgroups: "honeycomb.myapp.pipeline.refine",

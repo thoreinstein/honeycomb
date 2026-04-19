@@ -21,7 +21,13 @@ type durationString time.Duration
 type pipelineTOML struct {
 	Pipeline pipelineSection      `toml:"pipeline"`
 	Defaults defaultsSection      `toml:"defaults"`
+	Capture  captureSection       `toml:"capture"`
 	Stages   map[string]stageTOML `toml:"stages"`
+}
+
+// captureSection provides configuration for capturing artifacts.
+type captureSection struct {
+	Verbose bool `toml:"verbose"`
 }
 
 // pipelineSection identifies the pipeline and its entry point.
@@ -63,6 +69,7 @@ type stageTOML struct {
 	// Worktree is a pointer so callers can distinguish "unset" (nil, resolves
 	// to the default of true) from an explicit opt-out (*false).
 	Worktree   *bool          `toml:"worktree"`
+	Verbose    *bool          `toml:"verbose"`
 	Timeout    durationString `toml:"timeout"`
 	MaxRetries *int           `toml:"max_retries"`
 }
@@ -116,6 +123,7 @@ type shadowStage struct {
 	// decodeGates normalises both shapes.
 	Gate       interface{} `toml:"gate"`
 	Worktree   *bool       `toml:"worktree"`
+	Verbose    *bool       `toml:"verbose"`
 	Timeout    string      `toml:"timeout"`
 	MaxRetries *int        `toml:"max_retries"`
 }
@@ -123,6 +131,7 @@ type shadowStage struct {
 type shadowPipeline struct {
 	Pipeline pipelineSection        `toml:"pipeline"`
 	Defaults shadowDefaults         `toml:"defaults"`
+	Capture  captureSection         `toml:"capture"`
 	Stages   map[string]shadowStage `toml:"stages"`
 }
 
@@ -157,7 +166,8 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Endpoint:    shadow.Defaults.Endpoint,
 			WorktreeTTL: defaultsWorktreeTTL,
 		},
-		Stages: make(map[string]stageTOML, len(shadow.Stages)),
+		Capture: shadow.Capture,
+		Stages:  make(map[string]stageTOML, len(shadow.Stages)),
 	}
 
 	for name, ss := range shadow.Stages {
@@ -195,6 +205,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			ExitCodes:   ss.ExitCodes,
 			Gates:       gates,
 			Worktree:    ss.Worktree,
+			Verbose:     ss.Verbose,
 			Timeout:     stageTimeout,
 			MaxRetries:  ss.MaxRetries,
 		}

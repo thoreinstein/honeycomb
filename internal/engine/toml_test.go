@@ -581,3 +581,27 @@ model = "claude-3"
 	assert.Equal(t, "", pt.Stages["a"].Model)
 	assert.Equal(t, "claude-3", pt.Stages["b"].Model)
 }
+
+func TestParsePipelineFile_CaptureVerbose(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "a"
+
+[capture]
+verbose = true
+
+[stages.a]
+command = "true"
+
+[stages.b]
+command = "true"
+verbose = false
+`)
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	assert.True(t, cfg.Capture.Verbose)
+	assert.Nil(t, cfg.Stages["a"].Verbose)
+	require.NotNil(t, cfg.Stages["b"].Verbose)
+	assert.False(t, *cfg.Stages["b"].Verbose)
+}

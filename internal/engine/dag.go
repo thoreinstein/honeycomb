@@ -21,6 +21,7 @@ type PipelineConfig struct {
 	DefaultEndpoint    string           // default API endpoint for openai runner
 	DefaultMaxRetries  int              // pipeline-level default
 	DefaultWorktreeTTL time.Duration    // age after which idle worktrees are reaped (0 disables automated reaping)
+	DefaultVerbose     bool             // pipeline-level default for artifact capture
 }
 
 // StageConfig defines a single pipeline stage.
@@ -42,6 +43,7 @@ type StageConfig struct {
 	// dispatched serially in order — each must approve before the next runs.
 	Gates      []GateConfig
 	Worktree   bool
+	Verbose    bool
 	Timeout    time.Duration
 	MaxRetries int
 }
