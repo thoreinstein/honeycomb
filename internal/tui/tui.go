@@ -344,6 +344,10 @@ func updateOverlay(ov any, msg tea.Msg) (any, tea.Cmd) {
 		updated, cmd := o.Update(msg)
 		*o = updated
 		return o, cmd
+	case *overlay.DiagnosticModel:
+		updated, cmd := o.Update(msg)
+		*o = updated
+		return o, cmd
 	}
 	return ov, nil
 }
@@ -356,6 +360,8 @@ func viewOverlay(ov any) string {
 	case *overlay.StatusModel:
 		return o.View()
 	case *overlay.HistoryModel:
+		return o.View()
+	case *overlay.DiagnosticModel:
 		return o.View()
 	}
 	return ""
@@ -721,6 +727,28 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// openDiagnosticOverlay swaps the current overlay (typically the history
+// overlay that just emitted the selection) for the diagnostic detail
+// pane scoped to runID. Callers must have already null-checked
+// m.runStore — the history → detail transition already guarantees this,
+// but the pane is useless without a store, so callers who invoke this
+// from a different path should add their own guard.
+//
+// Returns the updated model and the FetchDiagnosticCmd so the detail
+// view kicks off its data retrieval on the same tick it opens. Mirrors
+// openHistoryOverlay's shape for uniformity.
+func (m Model) openDiagnosticOverlay(runID string) (tea.Model, tea.Cmd) {
+	w, h := m.overlayDimensions()
+	dm := overlay.NewDiagnostic(runID, w, h)
+	m.overlay = &dm
+	slog.Info("diagnostic overlay opened",
+		"run_id", runID,
+		"overlay_w", w,
+		"overlay_h", h,
+	)
+	return m, overlay.FetchDiagnosticCmd(m.runStore, runID)
+}
+
 // openHistoryOverlay is the shared entry point for /history and Ctrl+Y.
 // Dedup prevents the two UI affordances from drifting apart and lets
 // tests exercise a single code path. Callers must have already
@@ -851,13 +879,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	// Run selected: dismiss the overlay and surface the selection via a
-	// toast so operators get visible confirmation. A future detail view
-	// will replace the toast; for now the toast keeps the selection
-	// round-trip verifiable end-to-end.
+	// Run selected: swap the history overlay for the diagnostic detail
+	// pane so the operator can drill into the stage history of the run
+	// they highlighted. The history → detail transition is deliberately
+	// synchronous — we don't dismiss + re-open with a fresh keystroke,
+	// we rebind m.overlay in place so the selection feels seamless.
+	//
+	// Gated on m.runStore being non-nil for the same reason /history is
+	// gated: the pane is useless without a backing store. In practice
+	// this branch is unreachable with a nil store (you can't select from
+	// a history overlay that never opened), but the guard makes the
+	// invariant explicit for future refactors.
 	case overlay.RunSelectedMsg:
-		m.overlay = nil
-		m.toasts = m.toasts.Add("selected run: "+msg.RunID, toast.SeverityInfo)
+		if m.runStore == nil {
+			m.overlay = nil
+			return m, nil
+		}
+		return m.openDiagnosticOverlay(msg.RunID)
+
+	// Diagnostic fetched: forward to overlay if active. A diagnostic
+	// fetch that lands after the user has dismissed the overlay is
+	// silently dropped — reopening from /history issues a fresh fetch.
+	case overlay.DiagnosticFetchedMsg:
+		if m.overlay != nil {
+			var cmd tea.Cmd
+			m.overlay, cmd = updateOverlay(m.overlay, msg)
+			return m, cmd
+		}
 		return m, nil
 
 	// Substrate health heartbeat: kick off a fresh fetch. The next tick is
