@@ -1319,9 +1319,14 @@ func TestPipelineCancelRequestedMsg_NoPipelineRunning(t *testing.T) {
 }
 
 // TestPipelineStartRequestedMsg_DelegatesToRunCommand pins the
-// start_pipeline Update handler: it replaces the loading placeholder
-// with a success marker and emits chat.RunCommandMsg so the full /run
-// setup path (setupPipeline, toast, pipeline panel) runs unchanged.
+// start_pipeline Update handler: it forwards the ticket id to the
+// /run setup path verbatim and — crucially — does NOT touch the
+// loading placeholder. The "done" (or failure) line is written by
+// the chat.RunCommandMsg handler after setupPipeline has actually
+// run, so failure branches can replace the placeholder with the real
+// cause instead of appending a late failure next to a premature
+// "done". The pair of TestRunCommandMsg_* tests below then exercises
+// each outcome branch directly.
 func TestPipelineStartRequestedMsg_DelegatesToRunCommand(t *testing.T) {
 	m := sizeModel(New())
 	m.chat = m.chat.AddMessage(chat.Message{
@@ -1329,7 +1334,8 @@ func TestPipelineStartRequestedMsg_DelegatesToRunCommand(t *testing.T) {
 		IsLoading:   true,
 		LoadingText: "Executing: Start a pipeline for ticket HC-42...",
 	})
-	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	placeholderIdx := m.chat.MessageCount() - 1
+	m.toolPlaceholderAt = placeholderIdx
 	beforeChat := m.chat.MessageCount()
 
 	next, cmd := m.Update(PipelineStartRequestedMsg{TicketID: "HC-42"})
@@ -1337,12 +1343,18 @@ func TestPipelineStartRequestedMsg_DelegatesToRunCommand(t *testing.T) {
 
 	require.NotNil(t, cmd,
 		"start confirmation must return a command that emits chat.RunCommandMsg")
-	assert.Equal(t, -1, m.toolPlaceholderAt)
+	// The handler must leave the placeholder untouched: the
+	// RunCommandMsg handler is responsible for replacing it with the
+	// outcome once setupPipeline has actually succeeded or failed.
+	// Claiming "done" here before the setup runs produces a false
+	// success line in chat when the /run branches subsequently fail.
+	assert.Equal(t, placeholderIdx, m.toolPlaceholderAt,
+		"PipelineStartRequestedMsg must not clear the placeholder; RunCommandMsg handles the outcome")
 	assert.Equal(t, beforeChat, m.chat.MessageCount(),
-		"the placeholder must be replaced in-place, not appended")
+		"PipelineStartRequestedMsg must not mutate the chat history — the forwarded RunCommandMsg owns the terminal line")
 	last := m.chat.LastMessageForTest()
-	assert.Contains(t, last.Content, "HC-42",
-		"replacement line must name the ticket so the operator can correlate the action with the pipeline")
+	assert.True(t, last.IsLoading,
+		"the loading placeholder must still be spinning; terminal content is written by the RunCommandMsg branch")
 
 	// Invoking the returned command must yield a chat.RunCommandMsg
 	// with the same ticket id — that's how start_pipeline reuses the
@@ -1351,6 +1363,171 @@ func TestPipelineStartRequestedMsg_DelegatesToRunCommand(t *testing.T) {
 	runMsg, ok := emitted.(chat.RunCommandMsg)
 	require.True(t, ok, "emitted message must be chat.RunCommandMsg; got %T", emitted)
 	assert.Equal(t, "HC-42", runMsg.TicketID)
+}
+
+// TestRunCommandMsg_NoSetupPipeline_ReplacesPlaceholder exercises the
+// first failure branch of the /run handler when a tool-execution
+// placeholder is active (i.e. the operator confirmed a start_pipeline
+// proposal). The placeholder must be replaced in-place with the
+// failure reason, not left as a spinner while a trailing failure line
+// is appended. This was the regression the reviewer flagged.
+func TestRunCommandMsg_NoSetupPipeline_ReplacesPlaceholder(t *testing.T) {
+	m := sizeModel(New())
+	// m.setupPipeline is nil by default — no pipeline wiring.
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(),
+		IsLoading:   true,
+		LoadingText: "Executing: Start a pipeline for ticket HC-42...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.RunCommandMsg{TicketID: "HC-42"})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd, "failure branch must not schedule further commands")
+	assert.Equal(t, -1, m.toolPlaceholderAt,
+		"placeholder index must be reset once the loading line is replaced")
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"the placeholder must be replaced in place, not left orphaned with an appended failure below")
+	last := m.chat.LastMessageForTest()
+	assert.False(t, last.IsLoading, "the replaced placeholder must no longer carry the spinner flag")
+	assert.Contains(t, last.Content, "pipeline not configured",
+		"replacement line must surface the real cause so the operator isn't told 'done' for a failure")
+	assert.NotContains(t, last.Content, "done",
+		"no success marker may appear on a failure branch")
+}
+
+// TestRunCommandMsg_PipelineAlreadyRunning_ReplacesPlaceholder covers
+// the second failure branch: a start proposal confirmed while a
+// pipeline is already running. Same invariant as above — the
+// placeholder must collapse into the failure reason, never "done".
+func TestRunCommandMsg_PipelineAlreadyRunning_ReplacesPlaceholder(t *testing.T) {
+	m := sizeModel(New())
+	// Force the "already running" branch: setupPipeline is non-nil
+	// AND cancelRun is non-nil so the second guard fires.
+	m.setupPipeline = func(_ context.Context, _ string) (*PipelineRun, error) {
+		t.Fatal("setupPipeline must not run once the 'already running' guard trips")
+		return nil, nil
+	}
+	m.cancelRun = func() { /* sentinel; start path should not invoke it */ }
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(),
+		IsLoading:   true,
+		LoadingText: "Executing: Start a pipeline for ticket HC-42...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.RunCommandMsg{TicketID: "HC-42"})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd)
+	assert.Equal(t, -1, m.toolPlaceholderAt)
+	assert.Equal(t, beforeChat, m.chat.MessageCount())
+	last := m.chat.LastMessageForTest()
+	assert.False(t, last.IsLoading)
+	assert.Contains(t, last.Content, "pipeline already running",
+		"the already-running branch must surface the real cause in place of the proposal spinner")
+	assert.NotContains(t, last.Content, "done")
+}
+
+// TestRunCommandMsg_SetupFailed_ReplacesPlaceholder is the third and
+// highest-risk failure branch: setupPipeline itself returns an error
+// (e.g. no ticket adapter, cloning failure, substrate unavailable).
+// Before the fix, the chat showed "Start a pipeline for ticket X —
+// done" followed by "pipeline setup failed: ...". The in-place
+// replacement means the operator sees the failure alone.
+func TestRunCommandMsg_SetupFailed_ReplacesPlaceholder(t *testing.T) {
+	m := sizeModel(New())
+	setupErr := errors.New("no adapter wired")
+	m.setupPipeline = func(_ context.Context, _ string) (*PipelineRun, error) {
+		return nil, setupErr
+	}
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(),
+		IsLoading:   true,
+		LoadingText: "Executing: Start a pipeline for ticket HC-42...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.RunCommandMsg{TicketID: "HC-42"})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd)
+	assert.Equal(t, -1, m.toolPlaceholderAt)
+	assert.Equal(t, beforeChat, m.chat.MessageCount())
+	assert.Nil(t, m.cancelRun,
+		"setupPipeline returning an error must leave cancelRun nil — no broker goroutine owns it")
+	last := m.chat.LastMessageForTest()
+	assert.False(t, last.IsLoading)
+	assert.Contains(t, last.Content, "pipeline setup failed",
+		"setup failure must replace the placeholder with the real cause")
+	assert.Contains(t, last.Content, setupErr.Error(),
+		"the underlying setup error must be surfaced so the operator can diagnose it")
+	assert.NotContains(t, last.Content, "done",
+		"no success marker may appear on the setup-failure branch")
+}
+
+// TestRunCommandMsg_Success_ReplacesPlaceholderWithDone pins the
+// happy path when a tool-execution placeholder is active: once
+// setupPipeline has actually returned a running pipeline, the
+// placeholder collapses into "Start a pipeline for ticket X — done".
+// Direct /run invocations (placeholder index -1) skip this line and
+// rely on the toast instead; that path is exercised elsewhere.
+func TestRunCommandMsg_Success_ReplacesPlaceholderWithDone(t *testing.T) {
+	m := sizeModel(New())
+	// Provide a minimal PipelineRun. RunFunc blocks on ctx.Done so
+	// the runPipelineCmd goroutine terminates cleanly once the test
+	// invokes cancelRun during cleanup — no leaked goroutines.
+	obs := broker.NewObserver(16)
+	m.setupPipeline = func(ctx context.Context, ticketID string) (*PipelineRun, error) {
+		return &PipelineRun{
+			Config:   testPipelineConfig(),
+			Observer: obs,
+			TaskID:   "run-start-ok",
+			TicketID: ticketID,
+			NNTPAddr: "localhost:119",
+			RunFunc: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			Cleanup: func() {},
+		}, nil
+	}
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(),
+		IsLoading:   true,
+		LoadingText: "Executing: Start a pipeline for ticket HC-42...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(chat.RunCommandMsg{TicketID: "HC-42"})
+	m = asModel(t, next)
+	// Cancel the background run goroutine immediately so the test
+	// doesn't leak it. The returned cmd owns a pipeline.Init batch
+	// plus runPipelineCmd; we only care that the placeholder was
+	// replaced correctly before those started.
+	t.Cleanup(func() {
+		if m.cancelRun != nil {
+			m.cancelRun()
+		}
+	})
+
+	require.NotNil(t, cmd, "success path must schedule pipeline.Init + runPipelineCmd")
+	require.NotNil(t, m.cancelRun, "cancelRun must be set so the run can be torn down later")
+	assert.Equal(t, -1, m.toolPlaceholderAt,
+		"placeholder index must be reset once the loading line has been replaced with 'done'")
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"the placeholder must be replaced in-place — the chat history grows by zero rows on a proposal-initiated start")
+	last := m.chat.LastMessageForTest()
+	assert.False(t, last.IsLoading, "the replaced placeholder must no longer carry the spinner flag")
+	assert.Contains(t, last.Content, "HC-42",
+		"the terminal line must name the ticket so the operator can correlate the action with the run")
+	assert.Contains(t, last.Content, "done",
+		"the terminal line must mark the action as complete")
 }
 
 // ---------------------------------------------------------------------------

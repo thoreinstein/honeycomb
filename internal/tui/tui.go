@@ -863,18 +863,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case chat.RunCommandMsg:
+		// emitSystem writes a terminal system line for this /run attempt.
+		// When a tool-execution placeholder is active (i.e. the operator
+		// confirmed a start_pipeline proposal), the placeholder is
+		// replaced in-place so the chat history shows a single line
+		// ("done" or the failure reason) rather than leaving the
+		// spinner orphaned next to a later failure message. Direct
+		// /run invocations have no placeholder and simply append.
+		emitSystem := func(content string) {
+			final := chat.Message{Role: "system", Content: content, Time: time.Now()}
+			if m.toolPlaceholderAt >= 0 {
+				m.chat = m.chat.ReplaceMessageAt(m.toolPlaceholderAt, final)
+				m.toolPlaceholderAt = -1
+			} else {
+				m.chat = m.chat.AddMessage(final)
+			}
+		}
 		if m.setupPipeline == nil {
-			m.chat = m.chat.AddMessage(chat.Message{
-				Role: "system", Content: "pipeline not configured", Time: time.Now(),
-			})
+			emitSystem("pipeline not configured")
 			return m, nil
 		}
 		// Use cancelRun to detect a running broker — pipeline panel may
 		// persist after completion but the broker goroutine is what matters.
 		if m.cancelRun != nil {
-			m.chat = m.chat.AddMessage(chat.Message{
-				Role: "system", Content: "pipeline already running", Time: time.Now(),
-			})
+			emitSystem("pipeline already running")
 			return m, nil
 		}
 		// Create the cancellable context before setup so both SetupPipeline
@@ -883,10 +895,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		run, err := m.setupPipeline(runCtx, msg.TicketID)
 		if err != nil {
 			cancel() // release context resources
-			m.chat = m.chat.AddMessage(chat.Message{
-				Role: "system", Content: "pipeline setup failed: " + err.Error(), Time: time.Now(),
-			})
+			emitSystem("pipeline setup failed: " + err.Error())
 			return m, nil
+		}
+		// Setup succeeded. Only now is it safe to replace a pending
+		// tool placeholder with a "done" marker — the coordinator's
+		// start_pipeline proposal has actually succeeded. Direct /run
+		// invocations skip this (placeholder index is -1) and rely on
+		// the pipeline-started toast below for feedback instead.
+		if m.toolPlaceholderAt >= 0 {
+			emitSystem(fmt.Sprintf("Start a pipeline for ticket %s — done", msg.TicketID))
 		}
 		m.cancelRun = cancel
 		// Pipeline lifecycle events go to the toast system instead of
@@ -1053,22 +1071,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case PipelineStartRequestedMsg:
 		// Emitted by executeProposalCmd when the operator confirms a
-		// start_pipeline proposal. We can't reuse the RunCommandMsg
-		// handler directly because the proposal path has already appended
-		// a loading placeholder we need to replace; so we replace it
-		// first, then emit RunCommandMsg so the rest of the /run path
-		// (setupPipeline, toasts, pipeline panel setup) runs unchanged.
-		final := chat.Message{
-			Role:    "system",
-			Time:    time.Now(),
-			Content: fmt.Sprintf("Start a pipeline for ticket %s — done", msg.TicketID),
-		}
-		if m.toolPlaceholderAt >= 0 {
-			m.chat = m.chat.ReplaceMessageAt(m.toolPlaceholderAt, final)
-			m.toolPlaceholderAt = -1
-		} else {
-			m.chat = m.chat.AddMessage(final)
-		}
+		// start_pipeline proposal. Forward the ticket id to the /run
+		// setup path verbatim — the chat.RunCommandMsg handler is
+		// placeholder-aware and will replace the loading placeholder
+		// with "done" on success or with the failure reason on any of
+		// the "pipeline not configured" / "pipeline already running" /
+		// "pipeline setup failed" branches. That ordering matters: the
+		// previous implementation claimed "done" here before RunCommandMsg
+		// ran, so a subsequent setup failure produced a false success
+		// line in chat followed by the real failure. By deferring the
+		// terminal message to after setupPipeline has actually
+		// succeeded, the chat history matches reality.
 		ticketID := msg.TicketID
 		return m, func() tea.Msg { return chat.RunCommandMsg{TicketID: ticketID} }
 
