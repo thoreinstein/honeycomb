@@ -3,7 +3,9 @@ package broker
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/theappiary/honeycomb/internal/broker/task"
@@ -21,11 +23,20 @@ func NewDoltStore(db *sql.DB) *DoltStore {
 }
 
 // Upsert inserts or updates the run record in the pipeline_runs table.
+// CurrentStageResultID and CurrentGateResultID are persisted as nullable
+// strings — empty Go strings round-trip as SQL NULL so callers can
+// observe "no slot allocated" without a separate sentinel value.
 func (s *DoltStore) Upsert(ctx context.Context, r RunRecord) error {
-	query := `INSERT INTO pipeline_runs (run_id, ticket_id, state, stage, gate_index, retry_count, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	query := `INSERT INTO pipeline_runs (
+	run_id, ticket_id, state, stage, gate_index, retry_count,
+	current_stage_result_id, current_gate_result_id,
+	created_at, updated_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	gate_index = VALUES(gate_index), retry_count = VALUES(retry_count),
+	current_stage_result_id = VALUES(current_stage_result_id),
+	current_gate_result_id = VALUES(current_gate_result_id),
 	updated_at = VALUES(updated_at)`
 
 	createdAt := r.CreatedAt
@@ -39,7 +50,9 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 
 	_, err := s.db.ExecContext(ctx, query,
 		r.RunID, r.TicketID, string(r.State), string(r.Stage),
-		r.GateIndex, r.RetryCount, createdAt, updatedAt,
+		r.GateIndex, r.RetryCount,
+		nullString(r.CurrentStageResultID), nullString(r.CurrentGateResultID),
+		createdAt, updatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("doltstore upsert: %w", err)
@@ -47,10 +60,15 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	return nil
 }
 
+// runRecordColumns is the SELECT list used by every read query so the
+// scan order stays in lockstep with scanRunRecord.
+const runRecordColumns = `run_id, ticket_id, state, stage, gate_index, retry_count,
+	current_stage_result_id, current_gate_result_id, created_at, updated_at`
+
 // Active returns all runs not in a terminal state (completed, failed, or cancelled),
 // ordered by most recently updated first.
 func (s *DoltStore) Active(ctx context.Context) ([]RunRecord, error) {
-	query := `SELECT run_id, ticket_id, state, stage, gate_index, retry_count, created_at, updated_at
+	query := `SELECT ` + runRecordColumns + `
 FROM pipeline_runs WHERE state NOT IN ('completed', 'failed', 'cancelled')
 ORDER BY updated_at DESC`
 
@@ -60,23 +78,258 @@ ORDER BY updated_at DESC`
 	}
 	defer rows.Close() //nolint:errcheck
 
+	records, err := scanRunRecords(rows)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore active: %w", err)
+	}
+	return records, nil
+}
+
+// Get returns the run record for the given run ID, or ErrRunNotFound when
+// no row exists. Other errors are wrapped with context.
+func (s *DoltStore) Get(ctx context.Context, runID string) (RunRecord, error) {
+	query := `SELECT ` + runRecordColumns + `
+FROM pipeline_runs WHERE run_id = ?`
+
+	row := s.db.QueryRowContext(ctx, query, runID)
+	r, err := scanRunRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RunRecord{}, fmt.Errorf("doltstore get %s: %w", runID, ErrRunNotFound)
+	}
+	if err != nil {
+		return RunRecord{}, fmt.Errorf("doltstore get %s: %w", runID, err)
+	}
+	return r, nil
+}
+
+// List returns runs matching the filter, ordered by updated_at DESC.
+// An empty filter returns every row. Each non-zero filter field is
+// AND-combined into the WHERE clause; argument binding keeps user
+// strings out of the SQL text.
+func (s *DoltStore) List(ctx context.Context, filter RunFilter) ([]RunRecord, error) {
+	var clauses []string
+	var args []any
+
+	if filter.TicketID != "" {
+		clauses = append(clauses, "ticket_id = ?")
+		args = append(args, filter.TicketID)
+	}
+	if len(filter.States) > 0 {
+		placeholders := make([]string, len(filter.States))
+		for i, st := range filter.States {
+			placeholders[i] = "?"
+			args = append(args, string(st))
+		}
+		clauses = append(clauses, "state IN ("+strings.Join(placeholders, ",")+")")
+	}
+	if filter.Stage != "" {
+		clauses = append(clauses, "stage = ?")
+		args = append(args, string(filter.Stage))
+	}
+	if !filter.SinceUpdated.IsZero() {
+		clauses = append(clauses, "updated_at >= ?")
+		args = append(args, filter.SinceUpdated)
+	}
+
+	query := `SELECT ` + runRecordColumns + ` FROM pipeline_runs`
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY updated_at DESC"
+	if filter.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, filter.Limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore list: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+
+	records, err := scanRunRecords(rows)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore list: %w", err)
+	}
+	return records, nil
+}
+
+// RecordStage appends a stage execution row to pipeline_stages. EndedAt
+// is stored as SQL NULL when zero so consumers can distinguish in-flight
+// dispatches from completed ones.
+func (s *DoltStore) RecordStage(ctx context.Context, r StageRecord) error {
+	query := `INSERT INTO pipeline_stages (
+	run_id, stage, gate_index, result_message_id, exit_code,
+	started_at, ended_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?)`
+
+	startedAt := r.StartedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
+	var endedAt any
+	if !r.EndedAt.IsZero() {
+		endedAt = r.EndedAt
+	}
+
+	_, err := s.db.ExecContext(ctx, query,
+		r.RunID, string(r.Stage), r.GateIndex, r.ResultMessageID,
+		r.ExitCode, startedAt, endedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("doltstore record stage: %w", err)
+	}
+	return nil
+}
+
+// StageHistory returns every stage execution row for a run, most recent
+// first. An empty result is not an error — runs that never dispatched
+// a stage (or whose history is from before the 0003 migration) simply
+// return nil.
+func (s *DoltStore) StageHistory(ctx context.Context, runID string) ([]StageRecord, error) {
+	query := `SELECT run_id, stage, gate_index, result_message_id, exit_code,
+		started_at, ended_at
+FROM pipeline_stages WHERE run_id = ?
+ORDER BY started_at DESC`
+
+	rows, err := s.db.QueryContext(ctx, query, runID)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore stage history: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+
+	var records []StageRecord
+	for rows.Next() {
+		var r StageRecord
+		var stage string
+		var endedAt sql.NullTime
+		if err := rows.Scan(&r.RunID, &stage, &r.GateIndex, &r.ResultMessageID,
+			&r.ExitCode, &r.StartedAt, &endedAt); err != nil {
+			return nil, fmt.Errorf("doltstore stage history scan: %w", err)
+		}
+		r.Stage = protocol.Stage(stage)
+		if endedAt.Valid {
+			r.EndedAt = endedAt.Time
+		}
+		records = append(records, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("doltstore stage history: %w", err)
+	}
+	return records, nil
+}
+
+// RecordVerdict appends a gate verdict row to gate_verdicts.
+func (s *DoltStore) RecordVerdict(ctx context.Context, v Verdict) error {
+	query := `INSERT INTO gate_verdicts (
+	run_id, stage, gate_index, result_message_id, result, rationale,
+	recorded_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?)`
+
+	recordedAt := v.RecordedAt
+	if recordedAt.IsZero() {
+		recordedAt = time.Now()
+	}
+
+	_, err := s.db.ExecContext(ctx, query,
+		v.RunID, string(v.Stage), v.GateIndex, v.ResultMessageID,
+		v.Result, v.Rationale, recordedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("doltstore record verdict: %w", err)
+	}
+	return nil
+}
+
+// GateVerdict returns the most recently recorded verdict for the given
+// (RunID, Stage, GateIndex). Re-dispatched gates produce multiple rows;
+// the latest by recorded_at wins.
+func (s *DoltStore) GateVerdict(ctx context.Context, runID string, stage protocol.Stage, gateIndex int) (Verdict, error) {
+	query := `SELECT run_id, stage, gate_index, result_message_id, result, rationale, recorded_at
+FROM gate_verdicts
+WHERE run_id = ? AND stage = ? AND gate_index = ?
+ORDER BY recorded_at DESC LIMIT 1`
+
+	row := s.db.QueryRowContext(ctx, query, runID, string(stage), gateIndex)
+	var v Verdict
+	var stageStr string
+	err := row.Scan(&v.RunID, &stageStr, &v.GateIndex, &v.ResultMessageID,
+		&v.Result, &v.Rationale, &v.RecordedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Verdict{}, fmt.Errorf("doltstore gate verdict %s/%s/%d: %w",
+			runID, stage, gateIndex, ErrVerdictNotFound)
+	}
+	if err != nil {
+		return Verdict{}, fmt.Errorf("doltstore gate verdict %s/%s/%d: %w",
+			runID, stage, gateIndex, err)
+	}
+	v.Stage = protocol.Stage(stageStr)
+	return v, nil
+}
+
+// scanRunRecord decodes a single pipeline_runs row from a *sql.Row.
+// Kept private so the column order is enforced in one place; both Get
+// and the row-iteration helpers read the same column layout.
+func scanRunRecord(row *sql.Row) (RunRecord, error) {
+	var r RunRecord
+	var state, stage string
+	var stageResultID, gateResultID sql.NullString
+	if err := row.Scan(&r.RunID, &r.TicketID, &state, &stage,
+		&r.GateIndex, &r.RetryCount,
+		&stageResultID, &gateResultID,
+		&r.CreatedAt, &r.UpdatedAt); err != nil {
+		return RunRecord{}, err
+	}
+	r.State = task.State(state)
+	r.Stage = protocol.Stage(stage)
+	if stageResultID.Valid {
+		r.CurrentStageResultID = stageResultID.String
+	}
+	if gateResultID.Valid {
+		r.CurrentGateResultID = gateResultID.String
+	}
+	return r, nil
+}
+
+// scanRunRecords iterates a *sql.Rows producing RunRecord values in the
+// order returned by the query. Mirrors scanRunRecord's column layout.
+func scanRunRecords(rows *sql.Rows) ([]RunRecord, error) {
 	var records []RunRecord
 	for rows.Next() {
 		var r RunRecord
 		var state, stage string
-		var createdAt, updatedAt time.Time
+		var stageResultID, gateResultID sql.NullString
 		if err := rows.Scan(&r.RunID, &r.TicketID, &state, &stage,
-			&r.GateIndex, &r.RetryCount, &createdAt, &updatedAt); err != nil {
-			return nil, fmt.Errorf("doltstore scan: %w", err)
+			&r.GateIndex, &r.RetryCount,
+			&stageResultID, &gateResultID,
+			&r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan: %w", err)
 		}
 		r.State = task.State(state)
 		r.Stage = protocol.Stage(stage)
-		r.CreatedAt = createdAt
-		r.UpdatedAt = updatedAt
+		if stageResultID.Valid {
+			r.CurrentStageResultID = stageResultID.String
+		}
+		if gateResultID.Valid {
+			r.CurrentGateResultID = gateResultID.String
+		}
 		records = append(records, r)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("doltstore active: %w", err)
+		return nil, err
 	}
 	return records, nil
+}
+
+// nullString converts an empty Go string into a SQL NULL via
+// sql.NullString. Non-empty strings round-trip as VARCHAR values.
+// Centralised here so every "empty means no value" column uses the same
+// encoding rule.
+func nullString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
 }

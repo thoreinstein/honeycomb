@@ -212,10 +212,12 @@ func recordApplied(ctx context.Context, db *sql.DB, version int, name string) er
 //
 //	0 — fresh database; no pipeline_runs table yet.
 //	1 — pipeline_runs exists without gate_index (pre-0002 deployment).
-//	2 — pipeline_runs exists with gate_index (post-0002 deployment,
-//	    whether that schema came from the old hardcoded CREATE TABLE,
-//	    a successful 0002 run, or an interrupted 0002 run that
-//	    committed the ALTER but not the schema_migrations row).
+//	2 — pipeline_runs exists with gate_index but without
+//	    current_stage_result_id (post-0002, pre-0003 deployment).
+//	3 — pipeline_runs has current_stage_result_id (post-0003 deployment,
+//	    whether the columns/tables came from a successful 0003 run or an
+//	    interrupted upgrade that committed the ALTER/CREATE before
+//	    schema_migrations was updated).
 //
 // The check is conservative: if pipeline_runs is missing we assume 0
 // and let the migration runner create the table from scratch.
@@ -236,10 +238,23 @@ func detectBootstrapVersion(ctx context.Context, db *sql.DB) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("check gate_index column: %w", err)
 	}
-	if hasGateIndex {
-		return 2, nil
+	if !hasGateIndex {
+		return 1, nil
 	}
-	return 1, nil
+	// 0003 added current_stage_result_id alongside its sibling tables.
+	// Use the column as the marker — it lands first in the migration
+	// script, so its presence is the strongest single signal that the
+	// 0003 DDL ran (in whole or in part). The CREATE TABLE statements
+	// for pipeline_stages/gate_verdicts use IF NOT EXISTS, so a partial
+	// re-run is safe even if those tables drift.
+	hasStageResultID, err := columnExists(ctx, db, "pipeline_runs", "current_stage_result_id")
+	if err != nil {
+		return 0, fmt.Errorf("check current_stage_result_id column: %w", err)
+	}
+	if hasStageResultID {
+		return 3, nil
+	}
+	return 2, nil
 }
 
 // tableExists reports whether a table is present in the current database.

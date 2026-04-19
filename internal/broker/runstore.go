@@ -2,11 +2,20 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
+
+// ErrRunNotFound is returned by RunStore.Get when no run matches.
+// Callers should compare with errors.Is.
+var ErrRunNotFound = errors.New("run not found")
+
+// ErrVerdictNotFound is returned by RunStore.GateVerdict when no
+// verdict has been recorded for the given (RunID, Stage, GateIndex).
+var ErrVerdictNotFound = errors.New("verdict not found")
 
 // RunRecord is a snapshot of a pipeline run's current state.
 type RunRecord struct {
@@ -20,8 +29,69 @@ type RunRecord struct {
 	// right position rather than restarting from gate 0.
 	GateIndex  int
 	RetryCount int
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	// CurrentStageResultID holds the pre-generated NNTP Message-ID slot the
+	// active stage agent will post its result to. Empty when no stage is
+	// in flight (terminal or pre-dispatch). Persisted so reviewers and
+	// resumed brokers can locate the stage output without re-running.
+	CurrentStageResultID string
+	// CurrentGateResultID holds the pre-generated NNTP Message-ID slot the
+	// active gate review will post its verdict to. Empty when no gate is
+	// in flight. Persisted alongside CurrentStageResultID for the same
+	// resumability reason.
+	CurrentGateResultID string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+// RunFilter narrows a List query. Zero-valued fields are ignored, so the
+// empty filter returns every run. Multiple fields are combined with AND.
+type RunFilter struct {
+	// TicketID restricts results to runs for a single ticket.
+	TicketID string
+	// States restricts results to runs whose State matches one of the
+	// listed values. Empty means any state.
+	States []task.State
+	// Stage restricts results to runs currently parked on a specific stage.
+	Stage protocol.Stage
+	// SinceUpdated, when non-zero, restricts results to runs whose
+	// updated_at is at or after the given timestamp.
+	SinceUpdated time.Time
+	// Limit caps the number of returned rows. Zero means no cap.
+	Limit int
+}
+
+// StageRecord captures the timing and outcome of a single stage execution
+// (one entry per dispatch). Multiple entries can exist for the same
+// (RunID, Stage) pair when retries or re-routes cause re-dispatch.
+type StageRecord struct {
+	RunID     string
+	Stage     protocol.Stage
+	GateIndex int
+	// ResultMessageID is the pre-generated NNTP slot the stage posted to.
+	// May be empty for stages that did not post (pre-NNTP error path).
+	ResultMessageID string
+	// ExitCode is the process exit status. -1 indicates the stage did not
+	// run to completion (e.g., still in-flight, or never started).
+	ExitCode  int
+	StartedAt time.Time
+	// EndedAt is zero for stages still in flight; set on process exit.
+	EndedAt time.Time
+}
+
+// Verdict is the structured outcome of a gate review. It mirrors the
+// VERDICT: PASS|FAIL line in the gate's NNTP article body, augmented
+// with optional rationale text.
+type Verdict struct {
+	RunID           string
+	Stage           protocol.Stage
+	GateIndex       int
+	ResultMessageID string
+	// Result is "PASS", "FAIL", or "" (no verdict found in the body).
+	Result string
+	// Rationale is free-form operator text explaining the decision.
+	// May be empty when the gate ran automatically without commentary.
+	Rationale  string
+	RecordedAt time.Time
 }
 
 // RunStore persists pipeline run state. Implementations must be safe
@@ -32,6 +102,32 @@ type RunStore interface {
 
 	// Active returns all runs not in a terminal state (completed/failed/cancelled).
 	Active(ctx context.Context) ([]RunRecord, error)
+
+	// Get returns the run record for a given run ID. Returns an error
+	// wrapping sql.ErrNoRows when the run does not exist.
+	Get(ctx context.Context, runID string) (RunRecord, error)
+
+	// List returns runs matching the filter, ordered by updated_at DESC.
+	// An empty filter returns every run.
+	List(ctx context.Context, filter RunFilter) ([]RunRecord, error)
+
+	// RecordStage appends a stage execution record. Multiple records can
+	// exist for the same (RunID, Stage) pair across retries; ordering is
+	// preserved by StartedAt.
+	RecordStage(ctx context.Context, record StageRecord) error
+
+	// StageHistory returns every recorded stage execution for a run,
+	// ordered by StartedAt descending (most recent first).
+	StageHistory(ctx context.Context, runID string) ([]StageRecord, error)
+
+	// RecordVerdict appends a gate verdict. Re-dispatched gates produce
+	// multiple verdicts for the same (RunID, Stage, GateIndex) tuple.
+	RecordVerdict(ctx context.Context, verdict Verdict) error
+
+	// GateVerdict returns the most recently recorded verdict for the
+	// given (RunID, Stage, GateIndex). Returns an error wrapping
+	// sql.ErrNoRows when no verdict exists.
+	GateVerdict(ctx context.Context, runID string, stage protocol.Stage, gateIndex int) (Verdict, error)
 }
 
 // NoopRunStore discards all writes and returns empty results.
@@ -40,3 +136,15 @@ type NoopRunStore struct{}
 
 func (n *NoopRunStore) Upsert(context.Context, RunRecord) error     { return nil }
 func (n *NoopRunStore) Active(context.Context) ([]RunRecord, error) { return nil, nil }
+func (n *NoopRunStore) Get(context.Context, string) (RunRecord, error) {
+	return RunRecord{}, ErrRunNotFound
+}
+func (n *NoopRunStore) List(context.Context, RunFilter) ([]RunRecord, error) { return nil, nil }
+func (n *NoopRunStore) RecordStage(context.Context, StageRecord) error       { return nil }
+func (n *NoopRunStore) StageHistory(context.Context, string) ([]StageRecord, error) {
+	return nil, nil
+}
+func (n *NoopRunStore) RecordVerdict(context.Context, Verdict) error { return nil }
+func (n *NoopRunStore) GateVerdict(context.Context, string, protocol.Stage, int) (Verdict, error) {
+	return Verdict{}, ErrVerdictNotFound
+}

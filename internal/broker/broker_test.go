@@ -1519,8 +1519,11 @@ completed:
 }
 
 type mockRunStore struct {
-	mu      sync.Mutex
-	records map[string]RunRecord
+	NoopRunStore // satisfies Get/List/RecordStage/StageHistory/RecordVerdict/GateVerdict
+	mu           sync.Mutex
+	records      map[string]RunRecord
+	stages       []StageRecord
+	verdicts     []Verdict
 }
 
 func (m *mockRunStore) Upsert(_ context.Context, r RunRecord) error {
@@ -1535,6 +1538,20 @@ func (m *mockRunStore) Upsert(_ context.Context, r RunRecord) error {
 
 func (m *mockRunStore) Active(_ context.Context) ([]RunRecord, error) {
 	return nil, nil
+}
+
+func (m *mockRunStore) RecordStage(_ context.Context, s StageRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stages = append(m.stages, s)
+	return nil
+}
+
+func (m *mockRunStore) RecordVerdict(_ context.Context, v Verdict) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.verdicts = append(m.verdicts, v)
+	return nil
 }
 
 func TestRun_ContextCancellation_PersistsCancelledState(t *testing.T) {
