@@ -74,7 +74,7 @@ func TestHistoryModel_RowsPopulated(t *testing.T) {
 	assert.Contains(t, view, "TKT-002", "second ticket id should appear in the table body")
 	assert.Contains(t, view, "refine", "stage name should appear in the table body")
 	assert.Contains(t, view, "running", "state name should appear in the table body")
-	assert.Contains(t, view, "2 runs", "title should advertise the row count")
+	assert.Contains(t, view, "2 of 2", "title should advertise the filtered / total row count")
 }
 
 func TestHistoryModel_EscDismisses(t *testing.T) {
@@ -150,3 +150,127 @@ type testErr string
 func (e testErr) Error() string { return string(e) }
 
 func assertErr(msg string) error { return testErr(msg) }
+
+// TestHistoryModel_FilterByTicket pins the substring-match contract for
+// the ticket filter: entering a query substring narrows the visible set
+// without touching the underlying record slice, so clearing the filter
+// restores every row. Uses the "/" keybind to enter filter mode and
+// types the query character by character — the live-update path that
+// the plan calls out for the "instant" feel.
+func TestHistoryModel_FilterByTicket(t *testing.T) {
+	m := NewHistory(120, 24)
+	records := []broker.RunRecord{
+		fakeRecord("run-aaaaaaaaaaaaaaaa", "TKT-101", protocol.StageRefine, task.StateRunning, 0, time.Hour),
+		fakeRecord("run-bbbbbbbbbbbbbbbb", "TKT-102", protocol.StageReview, task.StateGated, 0, time.Hour),
+		fakeRecord("run-cccccccccccccccc", "BUG-001", protocol.StageImplement, task.StateFailed, 0, time.Hour),
+	}
+	m, _ = m.Update(HistoryFetchedMsg{Runs: records})
+
+	// Enter filter mode.
+	m, _ = m.Update(keyPress('/'))
+	require.True(t, m.filterMode, "pressing / should enter filter mode")
+
+	// Type "TKT" — should match the first two records, not BUG-001.
+	for _, ch := range "TKT" {
+		m, _ = m.Update(keyPress(ch))
+	}
+	assert.Len(t, m.filtered, 2, "substring match should narrow to TKT-101 and TKT-102")
+
+	// Commit with Enter; query should persist after leaving filter mode.
+	m, _ = m.Update(specialKey(tea.KeyEnter))
+	assert.False(t, m.filterMode, "Enter should exit filter mode")
+	assert.Equal(t, "TKT", m.ticketQuery, "committed query should persist")
+	assert.Len(t, m.filtered, 2, "filtered set must survive Enter")
+
+	// Clear filter with c; every record should return.
+	m, _ = m.Update(keyPress('c'))
+	assert.Equal(t, "", m.ticketQuery, "c should clear the ticket query")
+	assert.Len(t, m.filtered, 3, "clearing the filter should restore every record")
+}
+
+// TestHistoryModel_FilterByState cycles through the State filter options
+// and verifies each cycle narrows to the matching records, with the full
+// set returned when the cycle wraps back to the empty (no-filter) slot.
+func TestHistoryModel_FilterByState(t *testing.T) {
+	m := NewHistory(120, 24)
+	records := []broker.RunRecord{
+		fakeRecord("run-a", "TKT-1", protocol.StageRefine, task.StateRunning, 0, time.Hour),
+		fakeRecord("run-b", "TKT-2", protocol.StageRefine, task.StateGated, 0, time.Hour),
+		fakeRecord("run-c", "TKT-3", protocol.StageRefine, task.StateCompleted, 0, time.Hour),
+	}
+	m, _ = m.Update(HistoryFetchedMsg{Runs: records})
+	require.Len(t, m.filtered, 3, "no filter means every record is visible")
+
+	// Advance to StateRunning (first non-empty option).
+	m, _ = m.Update(keyPress('s'))
+	require.Len(t, m.filtered, 1, "state=running should match only one record")
+	assert.Equal(t, task.StateRunning, m.filtered[0].State)
+
+	// Advance to StateGated.
+	m, _ = m.Update(keyPress('s'))
+	require.Len(t, m.filtered, 1)
+	assert.Equal(t, task.StateGated, m.filtered[0].State)
+}
+
+// TestHistoryModel_EscLeavesFilterMode verifies the "escape clears, then
+// closes" convention: a first Esc inside filter mode drops the input
+// focus without dismissing the overlay, so the operator can abandon a
+// search without losing their place.
+func TestHistoryModel_EscLeavesFilterMode(t *testing.T) {
+	m := NewHistory(80, 20)
+	m, _ = m.Update(keyPress('/'))
+	require.True(t, m.filterMode, "pressing / should enter filter mode")
+
+	m, cmd := m.Update(specialKey(tea.KeyEscape))
+	assert.False(t, m.filterMode, "Esc should exit filter mode")
+	assert.Nil(t, cmd, "Esc from filter mode should not dismiss the overlay")
+}
+
+// TestHistoryModel_EnterEmitsRunSelected pins the selection contract:
+// pressing Enter with a non-empty filtered set must emit a RunSelectedMsg
+// with the full (untruncated) RunID of the highlighted row.
+func TestHistoryModel_EnterEmitsRunSelected(t *testing.T) {
+	m := NewHistory(120, 24)
+	longID := "run-1234567890abcdef1234567890abcdef"
+	records := []broker.RunRecord{
+		fakeRecord(longID, "TKT-1", protocol.StageRefine, task.StateRunning, 0, time.Hour),
+	}
+	m, _ = m.Update(HistoryFetchedMsg{Runs: records})
+
+	_, cmd := m.Update(specialKey(tea.KeyEnter))
+	require.NotNil(t, cmd, "Enter should produce a RunSelectedMsg command when rows exist")
+
+	msg := cmd()
+	selected, ok := msg.(RunSelectedMsg)
+	require.True(t, ok, "cmd should produce RunSelectedMsg, got %T", msg)
+	assert.Equal(t, longID, selected.RunID, "selection must carry the full RunID, not the truncated form")
+}
+
+// TestHistoryModel_EnterOnEmptySet guards the defensive path: an Enter
+// press against an empty filtered set must not emit a RunSelectedMsg —
+// there is no row to dereference, and emitting an empty id would trip
+// downstream consumers.
+func TestHistoryModel_EnterOnEmptySet(t *testing.T) {
+	m := NewHistory(80, 20)
+	m, _ = m.Update(HistoryFetchedMsg{Runs: nil})
+
+	_, cmd := m.Update(specialKey(tea.KeyEnter))
+	assert.Nil(t, cmd, "Enter on empty set should not emit a selection command")
+}
+
+// TestHistoryModel_FilterSummaryInTitle verifies the title bar advertises
+// the active filter set so operators can tell at a glance why the table
+// is empty / narrowed — critical when a combined filter is the reason
+// for an unexpectedly small result.
+func TestHistoryModel_FilterSummaryInTitle(t *testing.T) {
+	m := NewHistory(120, 24)
+	records := []broker.RunRecord{
+		fakeRecord("run-a", "TKT-1", protocol.StageRefine, task.StateRunning, 0, time.Hour),
+	}
+	m, _ = m.Update(HistoryFetchedMsg{Runs: records})
+
+	// Apply a state filter; title should now include "state=running".
+	m, _ = m.Update(keyPress('s'))
+	view := m.View()
+	assert.Contains(t, view, "state=running", "title should surface the active state filter")
+}

@@ -7,9 +7,12 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/table"
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
@@ -19,6 +22,36 @@ import (
 // the table cell; the full id still ships in RunSelectedMsg so downstream
 // consumers get the unabridged value.
 const runIDDisplayLen = 8
+
+// stateFilterOptions is the cycle order for the State filter. The first
+// entry ("") means "no state filter" — the overlay starts there, tapping
+// 's' advances to the next option, wrapping back to "" after the last.
+//
+// We hard-code the set (rather than deriving from the observed records)
+// so operators can cycle to a filter even on empty datasets — useful when
+// the first fetch returned nothing and they want to narrow a retry.
+var stateFilterOptions = []task.State{
+	"",
+	task.StateRunning,
+	task.StateGated,
+	task.StateFailed,
+	task.StateCompleted,
+	task.StateCancelled,
+	task.StateQueued,
+	task.StateRouting,
+}
+
+// stageFilterOptions mirrors stateFilterOptions for the Stage axis. Same
+// design rationale: hard-coded so operators can always cycle, even on
+// empty datasets.
+var stageFilterOptions = []protocol.Stage{
+	"",
+	protocol.StageRefine,
+	protocol.StageAnalyze,
+	protocol.StageImplement,
+	protocol.StageReview,
+	protocol.StageCompound,
+}
 
 // HistoryModel displays a tabular list of historical pipeline runs with
 // interactive filtering and selection. It is read-only — the overlay never
@@ -33,6 +66,10 @@ type HistoryModel struct {
 	// We keep it immutable after the initial fetch so filter tweaks can
 	// re-derive the visible set without an additional query.
 	runs []broker.RunRecord
+	// filtered is the subset of runs currently displayed in the table.
+	// Rebuilt whenever a filter changes. Kept on the model so selection
+	// indices can be mapped back to the source record without scanning.
+	filtered []broker.RunRecord
 	// err holds the most recent fetch error, if any. When non-nil the
 	// view renders an error body instead of the table.
 	err error
@@ -41,6 +78,17 @@ type HistoryModel struct {
 	// arrives.
 	loaded bool
 	table  table.Model
+
+	// Interactive filter state. filterMode gates whether the textinput
+	// owns keystrokes; outside of filter mode keys route to table
+	// navigation. ticketQuery is a substring match against TicketID;
+	// stateIdx and stageIdx cycle through the hard-coded option lists.
+	filterMode  bool
+	ticketQuery string
+	ticketInput textinput.Model
+	stateIdx    int
+	stageIdx    int
+
 	width  int
 	height int
 }
@@ -61,10 +109,16 @@ func NewHistory(width, height int) HistoryModel {
 	)
 	t.SetStyles(historyTableStyles())
 
+	ti := textinput.New()
+	ti.Placeholder = "substring match on ticket id"
+	ti.CharLimit = 128
+	ti.SetWidth(tableWidth - 10)
+
 	return HistoryModel{
-		table:  t,
-		width:  width,
-		height: height,
+		table:       t,
+		ticketInput: ti,
+		width:       width,
+		height:      height,
 	}
 }
 
@@ -94,21 +148,34 @@ func (m HistoryModel) Init() tea.Cmd {
 	return nil
 }
 
-// Update handles the fetch result, table navigation, and esc-to-dismiss.
-// The table sub-model is forwarded every key press so j/k/pgup/pgdn/g/G
-// all drive the cursor.
+// Update handles the fetch result, table navigation, filter-mode text
+// input, filter cycling, selection, and esc-to-dismiss.
+//
+// Key routing:
+//
+//   - Esc:     exit filter mode (if active), otherwise dismiss overlay.
+//   - /, f:    enter filter mode — ticket substring search.
+//   - Enter:   exit filter mode (commit query), or select highlighted row.
+//   - s:       cycle state filter (outside filter mode).
+//   - S:       cycle stage filter (outside filter mode).
+//   - others:  textinput (filter mode) or table (normal mode).
 func (m HistoryModel) Update(msg tea.Msg) (HistoryModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case HistoryFetchedMsg:
 		m.runs = msg.Runs
 		m.err = msg.Err
 		m.loaded = true
-		m.refreshRows()
+		m.applyFilters()
 		return m, nil
+
 	case tea.KeyPressMsg:
-		if msg.String() == "esc" {
-			return m, func() tea.Msg { return OverlayDismissMsg{} }
-		}
+		return m.handleKey(msg)
+	}
+
+	if m.filterMode {
+		var cmd tea.Cmd
+		m.ticketInput, cmd = m.ticketInput.Update(msg)
+		return m, cmd
 	}
 
 	var cmd tea.Cmd
@@ -116,14 +183,102 @@ func (m HistoryModel) Update(msg tea.Msg) (HistoryModel, tea.Cmd) {
 	return m, cmd
 }
 
-// View renders the history panel: title, status row (record count or
-// error), the table (or a placeholder when empty), and a hint line.
+// handleKey centralises key-press handling so filter/navigation/selection
+// routing stays in one place. Extracting it keeps Update narrow enough to
+// reason about without deeply nested switches.
+func (m HistoryModel) handleKey(msg tea.KeyPressMsg) (HistoryModel, tea.Cmd) {
+	keyStr := msg.String()
+
+	// Esc exits filter mode without dismissing; a second Esc closes the
+	// overlay. This matches other "escape clears, then closes" conventions.
+	if keyStr == "esc" {
+		if m.filterMode {
+			m.filterMode = false
+			m.ticketInput.Blur()
+			return m, nil
+		}
+		return m, func() tea.Msg { return OverlayDismissMsg{} }
+	}
+
+	// Enter: commit filter (if in filter mode) or select the highlighted
+	// row. Selecting in filter mode would conflict with "press Enter to
+	// dismiss the text input", so we treat Enter as the filter-commit
+	// action whenever the input owns focus.
+	if keyStr == "enter" {
+		if m.filterMode {
+			m.filterMode = false
+			m.ticketInput.Blur()
+			m.ticketQuery = strings.TrimSpace(m.ticketInput.Value())
+			m.applyFilters()
+			return m, nil
+		}
+		return m, m.emitSelection()
+	}
+
+	if m.filterMode {
+		var cmd tea.Cmd
+		m.ticketInput, cmd = m.ticketInput.Update(msg)
+		// The query is live — every keystroke re-derives the visible
+		// rows so the table updates as the operator types.
+		m.ticketQuery = strings.TrimSpace(m.ticketInput.Value())
+		m.applyFilters()
+		return m, cmd
+	}
+
+	switch keyStr {
+	case "/", "f":
+		m.filterMode = true
+		m.ticketInput.SetValue(m.ticketQuery)
+		m.ticketInput.CursorEnd()
+		return m, m.ticketInput.Focus()
+	case "s":
+		m.stateIdx = (m.stateIdx + 1) % len(stateFilterOptions)
+		m.applyFilters()
+		return m, nil
+	case "S":
+		m.stageIdx = (m.stageIdx + 1) % len(stageFilterOptions)
+		m.applyFilters()
+		return m, nil
+	case "c":
+		// Clear every filter in one keystroke. Shortens the common
+		// "back to everything" flow from 3-4 taps to 1.
+		m.ticketQuery = ""
+		m.ticketInput.Reset()
+		m.stateIdx = 0
+		m.stageIdx = 0
+		m.applyFilters()
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.table, cmd = m.table.Update(msg)
+	return m, cmd
+}
+
+// emitSelection returns a tea.Cmd that produces a RunSelectedMsg for the
+// currently-highlighted row, or nil when the table is empty. The full
+// RunID (not the truncated display form) is forwarded so downstream
+// consumers can look up the record.
+func (m HistoryModel) emitSelection() tea.Cmd {
+	cursor := m.table.Cursor()
+	if cursor < 0 || cursor >= len(m.filtered) {
+		return nil
+	}
+	runID := m.filtered[cursor].RunID
+	return func() tea.Msg { return RunSelectedMsg{RunID: runID} }
+}
+
+// View renders the history panel: title + filter-status row, optional
+// filter input, the table (or a placeholder when empty), and a hint line.
 func (m HistoryModel) View() string {
 	var body strings.Builder
 
 	body.WriteString(" Run History")
 	if m.loaded && m.err == nil {
-		fmt.Fprintf(&body, "  (%d runs)", len(m.runs))
+		fmt.Fprintf(&body, "  (%d of %d)", len(m.filtered), len(m.runs))
+	}
+	if summary := m.filterSummary(); summary != "" {
+		fmt.Fprintf(&body, "  %s", summary)
 	}
 	body.WriteString("\n")
 
@@ -134,12 +289,19 @@ func (m HistoryModel) View() string {
 		body.WriteString("\n  Loading...\n")
 	case len(m.runs) == 0:
 		body.WriteString("\n  No runs recorded yet.\n")
+	case len(m.filtered) == 0:
+		body.WriteString("\n  No runs match the current filters.\n")
 	default:
 		body.WriteString(m.table.View())
 		body.WriteString("\n")
 	}
 
-	body.WriteString("\n j/k=scroll  g/G=top/bottom  Esc=close")
+	if m.filterMode {
+		fmt.Fprintf(&body, "\n ticket: %s\n", m.ticketInput.View())
+		body.WriteString(" Enter=apply  Esc=cancel")
+	} else {
+		body.WriteString("\n j/k=scroll  g/G=top/bottom  /=filter  s=state  S=stage  c=clear  Enter=select  Esc=close")
+	}
 
 	return style.PanelBorderStyle.
 		Width(m.width).
@@ -147,16 +309,63 @@ func (m HistoryModel) View() string {
 		Render(body.String())
 }
 
-// refreshRows rebuilds the table row set from m.runs. Separated so Phase 3
-// can reuse the same path when filters are applied (filter → derive visible
-// rows → refreshRows).
-func (m *HistoryModel) refreshRows() {
-	rows := make([]table.Row, 0, len(m.runs))
-	now := time.Now()
+// filterSummary returns a compact "filters: …" string for the title row.
+// Empty when no filter is active so the line doesn't grow needlessly.
+func (m HistoryModel) filterSummary() string {
+	var parts []string
+	if m.ticketQuery != "" {
+		parts = append(parts, "ticket~"+m.ticketQuery)
+	}
+	if s := stateFilterOptions[m.stateIdx]; s != "" {
+		parts = append(parts, "state="+string(s))
+	}
+	if s := stageFilterOptions[m.stageIdx]; s != "" {
+		parts = append(parts, "stage="+string(s))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "filters: " + strings.Join(parts, " ")
+}
+
+// applyFilters walks m.runs and populates m.filtered with every record
+// that matches the active filters, then rebuilds the table rows. Called
+// after every filter change so keystrokes feel instant.
+func (m *HistoryModel) applyFilters() {
+	stateFilter := stateFilterOptions[m.stateIdx]
+	stageFilter := stageFilterOptions[m.stageIdx]
+	query := strings.ToLower(m.ticketQuery)
+
+	filtered := m.filtered[:0]
+	if cap(filtered) < len(m.runs) {
+		filtered = make([]broker.RunRecord, 0, len(m.runs))
+	}
 	for _, r := range m.runs {
+		if query != "" && !strings.Contains(strings.ToLower(r.TicketID), query) {
+			continue
+		}
+		if stateFilter != "" && r.State != stateFilter {
+			continue
+		}
+		if stageFilter != "" && r.Stage != stageFilter {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	m.filtered = filtered
+	m.rebuildRows()
+}
+
+// rebuildRows refreshes the table rows from m.filtered. Kept separate
+// from applyFilters so future callers (e.g. a "sort by column" feature)
+// can re-render without re-filtering.
+func (m *HistoryModel) rebuildRows() {
+	rows := make([]table.Row, 0, len(m.filtered))
+	now := time.Now()
+	for _, r := range m.filtered {
 		rows = append(rows, table.Row{
 			truncate(r.RunID, runIDDisplayLen),
-			truncateTicket(r.TicketID),
+			r.TicketID,
 			string(r.Stage),
 			string(r.State),
 			relativeTime(now, r.UpdatedAt),
@@ -164,6 +373,12 @@ func (m *HistoryModel) refreshRows() {
 		})
 	}
 	m.table.SetRows(rows)
+	// Clamp the cursor: shrinking the row count can leave the highlight
+	// past the end, which the table model tolerates silently but renders
+	// as an invisible selection on Enter.
+	if cursor := m.table.Cursor(); cursor >= len(rows) && len(rows) > 0 {
+		m.table.SetCursor(len(rows) - 1)
+	}
 }
 
 // historyColumns returns the column definitions and computed table width
@@ -249,15 +464,6 @@ func truncate(s string, n int) string {
 		return string(r[:n])
 	}
 	return string(r[:n-1]) + "…"
-}
-
-// truncateTicket returns a reasonable display form for a ticket id. We
-// use the "Ticket" column width indirectly: truncation happens inside
-// the table renderer, so we return the full value. The helper exists so
-// Phase 3 can plug in filter-highlighting without churning the call
-// site.
-func truncateTicket(t string) string {
-	return t
 }
 
 // relativeTime formats an updated-at timestamp relative to now, e.g.

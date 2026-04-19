@@ -854,6 +854,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	// Run selected: dismiss the overlay and surface the selection via a
+	// toast so operators get visible confirmation. A future detail view
+	// will replace the toast; for now the toast keeps the selection
+	// round-trip verifiable end-to-end.
+	case overlay.RunSelectedMsg:
+		m.overlay = nil
+		m.toasts = m.toasts.Add("selected run: "+msg.RunID, toast.SeverityInfo)
+		return m, nil
+
 	// Substrate health heartbeat: kick off a fresh fetch. The next tick is
 	// scheduled from HealthFetchedMsg so a slow fetch never overlaps itself.
 	case HealthTickMsg:
