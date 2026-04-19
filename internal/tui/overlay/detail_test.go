@@ -567,6 +567,144 @@ func TestXHDRRangeFor(t *testing.T) {
 	}
 }
 
+// TestDiagnosticModel_BranchLinkRendered pins the Phase 5 contract
+// that the stage's branch (from X-Honeycomb-Branch) is surfaced as a
+// dedicated line in the rendered entry. Reviewers rely on the branch
+// being obvious — burying it inside the markdown body would make
+// cross-linking to a PR require copy-paste from the article headers.
+func TestDiagnosticModel_BranchLinkRendered(t *testing.T) {
+	m := NewDiagnostic("run-abc", 120, 30)
+	art := protocol.Article{
+		Stage:  protocol.StageImplement,
+		Branch: "honeycomb/run-abc-xyz",
+		Body:   "implementation complete",
+	}
+	entries := []DiagnosticEntry{
+		{
+			Stage:      fakeStage("run-abc", protocol.StageImplement, 0, 0, 1*time.Minute),
+			Article:    art,
+			HasArticle: true,
+		},
+	}
+	m, _ = m.Update(DiagnosticFetchedMsg{Record: DiagnosticRun{
+		Run:     broker.RunRecord{RunID: "run-abc", TicketID: "T"},
+		Entries: entries,
+	}})
+
+	view := m.View()
+	assert.Contains(t, view, "branch:", "branch line should be visible so reviewers can find the PR source")
+	assert.Contains(t, view, "honeycomb/run-abc-xyz", "branch name should be rendered verbatim")
+}
+
+// TestDiagnosticModel_BranchOmittedWhenEmpty asserts the inverse: a
+// stage whose article has no branch set must not render a "branch:"
+// line. An empty branch line would lie about the stage's worktree
+// status — compound/refine stages don't produce branches at all.
+func TestDiagnosticModel_BranchOmittedWhenEmpty(t *testing.T) {
+	m := NewDiagnostic("run-abc", 120, 30)
+	art := protocol.Article{
+		Stage: protocol.StageRefine,
+		Body:  "specification ready",
+	}
+	entries := []DiagnosticEntry{
+		{
+			Stage:      fakeStage("run-abc", protocol.StageRefine, 0, 0, 1*time.Minute),
+			Article:    art,
+			HasArticle: true,
+		},
+	}
+	m, _ = m.Update(DiagnosticFetchedMsg{Record: DiagnosticRun{
+		Run:     broker.RunRecord{RunID: "run-abc", TicketID: "T"},
+		Entries: entries,
+	}})
+
+	view := m.View()
+	assert.NotContains(t, view, "branch:", "no branch header should render when the article lacks a Branch field")
+}
+
+// TestDiagnosticModel_RetryInterleaving models the retry path that
+// motivated the diagnostic viewer: the same stage is dispatched
+// twice, with a gate failure between them, and each retry has its
+// own verdict. The view must preserve chronological order (first
+// attempt, its failure, second attempt, its pass) so the operator
+// can reconstruct the decision chain.
+//
+// Using explicit StartedAt stamps rather than StageHistory's
+// newest-first contract so the test's setup mirrors a real record —
+// the fetcher is what translates the store order into display order.
+func TestDiagnosticModel_RetryInterleaving(t *testing.T) {
+	runID := "run-abc"
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	// Scenario: review stage runs twice. First run fails the gate
+	// (rejected with feedback), broker retries with a fresh worktree,
+	// second run passes.
+	stages := []broker.StageRecord{
+		// Retries get distinct ResultMessageIDs (the broker allocates
+		// a fresh slot per dispatch) and distinct StartedAt values.
+		{RunID: runID, Stage: protocol.StageReview, GateIndex: 0, ResultMessageID: "<review-1@honeycomb.local>", StartedAt: t0.Add(1 * time.Minute)},
+		{RunID: runID, Stage: protocol.StageReview, GateIndex: 0, ResultMessageID: "<review-2@honeycomb.local>", StartedAt: t0.Add(5 * time.Minute)},
+		{RunID: runID, Stage: protocol.StageImplement, GateIndex: 0, ResultMessageID: "<implement-1@honeycomb.local>", StartedAt: t0},
+	}
+
+	entries := make([]DiagnosticEntry, 0, len(stages))
+	for _, s := range stages {
+		entries = append(entries, DiagnosticEntry{Stage: s})
+	}
+	sortEntries(entries)
+
+	// Chronological: implement first, then review attempts 1 and 2 in
+	// order. Distinct ResultMessageIDs keep the two review attempts
+	// from collapsing.
+	require.Len(t, entries, 3)
+	assert.Equal(t, protocol.StageImplement, entries[0].Stage.Stage)
+	assert.Equal(t, protocol.StageReview, entries[1].Stage.Stage)
+	assert.Equal(t, "<review-1@honeycomb.local>", entries[1].Stage.ResultMessageID)
+	assert.Equal(t, protocol.StageReview, entries[2].Stage.Stage)
+	assert.Equal(t, "<review-2@honeycomb.local>", entries[2].Stage.ResultMessageID)
+}
+
+// TestDiagnosticModel_MultiGateSameStage covers the parallel case:
+// a single stage has multiple gates (serial sequence) — each gate
+// dispatch is recorded with its own GateIndex. The viewer should
+// render each as a distinct entry so the operator can see the gate
+// sequence, not just a collapsed single row.
+func TestDiagnosticModel_MultiGateSameStage(t *testing.T) {
+	runID := "run-abc"
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	stages := []broker.StageRecord{
+		{RunID: runID, Stage: protocol.StageReview, GateIndex: 0, ResultMessageID: "<gate-0@honeycomb.local>", StartedAt: t0.Add(1 * time.Minute)},
+		{RunID: runID, Stage: protocol.StageReview, GateIndex: 1, ResultMessageID: "<gate-1@honeycomb.local>", StartedAt: t0.Add(2 * time.Minute)},
+		{RunID: runID, Stage: protocol.StageReview, GateIndex: 2, ResultMessageID: "<gate-2@honeycomb.local>", StartedAt: t0.Add(3 * time.Minute)},
+	}
+
+	entries := make([]DiagnosticEntry, 0, len(stages))
+	for _, s := range stages {
+		entries = append(entries, DiagnosticEntry{Stage: s})
+	}
+	sortEntries(entries)
+
+	require.Len(t, entries, 3)
+	for i, e := range entries {
+		assert.Equal(t, i, e.Stage.GateIndex, "gate index should monotonically increase")
+	}
+
+	// The rendered view should show all three gate blocks — a single
+	// collapsed row would hide the gate sequence, which is exactly
+	// what the viewer exists to surface.
+	m := NewDiagnostic(runID, 120, 40)
+	m, _ = m.Update(DiagnosticFetchedMsg{Record: DiagnosticRun{
+		Run:     broker.RunRecord{RunID: runID, TicketID: "T"},
+		Entries: entries,
+	}})
+
+	view := m.View()
+	assert.Contains(t, view, "gate=0")
+	assert.Contains(t, view, "gate=1")
+	assert.Contains(t, view, "gate=2")
+}
+
 func TestFetchDiagnostic_BuildsEntriesWithVerdicts(t *testing.T) {
 	refine := fakeStage("run-abc", protocol.StageRefine, 0, 0, 10*time.Minute)
 	review := fakeStage("run-abc", protocol.StageReview, 0, 0, 1*time.Minute)
