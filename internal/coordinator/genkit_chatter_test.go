@@ -462,6 +462,118 @@ func TestGenkitChatter_ToolLoop_ProposalAbandonedByReadRound(t *testing.T) {
 		"a proposal that predates a read-only round must not survive into the terminal text turn")
 }
 
+// TestGenkitChatter_ToolLoop_DropsProposalWhenRoundHadToolError guards
+// the tool-error suppression path: when the model emits a valid action
+// proposal and a failing tool call in the same round, the proposal was
+// formed on degraded information and must not surface. The tool error
+// still flows back into history so the model can recover on the next
+// turn — we simply refuse to promote the accompanying proposal into a
+// user-facing confirmation prompt.
+func TestGenkitChatter_ToolLoop_DropsProposalWhenRoundHadToolError(t *testing.T) {
+	action := ai.NewTool("retry_stage", "action tool", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{
+			"action":      "retry_stage",
+			"params":      map[string]any{"stage": "implement"},
+			"description": "retry implement",
+		}, nil
+	})
+	boom := ai.NewTool("boom", "fails", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return nil, errors.New("kaboom")
+	})
+
+	var round atomic.Int32
+	var seenOutputs []any
+	c := newTestChatter(t, 2*time.Second, func(req *ai.ModelRequest) *ai.ModelResponse {
+		switch round.Add(1) {
+		case 1:
+			// Request both tools in a single round. The chatter should
+			// execute both, observe the failure from `boom`, and
+			// suppress the proposal `retry_stage` produced alongside it.
+			return &ai.ModelResponse{
+				Message: &ai.Message{
+					Role: ai.RoleModel,
+					Content: []*ai.Part{
+						ai.NewToolRequestPart(&ai.ToolRequest{Name: "retry_stage", Input: map[string]any{}, Ref: "r1"}),
+						ai.NewToolRequestPart(&ai.ToolRequest{Name: "boom", Input: map[string]any{}, Ref: "r2"}),
+					},
+				},
+			}
+		default:
+			seenOutputs = toolResponseOutputs(req)
+			return textResponse("couldn't complete — something went wrong")
+		}
+	})
+
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "retry implement"}},
+	}, &ToolSet{Tools: []ai.Tool{action, boom}})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, "couldn't complete — something went wrong", resp.Content)
+	assert.Nil(t, resp.ToolProposal,
+		"proposal from a round that also had a tool failure must be suppressed")
+
+	// Both tool outputs must still be threaded back so the model can
+	// reason about recovery — suppression is a chatter-side concern,
+	// not a redaction from the conversation history.
+	require.Len(t, seenOutputs, 2, "both tool outputs must reach the model")
+	var sawError bool
+	for _, out := range seenOutputs {
+		if m, ok := out.(map[string]any); ok {
+			if msg, ok := m["error"].(string); ok && msg != "" {
+				sawError = true
+			}
+		}
+	}
+	assert.True(t, sawError, "failing tool's error envelope must still appear in history")
+}
+
+// TestGenkitChatter_ToolLoop_DropsProposalOnEmptyTerminalText guards the
+// terminal synthesis check: when the model carries a proposal forward
+// from the previous round but produces a blank text turn, the proposal
+// must not surface. Whitespace-only output counts as blank — a
+// confirmation prompt with no rationale is worse than none at all.
+func TestGenkitChatter_ToolLoop_DropsProposalOnEmptyTerminalText(t *testing.T) {
+	action := ai.NewTool("retry_stage", "action tool", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{
+			"action":      "retry_stage",
+			"params":      map[string]any{"stage": "implement"},
+			"description": "retry implement",
+		}, nil
+	})
+
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"empty string", ""},
+		{"whitespace only", "   \n\t  "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var round atomic.Int32
+			c := newTestChatter(t, 2*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
+				switch round.Add(1) {
+				case 1:
+					return toolRequestResponse("retry_stage", map[string]any{})
+				default:
+					return textResponse(tc.text)
+				}
+			})
+
+			resp, err := c.Chat(context.Background(), ChatRequest{
+				Messages: []ChatMessage{{Role: "user", Content: "retry implement"}},
+			}, &ToolSet{Tools: []ai.Tool{action}})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Empty(t, resp.Content,
+				"terminal text must be returned trimmed (empty here)")
+			assert.Nil(t, resp.ToolProposal,
+				"a proposal with no user-facing rationale must not surface")
+		})
+	}
+}
+
 // TestExtractToolProposal directly exercises the extractor so contract
 // drift (missing field, wrong types) shows up without needing to spin up
 // a full Chat round.
