@@ -33,6 +33,7 @@ prompt = ".honeycomb/prompts/implement.md"
 runner = "claude"
 on_success = "review"
 worktree = true
+max_retries = 5
 
 [stages.review]
 description = "Code review"
