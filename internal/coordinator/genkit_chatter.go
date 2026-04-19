@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -11,7 +12,16 @@ import (
 	"github.com/firebase/genkit/go/genkit"
 )
 
-const toolProposalPrefix = "TOOL_PROPOSAL: "
+const (
+	toolProposalPrefix = "TOOL_PROPOSAL: "
+	// maxToolRounds caps the number of generate/tool-call iterations per
+	// chat turn. Beyond this we refuse to keep calling tools to stop a
+	// malfunctioning model from looping.
+	maxToolRounds = 5
+	// toolCallTimeout bounds each individual tool invocation, separately
+	// from the overall chat timeout.
+	toolCallTimeout = 5 * time.Second
+)
 
 // GenkitChatter implements Chatter using Firebase Genkit.
 type GenkitChatter struct {
@@ -32,7 +42,13 @@ func NewGenkitChatter(g *genkit.Genkit, model string, timeout time.Duration, pro
 }
 
 // Chat sends the conversation to the LLM and returns the response.
-func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+//
+// When one or more ToolSets are supplied, their tools are registered with
+// the model and any tool_call responses are executed locally. The loop
+// continues — up to maxToolRounds — until the model produces a final text
+// response. Tool errors are fed back to the model as structured output so
+// it can recover rather than aborting the whole turn.
+func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*ToolSet) (*ChatResponse, error) {
 	systemPrompt, err := LoadChatPrompt(c.promptPath)
 	if err != nil {
 		return nil, fmt.Errorf("chatter load prompt: %w", err)
@@ -43,49 +59,139 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest) (*ChatRespons
 		systemPrompt += "\n\n" + pctx
 	}
 
-	// Build conversation history as Genkit messages (all except the last user message).
-	// The last user message becomes the prompt via WithPromptFn.
-	var history []*ai.Message
-	var lastUserMsg string
-	for i, m := range req.Messages {
-		if m.Role == "user" && i == len(req.Messages)-1 {
-			lastUserMsg = m.Content
-			continue
-		}
+	// Build initial message history. All request messages (including the
+	// final user turn) go into the conversation; additional tool-request
+	// and tool-response messages are appended as the loop progresses.
+	messages := make([]*ai.Message, 0, len(req.Messages))
+	haveUser := false
+	for _, m := range req.Messages {
 		switch m.Role {
 		case "user":
-			history = append(history, ai.NewUserTextMessage(m.Content))
+			messages = append(messages, ai.NewUserTextMessage(m.Content))
+			haveUser = true
 		case "coordinator":
-			history = append(history, ai.NewModelTextMessage(m.Content))
+			messages = append(messages, ai.NewModelTextMessage(m.Content))
 		}
 	}
-
-	if lastUserMsg == "" {
+	if !haveUser {
 		return nil, fmt.Errorf("chatter: no user message in request")
 	}
 
+	// Collect available tools across all supplied ToolSets, indexed by name.
+	toolsByName := make(map[string]ai.Tool)
+	var toolRefs []ai.ToolRef
+	for _, ts := range toolSets {
+		if ts == nil {
+			continue
+		}
+		for _, t := range ts.Tools {
+			if t == nil {
+				continue
+			}
+			toolsByName[t.Name()] = t
+			toolRefs = append(toolRefs, t)
+		}
+	}
+
+	// Overall chat timeout bounds all generate calls + tool executions.
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	opts := []ai.GenerateOption{
-		ai.WithSystemFn(func(_ context.Context, _ any) (string, error) {
-			return systemPrompt, nil
-		}),
-		ai.WithPromptFn(func(_ context.Context, _ any) (string, error) {
-			return lastUserMsg, nil
-		}),
-		ai.WithModelName(c.model),
-	}
-	if len(history) > 0 {
-		opts = append(opts, ai.WithMessages(history...))
+	for range maxToolRounds {
+		opts := []ai.GenerateOption{
+			ai.WithSystemFn(func(_ context.Context, _ any) (string, error) {
+				return systemPrompt, nil
+			}),
+			ai.WithMessages(messages...),
+			ai.WithModelName(c.model),
+		}
+		if len(toolRefs) > 0 {
+			opts = append(opts,
+				ai.WithTools(toolRefs...),
+				ai.WithReturnToolRequests(true),
+			)
+		}
+
+		resp, err := genkit.Generate(ctx, c.g, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("chatter generate: %w", err)
+		}
+
+		toolReqs := resp.ToolRequests()
+		if len(toolReqs) == 0 {
+			return parseChatResponse(resp.Text()), nil
+		}
+
+		// Preserve the model's tool-request message in history so the next
+		// round has matching request/response pairs.
+		if resp.Message != nil {
+			messages = append(messages, resp.Message)
+		}
+
+		// Execute each requested tool and collect response parts.
+		toolResponseParts := make([]*ai.Part, 0, len(toolReqs))
+		for _, tr := range toolReqs {
+			// Log tool name at INFO for observability; tool payloads may
+			// contain file contents, ticket text, or other sensitive data
+			// so raw inputs go to DEBUG only.
+			slog.Info("coordinator tool invocation", "tool", tr.Name)
+			slog.Debug("coordinator tool input",
+				"tool", tr.Name,
+				"input", tr.Input,
+			)
+			output := runCoordinatorTool(ctx, toolsByName, tr)
+			toolResponseParts = append(toolResponseParts, ai.NewToolResponsePart(&ai.ToolResponse{
+				Name:   tr.Name,
+				Ref:    tr.Ref,
+				Output: output,
+			}))
+		}
+
+		messages = append(messages, &ai.Message{
+			Role:    ai.RoleTool,
+			Content: toolResponseParts,
+		})
 	}
 
-	resp, err := genkit.Generate(ctx, c.g, opts...)
+	return nil, fmt.Errorf("chatter: exceeded max tool-call rounds (%d)", maxToolRounds)
+}
+
+// runCoordinatorTool dispatches a single tool request, applying the per-call
+// timeout and translating any error into structured output the model can
+// reason about on the next turn.
+func runCoordinatorTool(ctx context.Context, tools map[string]ai.Tool, tr *ai.ToolRequest) any {
+	tool, ok := tools[tr.Name]
+	if !ok {
+		msg := fmt.Sprintf("unknown tool %q", tr.Name)
+		slog.Error("coordinator tool error",
+			"tool", tr.Name,
+			"err", msg,
+		)
+		return map[string]any{"error": msg}
+	}
+
+	toolCtx, cancel := context.WithTimeout(ctx, toolCallTimeout)
+	defer cancel()
+
+	result, err := tool.RunRaw(toolCtx, tr.Input)
 	if err != nil {
-		return nil, fmt.Errorf("chatter generate: %w", err)
+		slog.Error("coordinator tool error",
+			"tool", tr.Name,
+			"err", err.Error(),
+		)
+		// Feed the failure back to the model so it can recover instead of
+		// aborting the whole chat turn.
+		return map[string]any{"error": err.Error()}
 	}
 
-	return parseChatResponse(resp.Text()), nil
+	// Tool name at INFO, raw result at DEBUG — outputs may contain
+	// sensitive payloads (file contents, issue text, etc).
+	slog.Info("coordinator tool result", "tool", tr.Name)
+	slog.Debug("coordinator tool output",
+		"tool", tr.Name,
+		"output", result,
+	)
+	return result
 }
 
 // parseChatResponse extracts the text content and optional tool proposal

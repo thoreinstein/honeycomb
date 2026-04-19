@@ -12,9 +12,17 @@ import (
 
 func TestNoopChatter_ReturnsErrNoCoordinator(t *testing.T) {
 	c := &NoopChatter{}
-	resp, err := c.Chat(context.Background(), ChatRequest{
+	req := ChatRequest{
 		Messages: []ChatMessage{{Role: "user", Content: "hello"}},
-	})
+	}
+
+	// Without a ToolSet.
+	resp, err := c.Chat(context.Background(), req)
+	require.ErrorIs(t, err, ErrNoCoordinator)
+	assert.Nil(t, resp)
+
+	// With an (unused) ToolSet to exercise the variadic parameter.
+	resp, err = c.Chat(context.Background(), req, &ToolSet{})
 	require.ErrorIs(t, err, ErrNoCoordinator)
 	assert.Nil(t, resp)
 }
