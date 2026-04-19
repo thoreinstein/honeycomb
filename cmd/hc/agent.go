@@ -144,10 +144,26 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 
 		if assignment.Verbose {
 			// Capture combined stdout/stderr for verbose article.
+			// buildAgentCommand wires cmd.Stderr to os.Stderr for live
+			// pass-through; CombinedOutput requires it to be nil so it can
+			// install its own buffer. Clearing it is the whole trade-off of
+			// verbose capture — we lose real-time stderr streaming in
+			// exchange for a persisted artifact.
+			cmd.Stderr = nil
 			out, cerr := cmd.CombinedOutput()
 			verboseOutput = string(out)
 			if cerr != nil {
-				postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error()+"\n\nOutput:\n"+verboseOutput, protocol.StatusFailed) //nolint:errcheck
+				// Failure is the case verbose capture is most useful for,
+				// so emit the verbose article even when the runner died.
+				// The primary failure article carries only the error; the
+				// raw output lives in the linked verbose article.
+				postResult(nntpAddr, ircAddr, resultID, runID, ticketID, stage, repo, parentMsgID, branch, model, "Stage failed: "+cerr.Error(), protocol.StatusFailed) //nolint:errcheck
+				if strings.TrimSpace(verboseOutput) != "" {
+					verboseID := protocol.NewMessageID()
+					if verr := postVerbose(nntpAddr, verboseID, runID, ticketID, stage, repo, resultID, branch, model, verboseOutput); verr != nil {
+						fmt.Fprintf(os.Stderr, "warning: failed to post verbose output: %v\n", verr)
+					}
+				}
 				return fmt.Errorf("runner %s: %w", runner, cerr)
 			}
 			output = stripHookNoise(verboseOutput)
