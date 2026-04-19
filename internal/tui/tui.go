@@ -190,6 +190,7 @@ type Model struct {
 	pendingProposal   *coordinator.ToolProposal    // held during action confirmation
 	activeBroker      *pipelineActions             // action callbacks from current pipeline run
 	pipelineState     *coordinator.PipelineContext // pipeline state for coordinator, independent of UI panel
+	cancelInFlight    bool                         // true between cancel_pipeline confirmation and the background runPipelineCmd settling; suppresses the duplicate "complete"/"failed" toast
 	statusbar         statusbar.Model              // persistent bottom status row
 	coordinatorModel  string                       // coordinator model name surfaced in the status bar
 	gateActionPending bool                         // single-flight guard for approve/reject dispatch
@@ -1018,6 +1019,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeBroker = nil
 		m.pendingProposal = nil
 		m.pipelineState = nil
+		// Operator-initiated cancel already unwound state and toasted
+		// "pipeline cancelled" — the broker's follow-up complete/error
+		// signal is just the goroutine settling, not a new outcome.
+		// Swallow the second toast so the user sees one lifecycle event.
+		if m.cancelInFlight {
+			m.cancelInFlight = false
+			return m, nil
+		}
 		// Completion goes to the toast system (Info severity) instead of
 		// chat; operators get a transient cue without the chat history
 		// accumulating one line per pipeline run.
@@ -1032,6 +1041,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeBroker = nil
 		m.pendingProposal = nil
 		m.pipelineState = nil
+		// See PipelineCompleteMsg — same suppression for the error path,
+		// since broker.Run may surface ctx.Err() as an error after a
+		// user-initiated cancel.
+		if m.cancelInFlight {
+			m.cancelInFlight = false
+			return m, nil
+		}
 		// Failures get Error severity so operators have the longer 30s
 		// TTL to read the message before it dismisses — pipeline errors
 		// are typically the cue to decide whether to retry or abandon.
@@ -1056,6 +1072,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.activeBroker = nil
 			m.pendingProposal = nil
 			m.pipelineState = nil
+			// Mark the follow-up PipelineCompleteMsg/PipelineErrorMsg as
+			// stale so its toast (which would duplicate this one) is
+			// dropped when the background runPipelineCmd finishes
+			// unwinding.
+			m.cancelInFlight = true
 			// Info severity matches PipelineCompleteMsg — cancellation is
 			// an expected lifecycle event, not a failure.
 			m.toasts = m.toasts.Add("pipeline cancelled", toast.SeverityInfo)

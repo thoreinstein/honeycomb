@@ -489,9 +489,12 @@ func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
 // proposal — matching the semantics of a read tool from the model's point
 // of view.
 //
-// Action tool handlers always succeed: they perform no I/O and cannot
-// fail. The standard error envelope (`{"error": ...}`) is reserved for
-// read-tool failures.
+// Action tool handlers perform no I/O, but they can still reject invalid
+// inputs (for example, empty or whitespace-only required arguments). On
+// success they return the proposal payload shown above; on validation
+// failure they return the standard error envelope (`{"error": ...}`),
+// which the chatter surfaces to the model so it can apologise and retry
+// or ask the user for the missing value.
 
 // proposal builds the standard proposal payload for an action tool. The
 // action/params/description triple mirrors the coordinator.ToolProposal
@@ -520,6 +523,9 @@ func defineRetryStage(g *genkit.Genkit) ai.Tool {
 		"Propose retrying a specific pipeline stage. Requires user confirmation before the retry executes.",
 		func(_ *ai.ToolContext, in *retryStageInput) (any, error) {
 			stage := strings.TrimSpace(in.Stage)
+			if stage == "" {
+				return errMsg("retry_stage: stage is required"), nil
+			}
 			return proposal(
 				"retry_stage",
 				fmt.Sprintf("Retry the %s stage", stage),
@@ -540,6 +546,9 @@ func defineReroute(g *genkit.Genkit) ai.Tool {
 		"Propose rerouting the pipeline to a different stage. Requires user confirmation before the reroute executes.",
 		func(_ *ai.ToolContext, in *rerouteInput) (any, error) {
 			stage := strings.TrimSpace(in.Stage)
+			if stage == "" {
+				return errMsg("reroute: stage is required"), nil
+			}
 			return proposal(
 				"reroute",
 				fmt.Sprintf("Reroute to the %s stage", stage),
@@ -611,6 +620,9 @@ func defineStartPipeline(g *genkit.Genkit) ai.Tool {
 		"Propose starting a new pipeline run for a ticket. Requires user confirmation before the pipeline starts.",
 		func(_ *ai.ToolContext, in *startPipelineInput) (any, error) {
 			ticket := strings.TrimSpace(in.TicketID)
+			if ticket == "" {
+				return errMsg("start_pipeline: ticket_id is required"), nil
+			}
 			return proposal(
 				"start_pipeline",
 				fmt.Sprintf("Start a pipeline for ticket %s", ticket),

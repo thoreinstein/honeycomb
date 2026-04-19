@@ -759,6 +759,69 @@ func TestStartPipeline_Proposal(t *testing.T) {
 	assert.Contains(t, got.Description, "TICKET-123")
 }
 
+// TestActionTools_RejectEmptyRequiredArgs pins input validation for the
+// three action tools that carry required arguments. Without this guard
+// the coordinator could emit a proposal with an empty stage / ticket,
+// the user would see a meaningless confirmation ("Retry the  stage"),
+// and the TUI would fail on execution — better UX is to fail fast here
+// via the standard error envelope so the model can apologise or re-ask.
+//
+// Each sub-test initialises its own genkit instance because Genkit's
+// registry panics when the same tool name is registered twice against
+// the same instance.
+func TestActionTools_RejectEmptyRequiredArgs(t *testing.T) {
+	cases := []struct {
+		name    string
+		run     func(g *genkit.Genkit, ctx context.Context) (any, error)
+		wantMsg string
+	}{
+		{
+			name: "retry_stage empty",
+			run: func(g *genkit.Genkit, ctx context.Context) (any, error) {
+				return defineRetryStage(g).RunRaw(ctx, retryStageInput{Stage: ""})
+			},
+			wantMsg: "retry_stage: stage is required",
+		},
+		{
+			name: "retry_stage whitespace",
+			run: func(g *genkit.Genkit, ctx context.Context) (any, error) {
+				return defineRetryStage(g).RunRaw(ctx, retryStageInput{Stage: "   "})
+			},
+			wantMsg: "retry_stage: stage is required",
+		},
+		{
+			name: "reroute empty",
+			run: func(g *genkit.Genkit, ctx context.Context) (any, error) {
+				return defineReroute(g).RunRaw(ctx, rerouteInput{Stage: ""})
+			},
+			wantMsg: "reroute: stage is required",
+		},
+		{
+			name: "start_pipeline empty",
+			run: func(g *genkit.Genkit, ctx context.Context) (any, error) {
+				return defineStartPipeline(g).RunRaw(ctx, startPipelineInput{TicketID: ""})
+			},
+			wantMsg: "start_pipeline: ticket_id is required",
+		},
+		{
+			name: "start_pipeline whitespace",
+			run: func(g *genkit.Genkit, ctx context.Context) (any, error) {
+				return defineStartPipeline(g).RunRaw(ctx, startPipelineInput{TicketID: "\t "})
+			},
+			wantMsg: "start_pipeline: ticket_id is required",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			g := genkit.Init(ctx)
+			res, err := tc.run(g, ctx)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMsg, assertErrorEnvelope(t, res))
+		})
+	}
+}
+
 // TestRegister_ActionToolsPresent locks in that the Register factory
 // wires every action tool into the returned ToolSet by name. A missing
 // action would silently strip the coordinator's ability to propose that

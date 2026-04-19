@@ -1318,6 +1318,69 @@ func TestPipelineCancelRequestedMsg_NoPipelineRunning(t *testing.T) {
 		"no toast should fire when the cancellation was a no-op against an idle pipeline")
 }
 
+// TestPipelineCancelRequestedMsg_SuppressesFollowUpCompleteToast guards
+// against a UX wart: after the operator confirms cancel_pipeline, the
+// background runPipelineCmd goroutine will still emit a
+// PipelineCompleteMsg (broker.Run typically returns nil when its ctx is
+// cancelled). Without suppression the operator sees two back-to-back
+// toasts — "pipeline cancelled" then "pipeline complete for …" — which
+// reads as contradictory noise. The cancel path sets cancelInFlight so
+// the follow-up complete handler eats its toast.
+func TestPipelineCancelRequestedMsg_SuppressesFollowUpCompleteToast(t *testing.T) {
+	m := sizeModel(New())
+	m.cancelRun = func() {}
+	m.activeBroker = &pipelineActions{taskID: "run-abc"}
+	m.pipelineState = &coordinator.PipelineContext{TaskID: "run-abc"}
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(), IsLoading: true,
+		LoadingText: "Executing: Cancel the running pipeline...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+
+	next, _ := m.Update(PipelineCancelRequestedMsg{})
+	m = asModel(t, next)
+	toastsAfterCancel := m.toasts.Count()
+	require.True(t, m.cancelInFlight,
+		"cancel handler must set cancelInFlight so the follow-up complete is suppressed")
+
+	// Goroutine unwinds with nil error — normal for a context-cancelled run.
+	next, _ = m.Update(PipelineCompleteMsg{TaskID: "run-abc", TicketID: "ticket-abc"})
+	m = asModel(t, next)
+
+	assert.Equal(t, toastsAfterCancel, m.toasts.Count(),
+		"follow-up PipelineCompleteMsg must not add a second toast after a cancel")
+	assert.False(t, m.cancelInFlight,
+		"cancelInFlight must reset once the follow-up message has been swallowed")
+}
+
+// TestPipelineCancelRequestedMsg_SuppressesFollowUpErrorToast is the
+// error-path counterpart — broker.Run can surface ctx.Err() as an error
+// depending on where in the event loop the cancellation lands, so the
+// same suppression needs to apply.
+func TestPipelineCancelRequestedMsg_SuppressesFollowUpErrorToast(t *testing.T) {
+	m := sizeModel(New())
+	m.cancelRun = func() {}
+	m.activeBroker = &pipelineActions{taskID: "run-abc"}
+	m.pipelineState = &coordinator.PipelineContext{TaskID: "run-abc"}
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(), IsLoading: true,
+		LoadingText: "Executing: Cancel the running pipeline...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+
+	next, _ := m.Update(PipelineCancelRequestedMsg{})
+	m = asModel(t, next)
+	toastsAfterCancel := m.toasts.Count()
+
+	next, _ = m.Update(PipelineErrorMsg{TicketID: "ticket-abc", Err: context.Canceled})
+	m = asModel(t, next)
+
+	assert.Equal(t, toastsAfterCancel, m.toasts.Count(),
+		"follow-up PipelineErrorMsg must not add a second toast after a cancel")
+	assert.False(t, m.cancelInFlight,
+		"cancelInFlight must reset once the follow-up message has been swallowed")
+}
+
 // TestPipelineStartRequestedMsg_DelegatesToRunCommand pins the
 // start_pipeline Update handler: it forwards the ticket id to the
 // /run setup path verbatim and — crucially — does NOT touch the
