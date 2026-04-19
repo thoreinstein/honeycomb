@@ -482,18 +482,34 @@ func formatTimestamp(t time.Time) string {
 // recent first); the diagnostic view wants the opposite — the natural
 // reading order is chronological, top to bottom — so we reverse in
 // place. Ties on StartedAt fall back to (Stage, GateIndex) for stable
-// output: multiple stages stamped in the same second (common during
-// tests) still render deterministically.
+// output across different stages stamped in the same second; two
+// retries within the same (Stage, GateIndex) bucket resolve via
+// EndedAt (serial dispatches: dispatch N ends before dispatch N+1
+// starts), so the operator sees attempts in the same order the
+// verdict binder in bindVerdictsToStages walks them.
 func sortEntries(entries []DiagnosticEntry) {
 	sort.SliceStable(entries, func(i, j int) bool {
-		ti, tj := entries[i].Stage.StartedAt, entries[j].Stage.StartedAt
-		if !ti.Equal(tj) {
-			return ti.Before(tj)
+		a, b := entries[i].Stage, entries[j].Stage
+		if !a.StartedAt.Equal(b.StartedAt) {
+			return a.StartedAt.Before(b.StartedAt)
 		}
-		if entries[i].Stage.Stage != entries[j].Stage.Stage {
-			return string(entries[i].Stage.Stage) < string(entries[j].Stage.Stage)
+		if a.Stage != b.Stage {
+			return string(a.Stage) < string(b.Stage)
 		}
-		return entries[i].Stage.GateIndex < entries[j].Stage.GateIndex
+		if a.GateIndex != b.GateIndex {
+			return a.GateIndex < b.GateIndex
+		}
+		// Same (Stage, GateIndex, StartedAt) — two retries collapsed by
+		// timestamp precision. EndedAt disambiguates: completed before
+		// in-flight, and among completed the earlier EndedAt came first.
+		az, bz := a.EndedAt.IsZero(), b.EndedAt.IsZero()
+		if az != bz {
+			return !az
+		}
+		if !az {
+			return a.EndedAt.Before(b.EndedAt)
+		}
+		return false
 	})
 }
 
@@ -656,10 +672,36 @@ func bindVerdictsToStages(stages []broker.StageRecord, verdicts []broker.Verdict
 	// Walk stages in chronological dispatch order so the i-th dispatch
 	// gets the i-th verdict. StageHistory returns newest-first, so we
 	// copy-and-sort rather than mutate the caller's slice.
+	//
+	// Tiebreaker: within a (Stage, GateIndex) bucket, dispatches are
+	// strictly serial — dispatch N must end before dispatch N+1 starts.
+	// Timestamps are persisted at second precision, so two retries that
+	// complete fast can share StartedAt; without a tiebreaker the
+	// stable sort would preserve StageHistory's newest-first order and
+	// bind the wrong verdict to the wrong retry. EndedAt is the
+	// invariant-backed disambiguator:
+	//   - completed-vs-in-flight: zero EndedAt means the dispatch is
+	//     still running, which must be the latest in its bucket.
+	//   - both completed: earlier EndedAt = earlier dispatch.
+	//   - both in-flight (both zero): ambiguous and should not occur
+	//     for a serial bucket; leave stable order and let the data
+	//     speak for itself.
 	chrono := make([]broker.StageRecord, len(stages))
 	copy(chrono, stages)
 	sort.SliceStable(chrono, func(i, j int) bool {
-		return chrono[i].StartedAt.Before(chrono[j].StartedAt)
+		a, b := chrono[i], chrono[j]
+		if !a.StartedAt.Equal(b.StartedAt) {
+			return a.StartedAt.Before(b.StartedAt)
+		}
+		az, bz := a.EndedAt.IsZero(), b.EndedAt.IsZero()
+		if az != bz {
+			// Completed (non-zero) sorts before in-flight (zero).
+			return !az
+		}
+		if !az {
+			return a.EndedAt.Before(b.EndedAt)
+		}
+		return false
 	})
 
 	out := make(map[string]broker.Verdict, len(stages))

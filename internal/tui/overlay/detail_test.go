@@ -1024,3 +1024,133 @@ func TestBindVerdictsToStages_MoreVerdictsThanStages(t *testing.T) {
 	assert.Equal(t, "PASS", v.Result, "the first verdict chronologically must bind to the sole dispatch")
 	assert.Equal(t, "first", v.Rationale, "orphan verdict must not overwrite the bound one")
 }
+
+// TestBindVerdictsToStages_SameStartedAtTie covers the precision-loss
+// edge reported during code review: two retries in the same
+// (Stage, GateIndex) bucket whose StartedAt values collapse to the
+// same instant (second-granular persistence, fast retries). Without a
+// stable tiebreaker the binder would inherit StageHistory's
+// newest-first order and attach the first verdict to the second
+// retry, which is the exact class of misbinding the retry-aware
+// binder exists to prevent.
+//
+// EndedAt is the natural tiebreaker: same-bucket dispatches are
+// strictly serial, so the earlier-ended dispatch came first.
+func TestBindVerdictsToStages_SameStartedAtTie(t *testing.T) {
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	// Both retries share StartedAt (precision-loss scenario). The
+	// first retry ends at t0+5s; the second ends at t0+15s. Emulate
+	// the StageHistory newest-first contract by putting the second
+	// retry first in the slice — that's what a real caller hands us.
+	first := broker.StageRecord{
+		Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<review-1@honeycomb.local>",
+		StartedAt:       t0,
+		EndedAt:         t0.Add(5 * time.Second),
+	}
+	second := broker.StageRecord{
+		Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<review-2@honeycomb.local>",
+		StartedAt:       t0,
+		EndedAt:         t0.Add(15 * time.Second),
+	}
+	stages := []broker.StageRecord{second, first} // newest-first, per StageHistory
+
+	verdicts := []broker.Verdict{
+		{Stage: protocol.StageReview, GateIndex: 0, Result: "FAIL",
+			Rationale: "first-fail", RecordedAt: t0.Add(6 * time.Second)},
+		{Stage: protocol.StageReview, GateIndex: 0, Result: "PASS",
+			Rationale: "second-pass", RecordedAt: t0.Add(16 * time.Second)},
+	}
+
+	out := bindVerdictsToStages(stages, verdicts)
+	require.Len(t, out, 2, "each retry should bind its own verdict")
+
+	v1, ok := out["<review-1@honeycomb.local>"]
+	require.True(t, ok, "first retry must appear in the binding map")
+	assert.Equal(t, "FAIL", v1.Result,
+		"the first verdict (chronological) must bind to the first retry — "+
+			"binder must not inherit StageHistory's newest-first order on StartedAt ties")
+	assert.Equal(t, "first-fail", v1.Rationale)
+
+	v2, ok := out["<review-2@honeycomb.local>"]
+	require.True(t, ok, "second retry must appear in the binding map")
+	assert.Equal(t, "PASS", v2.Result, "the second verdict must bind to the second retry")
+	assert.Equal(t, "second-pass", v2.Rationale)
+}
+
+// TestBindVerdictsToStages_SameStartedAt_InFlightRetry covers the
+// related case where the later retry is still running (EndedAt zero)
+// while the earlier retry has completed. The completed dispatch must
+// sort before the in-flight one so its verdict (the only one
+// recorded so far) binds to the right attempt.
+func TestBindVerdictsToStages_SameStartedAt_InFlightRetry(t *testing.T) {
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	completed := broker.StageRecord{
+		Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<review-1@honeycomb.local>",
+		StartedAt:       t0,
+		EndedAt:         t0.Add(5 * time.Second),
+	}
+	inFlight := broker.StageRecord{
+		Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<review-2@honeycomb.local>",
+		StartedAt:       t0,
+		// EndedAt zero — dispatch is still running.
+	}
+	// StageHistory newest-first: in-flight row came in after the
+	// completed one, so it sorts first in the raw slice.
+	stages := []broker.StageRecord{inFlight, completed}
+
+	verdicts := []broker.Verdict{
+		{Stage: protocol.StageReview, GateIndex: 0, Result: "FAIL",
+			Rationale: "first-fail", RecordedAt: t0.Add(6 * time.Second)},
+	}
+
+	out := bindVerdictsToStages(stages, verdicts)
+	require.Len(t, out, 1, "only the completed retry should have bound a verdict")
+
+	v1, ok := out["<review-1@honeycomb.local>"]
+	require.True(t, ok,
+		"the completed retry (not the in-flight one) must be the verdict holder")
+	assert.Equal(t, "FAIL", v1.Result)
+	assert.Equal(t, "first-fail", v1.Rationale)
+
+	_, inFlightBound := out["<review-2@honeycomb.local>"]
+	assert.False(t, inFlightBound,
+		"in-flight retry must not receive the earlier retry's verdict")
+}
+
+// TestSortEntries_SameStartedAtRetry mirrors the binder test for the
+// display-ordering path. Two retries that collapse on StartedAt must
+// render in dispatch order (earlier EndedAt first) so the operator
+// sees attempts top-to-bottom in the same order the verdict binder
+// walks them — otherwise verdicts would appear "out of order" in the
+// viewer even though they are correctly bound.
+func TestSortEntries_SameStartedAtRetry(t *testing.T) {
+	t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	first := DiagnosticEntry{Stage: broker.StageRecord{
+		Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<review-1@honeycomb.local>",
+		StartedAt:       t0,
+		EndedAt:         t0.Add(5 * time.Second),
+	}}
+	second := DiagnosticEntry{Stage: broker.StageRecord{
+		Stage: protocol.StageReview, GateIndex: 0,
+		ResultMessageID: "<review-2@honeycomb.local>",
+		StartedAt:       t0,
+		EndedAt:         t0.Add(15 * time.Second),
+	}}
+	// Newest-first input, per StageHistory.
+	entries := []DiagnosticEntry{second, first}
+	sortEntries(entries)
+
+	require.Len(t, entries, 2)
+	assert.Equal(t, "<review-1@honeycomb.local>", entries[0].Stage.ResultMessageID,
+		"earlier-ended retry should render first")
+	assert.Equal(t, "<review-2@honeycomb.local>", entries[1].Stage.ResultMessageID,
+		"later-ended retry should render second")
+}
