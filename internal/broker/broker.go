@@ -74,10 +74,12 @@ type RouteEvaluator interface {
 	Evaluate(stage protocol.Stage, exitCode int) (target protocol.Stage, reason string, matched bool)
 }
 
-// SubstrateConfig holds substrate connection addresses for stage env vars.
+// SubstrateConfig holds substrate-scoped settings the broker derives
+// newsgroup names from when posting stage and gate articles. Only the
+// repo is required; stage processes resolve their own NNTP address via
+// config cascade, not through the broker.
 type SubstrateConfig struct {
-	NNTPAddr string
-	Repo     string
+	Repo string
 }
 
 // Broker is the core event loop that wires the task state machine to the
@@ -101,7 +103,7 @@ type Broker struct {
 	worktreeStages  map[protocol.Stage]bool              // stages with worktree = true
 	worktreeMgr     *worktree.Manager                    // optional worktree manager
 	worktrees       map[string]string                    // taskID → worktree branch (for cleanup)
-	substrateConfig SubstrateConfig                      // substrate connection addresses for stage env vars
+	substrateConfig SubstrateConfig                      // repo scope for stage/gate newsgroup derivation
 	poster          NNTPPoster                           // optional NNTP poster for initial task articles
 	fetcher         NNTPFetcher                          // optional NNTP fetcher for verdict-aware routing
 	ticketFetcher   TicketFetcher                        // optional ticket metadata fetcher
@@ -233,12 +235,12 @@ func (b *Broker) WithWorktreeManager(mgr *worktree.Manager) *Broker {
 	return b
 }
 
-// WithSubstrateAddrs sets the substrate addresses passed to stage processes as env vars.
-func (b *Broker) WithSubstrateAddrs(nntpAddr, repo string) *Broker {
-	b.substrateConfig = SubstrateConfig{
-		NNTPAddr: nntpAddr,
-		Repo:     repo,
-	}
+// WithRepo sets the repo scope used to derive stage/gate newsgroup
+// names when the broker posts articles. Stage processes resolve their
+// own NNTP address via the config cascade (`internal/config/`), so the
+// broker does not thread an address through.
+func (b *Broker) WithRepo(repo string) *Broker {
+	b.substrateConfig = SubstrateConfig{Repo: repo}
 	return b
 }
 

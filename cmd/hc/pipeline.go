@@ -135,7 +135,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		WithGateCommand(eng.GateCommand(pc)).
 		WithWorktreeStages(eng.WorktreeStages(pc)).
 		WithWorktreeManager(wtMgr).
-		WithSubstrateAddrs(nntpAddr, repo).
+		WithRepo(repo).
 		WithNNTPPoster(poster).
 		WithNNTPFetcher(fetcher).
 		WithMaxRetries(eng.MaxRetries(pc)).
