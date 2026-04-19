@@ -16,51 +16,39 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/irc"
+	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
 // fakeNNTP is a tiny NNTP server that serves pre-staged articles by
 // Message-ID and captures any articles POSTed to it. It exists only to
 // exercise the runAgent/postVerbose wire path without depending on
-// leafnode. Each honeycomb operation opens a fresh connection, so the
-// server accepts connections in a loop until Close.
+// leafnode or any real network socket — each "dial" is backed by a
+// net.Pipe pair, so the test is fully hermetic and runs in sandboxes
+// that refuse localhost binds.
 type fakeNNTP struct {
-	addr     string
-	listener net.Listener
-
 	mu       sync.Mutex
 	articles map[string]string // msgID → raw article text
 	posted   []string          // captured articles, in POST order
 }
 
-func newFakeNNTP(t *testing.T) *fakeNNTP {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	f := &fakeNNTP{
-		addr:     ln.Addr().String(),
-		listener: ln,
-		articles: map[string]string{},
-	}
-
-	go f.acceptLoop()
-
-	t.Cleanup(func() {
-		_ = ln.Close()
-	})
-
-	return f
+func newFakeNNTP() *fakeNNTP {
+	return &fakeNNTP{articles: map[string]string{}}
 }
 
-func (f *fakeNNTP) acceptLoop() {
-	for {
-		conn, err := f.listener.Accept()
-		if err != nil {
-			return
-		}
-		go f.handle(conn)
+// dial returns an *nntp.Client wired to an in-process fake server over
+// net.Pipe. Intended as a drop-in for the package-level dialNNTP.
+func (f *fakeNNTP) dial(_ string) (*nntp.Client, error) {
+	serverConn, clientConn := net.Pipe()
+	go f.handle(serverConn)
+	c, err := nntp.NewClient(clientConn)
+	if err != nil {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		return nil, err
 	}
+	return c, nil
 }
 
 func (f *fakeNNTP) stage(msgID, article string) {
@@ -146,35 +134,41 @@ func (f *fakeNNTP) handle(conn net.Conn) {
 	}
 }
 
-// fakeIRCAddr returns the address of a goroutine that accepts TCP
-// connections and discards input. runAgent's signalIRC is fire-and-
-// forget, so we just need *something* to accept connections.
-func fakeIRCAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close() //nolint:errcheck
-				_, _ = io.Copy(io.Discard, c)
-			}(conn)
+// fakeIRCDialer returns a dialer that accepts connections over net.Pipe
+// and discards everything written to them. signalIRC is fire-and-forget,
+// so we just need *something* that completes NICK/USER registration and
+// reads bytes.
+func fakeIRCDialer() func(string, string) (*irc.Client, error) {
+	return func(_, nick string) (*irc.Client, error) {
+		serverConn, clientConn := net.Pipe()
+		go func(c net.Conn) {
+			defer c.Close() //nolint:errcheck
+			_, _ = io.Copy(io.Discard, c)
+		}(serverConn)
+		ic, err := irc.NewClient(clientConn, nick)
+		if err != nil {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			return nil, err
 		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	return ln.Addr().String()
+		return ic, nil
+	}
 }
 
-// portOf splits "host:port" and returns the port string.
-func portOf(t *testing.T, hostPort string) string {
+// installFakeDialers overrides the package-level NNTP and IRC dial
+// functions for a single test, restoring them on cleanup. All tests in
+// this file share one process, so leaking a dialer between tests would
+// produce spooky failures.
+func installFakeDialers(t *testing.T, nntpFake *fakeNNTP) {
 	t.Helper()
-	_, port, err := net.SplitHostPort(hostPort)
-	require.NoError(t, err)
-	return port
+	prevNNTP := dialNNTP
+	prevIRC := dialIRC
+	dialNNTP = nntpFake.dial
+	dialIRC = fakeIRCDialer()
+	t.Cleanup(func() {
+		dialNNTP = prevNNTP
+		dialIRC = prevIRC
+	})
 }
 
 // installFakeGemini writes a shell script named "gemini" into dir that
@@ -219,22 +213,17 @@ func findByNewsgroup(articles []string, newsgroup string) (string, bool) {
 }
 
 func TestPostVerbose_PostsCorrectArticle(t *testing.T) {
-	fake := newFakeNNTP(t)
+	nntpFake := newFakeNNTP()
+	installFakeDialers(t, nntpFake)
 
 	verboseID := "<verb-42@honeycomb.local>"
 	primaryID := "<primary-7@honeycomb.local>"
 	body := "raw stdout line\nraw stderr line\n"
 
-	err := postVerbose(fake.addr, verboseID, "run-1", "TICKET-1", protocol.StageRefine, "testrepo", primaryID, "branch-1", "claude-haiku", body)
+	err := postVerbose("ignored-addr", verboseID, "run-1", "TICKET-1", protocol.StageRefine, "testrepo", primaryID, "branch-1", "claude-haiku", body)
 	require.NoError(t, err)
 
-	// Allow the server goroutine to finish handling the POST/QUIT exchange
-	// before asserting on captured state.
-	require.Eventually(t, func() bool {
-		return len(fake.postedArticles()) >= 1
-	}, time.Second, 10*time.Millisecond)
-
-	articles := fake.postedArticles()
+	articles := nntpFake.postedArticles()
 	require.Len(t, articles, 1)
 	posted := articles[0]
 
@@ -286,11 +275,11 @@ func buildAssignmentArticle(t *testing.T, msgID, resultID, promptPath, runner, r
 }
 
 func TestRunAgent_VerbosePostsBothArticlesOnFailure(t *testing.T) {
-	// Substrate fakes. runAgent opens separate NNTP connections for the
-	// assignment fetch, primary post, and verbose post; the fake server
-	// handles all three.
-	nntpFake := newFakeNNTP(t)
-	ircAddr := fakeIRCAddr(t)
+	// Substrate fakes. runAgent opens separate NNTP "connections" for
+	// the assignment fetch, primary post, and verbose post; the fake
+	// serves all three over net.Pipe.
+	nntpFake := newFakeNNTP()
+	installFakeDialers(t, nntpFake)
 
 	// Fake runner that emits content on BOTH stdout and stderr and exits
 	// non-zero — exactly the scenario verbose capture is designed for:
@@ -302,11 +291,6 @@ func TestRunAgent_VerbosePostsBothArticlesOnFailure(t *testing.T) {
 		2,
 	)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	// Point config.Resolve at the fakes. Env vars win over any user/repo
-	// config.toml in the cascade.
-	t.Setenv("HONEYCOMB_NNTP_PORT", portOf(t, nntpFake.addr))
-	t.Setenv("HONEYCOMB_IRC_PORT", portOf(t, ircAddr))
 
 	// Stage an assignment article the fake server can serve.
 	promptPath := filepath.Join(t.TempDir(), "prompt.md")
@@ -322,14 +306,8 @@ func TestRunAgent_VerbosePostsBothArticlesOnFailure(t *testing.T) {
 	require.Error(t, err, "runner exit code 2 must propagate")
 	assert.Contains(t, err.Error(), "runner gemini")
 
-	// Wait for the verbose post (second POST) to be captured before
-	// asserting. Without this we race the server goroutine.
-	require.Eventually(t, func() bool {
-		return len(nntpFake.postedArticles()) >= 2
-	}, 2*time.Second, 10*time.Millisecond,
-		"both primary and verbose articles must be posted when runner fails")
-
 	articles := nntpFake.postedArticles()
+	require.Len(t, articles, 2, "both primary and verbose articles must be posted when runner fails")
 
 	// Primary article: failure status, references the pre-assigned result ID,
 	// no raw stdout/stderr inlined (that lives in the verbose article).
@@ -354,8 +332,8 @@ func TestRunAgent_VerbosePostsBothArticlesOnFailure(t *testing.T) {
 }
 
 func TestRunAgent_VerbosePostsBothArticlesOnSuccess(t *testing.T) {
-	nntpFake := newFakeNNTP(t)
-	ircAddr := fakeIRCAddr(t)
+	nntpFake := newFakeNNTP()
+	installFakeDialers(t, nntpFake)
 
 	// Fake runner that emits raw output to both streams and exits
 	// successfully. Primary article gets the stripped output; verbose
@@ -368,9 +346,6 @@ func TestRunAgent_VerbosePostsBothArticlesOnSuccess(t *testing.T) {
 	)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	t.Setenv("HONEYCOMB_NNTP_PORT", portOf(t, nntpFake.addr))
-	t.Setenv("HONEYCOMB_IRC_PORT", portOf(t, ircAddr))
-
 	promptPath := filepath.Join(t.TempDir(), "prompt.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("You are an agent."), 0o600))
 
@@ -381,12 +356,8 @@ func TestRunAgent_VerbosePostsBothArticlesOnSuccess(t *testing.T) {
 	err := runAgent(context.Background(), assignmentID, false)
 	require.NoError(t, err)
 
-	require.Eventually(t, func() bool {
-		return len(nntpFake.postedArticles()) >= 2
-	}, 2*time.Second, 10*time.Millisecond,
-		"both primary and verbose articles must be posted on success")
-
 	articles := nntpFake.postedArticles()
+	require.Len(t, articles, 2, "both primary and verbose articles must be posted on success")
 
 	primary, ok := findByNewsgroup(articles, "honeycomb.testrepo.pipeline.refine")
 	require.True(t, ok, "primary success article must be posted to the stage newsgroup")
@@ -406,14 +377,12 @@ func TestRunAgent_NonVerboseDoesNotPostVerboseArticle(t *testing.T) {
 	// Guards the invariant that the verbose article is only emitted when
 	// the assignment opts in. Regression cover for a future change that
 	// accidentally posts a second article unconditionally.
-	nntpFake := newFakeNNTP(t)
-	ircAddr := fakeIRCAddr(t)
+	nntpFake := newFakeNNTP()
+	installFakeDialers(t, nntpFake)
 
 	binDir := t.TempDir()
 	installFakeGemini(t, binDir, "## Result\n\nsome content\n", "ignored stderr\n", 0)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("HONEYCOMB_NNTP_PORT", portOf(t, nntpFake.addr))
-	t.Setenv("HONEYCOMB_IRC_PORT", portOf(t, ircAddr))
 
 	promptPath := filepath.Join(t.TempDir(), "prompt.md")
 	require.NoError(t, os.WriteFile(promptPath, []byte("You are an agent."), 0o600))
@@ -424,14 +393,6 @@ func TestRunAgent_NonVerboseDoesNotPostVerboseArticle(t *testing.T) {
 
 	err := runAgent(context.Background(), assignmentID, false)
 	require.NoError(t, err)
-
-	require.Eventually(t, func() bool {
-		return len(nntpFake.postedArticles()) >= 1
-	}, 2*time.Second, 10*time.Millisecond)
-
-	// Give the server a brief window to finish any straggling POST —
-	// if a buggy implementation posts a verbose article, we want to see it.
-	time.Sleep(50 * time.Millisecond)
 
 	articles := nntpFake.postedArticles()
 	assert.Len(t, articles, 1, "only primary article should be posted when verbose is off")

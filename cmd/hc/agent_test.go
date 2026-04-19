@@ -1,11 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +14,44 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/defaults"
 )
+
+// roundTripperFunc adapts a bare function into an http.RoundTripper so
+// tests can plug a handler directly into callOpenAI's HTTP client
+// without binding an httptest.Server — those servers require a real
+// localhost listener, which sandboxed CI environments refuse.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// installFakeOpenAI installs an in-memory HTTP client that routes every
+// request through handler. It restores the previous client on cleanup so
+// tests that don't expect the override see the production default.
+func installFakeOpenAI(t *testing.T, handler func(*http.Request) *http.Response) {
+	t.Helper()
+	prev := openaiHTTPClient
+	openaiHTTPClient = &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			return handler(r), nil
+		}),
+	}
+	t.Cleanup(func() { openaiHTTPClient = prev })
+}
+
+// jsonResponse builds a minimal *http.Response containing body as JSON.
+// The status line / headers mimic what httptest wrote out, so the
+// openai-go client decodes it identically.
+func jsonResponse(body any) *http.Response {
+	buf, err := json.Marshal(body)
+	if err != nil {
+		panic(err) // tests control the shape; panic is the right signal
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(buf)),
+	}
+}
 
 // readStdin drains a command's staged stdin into a string. Tests use this to
 // verify the prompt/input actually reaches the subprocess — otherwise a
@@ -346,14 +384,12 @@ func TestCallOpenAI(t *testing.T) {
 	require.NoError(t, os.WriteFile(promptPath, []byte("You are a helpful assistant."), 0644))
 
 	var receivedBody map[string]interface{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	installFakeOpenAI(t, func(r *http.Request) *http.Response {
 		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
 		assert.Equal(t, "POST", r.Method)
-
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&receivedBody))
 
-		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]interface{}{
+		return jsonResponse(map[string]interface{}{
 			"id":      "chatcmpl-test",
 			"object":  "chat.completion",
 			"created": 1700000000,
@@ -368,11 +404,13 @@ func TestCallOpenAI(t *testing.T) {
 					"finish_reason": "stop",
 				},
 			},
-		}))
-	}))
-	defer server.Close()
+		})
+	})
 
-	result, err := callOpenAI(context.Background(), server.URL+"/v1", "test-model", promptPath, "test input")
+	// The base URL is irrelevant because the roundtripper intercepts
+	// every request — but we still pass a realistic one so the path
+	// assertion above matches what a real caller would produce.
+	result, err := callOpenAI(context.Background(), "http://fake.invalid/v1", "test-model", promptPath, "test input")
 	require.NoError(t, err)
 	assert.Equal(t, "## Result\n\nHere is the output.", result)
 
@@ -394,11 +432,9 @@ func TestCallOpenAI_EmbeddedPrompt(t *testing.T) {
 	wantPromptStr := string(wantPrompt)
 
 	var receivedBody map[string]interface{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	installFakeOpenAI(t, func(r *http.Request) *http.Response {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&receivedBody))
-
-		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]interface{}{
+		return jsonResponse(map[string]interface{}{
 			"id":     "chatcmpl-test",
 			"object": "chat.completion",
 			"model":  "test-model",
@@ -407,11 +443,10 @@ func TestCallOpenAI_EmbeddedPrompt(t *testing.T) {
 				"message":       map[string]interface{}{"role": "assistant", "content": "ok"},
 				"finish_reason": "stop",
 			}},
-		}))
-	}))
-	defer server.Close()
+		})
+	})
 
-	_, err = callOpenAI(context.Background(), server.URL+"/v1", "test-model", "embedded://refine.md", "test input")
+	_, err = callOpenAI(context.Background(), "http://fake.invalid/v1", "test-model", "embedded://refine.md", "test input")
 	require.NoError(t, err)
 
 	// The system message must carry the embedded prompt verbatim — the

@@ -23,6 +23,24 @@ var (
 	agentGate bool
 )
 
+// Dial function indirection so tests can substitute in-memory fakes (via
+// net.Pipe) without opening real TCP listeners. Keeping these as package-level
+// vars is deliberate: the alternative — threading a dialer argument through
+// every helper — would pollute a lot of call sites for a test-only concern.
+//
+// Production code leaves these at their defaults. Tests override them in a
+// t.Cleanup-guarded block so the process-global state is restored between
+// tests.
+var (
+	dialNNTP = func(addr string) (*nntp.Client, error) { return nntp.Dial(addr) }
+	dialIRC  = func(addr, nick string) (*irc.Client, error) { return irc.Dial(addr, nick) }
+)
+
+// openaiHTTPClient, when non-nil, is installed on the openai-go client so
+// tests can intercept chat completion requests without binding an httptest
+// server. Nil means the openai-go default transport is used.
+var openaiHTTPClient option.HTTPClient
+
 var agentCmd = &cobra.Command{
 	Use:    "agent <assignment-message-id>",
 	Short:  "Execute a pipeline stage or gate assignment",
@@ -228,7 +246,7 @@ func postVerbose(nntpAddr, verboseMsgID, runID, ticketID string, stage protocol.
 		return fmt.Errorf("format article: %w", err)
 	}
 
-	nc, err := nntp.Dial(nntpAddr)
+	nc, err := dialNNTP(nntpAddr)
 	if err != nil {
 		return fmt.Errorf("nntp connect: %w", err)
 	}
@@ -539,10 +557,14 @@ func callOpenAI(ctx context.Context, endpoint, model, promptPath, input string) 
 		apiKey = "unused"
 	}
 
-	client := openai.NewClient(
+	opts := []option.RequestOption{
 		option.WithAPIKey(apiKey),
 		option.WithBaseURL(endpoint),
-	)
+	}
+	if openaiHTTPClient != nil {
+		opts = append(opts, option.WithHTTPClient(openaiHTTPClient))
+	}
+	client := openai.NewClient(opts...)
 
 	completion, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
 		Model: model,
@@ -562,7 +584,7 @@ func callOpenAI(ctx context.Context, endpoint, model, promptPath, input string) 
 }
 
 func fetchArticle(nntpAddr, msgID string) (protocol.Article, error) {
-	nc, err := nntp.Dial(nntpAddr)
+	nc, err := dialNNTP(nntpAddr)
 	if err != nil {
 		return protocol.Article{}, err
 	}
@@ -612,7 +634,7 @@ func postResult(nntpAddr, ircAddr, msgID, runID, ticketID string, stage protocol
 		return fmt.Errorf("format article: %w", err)
 	}
 
-	nc, err := nntp.Dial(nntpAddr)
+	nc, err := dialNNTP(nntpAddr)
 	if err != nil {
 		return fmt.Errorf("nntp connect: %w", err)
 	}
@@ -652,7 +674,7 @@ func signalIRC(ircAddr, runID, ticketID string, stage protocol.Stage, msgID stri
 		nick = nick[:9]
 	}
 
-	ic, err := irc.Dial(ircAddr, nick)
+	ic, err := dialIRC(ircAddr, nick)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hc agent: irc connect: %v\n", err)
 		return
