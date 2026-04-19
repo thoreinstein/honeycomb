@@ -558,9 +558,10 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 		return "gate approved: " + stage
 	case broker.EventGateRejected:
 		return "gate rejected: " + stage
-	case broker.EventTaskCompleted, broker.EventTaskFailed:
-		// Handled by PipelineCompleteMsg/PipelineErrorMsg to avoid duplicates.
-		return ""
+	case broker.EventTaskCompleted:
+		return "pipeline completed: " + e.TicketID
+	case broker.EventTaskFailed:
+		return "pipeline failed: " + e.TicketID
 	default:
 		return ""
 	}

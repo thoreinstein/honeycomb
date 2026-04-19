@@ -369,6 +369,52 @@ func TestBrokerEvent_ManualGateInjectsChatMessage(t *testing.T) {
 		"EventStageStarted must continue to land in the events log")
 }
 
+// TestBrokerEvent_TerminalOutcomesLandInEventsLog pins the terminal-log
+// contract: when the broker emits EventTaskCompleted or EventTaskFailed, a
+// final status line must be appended to the events log so the operator has
+// a durable record of the run's outcome. These events must NOT generate
+// duplicate toasts from the BrokerEventMsg path, as they are already handled
+// by the terminal messages (PipelineCompleteMsg/PipelineErrorMsg).
+func TestBrokerEvent_TerminalOutcomesLandInEventsLog(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	beforeEvents := m.events.Count()
+	beforeToasts := m.toasts.Count()
+
+	// 1. Success event
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:     broker.EventTaskCompleted,
+		TicketID: "ticket-123",
+	}})
+	m = asModel(t, next)
+
+	assert.Equal(t, beforeEvents+1, m.events.Count(),
+		"EventTaskCompleted must land in the events log")
+	assert.Equal(t, beforeToasts, m.toasts.Count(),
+		"EventTaskCompleted must NOT double-toast from the BrokerEventMsg path")
+
+	// Verify the phrasing
+	view := ansi.Strip(m.events.View())
+	assert.Contains(t, view, "pipeline completed: ticket-123")
+
+	// 2. Failure event
+	beforeEvents = m.events.Count()
+	next, _ = m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:     broker.EventTaskFailed,
+		TicketID: "ticket-456",
+	}})
+	m = asModel(t, next)
+
+	assert.Equal(t, beforeEvents+1, m.events.Count(),
+		"EventTaskFailed must land in the events log")
+	assert.Equal(t, beforeToasts, m.toasts.Count(),
+		"EventTaskFailed must NOT double-toast from the BrokerEventMsg path")
+
+	// Verify the phrasing
+	view = ansi.Strip(m.events.View())
+	assert.Contains(t, view, "pipeline failed: ticket-456")
+}
+
 func TestBrokerEvent_NoLoadingUpdate_WhenChatIdle(t *testing.T) {
 	m := modelWithChatter()
 
