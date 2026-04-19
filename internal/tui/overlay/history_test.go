@@ -274,3 +274,35 @@ func TestHistoryModel_FilterSummaryInTitle(t *testing.T) {
 	view := m.View()
 	assert.Contains(t, view, "state=running", "title should surface the active state filter")
 }
+
+// TestHistoryColumns_NarrowTerminalsDoNotOverflow pins that historyColumns
+// never reports a total width exceeding the overlay's inner width (minus
+// the 2-char border), even when the overlay is narrower than the sum of
+// preferred column widths. Pre-fix, the ticket column had a hard minimum
+// of 8 plus fixed cols summing to 48, so any overlayWidth below ~58 would
+// overflow the panel and wrap unpredictably.
+func TestHistoryColumns_NarrowTerminalsDoNotOverflow(t *testing.T) {
+	cases := []struct {
+		name         string
+		overlayWidth int
+	}{
+		{"very narrow (20)", 20},
+		{"narrow (30)", 30},
+		{"borderline (50)", 50},
+		{"preferred floor (58)", 58},
+		{"comfortable (80)", 80},
+		{"wide (120)", 120},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, width := historyColumns(tc.overlayWidth)
+			inner := tc.overlayWidth - 2
+			if inner < 10 {
+				inner = 10
+			}
+			assert.LessOrEqual(t, width, inner,
+				"reported table width (%d) must fit within inner panel width (%d) at overlayWidth=%d",
+				width, inner, tc.overlayWidth)
+		})
+	}
+}

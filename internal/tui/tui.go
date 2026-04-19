@@ -727,9 +727,6 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 // null-checked m.runStore. When the history overlay is already active
 // the call is a no-op so re-triggering the keybind doesn't flicker the
 // panel.
-//
-// Phase 1 only logs — Phase 2 replaces the log line with the actual
-// overlay construction + FetchHistoryCmd dispatch.
 func (m Model) openHistoryOverlay() (tea.Model, tea.Cmd) {
 	if _, ok := m.overlay.(*overlay.HistoryModel); ok {
 		slog.Info("history overlay already active, no-op")

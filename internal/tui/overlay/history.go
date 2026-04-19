@@ -394,29 +394,79 @@ func historyColumns(overlayWidth int) (cols []table.Column, width int) {
 		inner = 10
 	}
 
-	const (
-		runColW   = 10 // 8-char id + 2-char padding
-		stageColW = 10
-		stateColW = 10
-		timeColW  = 10
-		retryColW = 8
-	)
+	// Preferred widths for wide terminals. On narrow terminals the ticket
+	// column absorbs slack first, then the less-info-dense fixed columns
+	// shrink to their floors. If even the floors overflow, columns are
+	// dropped from the right (least-informative first) until Run + Ticket
+	// alone fit — those two are the non-negotiable minimum for the table
+	// to be useful.
+	runColW := 10 // 8-char id + 2-char padding
+	stageColW := 10
+	stateColW := 10
+	timeColW := 10
+	retryColW := 8
+	const minTicketColW = 4
 
 	fixedW := runColW + stageColW + stateColW + timeColW + retryColW
 	ticketColW := inner - fixedW
-	if ticketColW < 8 {
-		ticketColW = 8
+
+	if ticketColW < minTicketColW {
+		// Tight: clamp ticket to its floor, then shrink the less-critical
+		// fixed columns progressively to claw back the overflow.
+		ticketColW = minTicketColW
+		shortfall := (fixedW + ticketColW) - inner
+		trim := func(col *int, floor int) {
+			if shortfall <= 0 {
+				return
+			}
+			take := *col - floor
+			if take > shortfall {
+				take = shortfall
+			}
+			if take > 0 {
+				*col -= take
+				shortfall -= take
+			}
+		}
+		// Order by info-density (sparsest first).
+		trim(&retryColW, 4)
+		trim(&timeColW, 5)
+		trim(&stateColW, 6)
+		trim(&stageColW, 6)
+		trim(&runColW, 6)
 	}
 
-	cols = []table.Column{
-		{Title: "Run", Width: runColW},
-		{Title: "Ticket", Width: ticketColW},
-		{Title: "Stage", Width: stageColW},
-		{Title: "State", Width: stateColW},
-		{Title: "Updated", Width: timeColW},
-		{Title: "Retries", Width: retryColW},
+	type colDef struct {
+		title string
+		width int
 	}
-	width = runColW + ticketColW + stageColW + stateColW + timeColW + retryColW
+	defs := []colDef{
+		{"Run", runColW},
+		{"Ticket", ticketColW},
+		{"Stage", stageColW},
+		{"State", stateColW},
+		{"Updated", timeColW},
+		{"Retries", retryColW},
+	}
+
+	// Sum widths; if we still overflow after the shrink phase, drop
+	// columns from the right until the total fits. Always keep at least
+	// Run + Ticket (len > 2 guard) — those two are the table's core
+	// identity and are no worse than an empty panel.
+	total := 0
+	for _, d := range defs {
+		total += d.width
+	}
+	for total > inner && len(defs) > 2 {
+		total -= defs[len(defs)-1].width
+		defs = defs[:len(defs)-1]
+	}
+
+	cols = make([]table.Column, len(defs))
+	for i, d := range defs {
+		cols[i] = table.Column{Title: d.title, Width: d.width}
+	}
+	width = total
 	return cols, width
 }
 
