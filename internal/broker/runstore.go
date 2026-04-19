@@ -35,8 +35,11 @@ type RunRecord struct {
 	// resumed brokers can locate the stage output without re-running.
 	CurrentStageResultID string
 	// CurrentGateResultID holds the pre-generated NNTP Message-ID slot the
-	// active gate review will post its verdict to. Empty when no gate is
-	// in flight. Persisted alongside CurrentStageResultID for the same
+	// active gate review will post its verdict to. Populated only while
+	// the task is in StateGated (i.e., a gate review is actively in
+	// flight); cleared by the broker's approve/reject paths so snapshots
+	// taken after a gate resolves do not advertise a stale gate slot as
+	// "current". Persisted alongside CurrentStageResultID for the same
 	// resumability reason.
 	CurrentGateResultID string
 	CreatedAt           time.Time

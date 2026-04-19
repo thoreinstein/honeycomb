@@ -790,7 +790,18 @@ func gateParentMsgID(stageResult, taskParent string) string {
 // Must be called with b.mu held; errors are intentionally swallowed — an
 // upstream Upsert failure should log inside the store but not stop the
 // broker event loop.
+//
+// CurrentGateResultID is only populated when the task is actively awaiting
+// a gate review (StateGated). The gate approval/rejection paths each clear
+// b.gateResultIDs[t.ID] once the verdict is durable, so this is redundant
+// belt-and-suspenders — but a future caller that forgets the clear would
+// otherwise silently leak a stale gate ID onto post-approval rows, which
+// is exactly the regression this guard prevents.
 func (b *Broker) recordRun(ctx context.Context, t *task.Task) {
+	currentGateID := ""
+	if t.State == task.StateGated {
+		currentGateID = b.gateResultIDs[t.ID]
+	}
 	b.store.Upsert(ctx, RunRecord{ //nolint:errcheck
 		RunID:                t.ID,
 		TicketID:             t.TicketID,
@@ -799,7 +810,7 @@ func (b *Broker) recordRun(ctx context.Context, t *task.Task) {
 		GateIndex:            t.GateIndex,
 		RetryCount:           t.RetryCount,
 		CurrentStageResultID: b.stageResultIDs[t.ID],
-		CurrentGateResultID:  b.gateResultIDs[t.ID],
+		CurrentGateResultID:  currentGateID,
 		CreatedAt:            t.CreatedAt,
 		UpdatedAt:            time.Now(),
 	})
@@ -810,7 +821,13 @@ func (b *Broker) recordRun(ctx context.Context, t *task.Task) {
 // time, falling back to now if the start wasn't tracked — that shouldn't
 // happen in steady state, but guarding prevents a zero timestamp from
 // making the row unsortable. Called with b.mu held.
-func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, exitCode int) {
+//
+// stage and gateIndex are passed explicitly (rather than read from t) because
+// the caller runs this helper AFTER t.Transition has already mutated task
+// state — by the time we're here, t.Stage and t.GateIndex reflect the task's
+// next position, not the stage/gate that just exited. The gate verdict
+// helper uses the same capture-before-transition pattern for the same reason.
+func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, stage protocol.Stage, gateIndex int, exitCode int) {
 	startedAt, ok := b.stageStartedAt[t.ID]
 	if !ok || startedAt.IsZero() {
 		// Missing start time means the stage bypassed the normal dispatch
@@ -821,8 +838,8 @@ func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, exitCode int
 	}
 	b.store.RecordStage(ctx, StageRecord{ //nolint:errcheck
 		RunID:           t.ID,
-		Stage:           t.Stage,
-		GateIndex:       t.GateIndex,
+		Stage:           stage,
+		GateIndex:       gateIndex,
 		ResultMessageID: b.stageResultIDs[t.ID],
 		ExitCode:        exitCode,
 		StartedAt:       startedAt,
@@ -832,19 +849,22 @@ func (b *Broker) recordStageExit(ctx context.Context, t *task.Task, exitCode int
 	delete(b.stageStartedAt, t.ID)
 }
 
-// recordGateVerdict appends a Verdict for a just-concluded gate. stage is
-// the stage whose gate just ran (callers pass it explicitly because gate
-// approval transitions may have already advanced t.Stage before this
-// helper fires). result is the normalized PASS/FAIL string (or empty
-// when no verdict was observed); rationale is operator-supplied free
-// text or the parsed body from the gate article. Called with b.mu held;
-// swallows Upsert errors for the same reason as recordRun.
-func (b *Broker) recordGateVerdict(ctx context.Context, t *task.Task, stage protocol.Stage, gateIndex int, result, rationale string) {
+// recordGateVerdict appends a Verdict for a just-concluded gate. stage,
+// gateIndex, and resultMessageID are passed explicitly because gate
+// transitions may mutate t.Stage/t.GateIndex before this helper fires
+// (final-gate approvals advance the stage; multi-gate approvals bump
+// the index), and b.gateResultIDs[t.ID] can hold a previous gate's ID
+// when auto-approvals cascade from a real gate dispatch. result is the
+// normalized PASS/FAIL string (or empty when no verdict was observed);
+// rationale is operator-supplied free text or the parsed body from the
+// gate article. Called with b.mu held; swallows Upsert errors for the
+// same reason as recordRun.
+func (b *Broker) recordGateVerdict(ctx context.Context, t *task.Task, stage protocol.Stage, gateIndex int, resultMessageID, result, rationale string) {
 	b.store.RecordVerdict(ctx, Verdict{ //nolint:errcheck
 		RunID:           t.ID,
 		Stage:           stage,
 		GateIndex:       gateIndex,
-		ResultMessageID: b.gateResultIDs[t.ID],
+		ResultMessageID: resultMessageID,
 		Result:          result,
 		Rationale:       rationale,
 		RecordedAt:      time.Now(),
@@ -925,12 +945,20 @@ func (b *Broker) driveGates(ctx context.Context, t *task.Task, event process.Eve
 			GateResult: "auto-approved",
 			Timestamp:  time.Now(),
 		})
-		// Auto-approvals never post a gate article, so the rationale stays
-		// empty — there is nothing for a reviewer to have written. Pass
-		// approvedStage explicitly because Transition(EventGateApproved) has
-		// already moved t.Stage on to the successor when this is the final
-		// gate in the sequence.
-		b.recordGateVerdict(ctx, t, approvedStage, approvedIndex, "PASS", "")
+		// Auto-approvals never post a gate article, so the ResultMessageID
+		// and rationale stay empty — there is nothing for a reviewer to have
+		// written. Pass "" explicitly rather than b.gateResultIDs[t.ID]
+		// because a previous real gate in the same stage may have left its
+		// ID in the map; reading it would mis-attribute its article to this
+		// auto-approved sibling. Pass approvedStage explicitly because
+		// Transition(EventGateApproved) has already moved t.Stage on to the
+		// successor when this is the final gate in the sequence.
+		b.recordGateVerdict(ctx, t, approvedStage, approvedIndex, "", "PASS", "")
+		// Clear any lingering gate slot from the prior real dispatch so
+		// recordRun below (in the caller) doesn't advertise a stale gate
+		// ID as the task's current in-flight gate. A fresh dispatch in
+		// this loop will re-populate before it's read.
+		delete(b.gateResultIDs, t.ID)
 		logger.InfoContext(ctx, "gate auto-approved",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage,
 			"gate_index", approvedIndex)
@@ -1165,12 +1193,17 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 		b.stageStartedAt[t.ID] = time.Now()
 		if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
 			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+			// Capture stage + gate index BEFORE the failure transition so
+			// the history row records the dispatch that failed to launch,
+			// not whatever state StateRunning→StateFailed leaves behind.
+			failedStage := t.Stage
+			failedGateIndex := t.GateIndex
 			t.Transition(task.EventStageFailed) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: failedStage, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
 			// Record the failed dispatch as a stage history row so observers
 			// can see the "started but never ran" state reflected in
 			// pipeline_stages, not just in-memory events.
-			b.recordStageExit(ctx, t, -1)
+			b.recordStageExit(ctx, t, failedStage, failedGateIndex, -1)
 			// Clean up worktree on process start failure to prevent leaks.
 			b.cleanupWorktree(ctx, t.ID)
 		} else {
@@ -1348,8 +1381,13 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 						// said — and carry the stage article's body (minus
 						// the VERDICT line) as rationale so operators can see
 						// why the override fired without re-fetching NNTP.
-						b.recordGateVerdict(ctx, t, t.Stage, completedGateIndex, "PASS",
+						b.recordGateVerdict(ctx, t, t.Stage, completedGateIndex, b.gateResultIDs[t.ID], "PASS",
 							parseVerdictRationale(art.Body))
+						// Clear the gate slot: the review is over and the
+						// verdict is durable in gate_verdicts. Leaving the map
+						// populated would let recordRun advertise this gate
+						// as "in flight" after the task has moved on.
+						delete(b.gateResultIDs, t.ID)
 						event.ExitCode = 1 // synthetic non-zero for routing rule consistency
 
 						// Transition to failed first, then try routing inline
@@ -1409,10 +1447,17 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 				}
 				b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: approvedStage, GateIndex: completedGateIndex, GateResult: "approved", GateMessageID: gateID, Timestamp: time.Now()})
 				// Durable PASS verdict for the gate the process just approved.
-				// approvedStage is passed explicitly because the transition
-				// above may have moved t.Stage on to the successor when this
-				// was the final gate in the sequence.
-				b.recordGateVerdict(ctx, t, approvedStage, completedGateIndex, "PASS", "")
+				// approvedStage / gateID are passed explicitly because the
+				// transition above may have moved t.Stage on to the successor
+				// when this was the final gate in the sequence, and the map
+				// itself will be cleared immediately below.
+				b.recordGateVerdict(ctx, t, approvedStage, completedGateIndex, gateID, "PASS", "")
+				// Clear the gate slot now that the review is durable. If the
+				// task stays in StateGated (next gate in a multi-gate stage),
+				// the next dispatch or auto-approval will start from a clean
+				// slate; if the task advanced, recordRun below correctly
+				// reports no gate in flight.
+				delete(b.gateResultIDs, t.ID)
 				logger.InfoContext(ctx, "gate approved",
 					hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, approvedStage,
 					"gate_index", completedGateIndex, "total_gates", totalGates)
@@ -1426,7 +1471,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			// stage here before transitions mutate it. Rationale is empty;
 			// readers can fetch the gate article via ResultMessageID if they
 			// need the reviewer's text.
-			b.recordGateVerdict(ctx, t, rejectedStage, completedGateIndex, "FAIL", "")
+			b.recordGateVerdict(ctx, t, rejectedStage, completedGateIndex, gateID, "FAIL", "")
 			// Deterministic routing rules: check on gate failure before retry-in-place.
 			if t.RetryCount < maxRetries && b.evaluator != nil {
 				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
@@ -1469,6 +1514,12 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 						hclog.KeyExitCode, event.ExitCode, "retry_count", t.RetryCount)
 				}
 			}
+			// Clear the gate slot now that the review has been recorded
+			// and any feedback chaining (ParentMsgID, restoreStageInput)
+			// has already consumed the gate's article ID. Retry / route /
+			// terminate paths all agree: this gate is no longer in flight,
+			// so recordRun should not advertise it as "current".
+			delete(b.gateResultIDs, t.ID)
 			// Any gate path that ended in StateFailed should skip routing.
 			gateRejected = t.State == task.StateFailed
 		}
@@ -1478,20 +1529,30 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 	// Transition based on exit code (stage processes only).
 	if t.State == task.StateRunning {
+		// Capture the stage + gate index BEFORE t.Transition so the history
+		// row records the stage that actually ran. Today EventStageComplete
+		// lands in StateGated without touching t.Stage, but downstream
+		// transitions triggered here (driveGates, routing) can advance it,
+		// and a future state machine change could move stage advancement
+		// earlier in this sequence. The gate verdict path captures the
+		// same way; doing it here keeps StageHistory durable against those
+		// changes.
+		exitedStage := t.Stage
+		exitedGateIndex := t.GateIndex
 		if event.ExitCode == 0 {
 			t.Transition(task.EventStageComplete) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventStageCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-			logger.InfoContext(ctx, "stage completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
+			b.emit(BrokerEvent{Type: EventStageCompleted, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: exitedStage, ExitCode: event.ExitCode, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			logger.InfoContext(ctx, "stage completed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, exitedStage, hclog.KeyExitCode, event.ExitCode)
 		} else {
 			t.Transition(task.EventStageFailed) //nolint:errcheck
-			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: t.Stage, ExitCode: event.ExitCode, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
-			logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage, hclog.KeyExitCode, event.ExitCode)
+			b.emit(BrokerEvent{Type: EventStageFailed, TaskID: t.ID, TicketID: t.TicketID, State: t.State, Stage: exitedStage, ExitCode: event.ExitCode, MessageID: b.stageResultIDs[t.ID], Timestamp: time.Now()})
+			logger.ErrorContext(ctx, "stage failed", hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, exitedStage, hclog.KeyExitCode, event.ExitCode)
 		}
 		// Append a stage history row once per stage process exit (only when
-		// the event came from a stage, not a gate). This runs AFTER the
-		// transition so the captured exit code reflects the outcome the
-		// state machine just observed.
-		b.recordStageExit(ctx, t, event.ExitCode)
+		// the event came from a stage, not a gate). Pass exitedStage /
+		// exitedGateIndex explicitly so the row records the stage that ran,
+		// not whatever stage the Transition(s) above landed on.
+		b.recordStageExit(ctx, t, exitedStage, exitedGateIndex, event.ExitCode)
 	}
 
 	b.recordRun(ctx, t)
@@ -1682,6 +1743,11 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) erro
 	gatedStage := t.Stage
 	approvedIndex := t.GateIndex
 	totalGates := b.totalGatesFor(t.Stage)
+	// Capture the gate result ID before the transition and the subsequent
+	// map clear so the event and verdict rows point at the gate article the
+	// operator just approved, even after gateResultIDs[t.ID] is cleared to
+	// stop recordRun from advertising a stale "current" gate.
+	approvedGateID := b.gateResultIDs[t.ID]
 
 	// Log the operator's rationale when present so reviewers can correlate a
 	// manual approval decision with its justification without having to
@@ -1715,11 +1781,16 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) erro
 	}
 	b.emit(BrokerEvent{Type: EventGateApproved, TaskID: t.ID, TicketID: t.TicketID,
 		State: t.State, Stage: gatedStage, GateIndex: approvedIndex,
-		GateResult: "approved", GateMessageID: b.gateResultIDs[t.ID], Timestamp: time.Now()})
+		GateResult: "approved", GateMessageID: approvedGateID, Timestamp: time.Now()})
 	// Durable PASS verdict tied to the gate the operator just approved.
 	// rationale carries the operator's justification so reviewers can
 	// correlate the decision without fetching the NNTP article separately.
-	b.recordGateVerdict(ctx, t, gatedStage, approvedIndex, "PASS", rationale)
+	b.recordGateVerdict(ctx, t, gatedStage, approvedIndex, approvedGateID, "PASS", rationale)
+	// Clear the gate slot now that the review is recorded. If driveGates
+	// below dispatches or auto-approves the next gate in a multi-gate
+	// sequence, it will start from a clean slate; if the task advanced to
+	// the next stage, recordRun correctly reports no gate in flight.
+	delete(b.gateResultIDs, t.ID)
 
 	// If more gates remain (task stayed gated), signal Run so the event
 	// loop picks the task up and dispatches the next gate via the normal
@@ -1761,16 +1832,22 @@ func (b *Broker) RejectGate(ctx context.Context, taskID string) error {
 	}
 	rejectedIndex := t.GateIndex
 	rejectedStage := t.Stage
+	// Capture the gate result ID before the transition so the emitted event
+	// and verdict row record the article the operator just rejected even
+	// though the task is about to terminate. Terminal prune will clear the
+	// map anyway; the explicit capture keeps the values symmetrical with
+	// the ApproveGate path.
+	rejectedGateID := b.gateResultIDs[t.ID]
 	if err := t.Transition(task.EventGateRejected); err != nil {
 		return fmt.Errorf("reject gate: %w", err)
 	}
 	b.emit(BrokerEvent{Type: EventGateRejected, TaskID: t.ID, TicketID: t.TicketID,
 		State: t.State, Stage: t.Stage, GateIndex: rejectedIndex,
-		GateResult: "rejected", GateMessageID: b.gateResultIDs[t.ID], Timestamp: time.Now()})
+		GateResult: "rejected", GateMessageID: rejectedGateID, Timestamp: time.Now()})
 	// Durable FAIL verdict — operator rejected the gate. Rationale is empty
 	// because the terse RejectGate path carries none; use RequestChanges
 	// for feedback-carrying rejections.
-	b.recordGateVerdict(ctx, t, rejectedStage, rejectedIndex, "FAIL", "")
+	b.recordGateVerdict(ctx, t, rejectedStage, rejectedIndex, rejectedGateID, "FAIL", "")
 
 	// Signal event loop to prune the failed task.
 	select {
@@ -1839,7 +1916,7 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	// the same gate decision. Rationale stays empty; the full feedback
 	// text lives in the NNTP article at gateID and is discoverable via
 	// Verdict.ResultMessageID.
-	b.recordGateVerdict(ctx, t, rejectedStage, rejectedIndex, "FAIL", "")
+	b.recordGateVerdict(ctx, t, rejectedStage, rejectedIndex, gateID, "FAIL", "")
 
 	// Synthetic exit code identifies operator request-changes in logs and
 	// events; kept stable so downstream consumers can recognise the path.
@@ -1910,6 +1987,13 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
 			"retry_count", t.RetryCount, "max_retries", maxRetries)
 	}
+
+	// Clear the gate slot now that the review is durable and any retry /
+	// reroute has already consumed the feedback article (via ParentMsgID /
+	// restoreStageInput). recordRun below should report no gate in flight
+	// since the task has either moved to a different stage or is about to
+	// retry its stage — neither state is "awaiting this gate's review".
+	delete(b.gateResultIDs, t.ID)
 
 	b.recordRun(ctx, t)
 

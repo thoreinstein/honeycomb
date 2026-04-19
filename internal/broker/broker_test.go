@@ -1522,8 +1522,14 @@ type mockRunStore struct {
 	NoopRunStore // satisfies Get/List/RecordStage/StageHistory/RecordVerdict/GateVerdict
 	mu           sync.Mutex
 	records      map[string]RunRecord
-	stages       []StageRecord
-	verdicts     []Verdict
+	// upsertHistory captures every Upsert call in order so tests can
+	// assert transient invariants (e.g., CurrentGateResultID must be
+	// empty on any snapshot where the task isn't StateGated). records
+	// only holds the latest per RunID, which is insufficient for
+	// intermediate-state regressions.
+	upsertHistory []RunRecord
+	stages        []StageRecord
+	verdicts      []Verdict
 }
 
 func (m *mockRunStore) Upsert(_ context.Context, r RunRecord) error {
@@ -1533,6 +1539,7 @@ func (m *mockRunStore) Upsert(_ context.Context, r RunRecord) error {
 		m.records = make(map[string]RunRecord)
 	}
 	m.records[r.RunID] = r
+	m.upsertHistory = append(m.upsertHistory, r)
 	return nil
 }
 
@@ -1732,4 +1739,137 @@ func TestRun_ReaperDisabled_WhenTTLZero(t *testing.T) {
 	_ = b.Run(ctx)
 
 	assert.False(t, called, "reaper must not run when worktreeTTL is zero")
+}
+
+// TestHandleProcessExit_RecordsStageThatActuallyRan pins the invariant
+// that the broker records each pipeline_stages row under the stage whose
+// process just exited — not under whatever stage later transitions in
+// handleProcessExit (gate approval cascades, routing rules) may have
+// advanced t.Stage to by the time recordStageExit fires. Reviewers
+// pointed out that a capture-before-transition bug here would silently
+// mis-attribute a completed `refine` exit to `analyze` (its successor),
+// corrupting StageHistory without any test catching it. This test
+// executes the full happy-path pipeline and asserts the recorded stage
+// sequence matches defaultStages verbatim.
+func TestHandleProcessExit_RecordsStageThatActuallyRan(t *testing.T) {
+	procMgr := process.NewManager()
+	store := &mockRunStore{}
+	b := NewBroker(procMgr, defaultStages).
+		WithRunStore(store).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	require.NoError(t, err)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	// Expect one row per stage in the pipeline, in pipeline order. Any
+	// off-by-one here (e.g., refine exit recorded as analyze) would
+	// produce a mismatched sequence.
+	require.Len(t, store.stages, len(defaultStages),
+		"one pipeline_stages row per stage dispatch")
+	for i, stage := range defaultStages {
+		assert.Equal(t, stage, store.stages[i].Stage,
+			"stage %d must record the stage that actually ran, not its successor — "+
+				"this is the regression the reviewer flagged at broker.go:1494", i)
+		assert.Equal(t, 0, store.stages[i].ExitCode,
+			"stage %d exit code should be 0 for a happy-path dispatch", i)
+	}
+}
+
+// TestHandleProcessExit_ClearsGateIDOnApproval pins the invariant that
+// once a gate approves and the task moves on to the next stage, the
+// RunRecord snapshot no longer advertises the approved gate's slot as
+// the task's "current" in-flight gate. The reviewer flagged that
+// recordRun blindly copied b.gateResultIDs[t.ID] and the approval
+// paths never cleared it — so Get/List snapshots would keep pointing
+// at a stale gate article across subsequent stages.
+//
+// The test uses a real gate process (WithGateCommand returns "true"
+// for refine's gate) so the dispatch path actually populates
+// gateResultIDs before approval, then inspects the final RunRecord
+// once the pipeline completes.
+func TestHandleProcessExit_ClearsGateIDOnApproval(t *testing.T) {
+	procMgr := process.NewManager()
+	store := &mockRunStore{}
+	b := NewBroker(procMgr, defaultStages).
+		WithRunStore(store).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithGateCommand(func(stage protocol.Stage, gateIndex int, taskID string) (string, []string) {
+			// Only refine gets a real gate; the rest auto-approve via the
+			// empty-cmd sentinel. This still exercises the clear on the
+			// approved-and-advanced path.
+			if stage == protocol.StageRefine {
+				return "true", nil
+			}
+			return "", nil
+		})
+
+	taskID, err := b.Submit(context.Background(), "ticket-42")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	require.NoError(t, err)
+
+	store.mu.Lock()
+	record, ok := store.records[taskID]
+	verdicts := append([]Verdict(nil), store.verdicts...)
+	upsertHistory := append([]RunRecord(nil), store.upsertHistory...)
+	store.mu.Unlock()
+
+	require.True(t, ok, "pipeline_runs record must exist for the finished task")
+	assert.Equal(t, task.StateCompleted, record.State,
+		"task should have reached StateCompleted via the gate chain")
+	assert.Empty(t, record.CurrentGateResultID,
+		"terminal RunRecord must not advertise a stale gate slot — "+
+			"recordRun should return \"\" once the task has left StateGated, "+
+			"which is the regression the reviewer flagged at broker.go:802")
+
+	// The real leak the reviewer flagged is NOT just the terminal row —
+	// it is any intermediate snapshot taken while the task has already
+	// advanced past the gate. Walk every Upsert and assert that
+	// CurrentGateResultID is only populated on StateGated rows. Any row
+	// where State is (for example) StateRunning with a populated gate
+	// slot means recordRun bled the previous stage's gate ID onto the
+	// successor, which is precisely the bug fix we are pinning here.
+	for i, snapshot := range upsertHistory {
+		if snapshot.State == task.StateGated {
+			continue // a gate review is legitimately in flight
+		}
+		assert.Empty(t, snapshot.CurrentGateResultID,
+			"upsert #%d (state=%s, stage=%s) leaked a gate slot into a non-gated snapshot — "+
+				"approval/rejection paths must clear b.gateResultIDs[t.ID] before recordRun fires",
+			i, snapshot.State, snapshot.Stage)
+	}
+
+	// Sanity-check that the approved gate's verdict is still durable in
+	// gate_verdicts (we only want to clear the "currently in flight"
+	// pointer — the historical record stays).
+	var refineVerdicts []Verdict
+	for _, v := range verdicts {
+		if v.Stage == protocol.StageRefine {
+			refineVerdicts = append(refineVerdicts, v)
+		}
+	}
+	require.NotEmpty(t, refineVerdicts,
+		"refine's gate verdict should still be recorded even though the slot was cleared")
+	assert.Equal(t, "PASS", refineVerdicts[0].Result,
+		"refine's gate approved, so the verdict row should read PASS")
+	assert.NotEmpty(t, refineVerdicts[0].ResultMessageID,
+		"the verdict row captures the gate's NNTP Message-ID explicitly — "+
+			"it must survive the post-approval clear that blanks CurrentGateResultID")
 }

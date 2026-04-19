@@ -35,11 +35,14 @@ func TestApproveGate(t *testing.T) {
 
 	b.mu.RLock()
 	state := b.tasks[taskID].State
-	// Gate result ID should survive approval (cleaned up at terminal prune).
+	// Approval clears the gate slot so subsequent recordRun snapshots
+	// don't advertise a stale gate ID as "currently in flight" after the
+	// task has moved on to the next stage. The approved gate's ID is
+	// still durable via gate_verdicts and the emitted EventGateApproved.
 	_, gateIDExists := b.gateResultIDs[taskID]
 	b.mu.RUnlock()
 	assert.Equal(t, task.StateQueued, state)
-	assert.True(t, gateIDExists, "gate result ID should survive approval")
+	assert.False(t, gateIDExists, "gate result ID must be cleared on approval — otherwise recordRun leaks it onto later rows")
 
 	// Drain events and verify GateMessageID on the approve event.
 	for {
@@ -47,7 +50,7 @@ func TestApproveGate(t *testing.T) {
 		case ev := <-obs.Events():
 			if ev.Type == EventGateApproved {
 				assert.Equal(t, "<gate-approve@honeycomb.local>", ev.GateMessageID,
-					"approve event should carry gate message ID")
+					"approve event should carry gate message ID captured before the clear")
 				return
 			}
 		default:
