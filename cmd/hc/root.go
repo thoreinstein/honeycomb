@@ -164,6 +164,8 @@ func cmdTUI(ctx context.Context) error {
 	// Connect to Dolt for pipeline state persistence. If either Open or Ping
 	// fails, fall back to the no-op store and make sure any partially-opened
 	// handle is closed — otherwise it would leak for the life of the TUI.
+	// Log the underlying error in both branches so "tools return empty /
+	// no persistence" is diagnosable instead of a silent fallback.
 	var store broker.RunStore = &broker.NoopRunStore{}
 	dbConn, err := sql.Open("mysql", mgr.DoltDSN())
 	if err == nil {
@@ -175,6 +177,9 @@ func cmdTUI(ctx context.Context) error {
 			logger.WarnContext(ctx, "Dolt unavailable, using in-memory store",
 				hclog.KeyError, pingErr)
 		}
+	} else {
+		logger.WarnContext(ctx, "Dolt sql.Open failed, using in-memory store",
+			hclog.KeyError, err)
 	}
 
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)

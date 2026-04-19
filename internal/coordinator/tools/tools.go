@@ -228,11 +228,14 @@ type gateVerdictResult struct {
 }
 
 // parseVerdictCategories pulls the "CATEGORIES:" footer out of a reviewer's
-// rationale and returns the category tokens as a trimmed, lower-cased list.
+// rationale and returns the category tokens as a whitespace-trimmed list.
 // Matching is case-insensitive on the leading "CATEGORIES:" marker; tokens
-// are returned in the case the reviewer wrote them. Empty input, an absent
-// line, or an empty list after the colon all yield a nil slice so the
-// payload renders as `"categories": null`/`[]` instead of a noisy `[""]`.
+// themselves are returned in the case the reviewer wrote them (reviewers
+// conventionally use lower_snake_case like `spec_issues`, but no
+// normalization is applied — callers that need case-insensitive matching
+// must handle it). Empty input, an absent line, or an empty list after the
+// colon all yield a nil slice so the payload renders as `"categories":
+// null`/`[]` instead of a noisy `[""]`.
 func parseVerdictCategories(rationale string) []string {
 	for _, line := range strings.Split(rationale, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -292,17 +295,24 @@ func defineGetGateVerdict(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 			// For simplicity, we'll try with the current index first, or if the
 			// stage matches, we use that.
 			if string(rec.Stage) != in.Stage {
-				// Search history for the highest gate index for this stage.
+				// Search history for the most recent execution of this stage
+				// and use its gate index. StageHistory's contract is
+				// DESC-by-StartedAt, but comparing StartedAt explicitly keeps
+				// this correct if that ordering ever changes.
 				history, err := store.StageHistory(ctx.Context, in.RunID)
 				if err != nil {
 					return errResult(fmt.Sprintf("stage history for run %q", in.RunID), err), nil
 				}
 				found := false
+				var latestStartedAt time.Time
 				for _, h := range history {
-					if string(h.Stage) == in.Stage {
+					if string(h.Stage) != in.Stage {
+						continue
+					}
+					if !found || h.StartedAt.After(latestStartedAt) {
 						gateIndex = h.GateIndex
+						latestStartedAt = h.StartedAt
 						found = true
-						break
 					}
 				}
 				if !found {
