@@ -592,6 +592,28 @@ func TestFetchDiagnostic_DialFailureDegrades(t *testing.T) {
 		"article enrichment must be skipped when dial fails")
 }
 
+// TestFetchDiagnostic_NilClientFromDialer locks in the defensive guard:
+// the DiagnosticNNTPDialer contract requires a non-nil client when err
+// is nil, but a misbehaving dialer must not crash the TUI. The fetcher
+// degrades to a store-only view the same way it does for a dial error.
+func TestFetchDiagnostic_NilClientFromDialer(t *testing.T) {
+	store := &stubRunStore{
+		run: broker.RunRecord{RunID: "run-abc", TicketID: "TKT-1"},
+		stages: []broker.StageRecord{
+			{RunID: "run-abc", Stage: protocol.StageRefine, ResultMessageID: "<r@honeycomb.local>", StartedAt: time.Now()},
+		},
+	}
+	dial := func(_ context.Context) (DiagnosticNNTPClient, error) {
+		return nil, nil
+	}
+
+	msg := fetchDiagnostic(context.Background(), store, dial, "run-abc")
+	require.NoError(t, msg.Err, "nil-client dial must degrade gracefully, not panic or propagate")
+	require.Len(t, msg.Record.Entries, 1)
+	assert.False(t, msg.Record.Entries[0].HasArticle,
+		"article enrichment must be skipped when the dialer returns a nil client")
+}
+
 // TestXHDRRangeFor pins the compaction logic that lets the XHDR
 // discovery pass fetch Message-IDs in a single round trip. A broken
 // range would either span too little (missing articles) or issue

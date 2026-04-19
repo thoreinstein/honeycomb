@@ -124,9 +124,11 @@ func (c *Client) XHDR(header, rangeSpec string) ([]XHDREntry, error) {
 		return nil, fmt.Errorf("nntp XHDR %s %s: unexpected response: %q", header, rangeSpec, resp)
 	}
 	// The body is dot-terminated; each line is "<article-num> <value>".
-	// Parse into entries, tolerating leading whitespace from leafnode
-	// (which indents continuation lines of folded header values — we
-	// flatten them into the same entry).
+	// Folded header continuation lines (leading whitespace, no article
+	// number) are skipped — Honeycomb headers are Message-ID-shaped and
+	// don't fold in practice, so dropping continuation text is safer
+	// than stitching it onto the previous entry when no caller needs it.
+	// Revisit if a future header actually folds.
 	var entries []XHDREntry
 	for {
 		line, err := c.readLine()

@@ -34,10 +34,14 @@ type DiagnosticNNTPClient interface {
 	Close() error
 }
 
-// DiagnosticNNTPDialer opens a client against the substrate. Returns
-// nil, nil when NNTP enrichment should be skipped (e.g. no addr
-// configured) so the fetcher can proceed without erroring — the
-// RunStore-only view is still useful, just less detailed.
+// DiagnosticNNTPDialer opens a client against the substrate. Callers
+// that want to skip NNTP enrichment entirely should pass a nil dialer;
+// a non-nil dialer must return a non-nil client whenever err is nil, so
+// the fetcher can safely use and close it. The RunStore-only view is
+// still useful, just less detailed, when no dialer is configured. The
+// fetcher also defends against a misbehaving dialer that returns
+// (nil, nil) — see fetchDiagnostic — but the contract above is the
+// one to hold callers to.
 type DiagnosticNNTPDialer func(ctx context.Context) (DiagnosticNNTPClient, error)
 
 // fetchDiagnosticTimeout bounds a single diagnostic fetch so a wedged
@@ -403,11 +407,22 @@ func (m *DiagnosticModel) scrollToFocus() {
 func (m DiagnosticModel) renderEntry(idx int, entry DiagnosticEntry) string {
 	var b strings.Builder
 
+	// Fall back to ASCII ornaments under non-UTF-8 locales so the
+	// diagnostic view stays readable. Matches the gate used elsewhere
+	// in the TUI (see internal/tui/chat/chat.go).
+	rulePrefix := "--"
+	focusLabel := "<"
+	if style.SupportsUTF8() {
+		rulePrefix = "──"
+		focusLabel = "◀"
+	}
+
 	focusMark := ""
 	if idx == m.focusIdx {
-		focusMark = "  ◀ focus"
+		focusMark = "  " + focusLabel + " focus"
 	}
-	fmt.Fprintf(&b, "── %s[gate=%d] @ %s%s\n",
+	fmt.Fprintf(&b, "%s %s[gate=%d] @ %s%s\n",
+		rulePrefix,
 		entry.Stage.Stage,
 		entry.Stage.GateIndex,
 		formatTimestamp(entry.Stage.StartedAt),
@@ -591,12 +606,20 @@ func fetchDiagnostic(ctx context.Context, store broker.RunStore, dial Diagnostic
 	var client DiagnosticNNTPClient
 	if dial != nil {
 		c, dialErr := dial(ctx)
-		if dialErr != nil {
+		switch {
+		case dialErr != nil:
 			slog.Info("diagnostic fetch: NNTP dial failed, degrading to store-only view",
 				"run_id", runID,
 				"err", dialErr,
 			)
-		} else {
+		case c == nil:
+			// A misbehaving dialer that returns (nil, nil) would panic
+			// on the defer below; degrade to store-only rather than
+			// crashing the TUI.
+			slog.Info("diagnostic fetch: NNTP dialer returned nil client with nil error, degrading to store-only view",
+				"run_id", runID,
+			)
+		default:
 			client = c
 			defer client.Close() //nolint:errcheck // best-effort cleanup
 		}
