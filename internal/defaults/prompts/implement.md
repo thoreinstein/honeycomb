@@ -56,3 +56,11 @@ Any unresolved issues, blockers, or concerns for the reviewer. If none, say "Non
 - **Don't guess.** If the plan is ambiguous about how to implement something, flag it in Issues rather than guessing wrong.
 - **Match existing patterns.** Follow the conventions you see in the codebase — test style, error handling, naming, file organization.
 - **Keep it minimal.** The right amount of code is the minimum that satisfies the plan. No speculative abstractions, no "while I'm here" changes.
+
+## Known anti-patterns — check for these before finalizing
+
+Before committing, scan your implementation for these recurring pipeline failures:
+
+1. **`DATETIME(6)` vs `TIMESTAMP` in Dolt/MySQL schemas.** Use `DATETIME(6)` for microsecond precision when ordering events. `TIMESTAMP` only stores one-second granularity, so events that fire within the same second collide and produce non-deterministic ordering — especially in retry/verdict binders and run-history timelines.
+2. **Silent persistence error suppression.** Never discard errors from database writes, NNTP posts, or file I/O. Wrap with `fmt.Errorf("operation: %w", err)` and return. Silent failures leave the run in an inconsistent state that only surfaces in downstream stages, where the root cause is no longer visible.
+3. **Loop state management.** When iterating over retries, phases, or stage attempts, explicitly reset or rebind loop-scoped state each iteration. Stale values from a prior iteration are a recurring source of bugs — e.g., a retry reusing the previous attempt's verdict, or a loop variable captured by a closure across iterations.
