@@ -197,6 +197,17 @@ type Model struct {
 	toasts            toast.Model                  // transient severity-tagged overlay notifications
 	toolSet           *coordinator.ToolSet         // optional tools for coordinator
 	runStore          broker.RunStore              // optional run store for /history overlay (may be nil in tests)
+	// nntpAddr is the host:port of the shared NNTP substrate, used by the
+	// diagnostic run viewer to resolve stage result articles + discover
+	// verbose-log children for historical runs. Empty means "no NNTP
+	// enrichment available" — the viewer still renders the RunStore-derived
+	// chain, just without article bodies or verbose placeholders.
+	//
+	// We thread the addr via a setter rather than NewWithDeps so the
+	// existing Model constructor signature (already seven parameters)
+	// doesn't grow again, and so tests that construct a bare Model can opt
+	// out by simply not calling the setter.
+	nntpAddr string
 }
 
 // New creates the root model.
@@ -235,6 +246,20 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		toasts:            toast.New(),
 		runStore:          runStore,
 	}
+}
+
+// WithNNTPAddr returns a copy of the model configured to use addr as
+// the NNTP substrate endpoint for historical-run diagnostic lookups.
+// Pass an empty string to disable NNTP enrichment — the diagnostic
+// overlay will fall back to RunStore-only rendering.
+//
+// Setter-style so the caller chain stays readable even as the number
+// of optional dependencies grows:
+//
+//	m := tui.NewWithDeps(...).WithNNTPAddr("localhost:11119")
+func (m Model) WithNNTPAddr(addr string) Model {
+	m.nntpAddr = addr
+	return m
 }
 
 // Init initializes child models and resolves the terminal theme. Also
@@ -737,6 +762,11 @@ func (m Model) cycleFocus(eventsVisible bool) (tea.Model, tea.Cmd) {
 // Returns the updated model and the FetchDiagnosticCmd so the detail
 // view kicks off its data retrieval on the same tick it opens. Mirrors
 // openHistoryOverlay's shape for uniformity.
+//
+// The NNTP dialer is constructed inline and is nil when m.nntpAddr is
+// unset — the fetcher gracefully falls back to a RunStore-only view in
+// that case, so tests that omit WithNNTPAddr still render a useful
+// overlay.
 func (m Model) openDiagnosticOverlay(runID string) (tea.Model, tea.Cmd) {
 	w, h := m.overlayDimensions()
 	dm := overlay.NewDiagnostic(runID, w, h)
@@ -745,8 +775,32 @@ func (m Model) openDiagnosticOverlay(runID string) (tea.Model, tea.Cmd) {
 		"run_id", runID,
 		"overlay_w", w,
 		"overlay_h", h,
+		"nntp_addr_set", m.nntpAddr != "",
 	)
-	return m, overlay.FetchDiagnosticCmd(m.runStore, runID)
+	return m, overlay.FetchDiagnosticCmd(m.runStore, m.diagnosticDialer(), runID)
+}
+
+// diagnosticDialer returns a DiagnosticNNTPDialer for the current
+// nntpAddr, or nil when no addr is configured. Extracted so the
+// construction logic (timeout, wrapping the concrete client as an
+// interface) lives in one place rather than inline at every caller.
+//
+// The returned dialer honors the fetch context: cancellation aborts
+// the dial in flight. A dial failure returns an error to the fetcher,
+// which logs-and-degrades rather than propagating the failure to the
+// operator as a hard error.
+func (m Model) diagnosticDialer() overlay.DiagnosticNNTPDialer {
+	if m.nntpAddr == "" {
+		return nil
+	}
+	addr := m.nntpAddr
+	return func(ctx context.Context) (overlay.DiagnosticNNTPClient, error) {
+		client, err := nntp.DialContext(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	}
 }
 
 // openHistoryOverlay is the shared entry point for /history and Ctrl+Y.

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -16,10 +17,28 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
+
+// DiagnosticNNTPClient is the subset of nntp.Client the detail-view
+// fetcher needs. Defined as an interface so tests can stub the network
+// without wiring a real listener, and so the overlay package doesn't
+// have to import a concrete client type into its public surface.
+type DiagnosticNNTPClient interface {
+	Group(name string) error
+	ArticleByID(messageID string) (string, error)
+	XHDR(header, rangeSpec string) ([]nntp.XHDREntry, error)
+	Close() error
+}
+
+// DiagnosticNNTPDialer opens a client against the substrate. Returns
+// nil, nil when NNTP enrichment should be skipped (e.g. no addr
+// configured) so the fetcher can proceed without erroring — the
+// RunStore-only view is still useful, just less detailed.
+type DiagnosticNNTPDialer func(ctx context.Context) (DiagnosticNNTPClient, error)
 
 // fetchDiagnosticTimeout bounds a single diagnostic fetch so a wedged
 // Dolt or NNTP server can't hang the TUI. 10s is generous for a local
@@ -440,36 +459,48 @@ func sortEntries(entries []DiagnosticEntry) {
 	})
 }
 
-// FetchDiagnosticCmd is a placeholder that returns a zero-valued
-// DiagnosticFetchedMsg. Phase 3 wires this to the real data-retrieval
-// engine (RunStore + NNTP); landing the scaffolding in Phase 2 lets us
-// verify the overlay lifecycle (open/close, keybinds, size) before
-// plumbing the async fetch.
+// FetchDiagnosticCmd runs the data-retrieval engine in a background
+// goroutine and returns a DiagnosticFetchedMsg. dial may be nil, in
+// which case the fetcher skips NNTP enrichment and returns a
+// RunStore-only view. A nil store is rejected at the fetch body —
+// the overlay will never call FetchDiagnosticCmd without one.
 //
-// The context parameter is accepted here so Phase 3's implementation
-// doesn't need to change the command's signature — callers can already
-// pass a cancellation context today.
-func FetchDiagnosticCmd(store broker.RunStore, runID string) tea.Cmd {
+// The fetch runs on a bounded context (fetchDiagnosticTimeout) so a
+// wedged substrate can't hang the TUI. Cancellation propagates
+// through both the store and the NNTP client so an in-flight dial
+// is aborted promptly.
+func FetchDiagnosticCmd(store broker.RunStore, dial DiagnosticNNTPDialer, runID string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), fetchDiagnosticTimeout)
 		defer cancel()
-		return fetchDiagnostic(ctx, store, runID)
+		return fetchDiagnostic(ctx, store, dial, runID)
 	}
 }
 
-// fetchDiagnostic is the extracted fetch body so Phase 3 can swap it
-// with a richer implementation (adding NNTP traversal) without
-// touching FetchDiagnosticCmd. In Phase 2 it only pulls the run
-// record + stage history so the overlay has something to render.
-func fetchDiagnostic(ctx context.Context, store broker.RunStore, runID string) DiagnosticFetchedMsg {
+// fetchDiagnostic is the extracted fetch body. Order of operations:
+//
+//  1. Get the run record. ErrRunNotFound short-circuits with a
+//     dedicated error so the view renders the "no longer tracked"
+//     message.
+//  2. Get the stage history. Failure is reported but the run record
+//     is still returned so the title line has context.
+//  3. For each stage, look up the gate verdict (if any), fetch the
+//     result article from NNTP (if a dialer is available), and
+//     discover verbose-output children via XHDR. Per-stage errors
+//     are swallowed — a single missing article shouldn't wipe out
+//     the whole chain; the view renders "(article unavailable)"
+//     for the affected entry.
+//  4. Sort the entries chronologically so the view reads top-down.
+//
+// The NNTP connection is reused across all article + XHDR calls for
+// the run so we pay dial latency once, not per stage. It's closed
+// before returning regardless of error state.
+func fetchDiagnostic(ctx context.Context, store broker.RunStore, dial DiagnosticNNTPDialer, runID string) DiagnosticFetchedMsg {
 	if store == nil {
 		return DiagnosticFetchedMsg{Err: fmt.Errorf("no run store configured")}
 	}
 	run, err := store.Get(ctx, runID)
 	if err != nil {
-		// ErrRunNotFound is surfaced with the zero record so the view
-		// can render a friendlier "no longer tracked" message. Other
-		// errors bubble unchanged.
 		if errors.Is(err, broker.ErrRunNotFound) {
 			return DiagnosticFetchedMsg{Err: err}
 		}
@@ -480,21 +511,174 @@ func fetchDiagnostic(ctx context.Context, store broker.RunStore, runID string) D
 		return DiagnosticFetchedMsg{Record: DiagnosticRun{Run: run}, Err: fmt.Errorf("stage history: %w", err)}
 	}
 
+	// Dial once per fetch. A nil dialer (no NNTP addr configured) or
+	// a dial failure both degrade to RunStore-only — the view still
+	// renders the chain, just without article bodies. Logged at info
+	// so operators can see in the log overlay why bodies are missing.
+	var client DiagnosticNNTPClient
+	if dial != nil {
+		c, dialErr := dial(ctx)
+		if dialErr != nil {
+			slog.Info("diagnostic fetch: NNTP dial failed, degrading to store-only view",
+				"run_id", runID,
+				"err", dialErr,
+			)
+		} else {
+			client = c
+			defer client.Close() //nolint:errcheck // best-effort cleanup
+		}
+	}
+
 	entries := make([]DiagnosticEntry, 0, len(stages))
 	for _, s := range stages {
 		entry := DiagnosticEntry{Stage: s}
+
 		verdict, verdictErr := store.GateVerdict(ctx, runID, s.Stage, s.GateIndex)
 		if verdictErr == nil {
 			entry.Verdict = verdict
 			entry.HasVerdict = true
 		}
-		// Article fetch is deferred to Phase 3 when the NNTP client
-		// lands on the model. Leaving HasArticle false here makes the
-		// Phase 2 view render the "(article unavailable)" stub, which
-		// is correct and honest about the state of the pipeline.
+
+		if client != nil && s.ResultMessageID != "" {
+			enrichEntryFromNNTP(ctx, client, run.TicketID, &entry)
+		}
+
 		entries = append(entries, entry)
 	}
 	sortEntries(entries)
 
 	return DiagnosticFetchedMsg{Record: DiagnosticRun{Run: run, Entries: entries}}
+}
+
+// enrichEntryFromNNTP fetches the stage's result article and discovers
+// verbose-log children via XHDR, populating entry.Article,
+// entry.HasArticle, and entry.VerboseIDs.
+//
+// Errors are logged at info (operator-visible via the log overlay) but
+// not returned — a single missing article must not poison the whole
+// chain. The caller is expected to check HasArticle when rendering.
+//
+// Verbose children are discovered by selecting the verbose newsgroup
+// for the stage's repo and scanning X-Honeycomb-Parent for entries
+// that reference the stage's result Message-ID. We can't know the
+// repo from the StageRecord alone — it's derived from the fetched
+// article's Repo header, so the verbose lookup only fires when the
+// primary fetch succeeded.
+func enrichEntryFromNNTP(ctx context.Context, client DiagnosticNNTPClient, ticketID string, entry *DiagnosticEntry) {
+	raw, err := client.ArticleByID(entry.Stage.ResultMessageID)
+	if err != nil {
+		slog.Info("diagnostic fetch: article unavailable",
+			"stage", string(entry.Stage.Stage),
+			"message_id", entry.Stage.ResultMessageID,
+			"err", err,
+		)
+		return
+	}
+	art, err := protocol.ParseArticle(raw)
+	if err != nil {
+		slog.Info("diagnostic fetch: article parse failed",
+			"stage", string(entry.Stage.Stage),
+			"message_id", entry.Stage.ResultMessageID,
+			"err", err,
+		)
+		return
+	}
+	entry.Article = art
+	entry.HasArticle = true
+
+	if art.Repo == "" {
+		// Without a repo we can't resolve the verbose newsgroup.
+		// That's not an error per se — older runs may predate verbose
+		// capture — but there's nothing more to do here.
+		return
+	}
+
+	// Context cancellation is possible between the article fetch and
+	// the XHDR sweep; bail fast so we don't issue a doomed command
+	// against a shutting-down client.
+	if err := ctx.Err(); err != nil {
+		return
+	}
+
+	group := protocol.VerboseNewsgroup(art.Repo, entry.Stage.Stage)
+	if err := client.Group(group); err != nil {
+		// Leafnode returns 411 when the group is absent — older runs
+		// with verbose disabled simply have no group. Info-log so the
+		// operator can see the discovery attempt in the log overlay.
+		slog.Info("diagnostic fetch: verbose group unavailable",
+			"group", group,
+			"ticket", ticketID,
+			"err", err,
+		)
+		return
+	}
+	hits, err := client.XHDR(protocol.HeaderParent, "1-")
+	if err != nil {
+		slog.Info("diagnostic fetch: XHDR failed",
+			"header", protocol.HeaderParent,
+			"group", group,
+			"err", err,
+		)
+		return
+	}
+	// Each hit is "<article-num> <parent-message-id>". The value we
+	// match against is the stage's result ID — articles whose parent
+	// is this stage are its verbose logs. We still need the children's
+	// own Message-IDs, so do a second XHDR pass on Message-ID for
+	// exactly the matching article numbers.
+	var matchingNums []int
+	for _, h := range hits {
+		if h.Value == entry.Stage.ResultMessageID {
+			matchingNums = append(matchingNums, h.ArticleNum)
+		}
+	}
+	if len(matchingNums) == 0 {
+		return
+	}
+	// Collect Message-IDs. We issue one XHDR per range rather than per
+	// article to amortize the round trip; in practice verbose children
+	// are contiguous (posted in-sequence during the stage run) so a
+	// single range suffices.
+	msgIDEntries, err := client.XHDR("Message-ID", xhdrRangeFor(matchingNums))
+	if err != nil {
+		slog.Info("diagnostic fetch: XHDR Message-ID failed",
+			"group", group,
+			"err", err,
+		)
+		return
+	}
+	// Match article numbers against our matchingNums filter — the
+	// range may include non-matching articles that happened to fall
+	// between two matches, so filter before appending.
+	wanted := make(map[int]struct{}, len(matchingNums))
+	for _, n := range matchingNums {
+		wanted[n] = struct{}{}
+	}
+	for _, m := range msgIDEntries {
+		if _, ok := wanted[m.ArticleNum]; !ok {
+			continue
+		}
+		entry.VerboseIDs = append(entry.VerboseIDs, m.Value)
+	}
+}
+
+// xhdrRangeFor returns the smallest single range "lo-hi" that covers
+// every number in nums. We assume nums is non-empty; callers check
+// that upstream. Using a single range trades a few irrelevant articles
+// in the response for one round trip instead of N, which is the right
+// tradeoff for chains of 1-10 verbose entries.
+func xhdrRangeFor(nums []int) string {
+	lo, hi := nums[0], nums[0]
+	for _, n := range nums[1:] {
+		if n < lo {
+			lo = n
+		}
+		if n > hi {
+			hi = n
+		}
+	}
+	if lo == hi {
+		return fmt.Sprintf("%d", lo)
+	}
+	return fmt.Sprintf("%d-%d", lo, hi)
 }

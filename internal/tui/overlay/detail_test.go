@@ -3,6 +3,7 @@ package overlay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -12,8 +13,78 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
+
+// stubNNTPClient is a scripted DiagnosticNNTPClient for the
+// enrichment tests. It captures the sequence of operations and lets
+// tests assert exact call order + arguments — important because the
+// XHDR discovery flow issues two sweeps (Parent, then Message-ID) and
+// a regression that skipped the second pass would silently produce
+// empty VerboseIDs with no test failure otherwise.
+type stubNNTPClient struct {
+	articles    map[string]string           // message-id -> raw article
+	articleErrs map[string]error            // message-id -> error to return
+	groupErr    error                       // error returned from Group
+	xhdrByHdr   map[string][]nntp.XHDREntry // header name -> entries
+	xhdrErrs    map[string]error            // header name -> error
+	calls       []string                    // accumulating call log for assertions
+}
+
+func (s *stubNNTPClient) Group(name string) error {
+	s.calls = append(s.calls, "Group("+name+")")
+	return s.groupErr
+}
+
+func (s *stubNNTPClient) ArticleByID(messageID string) (string, error) {
+	s.calls = append(s.calls, "ArticleByID("+messageID+")")
+	if err, ok := s.articleErrs[messageID]; ok {
+		return "", err
+	}
+	if raw, ok := s.articles[messageID]; ok {
+		return raw, nil
+	}
+	return "", fmt.Errorf("no article %s", messageID)
+}
+
+func (s *stubNNTPClient) XHDR(header, rangeSpec string) ([]nntp.XHDREntry, error) {
+	s.calls = append(s.calls, "XHDR("+header+","+rangeSpec+")")
+	if err, ok := s.xhdrErrs[header]; ok {
+		return nil, err
+	}
+	return s.xhdrByHdr[header], nil
+}
+
+func (s *stubNNTPClient) Close() error {
+	s.calls = append(s.calls, "Close()")
+	return nil
+}
+
+// buildArticle formats a minimal valid Article for NNTP parse tests.
+// Keeps test bodies readable by encapsulating the required-field boilerplate.
+func buildArticle(stage protocol.Stage, runID, ticketID, msgID, parent, repo, branch, body string) string {
+	a := protocol.Article{
+		From:       "agent@honeycomb.local",
+		Newsgroups: protocol.Newsgroup(repo, stage),
+		Subject:    "test",
+		MessageID:  msgID,
+		Date:       "Mon, 01 Jan 2024 00:00:00 GMT",
+		Stage:      stage,
+		RunID:      runID,
+		TicketID:   ticketID,
+		Status:     protocol.StatusComplete,
+		Parent:     parent,
+		Repo:       repo,
+		Branch:     branch,
+		Body:       body,
+	}
+	raw, err := protocol.FormatArticle(a)
+	if err != nil {
+		panic(fmt.Sprintf("buildArticle: %v", err))
+	}
+	return raw
+}
 
 // stubRunStore implements broker.RunStore for detail tests. Each field
 // backs a single method; absent fields return the zero value or an
@@ -266,16 +337,198 @@ func TestDiagnosticModel_VerboseToggle(t *testing.T) {
 }
 
 func TestFetchDiagnostic_NilStore(t *testing.T) {
-	msg := fetchDiagnostic(context.Background(), nil, "run-abc")
+	msg := fetchDiagnostic(context.Background(), nil, nil, "run-abc")
 	require.Error(t, msg.Err, "nil store should produce an error")
 	assert.Contains(t, msg.Err.Error(), "no run store configured")
 }
 
 func TestFetchDiagnostic_RunNotFound(t *testing.T) {
 	store := &stubRunStore{} // empty — Get returns ErrRunNotFound
-	msg := fetchDiagnostic(context.Background(), store, "run-missing")
+	msg := fetchDiagnostic(context.Background(), store, nil, "run-missing")
 	assert.True(t, errors.Is(msg.Err, broker.ErrRunNotFound),
 		"ErrRunNotFound should propagate so the view can render the dedicated message")
+}
+
+// TestFetchDiagnostic_EnrichesFromNNTP exercises the full Phase 3 data
+// path: the fetcher pulls the run record + stages from the store, dials
+// the scripted NNTP client, fetches each stage article, and discovers
+// verbose-log children by parent header.
+//
+// The scenario models a two-stage run (refine + implement) where the
+// implement stage has two verbose children posted under it. The test
+// asserts:
+//   - both entries have HasArticle=true with correctly parsed Repo/Branch
+//   - the implement entry's VerboseIDs contains exactly the two expected
+//     child message-ids, in insertion order
+//   - Close() is called even on the success path
+func TestFetchDiagnostic_EnrichesFromNNTP(t *testing.T) {
+	runID := "run-abc"
+	refineMsgID := "<refine-001@honeycomb.local>"
+	implementMsgID := "<implement-001@honeycomb.local>"
+	v1ID := "<verbose-1@honeycomb.local>"
+	v2ID := "<verbose-2@honeycomb.local>"
+
+	refineArticle := buildArticle(protocol.StageRefine, runID, "TKT-1", refineMsgID, "", "myrepo", "", "refine body")
+	implementArticle := buildArticle(protocol.StageImplement, runID, "TKT-1", implementMsgID, refineMsgID, "myrepo", "hc/run-abc", "implement body")
+
+	stub := &stubNNTPClient{
+		articles: map[string]string{
+			refineMsgID:    refineArticle,
+			implementMsgID: implementArticle,
+		},
+		xhdrByHdr: map[string][]nntp.XHDREntry{
+			// Parent sweep for the refine verbose group: nothing pointing at refine.
+			// Parent sweep for the implement verbose group: two children.
+			// We stub a single map keyed by header name — both stages read
+			// X-Honeycomb-Parent — so list every verbose child here and
+			// let the fetcher's value-filter do the work.
+			protocol.HeaderParent: {
+				{ArticleNum: 10, Value: implementMsgID},
+				{ArticleNum: 11, Value: implementMsgID},
+			},
+			"Message-ID": {
+				{ArticleNum: 10, Value: v1ID},
+				{ArticleNum: 11, Value: v2ID},
+			},
+		},
+	}
+
+	store := &stubRunStore{
+		run: broker.RunRecord{
+			RunID:    runID,
+			TicketID: "TKT-1",
+			Stage:    protocol.StageImplement,
+			State:    task.StateCompleted,
+		},
+		stages: []broker.StageRecord{
+			{
+				RunID:           runID,
+				Stage:           protocol.StageRefine,
+				GateIndex:       0,
+				ResultMessageID: refineMsgID,
+				StartedAt:       time.Now().Add(-10 * time.Minute),
+			},
+			{
+				RunID:           runID,
+				Stage:           protocol.StageImplement,
+				GateIndex:       0,
+				ResultMessageID: implementMsgID,
+				StartedAt:       time.Now().Add(-2 * time.Minute),
+			},
+		},
+	}
+
+	dial := func(_ context.Context) (DiagnosticNNTPClient, error) {
+		return stub, nil
+	}
+
+	msg := fetchDiagnostic(context.Background(), store, dial, runID)
+	require.NoError(t, msg.Err)
+	require.Len(t, msg.Record.Entries, 2, "refine + implement should both land in the chain")
+
+	// Chronological order: refine (earlier) first, implement second.
+	refine := msg.Record.Entries[0]
+	implement := msg.Record.Entries[1]
+
+	assert.Equal(t, protocol.StageRefine, refine.Stage.Stage)
+	assert.True(t, refine.HasArticle, "refine article should have been fetched")
+	assert.Equal(t, "myrepo", refine.Article.Repo)
+	// Refine posted no verbose children, so the parent sweep yields
+	// only implement-parented entries — VerboseIDs must stay empty.
+	assert.Empty(t, refine.VerboseIDs, "refine should have no verbose children in this scenario")
+
+	assert.Equal(t, protocol.StageImplement, implement.Stage.Stage)
+	assert.True(t, implement.HasArticle, "implement article should have been fetched")
+	assert.Equal(t, "hc/run-abc", implement.Article.Branch, "branch header should be parsed into the article")
+	require.Len(t, implement.VerboseIDs, 2, "implement should have two verbose children")
+	assert.Equal(t, v1ID, implement.VerboseIDs[0])
+	assert.Equal(t, v2ID, implement.VerboseIDs[1])
+
+	// Close must fire — a leaked connection would eventually exhaust
+	// the leafnode socket budget.
+	assert.Contains(t, stub.calls, "Close()", "NNTP client must be closed after fetch")
+}
+
+// TestFetchDiagnostic_ArticleFetchErrorDegrades exercises the "one
+// missing article shouldn't wipe the chain" contract. The implement
+// stage's article fetch fails, but the refine stage's does not; the
+// view should still render both entries, with implement marked as
+// HasArticle=false.
+func TestFetchDiagnostic_ArticleFetchErrorDegrades(t *testing.T) {
+	runID := "run-abc"
+	refineMsgID := "<refine-001@honeycomb.local>"
+	implementMsgID := "<implement-001@honeycomb.local>"
+
+	refineArticle := buildArticle(protocol.StageRefine, runID, "TKT-1", refineMsgID, "", "myrepo", "", "refine body")
+
+	stub := &stubNNTPClient{
+		articles: map[string]string{refineMsgID: refineArticle},
+		articleErrs: map[string]error{
+			implementMsgID: errors.New("article vanished"),
+		},
+	}
+
+	store := &stubRunStore{
+		run: broker.RunRecord{RunID: runID, TicketID: "TKT-1"},
+		stages: []broker.StageRecord{
+			{RunID: runID, Stage: protocol.StageRefine, ResultMessageID: refineMsgID, StartedAt: time.Now().Add(-10 * time.Minute)},
+			{RunID: runID, Stage: protocol.StageImplement, ResultMessageID: implementMsgID, StartedAt: time.Now().Add(-2 * time.Minute)},
+		},
+	}
+
+	dial := func(_ context.Context) (DiagnosticNNTPClient, error) {
+		return stub, nil
+	}
+
+	msg := fetchDiagnostic(context.Background(), store, dial, runID)
+	require.NoError(t, msg.Err)
+	require.Len(t, msg.Record.Entries, 2)
+	assert.True(t, msg.Record.Entries[0].HasArticle, "refine article should be present")
+	assert.False(t, msg.Record.Entries[1].HasArticle,
+		"implement should render without an article when fetch fails — no hard error")
+}
+
+// TestFetchDiagnostic_DialFailureDegrades confirms that a failed NNTP
+// dial doesn't propagate as a fatal error — the fetch still returns
+// a store-only view.
+func TestFetchDiagnostic_DialFailureDegrades(t *testing.T) {
+	store := &stubRunStore{
+		run: broker.RunRecord{RunID: "run-abc", TicketID: "TKT-1"},
+		stages: []broker.StageRecord{
+			{RunID: "run-abc", Stage: protocol.StageRefine, ResultMessageID: "<r@honeycomb.local>", StartedAt: time.Now()},
+		},
+	}
+	dial := func(_ context.Context) (DiagnosticNNTPClient, error) {
+		return nil, errors.New("connection refused")
+	}
+
+	msg := fetchDiagnostic(context.Background(), store, dial, "run-abc")
+	require.NoError(t, msg.Err, "dial failures should degrade gracefully, not propagate")
+	require.Len(t, msg.Record.Entries, 1)
+	assert.False(t, msg.Record.Entries[0].HasArticle,
+		"article enrichment must be skipped when dial fails")
+}
+
+// TestXHDRRangeFor pins the compaction logic that lets the XHDR
+// discovery pass fetch Message-IDs in a single round trip. A broken
+// range would either span too little (missing articles) or issue
+// more commands than necessary.
+func TestXHDRRangeFor(t *testing.T) {
+	tests := []struct {
+		name string
+		nums []int
+		want string
+	}{
+		{"single", []int{10}, "10"},
+		{"contiguous", []int{10, 11, 12}, "10-12"},
+		{"out of order", []int{20, 10, 15}, "10-20"},
+		{"sparse still covered by one range", []int{5, 42}, "5-42"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, xhdrRangeFor(tc.nums))
+		})
+	}
 }
 
 func TestFetchDiagnostic_BuildsEntriesWithVerdicts(t *testing.T) {
@@ -301,7 +554,7 @@ func TestFetchDiagnostic_BuildsEntriesWithVerdicts(t *testing.T) {
 			},
 		},
 	}
-	msg := fetchDiagnostic(context.Background(), store, "run-abc")
+	msg := fetchDiagnostic(context.Background(), store, nil, "run-abc")
 	require.NoError(t, msg.Err)
 	require.Len(t, msg.Record.Entries, 2)
 	// Chronological order post-sort: refine first, review second.

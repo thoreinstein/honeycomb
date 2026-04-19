@@ -266,7 +266,12 @@ func cmdTUI(ctx context.Context) error {
 		}, nil
 	}
 
-	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter, toolSet, cfg.Coordinator.Model, store))
+	// Thread the NNTP addr into the TUI so the diagnostic run viewer
+	// can fetch historical stage articles. The viewer degrades to a
+	// RunStore-only rendering when the addr is unset, which keeps
+	// unit tests (that construct the TUI without wiring a substrate)
+	// working without further changes.
+	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter, toolSet, cfg.Coordinator.Model, store).WithNNTPAddr(nntpAddr))
 
 	// Translate SIGTERM into a graceful bubbletea quit so deferred
 	// cleanup (mgr.Down) runs.
