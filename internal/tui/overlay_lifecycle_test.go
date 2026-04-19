@@ -52,7 +52,7 @@ func newTestSubstrateManager(t *testing.T) *substrate.Manager {
 
 func TestCtrlL_Repro(t *testing.T) {
 	ring := log.NewRingHandler(nil, 100)
-	m := NewWithDeps(ring, nil, nil, nil, "")
+	m := NewWithDeps(ring, nil, nil, nil, nil, "")
 	m = sizeModel(m)
 
 	// Precondition: no overlay.
@@ -67,7 +67,7 @@ func TestCtrlL_Repro(t *testing.T) {
 }
 
 func TestCtrlL_NilRing(t *testing.T) {
-	m := NewWithDeps(nil, nil, nil, nil, "")
+	m := NewWithDeps(nil, nil, nil, nil, nil, "")
 	m = sizeModel(m)
 
 	next, _ := m.Update(ctrlLKey())
@@ -84,7 +84,7 @@ func TestCtrlL_NilRing(t *testing.T) {
 // value back through the existing heap pointer.
 func TestCtrlL_UpdatePersistence(t *testing.T) {
 	ring := log.NewRingHandler(nil, 100)
-	m := NewWithDeps(ring, nil, nil, nil, "")
+	m := NewWithDeps(ring, nil, nil, nil, nil, "")
 	m = sizeModel(m)
 
 	next, _ := m.Update(ctrlLKey())
@@ -115,7 +115,7 @@ func TestCtrlL_UpdatePersistence(t *testing.T) {
 // appear to flicker closed on its own.
 func TestCtrlL_ResizePersistence(t *testing.T) {
 	ring := log.NewRingHandler(nil, 100)
-	m := NewWithDeps(ring, nil, nil, nil, "")
+	m := NewWithDeps(ring, nil, nil, nil, nil, "")
 	m = sizeModel(m)
 
 	next, _ := m.Update(ctrlLKey())
@@ -139,7 +139,7 @@ func TestCtrlL_ResizePersistence(t *testing.T) {
 // Ctrl+L at the new size.
 func TestCtrlL_ActualResizeStillDismisses(t *testing.T) {
 	ring := log.NewRingHandler(nil, 100)
-	m := NewWithDeps(ring, nil, nil, nil, "")
+	m := NewWithDeps(ring, nil, nil, nil, nil, "")
 	m = sizeModel(m)
 
 	next, _ := m.Update(ctrlLKey())
@@ -186,7 +186,7 @@ func TestCtrlL_MatcherBranches(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ring := log.NewRingHandler(nil, 100)
-			m := NewWithDeps(ring, nil, nil, nil, "")
+			m := NewWithDeps(ring, nil, nil, nil, nil, "")
 			m = sizeModel(m)
 
 			next, _ := m.Update(tc.key)
@@ -231,7 +231,7 @@ func TestCtrlS_MatcherBranches(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := newTestSubstrateManager(t)
-			m := NewWithDeps(nil, mgr, nil, nil, "")
+			m := NewWithDeps(nil, mgr, nil, nil, nil, "")
 			m = sizeModel(m)
 
 			next, _ := m.Update(tc.key)
@@ -261,7 +261,7 @@ func TestCtrlS_NilManager(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			m := NewWithDeps(nil, nil, nil, nil, "")
+			m := NewWithDeps(nil, nil, nil, nil, nil, "")
 			m = sizeModel(m)
 
 			next, _ := m.Update(tc.key)
@@ -355,7 +355,7 @@ func TestCtrlL_ModifiedCombosDoNotOpenOverlay(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ring := log.NewRingHandler(nil, 100)
-			m := NewWithDeps(ring, nil, nil, nil, "")
+			m := NewWithDeps(ring, nil, nil, nil, nil, "")
 			m = sizeModel(m)
 
 			next, _ := m.Update(tc.key)
@@ -382,7 +382,7 @@ func TestCtrlS_ModifiedCombosDoNotOpenOverlay(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := newTestSubstrateManager(t)
-			m := NewWithDeps(nil, mgr, nil, nil, "")
+			m := NewWithDeps(nil, mgr, nil, nil, nil, "")
 			m = sizeModel(m)
 
 			next, _ := m.Update(tc.key)
@@ -418,7 +418,7 @@ func TestCtrlC_QuitBehaviour(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			m := NewWithDeps(nil, nil, nil, nil, "")
+			m := NewWithDeps(nil, nil, nil, nil, nil, "")
 			m = sizeModel(m)
 
 			_, cmd := m.Update(tc.key)

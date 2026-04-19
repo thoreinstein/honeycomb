@@ -54,20 +54,40 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 		}
 	}
 
+	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
+	poster := &brokerPoster{addr: nntpAddr}
+
+	setup, err := SetupPipelineWithDeps(ctx, cfg, mgr, logFile, store, poster)
+	if err != nil {
+		if db != nil {
+			db.Close() //nolint:errcheck
+		}
+		return nil, err
+	}
+
+	// Wrap cleanup to also close our local DB connection.
+	innerCleanup := setup.Cleanup
+	setup.Cleanup = func() {
+		innerCleanup()
+		if db != nil {
+			db.Close() //nolint:errcheck
+		}
+	}
+
+	return setup, nil
+}
+
+// SetupPipelineWithDeps is a variant of SetupPipeline that uses the provided
+// store and fetcher instead of creating new ones.
+func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substrate.Manager, logFile *os.File, store broker.RunStore, fetcher broker.NNTPFetcher) (*PipelineSetup, error) {
 	// Resolve pipeline from .honeycomb/pipeline.toml or embedded default.
 	eng := engine.New(cfg)
 	workDir, err := os.Getwd()
 	if err != nil {
-		if db != nil {
-			db.Close() //nolint:errcheck
-		}
 		return nil, fmt.Errorf("get working directory: %w", err)
 	}
 	pc, err := eng.Resolve(workDir)
 	if err != nil {
-		if db != nil {
-			db.Close() //nolint:errcheck
-		}
 		return nil, fmt.Errorf("resolve pipeline: %w", err)
 	}
 
@@ -79,9 +99,6 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 
 	repo := filepath.Base(workDir)
 	if err := validateRepoName(repo); err != nil {
-		if db != nil {
-			db.Close() //nolint:errcheck
-		}
 		return nil, err
 	}
 
@@ -92,9 +109,6 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 	}
 	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
 	if err := mgr.EnsureNewsgroups(groups); err != nil {
-		if db != nil {
-			db.Close() //nolint:errcheck
-		}
 		return nil, fmt.Errorf("ensure newsgroups: %w", err)
 	}
 
@@ -108,7 +122,7 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 	if logFile != nil {
 		procMgr = procMgr.WithOutput(logFile)
 	}
-	poster := &brokerPoster{addr: nntpAddr}
+	poster := fetcher.(broker.NNTPPoster) // brokerPoster implements both
 	ticketFetcher := beads.NewClient(nil)
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
@@ -122,7 +136,7 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 		WithWorktreeManager(wtMgr).
 		WithSubstrateAddrs(nntpAddr, ircAddr, protocol.IRCChannel, repo).
 		WithNNTPPoster(poster).
-		WithNNTPFetcher(poster).
+		WithNNTPFetcher(fetcher).
 		WithMaxRetries(eng.MaxRetries(pc)).
 		WithStageRunner(eng.StageRunner(pc)).
 		WithStageModel(eng.StageModel(pc)).
@@ -177,9 +191,7 @@ func SetupPipeline(ctx context.Context, cfg *config.Config, mgr *substrate.Manag
 	}
 
 	cleanup := func() {
-		if db != nil {
-			db.Close() //nolint:errcheck
-		}
+		// Nothing to clean up in this variant; store/fetcher owned by caller.
 	}
 
 	return &PipelineSetup{

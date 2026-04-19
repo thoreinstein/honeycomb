@@ -425,7 +425,7 @@ func TestStatusBar_RendersOnBottomRow(t *testing.T) {
 	// the constructor (which the cmd/hc entry point populates) and attach a
 	// pipeline so the hint list includes Tab. Content must then land on the
 	// final terminal row.
-	m := NewWithDeps(nil, nil, nil, nil, "gpt-4o-mini")
+	m := NewWithDeps(nil, nil, nil, nil, nil, "gpt-4o-mini")
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m = asModel(t, updated)
 	m = attachPipeline(m)

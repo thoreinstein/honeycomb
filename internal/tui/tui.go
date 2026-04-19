@@ -176,6 +176,7 @@ type Model struct {
 	coordinatorModel  string                       // coordinator model name surfaced in the status bar
 	gateActionPending bool                         // single-flight guard for approve/reject dispatch
 	toasts            toast.Model                  // transient severity-tagged overlay notifications
+	toolSet           *coordinator.ToolSet         // optional tools for coordinator
 }
 
 // New creates the root model.
@@ -195,7 +196,7 @@ func New() Model {
 // (e.g. in tests); the corresponding features will simply not activate.
 // coordinatorModel is the human-readable name surfaced in the status bar —
 // pass an empty string when chat is disabled so the bar omits the label.
-func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter, coordinatorModel string) Model {
+func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn PipelineSetupFunc, chatter coordinator.Chatter, toolSet *coordinator.ToolSet, coordinatorModel string) Model {
 	return Model{
 		chat:              chat.New(),
 		events:            events.New(),
@@ -203,6 +204,7 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		subMgr:            mgr,
 		setupPipeline:     setupFn,
 		chatter:           chatter,
+		toolSet:           toolSet,
 		chatPlaceholderAt: -1,
 		toolPlaceholderAt: -1,
 		statusbar:         statusbar.New(),
@@ -403,7 +405,7 @@ func runPipelineCmd(ctx context.Context, run *PipelineRun) tea.Cmd {
 // chatCmd calls the Chatter in a background goroutine and returns the response
 // as a ChatResponseMsg or ChatErrorMsg. The context allows the TUI to cancel
 // the LLM request on quit or when a new chat is started.
-func chatCmd(ctx context.Context, c coordinator.Chatter, req chat.ChatRequestMsg, pipelineState *coordinator.PipelineContext) tea.Cmd {
+func chatCmd(ctx context.Context, c coordinator.Chatter, toolSet *coordinator.ToolSet, req chat.ChatRequestMsg, pipelineState *coordinator.PipelineContext) tea.Cmd {
 	return func() tea.Msg {
 		var msgs []coordinator.ChatMessage
 		for _, h := range req.History {
@@ -415,7 +417,7 @@ func chatCmd(ctx context.Context, c coordinator.Chatter, req chat.ChatRequestMsg
 		resp, err := c.Chat(ctx, coordinator.ChatRequest{
 			Messages:      msgs,
 			PipelineState: pipelineState,
-		})
+		}, toolSet)
 		if err != nil {
 			return ChatErrorMsg{Err: err}
 		}
@@ -1050,7 +1052,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		})
 		m.chatPlaceholderAt = m.chat.MessageCount() - 1
 		return m, tea.Batch(
-			chatCmd(chatCtx, m.chatter, msg, snapshotPipelineState(m.pipelineState)),
+			chatCmd(chatCtx, m.chatter, m.toolSet, msg, snapshotPipelineState(m.pipelineState)),
 			m.chat.SpinnerTick(),
 		)
 

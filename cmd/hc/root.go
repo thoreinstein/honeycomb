@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/coordinator"
+	"github.com/theappiary/honeycomb/internal/coordinator/tools"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
@@ -157,6 +159,21 @@ func cmdTUI(ctx context.Context) error {
 
 	// Initialize chat coordinator if configured.
 	var chatter coordinator.Chatter
+	var toolSet *coordinator.ToolSet
+
+	// Connect to Dolt for pipeline state persistence.
+	var store broker.RunStore = &broker.NoopRunStore{}
+	dbConn, err := sql.Open("mysql", mgr.DoltDSN())
+	if err == nil {
+		if pingErr := dbConn.PingContext(ctx); pingErr == nil {
+			store = broker.NewDoltStore(dbConn)
+			defer dbConn.Close() //nolint:errcheck
+		}
+	}
+
+	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
+	poster := &brokerPoster{addr: nntpAddr}
+
 	if cfg.Coordinator.Model != "" {
 		apiKey := cfg.Coordinator.APIKey
 		if apiKey == "" && cfg.Coordinator.Endpoint != "" {
@@ -193,11 +210,15 @@ func cmdTUI(ctx context.Context) error {
 		timeout := time.Duration(timeoutSec) * time.Second
 		chatter = coordinator.NewGenkitChatter(g, modelName, timeout, cfg.Coordinator.ChatPromptPath)
 
+		// Register observability tools for the coordinator.
+		// These tools provide read-only visibility into runs, history, outputs, and logs.
+		toolSet = tools.Register(g, store, poster, ring)
+
 		logger.InfoContext(ctx, "chat coordinator enabled", "model", cfg.Coordinator.Model)
 	}
 
 	setupFunc := func(ctx context.Context, ticketID string) (*tui.PipelineRun, error) {
-		setup, err := SetupPipeline(ctx, cfg, mgr, logFile)
+		setup, err := SetupPipelineWithDeps(ctx, cfg, mgr, logFile, store, poster)
 		if err != nil {
 			return nil, err
 		}
@@ -234,7 +255,7 @@ func cmdTUI(ctx context.Context) error {
 		}, nil
 	}
 
-	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter, cfg.Coordinator.Model))
+	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter, toolSet, cfg.Coordinator.Model))
 
 	// Translate SIGTERM into a graceful bubbletea quit so deferred
 	// cleanup (mgr.Down) runs.
