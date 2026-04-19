@@ -16,8 +16,19 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-// Register creates and registers all five observability tools with Genkit
-// and returns them as a ToolSet for the coordinator.
+// Register creates and registers the observability and action tools with
+// Genkit and returns them as a ToolSet for the coordinator.
+//
+// Two families of tools are registered:
+//
+//   - Read tools (list_runs, get_run, get_stage_output, get_gate_verdict,
+//     tail_logs) — side-effect-free queries the model invokes directly.
+//   - Action tools (retry_stage, reroute, approve_gate, reject_gate,
+//     cancel_pipeline, start_pipeline) — proposal wrappers. Invoking one
+//     does not perform the action. It returns a structured payload that
+//     the chatter recognizes as a ToolProposal and surfaces to the TUI
+//     for human confirmation. Side effects happen only after the user
+//     confirms in the TUI.
 func Register(g *genkit.Genkit, store broker.RunStore, fetcher broker.NNTPFetcher, ring *log.RingHandler) *coordinator.ToolSet {
 	return &coordinator.ToolSet{
 		Tools: []ai.Tool{
@@ -26,6 +37,12 @@ func Register(g *genkit.Genkit, store broker.RunStore, fetcher broker.NNTPFetche
 			defineGetStageOutput(g, store, fetcher),
 			defineGetGateVerdict(g, store),
 			defineTailLogs(g, ring),
+			defineRetryStage(g),
+			defineReroute(g),
+			defineApproveGate(g),
+			defineRejectGate(g),
+			defineCancelPipeline(g),
+			defineStartPipeline(g),
 		},
 	}
 }
@@ -431,6 +448,158 @@ func defineTailLogs(g *genkit.Genkit, ring *log.RingHandler) ai.Tool {
 			}
 
 			return okResult(records), nil
+		},
+	)
+}
+
+// --- Action tools ---
+//
+// Action tools are proposal wrappers. Invoking one does not mutate
+// pipeline state. Each handler returns a payload shaped like the
+// coordinator.ToolProposal contract:
+//
+//	{
+//	  "action":      "<action name>",
+//	  "params":      { ... action-specific params ... },
+//	  "description": "<human-readable one-liner>"
+//	}
+//
+// The chatter recognizes this shape in genkit_chatter.go and captures it
+// onto the ChatResponse as a ToolProposal. The TUI then renders a
+// confirmation prompt and performs the action only on user approval.
+//
+// The same payload is returned as the tool response to the model so the
+// model can compose a final user-facing reply that mentions the pending
+// proposal — matching the semantics of a read tool from the model's point
+// of view.
+//
+// Action tool handlers always succeed: they perform no I/O and cannot
+// fail. The standard error envelope (`{"error": ...}`) is reserved for
+// read-tool failures.
+
+// proposal builds the standard proposal payload for an action tool. The
+// action/params/description triple mirrors the coordinator.ToolProposal
+// contract exactly so the chatter's extractor and the TUI's executor can
+// stay in lockstep.
+func proposal(action, description string, params map[string]string) map[string]any {
+	p := map[string]any{}
+	for k, v := range params {
+		p[k] = v
+	}
+	return map[string]any{
+		"action":      action,
+		"params":      p,
+		"description": description,
+	}
+}
+
+// --- retry_stage ---
+
+type retryStageInput struct {
+	Stage string `json:"stage"`
+}
+
+func defineRetryStage(g *genkit.Genkit) ai.Tool {
+	return genkit.DefineTool(g, "retry_stage",
+		"Propose retrying a specific pipeline stage. Requires user confirmation before the retry executes.",
+		func(_ *ai.ToolContext, in *retryStageInput) (any, error) {
+			stage := strings.TrimSpace(in.Stage)
+			return proposal(
+				"retry_stage",
+				fmt.Sprintf("Retry the %s stage", stage),
+				map[string]string{"stage": stage},
+			), nil
+		},
+	)
+}
+
+// --- reroute ---
+
+type rerouteInput struct {
+	Stage string `json:"stage"`
+}
+
+func defineReroute(g *genkit.Genkit) ai.Tool {
+	return genkit.DefineTool(g, "reroute",
+		"Propose rerouting the pipeline to a different stage. Requires user confirmation before the reroute executes.",
+		func(_ *ai.ToolContext, in *rerouteInput) (any, error) {
+			stage := strings.TrimSpace(in.Stage)
+			return proposal(
+				"reroute",
+				fmt.Sprintf("Reroute to the %s stage", stage),
+				map[string]string{"stage": stage},
+			), nil
+		},
+	)
+}
+
+// --- approve_gate ---
+
+// actionNoParams is the empty input for action tools that take no params.
+// Genkit requires a concrete input type so we define a named empty struct
+// rather than reusing `struct{}` ad hoc; the JSON schema surfaces as an
+// empty object to the model.
+type actionNoParams struct{}
+
+func defineApproveGate(g *genkit.Genkit) ai.Tool {
+	return genkit.DefineTool(g, "approve_gate",
+		"Propose approving the current gate review. Requires user confirmation before the approval is recorded.",
+		func(_ *ai.ToolContext, _ *actionNoParams) (any, error) {
+			return proposal(
+				"approve_gate",
+				"Approve the current gate review",
+				nil,
+			), nil
+		},
+	)
+}
+
+// --- reject_gate ---
+
+func defineRejectGate(g *genkit.Genkit) ai.Tool {
+	return genkit.DefineTool(g, "reject_gate",
+		"Propose rejecting the current gate review. Requires user confirmation before the rejection is recorded.",
+		func(_ *ai.ToolContext, _ *actionNoParams) (any, error) {
+			return proposal(
+				"reject_gate",
+				"Reject the current gate review",
+				nil,
+			), nil
+		},
+	)
+}
+
+// --- cancel_pipeline ---
+
+func defineCancelPipeline(g *genkit.Genkit) ai.Tool {
+	return genkit.DefineTool(g, "cancel_pipeline",
+		"Propose cancelling the currently running pipeline. Requires user confirmation before the cancellation executes.",
+		func(_ *ai.ToolContext, _ *actionNoParams) (any, error) {
+			return proposal(
+				"cancel_pipeline",
+				"Cancel the running pipeline",
+				nil,
+			), nil
+		},
+	)
+}
+
+// --- start_pipeline ---
+
+type startPipelineInput struct {
+	TicketID string `json:"ticket_id"`
+}
+
+func defineStartPipeline(g *genkit.Genkit) ai.Tool {
+	return genkit.DefineTool(g, "start_pipeline",
+		"Propose starting a new pipeline run for a ticket. Requires user confirmation before the pipeline starts.",
+		func(_ *ai.ToolContext, in *startPipelineInput) (any, error) {
+			ticket := strings.TrimSpace(in.TicketID)
+			return proposal(
+				"start_pipeline",
+				fmt.Sprintf("Start a pipeline for ticket %s", ticket),
+				map[string]string{"ticket_id": ticket},
+			), nil
 		},
 	)
 }

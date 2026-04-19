@@ -654,3 +654,133 @@ func mustConvert(src any, dst any) {
 		panic(err)
 	}
 }
+
+// proposalPayload mirrors the action-tool contract:
+//
+//	{action, params, description}
+//
+// Tests decode into this so regressions in the shape — a missing field,
+// a renamed key, a nested envelope — surface as an assertion failure
+// rather than silent drift that the chatter and TUI have to tolerate.
+type proposalPayload struct {
+	Action      string            `json:"action"`
+	Params      map[string]string `json:"params"`
+	Description string            `json:"description"`
+}
+
+// assertProposalPayload decodes an action-tool result and asserts it
+// carries the three proposal fields — action/params/description — with
+// the expected action name. Returns the decoded payload so callers can
+// assert on params/description specifics.
+func assertProposalPayload(t *testing.T, res any, wantAction string) proposalPayload {
+	t.Helper()
+	var got proposalPayload
+	mustConvert(res, &got)
+	assert.Equal(t, wantAction, got.Action, "action name mismatch")
+	assert.NotEmpty(t, got.Description, "description must be populated")
+	// Params may be empty (for no-param actions) but must always be a map,
+	// never missing/null — the TUI indexes into it without nil-checking.
+	assert.NotNil(t, got.Params, "params must be present (even if empty)")
+	return got
+}
+
+func TestRetryStage_Proposal(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	tool := defineRetryStage(g)
+
+	res, err := tool.RunRaw(ctx, retryStageInput{Stage: "implement"})
+	assert.NoError(t, err)
+
+	got := assertProposalPayload(t, res, "retry_stage")
+	assert.Equal(t, "implement", got.Params["stage"])
+	assert.Contains(t, got.Description, "implement")
+}
+
+func TestReroute_Proposal(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	tool := defineReroute(g)
+
+	res, err := tool.RunRaw(ctx, rerouteInput{Stage: "analyze"})
+	assert.NoError(t, err)
+
+	got := assertProposalPayload(t, res, "reroute")
+	assert.Equal(t, "analyze", got.Params["stage"])
+	assert.Contains(t, got.Description, "analyze")
+}
+
+func TestApproveGate_Proposal(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	tool := defineApproveGate(g)
+
+	res, err := tool.RunRaw(ctx, actionNoParams{})
+	assert.NoError(t, err)
+
+	got := assertProposalPayload(t, res, "approve_gate")
+	assert.Empty(t, got.Params, "approve_gate takes no params")
+}
+
+func TestRejectGate_Proposal(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	tool := defineRejectGate(g)
+
+	res, err := tool.RunRaw(ctx, actionNoParams{})
+	assert.NoError(t, err)
+
+	got := assertProposalPayload(t, res, "reject_gate")
+	assert.Empty(t, got.Params, "reject_gate takes no params")
+}
+
+func TestCancelPipeline_Proposal(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	tool := defineCancelPipeline(g)
+
+	res, err := tool.RunRaw(ctx, actionNoParams{})
+	assert.NoError(t, err)
+
+	got := assertProposalPayload(t, res, "cancel_pipeline")
+	assert.Empty(t, got.Params, "cancel_pipeline takes no params")
+}
+
+func TestStartPipeline_Proposal(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	tool := defineStartPipeline(g)
+
+	res, err := tool.RunRaw(ctx, startPipelineInput{TicketID: "TICKET-123"})
+	assert.NoError(t, err)
+
+	got := assertProposalPayload(t, res, "start_pipeline")
+	assert.Equal(t, "TICKET-123", got.Params["ticket_id"])
+	assert.Contains(t, got.Description, "TICKET-123")
+}
+
+// TestRegister_ActionToolsPresent locks in that the Register factory
+// wires every action tool into the returned ToolSet by name. A missing
+// action would silently strip the coordinator's ability to propose that
+// action without any compile-time error, so we explicitly enumerate the
+// contract.
+func TestRegister_ActionToolsPresent(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	ts := Register(g, new(MockRunStore), new(MockNNTPFetcher), log.NewRingHandler(slog.Default().Handler(), 10))
+
+	got := map[string]bool{}
+	for _, tool := range ts.Tools {
+		got[tool.Name()] = true
+	}
+	for _, want := range []string{
+		"retry_stage",
+		"reroute",
+		"approve_gate",
+		"reject_gate",
+		"cancel_pipeline",
+		"start_pipeline",
+	} {
+		assert.True(t, got[want], "action tool %q must be registered", want)
+	}
+}
