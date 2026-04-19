@@ -105,12 +105,12 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		return nil, err
 	}
 
-	// Ensure NNTP newsgroups exist for every pipeline stage + knowledge.
-	var groups []string
-	for _, stage := range pc.Order {
-		groups = append(groups, protocol.Newsgroup(repo, stage))
-	}
-	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
+	// Ensure NNTP newsgroups exist for every pipeline stage + knowledge +
+	// any verbose-capture targets. Leafnode rejects POSTs to groups that
+	// weren't provisioned via groupinfo, so every newsgroup the agent may
+	// ever post to must be registered here — including the verbose
+	// newsgroup for each stage that opts into capture.
+	groups := pipelineNewsgroups(repo, pc.Order, eng.StageVerbose(pc))
 	if err := mgr.EnsureNewsgroups(groups); err != nil {
 		return nil, fmt.Errorf("ensure newsgroups: %w", err)
 	}
@@ -203,4 +203,28 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		NNTPAddr: nntpAddr,
 		Cleanup:  cleanup,
 	}, nil
+}
+
+// pipelineNewsgroups returns the full set of newsgroups the broker and agents
+// may post to during a pipeline run: one primary group per stage, the shared
+// knowledge group, and an additional verbose group for every stage that opts
+// into verbose capture. Leafnode refuses POSTs to unprovisioned groups, so
+// any stage with verbose=true whose verbose newsgroup is missing from this
+// list will silently fail to persist its deliberation artifact.
+//
+// verboseFor resolves the verbose flag for a stage; it is typically the
+// result of engine.StageVerbose(pc) but is parameterised so tests can
+// exercise this function without constructing an Engine.
+func pipelineNewsgroups(repo string, stages []protocol.Stage, verboseFor func(protocol.Stage) bool) []string {
+	// Worst case: every stage emits both a primary and a verbose group,
+	// plus the shared knowledge group.
+	groups := make([]string, 0, 2*len(stages)+1)
+	for _, stage := range stages {
+		groups = append(groups, protocol.Newsgroup(repo, stage))
+		if verboseFor != nil && verboseFor(stage) {
+			groups = append(groups, protocol.VerboseNewsgroup(repo, stage))
+		}
+	}
+	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
+	return groups
 }
