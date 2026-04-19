@@ -59,25 +59,31 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 		systemPrompt += "\n\n" + pctx
 	}
 
+	// The conversation must end on a user turn. Anything else means we'd be
+	// asking the model to extend a prior model/coordinator turn without a
+	// fresh prompt, which is never the intended shape.
+	if len(req.Messages) == 0 || req.Messages[len(req.Messages)-1].Role != "user" {
+		return nil, fmt.Errorf("chatter: last message must be a user turn")
+	}
+
 	// Build initial message history. All request messages (including the
 	// final user turn) go into the conversation; additional tool-request
 	// and tool-response messages are appended as the loop progresses.
 	messages := make([]*ai.Message, 0, len(req.Messages))
-	haveUser := false
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "user":
 			messages = append(messages, ai.NewUserTextMessage(m.Content))
-			haveUser = true
 		case "coordinator":
 			messages = append(messages, ai.NewModelTextMessage(m.Content))
 		}
 	}
-	if !haveUser {
-		return nil, fmt.Errorf("chatter: no user message in request")
-	}
 
 	// Collect available tools across all supplied ToolSets, indexed by name.
+	// Duplicate names across ToolSets would register twice with the model
+	// while collapsing to a single executable in toolsByName, so the model
+	// would see two definitions for the same name and execution would
+	// silently pick whichever arrived last. Reject it up front.
 	toolsByName := make(map[string]ai.Tool)
 	var toolRefs []ai.ToolRef
 	for _, ts := range toolSets {
@@ -88,7 +94,11 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 			if t == nil {
 				continue
 			}
-			toolsByName[t.Name()] = t
+			name := t.Name()
+			if _, exists := toolsByName[name]; exists {
+				return nil, fmt.Errorf("chatter: duplicate tool name %q across tool sets", name)
+			}
+			toolsByName[name] = t
 			toolRefs = append(toolRefs, t)
 		}
 	}
@@ -97,7 +107,7 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	for range maxToolRounds {
+	for i := range maxToolRounds {
 		opts := []ai.GenerateOption{
 			ai.WithSystemFn(func(_ context.Context, _ any) (string, error) {
 				return systemPrompt, nil
@@ -120,6 +130,15 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 		toolReqs := resp.ToolRequests()
 		if len(toolReqs) == 0 {
 			return parseChatResponse(resp.Text()), nil
+		}
+
+		// If we're on the last allowed round and the model still wants
+		// tools, abort before executing them. Running them now would fire
+		// real side effects (DB writes, API calls) whose results we're
+		// about to discard because there's no next generate call to feed
+		// the tool responses into.
+		if i == maxToolRounds-1 {
+			return nil, fmt.Errorf("chatter: exceeded max tool-call rounds (%d)", maxToolRounds)
 		}
 
 		// Preserve the model's tool-request message in history so the next
@@ -153,7 +172,10 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 		})
 	}
 
-	return nil, fmt.Errorf("chatter: exceeded max tool-call rounds (%d)", maxToolRounds)
+	// Unreachable: the in-loop check on the final round always returns, and
+	// maxToolRounds is a compile-time constant ≥ 1 so the loop always executes
+	// at least once. Kept to satisfy Go's flow analysis.
+	return nil, fmt.Errorf("chatter: tool loop terminated unexpectedly")
 }
 
 // runCoordinatorTool dispatches a single tool request, applying the per-call

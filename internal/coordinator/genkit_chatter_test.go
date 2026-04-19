@@ -257,15 +257,86 @@ func TestGenkitChatter_NoTools_PassesThrough(t *testing.T) {
 	assert.Equal(t, "hello there", resp.Content)
 }
 
-func TestGenkitChatter_NoUserMessage(t *testing.T) {
+func TestGenkitChatter_LastMessageMustBeUser(t *testing.T) {
+	cases := []struct {
+		name     string
+		messages []ChatMessage
+	}{
+		{
+			name:     "empty history",
+			messages: nil,
+		},
+		{
+			name:     "only coordinator turn",
+			messages: []ChatMessage{{Role: "coordinator", Content: "hi"}},
+		},
+		{
+			name: "user present but coordinator is last",
+			messages: []ChatMessage{
+				{Role: "user", Content: "first question"},
+				{Role: "coordinator", Content: "preliminary reply"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestChatter(t, 2*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
+				t.Fatal("model should not be called when the last message is not a user turn")
+				return nil
+			})
+			resp, err := c.Chat(context.Background(), ChatRequest{Messages: tc.messages})
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			assert.Contains(t, err.Error(), "last message must be a user turn")
+		})
+	}
+}
+
+func TestGenkitChatter_DuplicateToolNameAcrossToolSets(t *testing.T) {
+	first := ai.NewTool("foo", "first foo", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{}, nil
+	})
+	second := ai.NewTool("foo", "second foo", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{}, nil
+	})
 	c := newTestChatter(t, 2*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
-		t.Fatal("model should not be called when there is no user message")
+		t.Fatal("model should not be called when tool names collide across tool sets")
 		return nil
 	})
 	resp, err := c.Chat(context.Background(), ChatRequest{
-		Messages: []ChatMessage{{Role: "coordinator", Content: "hi"}},
-	})
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	}, &ToolSet{Tools: []ai.Tool{first}}, &ToolSet{Tools: []ai.Tool{second}})
 	require.Error(t, err)
 	assert.Nil(t, resp)
-	assert.Contains(t, err.Error(), "no user message")
+	assert.Contains(t, err.Error(), "duplicate tool name")
+	assert.Contains(t, err.Error(), "foo")
+}
+
+// TestGenkitChatter_ToolLoop_RoundLimit_SkipsLastRoundExecution guards against
+// firing real tool side effects on the final allowed round only to discard
+// the results. The loop must bail with the round-limit error BEFORE executing
+// tools on iteration maxToolRounds-1.
+func TestGenkitChatter_ToolLoop_RoundLimit_SkipsLastRoundExecution(t *testing.T) {
+	var toolCalls atomic.Int32
+	loopy := ai.NewTool("loopy", "always called", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		toolCalls.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+
+	var generateCalls atomic.Int32
+	c := newTestChatter(t, 5*time.Second, func(_ *ai.ModelRequest) *ai.ModelResponse {
+		generateCalls.Add(1)
+		// Keep requesting tools indefinitely so the round cap fires.
+		return toolRequestResponse("loopy", map[string]any{})
+	})
+
+	_, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "loop forever"}},
+	}, &ToolSet{Tools: []ai.Tool{loopy}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeded max tool-call rounds")
+	assert.EqualValues(t, maxToolRounds, generateCalls.Load(),
+		"generate should still be called exactly maxToolRounds times")
+	assert.EqualValues(t, maxToolRounds-1, toolCalls.Load(),
+		"tool must not execute on the final round because its output would be discarded")
 }
