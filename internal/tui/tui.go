@@ -95,6 +95,24 @@ type ToolResultMsg struct {
 	Err     error
 }
 
+// PipelineCancelRequestedMsg is emitted by executeProposalCmd when the
+// operator confirms a cancel_pipeline proposal. The root model handles it
+// by tearing down the active run (mirrors the PipelineErrorMsg cleanup
+// path) and replacing the tool-loading placeholder with a done marker.
+// Proposal confirmation needs the model's own cancelRun handle — which
+// executeProposalCmd can't reach without widening pipelineActions — so
+// the command hands control back to Update via this message.
+type PipelineCancelRequestedMsg struct{}
+
+// PipelineStartRequestedMsg is emitted by executeProposalCmd when the
+// operator confirms a start_pipeline proposal. The root model handles it
+// by reusing the existing chat.RunCommandMsg setup path so coordinator-
+// initiated starts share the same lifecycle, toasts, and state wiring as
+// operator-typed `/run <ticket>` invocations.
+type PipelineStartRequestedMsg struct {
+	TicketID string
+}
+
 // HealthTickMsg is the heartbeat that triggers a fresh substrate health
 // fetch. It self-schedules on every HealthFetchedMsg so the loop keeps
 // running for the lifetime of the TUI without explicit cancellation.
@@ -1002,6 +1020,58 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.toasts = m.toasts.Add("pipeline failed: "+msg.Err.Error(), toast.SeverityError)
 		return m, nil
 
+	case PipelineCancelRequestedMsg:
+		// Emitted by executeProposalCmd when the operator confirms a
+		// cancel_pipeline proposal. Mirror the PipelineErrorMsg teardown
+		// (cancelRun, clear activeBroker/pendingProposal/pipelineState) so
+		// the running goroutine unwinds and future coordinator state-
+		// sensitive branches reflect the idle pipeline. The Executing...
+		// loading placeholder that the proposal-confirmation handler
+		// appended is replaced in-place so the chat history reads
+		// "Cancelled pipeline" rather than leaving an orphaned spinner.
+		final := chat.Message{Role: "system", Time: time.Now()}
+		if m.cancelRun == nil {
+			final.Content = "action failed: no pipeline running"
+		} else {
+			m.cancelRun()
+			m.cancelRun = nil
+			m.activeBroker = nil
+			m.pendingProposal = nil
+			m.pipelineState = nil
+			// Info severity matches PipelineCompleteMsg — cancellation is
+			// an expected lifecycle event, not a failure.
+			m.toasts = m.toasts.Add("pipeline cancelled", toast.SeverityInfo)
+			final.Content = "Cancel the running pipeline — done"
+		}
+		if m.toolPlaceholderAt >= 0 {
+			m.chat = m.chat.ReplaceMessageAt(m.toolPlaceholderAt, final)
+			m.toolPlaceholderAt = -1
+		} else {
+			m.chat = m.chat.AddMessage(final)
+		}
+		return m, nil
+
+	case PipelineStartRequestedMsg:
+		// Emitted by executeProposalCmd when the operator confirms a
+		// start_pipeline proposal. We can't reuse the RunCommandMsg
+		// handler directly because the proposal path has already appended
+		// a loading placeholder we need to replace; so we replace it
+		// first, then emit RunCommandMsg so the rest of the /run path
+		// (setupPipeline, toasts, pipeline panel setup) runs unchanged.
+		final := chat.Message{
+			Role:    "system",
+			Time:    time.Now(),
+			Content: fmt.Sprintf("Start a pipeline for ticket %s — done", msg.TicketID),
+		}
+		if m.toolPlaceholderAt >= 0 {
+			m.chat = m.chat.ReplaceMessageAt(m.toolPlaceholderAt, final)
+			m.toolPlaceholderAt = -1
+		} else {
+			m.chat = m.chat.AddMessage(final)
+		}
+		ticketID := msg.TicketID
+		return m, func() tea.Msg { return chat.RunCommandMsg{TicketID: ticketID} }
+
 	case chat.ChatRequestMsg:
 		// Check for pending action confirmation.
 		if m.pendingProposal != nil {
@@ -1717,16 +1787,28 @@ func approveWithRationaleCmd(nntpAddr, runID, ticketID string, stage pipeline.St
 }
 
 // executeProposalCmd runs a confirmed tool proposal against the broker.
+//
+// Most actions (retry_stage, reroute, approve_gate, reject_gate) call a
+// pipelineActions callback directly and return a ToolResultMsg. The two
+// lifecycle actions — cancel_pipeline and start_pipeline — need state
+// that lives on the root Model (cancelRun, setupPipeline), so the command
+// returns a dedicated request message and Update performs the work. That
+// keeps executeProposalCmd a pure tea.Cmd (no Model capture) while still
+// executing the confirmed proposal, closing the review-flagged no-op gap
+// where cancel/start previously returned advisory text instead of acting.
 func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProposal) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
 		var err error
 		switch proposal.Action {
 		case "cancel_pipeline":
-			return ToolResultMsg{Content: "use Ctrl+C to cancel the pipeline"}
+			return PipelineCancelRequestedMsg{}
 		case "start_pipeline":
-			ticketID := proposal.Params["ticket_id"]
-			return ToolResultMsg{Content: fmt.Sprintf("use /run %s to start a pipeline", ticketID)}
+			ticketID := strings.TrimSpace(proposal.Params["ticket_id"])
+			if ticketID == "" {
+				return ToolResultMsg{Err: fmt.Errorf("start_pipeline: missing ticket_id param")}
+			}
+			return PipelineStartRequestedMsg{TicketID: ticketID}
 		case "retry_stage":
 			if actions == nil {
 				return ToolResultMsg{Err: fmt.Errorf("no pipeline running")}

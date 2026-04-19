@@ -1017,6 +1017,343 @@ func TestPipelineErrorMsg_ToastsNotChat(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// executeProposalCmd + proposal-confirmation Update handlers
+// ---------------------------------------------------------------------------
+// These tests pin the native-tool proposal path end-to-end: the command
+// dispatches each action to the right broker callback (or returns a
+// lifecycle request message for cancel/start), and the Update handlers
+// tear down / delegate appropriately. They're the review-blocking gap
+// that was flagged when cancel_pipeline/start_pipeline silently no-op'd.
+
+// TestExecuteProposalCmd_RetryStage_CallsBrokerCallback pins the common
+// case: a confirmed retry_stage proposal invokes actions.retry with the
+// proposal's stage param and returns a success ToolResultMsg so the TUI
+// can replace the loading placeholder in-place.
+func TestExecuteProposalCmd_RetryStage_CallsBrokerCallback(t *testing.T) {
+	var gotStage string
+	actions := &pipelineActions{
+		retry: func(_ context.Context, stage string) error {
+			gotStage = stage
+			return nil
+		},
+	}
+	proposal := &coordinator.ToolProposal{
+		Action:      "retry_stage",
+		Params:      map[string]string{"stage": "analyze"},
+		Description: "Retry the analyze stage",
+	}
+
+	msg := executeProposalCmd(actions, proposal)()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok, "retry_stage should produce a ToolResultMsg")
+	require.NoError(t, result.Err, "happy-path retry must not surface an error")
+	assert.Equal(t, "analyze", gotStage,
+		"retry callback must receive the exact stage name from the proposal params")
+	assert.Contains(t, result.Content, "done",
+		"success message should signal completion so the placeholder reads terminally")
+}
+
+// TestExecuteProposalCmd_RetryStage_MissingStageFailsFast guards the
+// parameter-validation contract: a proposal without a stage param must
+// never invoke the broker callback.
+func TestExecuteProposalCmd_RetryStage_MissingStageFailsFast(t *testing.T) {
+	called := false
+	actions := &pipelineActions{
+		retry: func(_ context.Context, _ string) error {
+			called = true
+			return nil
+		},
+	}
+	proposal := &coordinator.ToolProposal{
+		Action:      "retry_stage",
+		Params:      map[string]string{},
+		Description: "Retry a stage (malformed)",
+	}
+
+	msg := executeProposalCmd(actions, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.Error(t, result.Err, "missing stage param must surface a ToolResultMsg error")
+	assert.Contains(t, result.Err.Error(), "stage")
+	assert.False(t, called,
+		"retry callback must NOT fire when the stage param is missing")
+}
+
+// TestExecuteProposalCmd_RetryStage_NoPipeline pins the defensive path:
+// the coordinator can propose a retry, but if the pipeline has since
+// torn down (or never started), there's no broker callback to invoke
+// and the command should report that plainly rather than panic.
+func TestExecuteProposalCmd_RetryStage_NoPipeline(t *testing.T) {
+	proposal := &coordinator.ToolProposal{
+		Action:      "retry_stage",
+		Params:      map[string]string{"stage": "analyze"},
+		Description: "Retry the analyze stage",
+	}
+
+	msg := executeProposalCmd(nil, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "no pipeline running")
+}
+
+// TestExecuteProposalCmd_Reroute_CallsBrokerCallback mirrors the retry
+// case for reroute so both stage-targeted actions are pinned.
+func TestExecuteProposalCmd_Reroute_CallsBrokerCallback(t *testing.T) {
+	var gotStage string
+	actions := &pipelineActions{
+		reroute: func(_ context.Context, stage string) error {
+			gotStage = stage
+			return nil
+		},
+	}
+	proposal := &coordinator.ToolProposal{
+		Action:      "reroute",
+		Params:      map[string]string{"stage": "refine"},
+		Description: "Reroute to the refine stage",
+	}
+
+	msg := executeProposalCmd(actions, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.NoError(t, result.Err)
+	assert.Equal(t, "refine", gotStage)
+}
+
+// TestExecuteProposalCmd_ApproveGate_CallsBrokerCallback pins that
+// approve_gate invokes actions.approve with an empty rationale — the
+// proposal path is non-interactive, so rationale capture belongs to
+// /approve and the proposal path records the approval plainly.
+func TestExecuteProposalCmd_ApproveGate_CallsBrokerCallback(t *testing.T) {
+	var gotRationale string
+	called := false
+	actions := &pipelineActions{
+		approve: func(_ context.Context, rationale string) error {
+			called = true
+			gotRationale = rationale
+			return nil
+		},
+	}
+	proposal := &coordinator.ToolProposal{
+		Action:      "approve_gate",
+		Description: "Approve the current gate review",
+	}
+
+	msg := executeProposalCmd(actions, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.NoError(t, result.Err)
+	assert.True(t, called, "approve callback must be invoked on confirmation")
+	assert.Empty(t, gotRationale,
+		"proposal-path approvals must pass an empty rationale — the /approve chat command is the rationale-bearing path")
+}
+
+// TestExecuteProposalCmd_RejectGate_CallsBrokerCallback pins the
+// symmetric case: confirmed reject_gate dispatches to actions.reject.
+func TestExecuteProposalCmd_RejectGate_CallsBrokerCallback(t *testing.T) {
+	called := false
+	actions := &pipelineActions{
+		reject: func(_ context.Context) error {
+			called = true
+			return nil
+		},
+	}
+	proposal := &coordinator.ToolProposal{
+		Action:      "reject_gate",
+		Description: "Reject the current gate review",
+	}
+
+	msg := executeProposalCmd(actions, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.NoError(t, result.Err)
+	assert.True(t, called, "reject callback must be invoked on confirmation")
+}
+
+// TestExecuteProposalCmd_CancelPipeline_EmitsRequestMsg is the
+// correctness guard for the review-flagged no-op: a confirmed
+// cancel_pipeline proposal must emit PipelineCancelRequestedMsg so the
+// root model can tear down the run — not a ToolResultMsg with advisory
+// text telling the operator to press Ctrl+C.
+func TestExecuteProposalCmd_CancelPipeline_EmitsRequestMsg(t *testing.T) {
+	proposal := &coordinator.ToolProposal{
+		Action:      "cancel_pipeline",
+		Description: "Cancel the running pipeline",
+	}
+
+	// pipelineActions is irrelevant for cancel — the model owns cancelRun.
+	msg := executeProposalCmd(nil, proposal)()
+
+	_, ok := msg.(PipelineCancelRequestedMsg)
+	assert.True(t, ok,
+		"cancel_pipeline must emit PipelineCancelRequestedMsg so Update can tear down the run; got %T", msg)
+}
+
+// TestExecuteProposalCmd_StartPipeline_EmitsRequestMsg mirrors the
+// cancel case: start_pipeline must carry the ticket id forward in a
+// PipelineStartRequestedMsg so Update can route it through the standard
+// /run setup path, not return advisory text.
+func TestExecuteProposalCmd_StartPipeline_EmitsRequestMsg(t *testing.T) {
+	proposal := &coordinator.ToolProposal{
+		Action:      "start_pipeline",
+		Params:      map[string]string{"ticket_id": "HC-42"},
+		Description: "Start a pipeline for ticket HC-42",
+	}
+
+	msg := executeProposalCmd(nil, proposal)()
+
+	req, ok := msg.(PipelineStartRequestedMsg)
+	require.True(t, ok, "start_pipeline must emit PipelineStartRequestedMsg; got %T", msg)
+	assert.Equal(t, "HC-42", req.TicketID,
+		"start_pipeline must carry the ticket_id into the request message")
+}
+
+// TestExecuteProposalCmd_StartPipeline_MissingTicketIDFailsFast guards
+// against an action-tool payload that lost its ticket_id during JSON
+// round-tripping — we must surface a clear error rather than start a
+// pipeline with an empty ticket id.
+func TestExecuteProposalCmd_StartPipeline_MissingTicketIDFailsFast(t *testing.T) {
+	proposal := &coordinator.ToolProposal{
+		Action:      "start_pipeline",
+		Params:      map[string]string{"ticket_id": "   "}, // whitespace-only
+		Description: "Start a pipeline",
+	}
+
+	msg := executeProposalCmd(nil, proposal)()
+
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok, "missing ticket_id must produce a ToolResultMsg error, not a request message")
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "ticket_id")
+}
+
+// TestExecuteProposalCmd_UnknownAction guards against coordinator drift:
+// if the model invokes an action tool that the TUI doesn't know how to
+// execute (e.g. a newly added action tool without a matching switch
+// case), the user sees an error rather than a silent success.
+func TestExecuteProposalCmd_UnknownAction(t *testing.T) {
+	proposal := &coordinator.ToolProposal{
+		Action:      "teleport_stage",
+		Description: "Teleport the stage",
+	}
+
+	msg := executeProposalCmd(nil, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "teleport_stage")
+}
+
+// TestPipelineCancelRequestedMsg_TearsDownRun pins the Update handler
+// for cancel_pipeline confirmation: cancelRun fires, activeBroker and
+// pipelineState clear, a loading placeholder (if any) is replaced
+// in-place, and the cancellation surfaces as an Info toast.
+func TestPipelineCancelRequestedMsg_TearsDownRun(t *testing.T) {
+	m := sizeModel(New())
+
+	// Simulate an in-flight pipeline so cancelRun is non-nil.
+	cancelCalled := false
+	m.cancelRun = func() { cancelCalled = true }
+	m.activeBroker = &pipelineActions{taskID: "run-abc"}
+	m.pipelineState = &coordinator.PipelineContext{TaskID: "run-abc"}
+	m.pendingProposal = nil // confirmation handler already cleared it
+
+	// Seed the loading placeholder the proposal-confirmation path would
+	// have appended, and mark its index so the handler replaces it.
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(),
+		IsLoading:   true,
+		LoadingText: "Executing: Cancel the running pipeline...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	beforeChatCount := m.chat.MessageCount()
+	beforeToasts := m.toasts.Count()
+
+	next, cmd := m.Update(PipelineCancelRequestedMsg{})
+	m = asModel(t, next)
+
+	assert.True(t, cancelCalled, "cancelRun must be invoked so the broker goroutine unwinds")
+	assert.Nil(t, cmd, "cancellation is a pure state update — no follow-up command expected")
+	assert.Nil(t, m.cancelRun, "cancelRun must be cleared so the model reports idle")
+	assert.Nil(t, m.activeBroker, "activeBroker must be cleared so stage-sensitive code paths see an idle pipeline")
+	assert.Nil(t, m.pipelineState, "pipelineState must be cleared so coordinator context reflects cancellation")
+	assert.Equal(t, -1, m.toolPlaceholderAt,
+		"placeholder index must be reset once the loading line is replaced")
+	assert.Equal(t, beforeChatCount, m.chat.MessageCount(),
+		"replacing (not appending) the loading placeholder must keep the message count stable")
+	last := m.chat.LastMessageForTest()
+	assert.False(t, last.IsLoading, "the replaced placeholder must no longer carry the spinner flag")
+	assert.Contains(t, last.Content, "done",
+		"replaced line should read as a terminal success so the operator knows cancellation succeeded")
+	assert.Equal(t, beforeToasts+1, m.toasts.Count(),
+		"cancellation should surface an Info toast mirroring the PipelineCompleteMsg pattern")
+	assert.Equal(t, toast.SeverityInfo, m.toasts.Toasts()[0].Severity)
+}
+
+// TestPipelineCancelRequestedMsg_NoPipelineRunning is the defensive
+// counterpart: the coordinator can propose a cancel while the pipeline
+// is already idle (race between proposal emission and completion). The
+// handler must not panic; it must surface a plain error message.
+func TestPipelineCancelRequestedMsg_NoPipelineRunning(t *testing.T) {
+	m := sizeModel(New())
+	// m.cancelRun is nil — no pipeline running.
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(),
+		IsLoading:   true,
+		LoadingText: "Executing: Cancel the running pipeline...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	beforeToasts := m.toasts.Count()
+
+	next, cmd := m.Update(PipelineCancelRequestedMsg{})
+	m = asModel(t, next)
+
+	assert.Nil(t, cmd)
+	assert.Equal(t, -1, m.toolPlaceholderAt)
+	last := m.chat.LastMessageForTest()
+	assert.Contains(t, last.Content, "no pipeline running",
+		"idle-pipeline cancellation should surface the cause plainly instead of claiming success")
+	assert.Equal(t, beforeToasts, m.toasts.Count(),
+		"no toast should fire when the cancellation was a no-op against an idle pipeline")
+}
+
+// TestPipelineStartRequestedMsg_DelegatesToRunCommand pins the
+// start_pipeline Update handler: it replaces the loading placeholder
+// with a success marker and emits chat.RunCommandMsg so the full /run
+// setup path (setupPipeline, toast, pipeline panel) runs unchanged.
+func TestPipelineStartRequestedMsg_DelegatesToRunCommand(t *testing.T) {
+	m := sizeModel(New())
+	m.chat = m.chat.AddMessage(chat.Message{
+		Role: "system", Time: time.Now(),
+		IsLoading:   true,
+		LoadingText: "Executing: Start a pipeline for ticket HC-42...",
+	})
+	m.toolPlaceholderAt = m.chat.MessageCount() - 1
+	beforeChat := m.chat.MessageCount()
+
+	next, cmd := m.Update(PipelineStartRequestedMsg{TicketID: "HC-42"})
+	m = asModel(t, next)
+
+	require.NotNil(t, cmd,
+		"start confirmation must return a command that emits chat.RunCommandMsg")
+	assert.Equal(t, -1, m.toolPlaceholderAt)
+	assert.Equal(t, beforeChat, m.chat.MessageCount(),
+		"the placeholder must be replaced in-place, not appended")
+	last := m.chat.LastMessageForTest()
+	assert.Contains(t, last.Content, "HC-42",
+		"replacement line must name the ticket so the operator can correlate the action with the pipeline")
+
+	// Invoking the returned command must yield a chat.RunCommandMsg
+	// with the same ticket id — that's how start_pipeline reuses the
+	// /run setup pipeline without duplicating any wiring.
+	emitted := cmd()
+	runMsg, ok := emitted.(chat.RunCommandMsg)
+	require.True(t, ok, "emitted message must be chat.RunCommandMsg; got %T", emitted)
+	assert.Equal(t, "HC-42", runMsg.TicketID)
+}
+
+// ---------------------------------------------------------------------------
 // rejectWithFeedbackCmd behaviour (the core of the /changes integration)
 // ---------------------------------------------------------------------------
 
