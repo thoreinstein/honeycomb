@@ -59,7 +59,9 @@ func TestSpool_WriteReadArticle(t *testing.T) {
 // through to a byte-for-byte copy via temp+rename. The copy must:
 //   - place the exact source bytes at dst,
 //   - leave no .article-copy-* temp file behind on success,
-//   - overwrite cleanly when the caller retries into the same dst.
+//   - overwrite cleanly when the caller retries into the same dst
+//     (Windows os.Rename rejects existing dst, so this case has to
+//     hold even where the underlying primitive would otherwise fail).
 func TestSpool_CopyFileAtomic_DurableAndIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src")
@@ -79,6 +81,26 @@ func TestSpool_CopyFileAtomic_DurableAndIdempotent(t *testing.T) {
 	for _, e := range entries {
 		assert.NotContainsf(t, e.Name(), ".article-copy-",
 			"temp file must not remain after successful copy")
+	}
+
+	// Overwrite-into-existing-dst: a rollback-then-retry sequence
+	// rewrites src and re-runs copyFileAtomic into the same dst. The
+	// second payload must replace the first, and no temp file must
+	// linger.
+	updated := []byte("replacement bytes\n")
+	require.NoError(t, os.WriteFile(src, updated, 0600))
+	require.NoError(t, copyFileAtomic(src, dst),
+		"second copyFileAtomic into the same dst must succeed (overwrite)")
+
+	got, err = os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, updated, got, "second copy must replace the first payload")
+
+	entries, err = os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.NotContainsf(t, e.Name(), ".article-copy-",
+			"temp file must not remain after successful overwrite copy")
 	}
 }
 

@@ -81,10 +81,18 @@ func (s *Spool) WriteArticle(group string, seq int, raw []byte) error {
 }
 
 // CreateTempArticle writes raw article bytes to a temporary file in the
-// spool's temp.files directory. Returns the absolute path to the temp
-// file. Callers are responsible for removing the file when done.
+// spool's temp.files staging directory. Returns the path os.CreateTemp
+// reports — absolute when s.Root is absolute, relative when it isn't.
+// Callers are responsible for removing the file when done.
+//
+// MkdirAll on the staging dir is defensive: Server.Start creates it on
+// boot, but this is part of the public Spool API and may be called
+// before Start, or after a runtime cleanup that removed it.
 func (s *Spool) CreateTempArticle(raw []byte) (string, error) {
 	dir := filepath.Join(s.Root, "temp.files")
+	if err := os.MkdirAll(dir, 0770); err != nil {
+		return "", fmt.Errorf("create temp article: ensure temp dir: %w", err)
+	}
 	tmp, err := os.CreateTemp(dir, "art-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp article: %w", err)
@@ -103,16 +111,18 @@ func (s *Spool) CreateTempArticle(raw []byte) (string, error) {
 }
 
 // LinkArticle creates a hard link from src to the group+seq article
-// path. When the spool root and the group directory live on different
+// path. The caller is responsible for ensuring the group directory
+// already exists — storeArticleMulti does this in its Phase 0 before
+// taking the lock so Phase 2 (link + rename) is purely atomic
+// filesystem ops with no MkdirAll syscalls under the critical section.
+//
+// When the spool root and the group directory live on different
 // filesystems (e.g. an operator has mounted a separate volume under
 // the spool), os.Link fails with EXDEV. We fall back to an atomic copy
 // (temp+rename within the group dir) so Approach C still produces a
 // consistent article on disk — just at the cost of an extra read+write
 // in the rare cross-filesystem case.
 func (s *Spool) LinkArticle(src, group string, seq int) error {
-	if err := s.EnsureGroup(group); err != nil {
-		return err
-	}
 	dst := s.articlePath(group, seq)
 	err := os.Link(src, dst)
 	if err == nil {
@@ -127,13 +137,11 @@ func (s *Spool) LinkArticle(src, group string, seq int) error {
 	return nil
 }
 
-// RenameArticle moves src to the group+seq article path. Falls back to
-// copy+remove if the rename crosses a filesystem boundary — see
+// RenameArticle moves src to the group+seq article path. As with
+// LinkArticle, the caller owns group-directory existence. Falls back
+// to copy+remove if the rename crosses a filesystem boundary — see
 // LinkArticle for the rationale.
 func (s *Spool) RenameArticle(src, group string, seq int) error {
-	if err := s.EnsureGroup(group); err != nil {
-		return err
-	}
 	dst := s.articlePath(group, seq)
 	err := os.Rename(src, dst)
 	if err == nil {

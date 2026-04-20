@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,12 +22,18 @@ import (
 // Correctness guardrails the reader goroutines enforce so a silent
 // failure can't make the benchmark look successful:
 //   - Every reader must dial. A dial failure fails the benchmark.
-//   - Every reader must consume the greeting and enter its GROUP/XHDR
-//     loop before the POST timer starts. If any reader fails to arm,
-//     the benchmark fails rather than measuring a degraded reader pool.
+//   - Every reader must consume the server greeting before the POST
+//     timer starts. (The first GROUP/XHDR round-trip happens after
+//     the timer arms — readiness signals connection establishment, not
+//     loop entry.) If any reader fails to reach that ready state, the
+//     benchmark fails rather than measuring a degraded reader pool.
 //   - Any protocol-read error before stop is signalled fails the
 //     benchmark — otherwise a reader could silently die mid-run,
 //     reducing the contention the benchmark claims to exercise.
+//   - The POST loop validates each protocol response status code (340
+//     prompt, 240 receipt). A server that started returning 4xx/5xx
+//     would otherwise let the benchmark report misleading throughput
+//     numbers from short-circuited POSTs.
 func BenchmarkPostConcurrentReaders(b *testing.B) {
 	dir, err := os.MkdirTemp("", "nntp-bench-*")
 	if err != nil {
@@ -196,14 +203,22 @@ func BenchmarkPostConcurrentReaders(b *testing.B) {
 		if err := w.Flush(); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := r.ReadString('\n'); err != nil {
+		prompt, err := r.ReadString('\n')
+		if err != nil {
 			b.Fatalf("post 340: %v", err)
+		}
+		if !strings.HasPrefix(prompt, "340") {
+			b.Fatalf("post 340: server replied %q (want 340 prompt)", strings.TrimRight(prompt, "\r\n"))
 		}
 		if err := writeDotBody(w, msgIDs[i]); err != nil {
 			b.Fatalf("post body: %v", err)
 		}
-		if _, err := r.ReadString('\n'); err != nil {
+		receipt, err := r.ReadString('\n')
+		if err != nil {
 			b.Fatalf("post 240: %v", err)
+		}
+		if !strings.HasPrefix(receipt, "240") {
+			b.Fatalf("post 240: server replied %q (want 240 receipt)", strings.TrimRight(receipt, "\r\n"))
 		}
 		_ = conn.Close()
 

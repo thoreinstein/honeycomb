@@ -572,12 +572,22 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 		uniq = append(uniq, g)
 	}
 
-	// Phase 0: Stage the article write outside the global lock.
+	// Phase 0: stage the article write AND ensure every target group
+	// directory exists, both outside the global lock. EnsureGroup is
+	// idempotent MkdirAll, safe to run without serialization, and
+	// pulling it out of Phase 2 means the link/rename ops under the
+	// lock are pure atomic filesystem operations with no MkdirAll
+	// syscall on the critical path — the whole point of Approach C.
 	tmpPath, err := s.spool.CreateTempArticle(raw)
 	if err != nil {
 		return nil, fmt.Errorf("stage article: %w", err)
 	}
 	defer os.Remove(tmpPath) //nolint:errcheck
+	for _, g := range uniq {
+		if err := s.spool.EnsureGroup(g); err != nil {
+			return nil, fmt.Errorf("ensure group %s: %w", g, err)
+		}
+	}
 
 	s.mu.Lock()
 
@@ -591,9 +601,11 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 		}
 	}
 
-	// Phase 1: ensure every group directory exists and allocate a seq
-	// for each. Allocation happens in-memory only; no state is
-	// mutated in the committed index until Phase 3.
+	// Phase 1: register any new groups in the index and allocate a seq
+	// per target. Group directories already exist on disk from Phase 0
+	// (idempotent ensure), so this is purely in-memory map work — no
+	// filesystem syscalls on the critical path. Index commits stay in
+	// Phase 3.
 	type allocation struct {
 		group string
 		seq   int
@@ -611,11 +623,6 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 	for _, g := range uniq {
 		gs, ok := s.groups[g]
 		if !ok {
-			if err := s.spool.EnsureGroup(g); err != nil {
-				rollbackGroups()
-				s.mu.Unlock()
-				return nil, fmt.Errorf("ensure group %s: %w", g, err)
-			}
 			gs = &groupState{first: 1, last: 0, seqs: map[int]string{}}
 			s.groups[g] = gs
 			newGroups = append(newGroups, g)
