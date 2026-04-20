@@ -733,6 +733,114 @@ func TestFormatParseArticle_VerboseHeader_OmittedWhenFalse(t *testing.T) {
 	assert.False(t, parsed.Verbose)
 }
 
+// TestFormatParseArticle_CategoriesHeader verifies that a gate result
+// article carrying non-empty Categories emits X-Honeycomb-Gate-Categories
+// as a comma-separated list on the wire and that ParseArticle reconstructs
+// the slice verbatim on the receiving end. This pins the wire contract the
+// broker and routing engine rely on to make category-aware retry decisions.
+func TestFormatParseArticle_CategoriesHeader(t *testing.T) {
+	a := Article{
+		From:       "review@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.review",
+		Subject:    "[run-a1b2] hc-8vk — review failed",
+		MessageID:  "<review-failed@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageReview,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusFailed,
+		Repo:       "myapp",
+		Categories: []string{"verdict_inconsistent", "missing_section"},
+		Body:       "VERDICT: FAIL\n",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Gate-Categories: verdict_inconsistent,missing_section\r\n")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"verdict_inconsistent", "missing_section"}, parsed.Categories)
+}
+
+// TestFormatParseArticle_CategoriesHeader_SingleValue covers the common case
+// where only one category fires on a gate rejection.
+func TestFormatParseArticle_CategoriesHeader_SingleValue(t *testing.T) {
+	a := Article{
+		From:       "review@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.review",
+		Subject:    "[run-a1b2] hc-8vk — review failed",
+		MessageID:  "<review-failed-single@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageReview,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusFailed,
+		Repo:       "myapp",
+		Categories: []string{"verdict_inconsistent"},
+		Body:       "VERDICT: FAIL\n",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.Contains(t, formatted, "X-Honeycomb-Gate-Categories: verdict_inconsistent\r\n")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"verdict_inconsistent"}, parsed.Categories)
+}
+
+// TestFormatParseArticle_CategoriesHeader_OmittedWhenEmpty pins the
+// backward-compat behaviour: articles with no categories must not emit the
+// header, so existing round-trips and stored articles remain unaffected and
+// downstream routing falls through to the exit-code rules.
+func TestFormatParseArticle_CategoriesHeader_OmittedWhenEmpty(t *testing.T) {
+	a := Article{
+		From:       "implement@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.implement",
+		Subject:    "[run-a1b2] hc-8vk — implement complete",
+		MessageID:  "<no-categories@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageImplement,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "done",
+	}
+
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.NotContains(t, formatted, "X-Honeycomb-Gate-Categories")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Empty(t, parsed.Categories)
+}
+
+// TestParseArticle_CategoriesHeader_WhitespaceTolerant verifies the parser
+// trims whitespace around CSV entries and drops empty tokens. Agents or
+// adapters that emit "a, b , ,c" should deserialize to ["a","b","c"] so a
+// minor formatting variance doesn't silently break routing matches.
+func TestParseArticle_CategoriesHeader_WhitespaceTolerant(t *testing.T) {
+	input := "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: review\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: failed\r\nX-Honeycomb-Gate-Categories: verdict_inconsistent ,  missing_section , ,structural_drift\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
+
+	parsed, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"verdict_inconsistent", "missing_section", "structural_drift"}, parsed.Categories)
+}
+
+// TestParseArticle_CategoriesHeader_AbsentYieldsNil verifies an article
+// without the header deserializes to a nil Categories slice, preserving the
+// zero value so callers can use len(categories)==0 as the "no signal" test.
+func TestParseArticle_CategoriesHeader_AbsentYieldsNil(t *testing.T) {
+	input := "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: review\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: failed\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
+
+	parsed, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Nil(t, parsed.Categories)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 
 	a := Article{
