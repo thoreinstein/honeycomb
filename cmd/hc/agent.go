@@ -292,14 +292,14 @@ func verdictFailed(output string) bool {
 
 		// A real verdict line STARTS with "VERDICT:" after any
 		// leading markdown wrappers are stripped. Matching "VERDICT:"
-		// anywhere in a line is fail-unsafe: a spec that discusses
-		// verdict handling in prose (e.g. a ticket about the review
-		// prompt) will mention "VERDICT:" in passing, and a substring
-		// match would treat that mention as a second verdict with
-		// unrecognized content and fail the gate despite a genuine
-		// "VERDICT: PASS" footer. protocol.Verdict in
-		// internal/protocol/message.go uses HasPrefix for the same
-		// reason.
+		// anywhere in a line is incorrect and overly strict: a spec
+		// that discusses verdict handling in prose (e.g. a ticket
+		// about the review prompt) will mention "VERDICT:" in
+		// passing, and a substring match would treat that mention as
+		// a second verdict with unrecognized content and fail the
+		// gate despite a genuine "VERDICT: PASS" footer.
+		// protocol.Verdict in internal/protocol/message.go uses
+		// HasPrefix for the same reason.
 		unwrapped := strings.TrimLeft(upper, markdownWrappers)
 		if !strings.HasPrefix(unwrapped, "VERDICT:") {
 			continue

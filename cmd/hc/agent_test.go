@@ -280,8 +280,15 @@ func TestVerdictFailed(t *testing.T) {
 		{"empty verdict after colon", "VERDICT: ", true},
 		{"unrecognized verdict", "VERDICT: MAYBE", true},
 		{"malformed marker", "**VERDICT:** FAIL", true},
-		{"backtick-wrapped pass", "the final `VERDICT: PASS` is consistent", false},
-		{"backtick-wrapped fail", "the `VERDICT: FAIL` was noted", true},
+		// Prose sentences that merely *mention* a verdict in backticks
+		// are not real verdict lines under the new semantic — they begin
+		// with real words, not the VERDICT: marker or a markdown wrapper.
+		// A prose PASS is a false-negative (gate fails because no real
+		// verdict line is found); a prose FAIL also fails for the same
+		// reason. The outcome happens to be the same as the old substring
+		// matcher for the FAIL case, but the path is different.
+		{"inline backtick-wrapped VERDICT: PASS in prose is not treated as a verdict", "the final `VERDICT: PASS` is consistent", true},
+		{"inline backtick-wrapped VERDICT: FAIL in prose is not treated as a verdict", "the `VERDICT: FAIL` was noted", true},
 		{"asterisk-wrapped pass", "**VERDICT: PASS**", false},
 		{"conflicting markers", "VERDICT: FAIL\nVERDICT: PASS", true},
 		{"conflicting markers reverse", "VERDICT: PASS\nVERDICT: FAIL", true},
