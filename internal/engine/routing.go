@@ -9,15 +9,16 @@ import (
 )
 
 // matchCondition reports whether a routing rule condition matches the given
-// exit code and optional label (resolved from ExitCodes map by the caller).
+// exit code, categories, and optional label (resolved from ExitCodes map).
 //
 // Condition forms:
 //
 //	"*"           — wildcard, matches anything
 //	"exit:nonzero"— matches any non-zero exit code
 //	"exit:N"      — matches exact integer exit code N; invalid N never matches
+//	"gate_category:<csv>" — matches if any of the provided categories are present
 //	anything else — label match: true iff label == condition
-func matchCondition(condition string, exitCode int, label string) bool {
+func matchCondition(condition string, exitCode int, categories []string, label string) bool {
 	switch {
 	case condition == "*":
 		return true
@@ -29,6 +30,17 @@ func matchCondition(condition string, exitCode int, label string) bool {
 			return false
 		}
 		return exitCode == n
+	case strings.HasPrefix(condition, "gate_category:"):
+		want := strings.Split(strings.TrimPrefix(condition, "gate_category:"), ",")
+		for _, w := range want {
+			w = strings.TrimSpace(w)
+			for _, c := range categories {
+				if w == c {
+					return true
+				}
+			}
+		}
+		return false
 	default:
 		return label == condition
 	}
@@ -45,7 +57,7 @@ type ruleEvaluator struct {
 // code to a label via the stage's ExitCodes map (if present), and returns the
 // first matching rule's target and reason. Returns matched=false if the stage
 // is unknown, has no rules, or no rule matches.
-func (r *ruleEvaluator) Evaluate(stage protocol.Stage, exitCode int) (target protocol.Stage, reason string, matched bool) {
+func (r *ruleEvaluator) Evaluate(stage protocol.Stage, exitCode int, categories []string) (target protocol.Stage, reason string, matched bool) {
 	sc, ok := r.stages[stage]
 	if !ok {
 		return "", "", false
@@ -58,7 +70,7 @@ func (r *ruleEvaluator) Evaluate(stage protocol.Stage, exitCode int) (target pro
 	}
 
 	for _, rule := range sc.Routing {
-		if matchCondition(rule.Condition, exitCode, label) {
+		if matchCondition(rule.Condition, exitCode, categories, label) {
 			return rule.Target, rule.Reason, true
 		}
 	}

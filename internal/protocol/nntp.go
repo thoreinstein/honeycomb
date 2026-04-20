@@ -92,6 +92,9 @@ func FormatArticle(a Article) (string, error) {
 	if strings.TrimSpace(a.Feedback) != "" {
 		writeHeader(&b, HeaderFeedback, a.Feedback)
 	}
+	if len(a.Categories) > 0 {
+		writeHeader(&b, HeaderGateCategories, strings.Join(a.Categories, ","))
+	}
 	if a.Verbose {
 		writeHeader(&b, HeaderVerbose, "true")
 	}
@@ -197,6 +200,15 @@ func ParseArticle(raw string) (Article, error) {
 		return Article{}, fmt.Errorf("parse article: unknown status %q", h(HeaderStatus))
 	}
 
+	var categories []string
+	if catStr := h(HeaderGateCategories); strings.TrimSpace(catStr) != "" {
+		for _, c := range strings.Split(catStr, ",") {
+			if trimmed := strings.TrimSpace(c); trimmed != "" {
+				categories = append(categories, trimmed)
+			}
+		}
+	}
+
 	return Article{
 		From:       h("From"),
 		Newsgroups: h("Newsgroups"),
@@ -211,6 +223,7 @@ func ParseArticle(raw string) (Article, error) {
 		Status:     validStatuses[h(HeaderStatus)],
 		Parent:     h(HeaderParent),
 		Repo:       h(HeaderRepo),
+		Categories: categories,
 		Prompt:     h(HeaderPrompt),
 		ResultID:   h(HeaderResultID),
 		Runner:     h(HeaderRunner),

@@ -39,12 +39,13 @@ const (
 
 // NNTP custom header names.
 const (
-	HeaderStage  = "X-Honeycomb-Stage"
-	HeaderRun    = "X-Honeycomb-Run"
-	HeaderTicket = "X-Honeycomb-Ticket"
-	HeaderStatus = "X-Honeycomb-Status"
-	HeaderParent = "X-Honeycomb-Parent"
-	HeaderRepo   = "X-Honeycomb-Repo"
+	HeaderStage          = "X-Honeycomb-Stage"
+	HeaderRun            = "X-Honeycomb-Run"
+	HeaderTicket         = "X-Honeycomb-Ticket"
+	HeaderStatus         = "X-Honeycomb-Status"
+	HeaderParent         = "X-Honeycomb-Parent"
+	HeaderRepo           = "X-Honeycomb-Repo"
+	HeaderGateCategories = "X-Honeycomb-Gate-Categories"
 )
 
 const HeaderPrompt = "X-Honeycomb-Prompt"
@@ -69,20 +70,21 @@ type Article struct {
 	Date       string
 
 	// Custom headers
-	Stage    Stage
-	RunID    string
-	TicketID string
-	Status   Status
-	Parent   string // may be empty (first stage in a run)
-	Repo     string
-	Prompt   string // prompt file path (assignment articles only)
-	ResultID string // pre-generated message-ID for the result article (assignment articles only)
-	Runner   string // runner name (assignment articles only)
-	Model    string // model name override (assignment and result articles)
-	Endpoint string // API endpoint for openai-compatible runners (assignment articles only)
-	Branch   string // worktree branch for the run, when applicable
-	Feedback string // message-ID of feedback article (backward routing only)
-	Verbose  bool   // optionally persist full agent stdout/stderr as a separate article (assignment articles only)
+	Stage      Stage
+	RunID      string
+	TicketID   string
+	Status     Status
+	Parent     string // may be empty (first stage in a run)
+	Repo       string
+	Categories []string // gate rejection categories (gate result articles only)
+	Prompt     string   // prompt file path (assignment articles only)
+	ResultID   string   // pre-generated message-ID for the result article (assignment articles only)
+	Runner     string   // runner name (assignment articles only)
+	Model      string   // model name override (assignment and result articles)
+	Endpoint   string   // API endpoint for openai-compatible runners (assignment articles only)
+	Branch     string   // worktree branch for the run, when applicable
+	Feedback   string   // message-ID of feedback article (backward routing only)
+	Verbose    bool     // optionally persist full agent stdout/stderr as a separate article (assignment articles only)
 
 	// Standard RFC 5322 threading headers. Optional; emitted only when set.
 	// Threading via these headers gives NNTP readers (and any downstream

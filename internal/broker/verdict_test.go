@@ -30,7 +30,7 @@ func (m *mockFetcher) Fetch(ctx context.Context, messageID string) (protocol.Art
 
 type verdictMockEvaluator struct{}
 
-func (e *verdictMockEvaluator) Evaluate(stage protocol.Stage, exitCode int) (protocol.Stage, string, bool) {
+func (e *verdictMockEvaluator) Evaluate(stage protocol.Stage, exitCode int, categories []string) (protocol.Stage, string, bool) {
 	if stage == protocol.StageReview {
 		return protocol.StageImplement, "review failed", true
 	}

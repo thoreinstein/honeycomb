@@ -9,11 +9,12 @@ import (
 
 func TestMatchCondition(t *testing.T) {
 	tests := []struct {
-		name      string
-		condition string
-		exitCode  int
-		label     string
-		want      bool
+		name       string
+		condition  string
+		exitCode   int
+		categories []string
+		label      string
+		want       bool
 	}{
 		// Wildcard
 		{name: "wildcard matches any exit code", condition: "*", exitCode: 0, label: "", want: true},
@@ -38,12 +39,20 @@ func TestMatchCondition(t *testing.T) {
 		// Label match
 		{name: "label match when label equals condition", condition: "approved", exitCode: 0, label: "approved", want: true},
 		{name: "label mismatch when label differs", condition: "approved", exitCode: 0, label: "rejected", want: false},
+		// Label no match when label is empty
 		{name: "label no match when label is empty", condition: "approved", exitCode: 0, label: "", want: false},
+
+		// gate_category
+		{name: "gate_category match", condition: "gate_category:a,b", exitCode: 1, categories: []string{"b"}, want: true},
+		{name: "gate_category match multiple", condition: "gate_category:a,b", exitCode: 1, categories: []string{"c", "a"}, want: true},
+		{name: "gate_category mismatch", condition: "gate_category:a,b", exitCode: 1, categories: []string{"c"}, want: false},
+		{name: "gate_category empty categories", condition: "gate_category:a,b", exitCode: 1, categories: nil, want: false},
+		{name: "gate_category with spaces", condition: "gate_category: a , b ", exitCode: 1, categories: []string{"b"}, want: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := matchCondition(tc.condition, tc.exitCode, tc.label)
+			got := matchCondition(tc.condition, tc.exitCode, tc.categories, tc.label)
 			assert.Equal(t, tc.want, got)
 		})
 	}
@@ -58,6 +67,7 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 				42: "escalate",
 			},
 			Routing: []RoutingRule{
+				{Condition: "gate_category:structural,format", Target: "review", Reason: "structural failure"},
 				{Condition: "approved", Target: "compound", Reason: "review approved"},
 				{Condition: "needs-changes", Target: "implement", Reason: "needs more work"},
 				{Condition: "*", Target: "compound", Reason: "catch-all"},
@@ -93,6 +103,7 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 		name        string
 		stage       protocol.Stage
 		exitCode    int
+		categories  []string
 		wantTarget  protocol.Stage
 		wantReason  string
 		wantMatched bool
@@ -103,6 +114,15 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 			exitCode:    1,
 			wantTarget:  "implement",
 			wantReason:  "needs more work",
+			wantMatched: true,
+		},
+		{
+			name:        "first match wins: gate_category before label",
+			stage:       "review",
+			exitCode:    1,
+			categories:  []string{"structural"},
+			wantTarget:  "review",
+			wantReason:  "structural failure",
 			wantMatched: true,
 		},
 		{
@@ -151,7 +171,7 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			target, reason, matched := re.Evaluate(tc.stage, tc.exitCode)
+			target, reason, matched := re.Evaluate(tc.stage, tc.exitCode, tc.categories)
 			assert.Equal(t, tc.wantMatched, matched)
 			if tc.wantMatched {
 				assert.Equal(t, tc.wantTarget, target)

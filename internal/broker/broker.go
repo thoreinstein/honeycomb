@@ -71,7 +71,7 @@ func DefaultGateCommand(_ protocol.Stage, _ int, _ string) (string, []string) {
 // Returns the target stage and reason if a rule matched, or matched=false
 // to fall through to the coordinator LLM.
 type RouteEvaluator interface {
-	Evaluate(stage protocol.Stage, exitCode int) (target protocol.Stage, reason string, matched bool)
+	Evaluate(stage protocol.Stage, exitCode int, categories []string) (target protocol.Stage, reason string, matched bool)
 }
 
 // SubstrateConfig holds substrate-scoped settings the broker derives
@@ -1436,7 +1436,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 						verdictRouted := false
 						if b.evaluator != nil {
-							target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
+							target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode, art.Categories)
 							// Evaluate first, then gate on the TARGET stage's
 							// max_retries — the target is the stage being
 							// re-dispatched, so its cap is the one that should
@@ -1514,9 +1514,30 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 			// readers can fetch the gate article via ResultMessageID if they
 			// need the reviewer's text.
 			b.recordGateVerdict(ctx, t, rejectedStage, completedGateIndex, gateID, "FAIL", "")
+
+			var categories []string
+			if b.fetcher != nil && gateID != "" {
+				taskID := t.ID
+				b.mu.Unlock()
+				fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				art, fetchErr := b.fetcher.Fetch(fetchCtx, gateID)
+				cancel()
+				b.mu.Lock()
+
+				// Re-check task state after re-acquiring lock.
+				currentTask, stillExists := b.tasks[taskID]
+				if !stillExists || currentTask.State != task.StateGated {
+					return
+				}
+				t = currentTask
+				if fetchErr == nil {
+					categories = art.Categories
+				}
+			}
+
 			// Deterministic routing rules: check on gate failure before retry-in-place.
 			if b.evaluator != nil {
-				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
+				target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode, categories)
 				// Gate the route on the TARGET stage's max_retries — see
 				// comment on maxRetriesFor at the top of this function.
 				if matched && t.RetryCount < maxRetriesFor(target) {
@@ -1604,7 +1625,7 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 	// Deterministic routing rules: try before coordinator LLM.
 	// Skip routing for gate rejections — a rejected gate means stop, not reroute.
 	if t.State == task.StateFailed && !gateRejected && b.evaluator != nil {
-		target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode)
+		target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode, nil)
 		// Gate the route on the TARGET stage's max_retries — see
 		// maxRetriesFor comment for rationale.
 		if matched && t.RetryCount < maxRetriesFor(target) {
@@ -1983,7 +2004,7 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	// drive a reroute when a rule matches (not just retry-in-place).
 	routed := false
 	if b.evaluator != nil {
-		target, reason, matched := b.evaluator.Evaluate(t.Stage, operatorExitCode)
+		target, reason, matched := b.evaluator.Evaluate(t.Stage, operatorExitCode, nil)
 		// Gate the route on the TARGET stage's max_retries — see
 		// maxRetriesFor comment for rationale.
 		if matched && t.RetryCount < maxRetriesFor(target) {

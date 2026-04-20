@@ -311,7 +311,7 @@ type mockEvaluator struct {
 	matched bool
 }
 
-func (m *mockEvaluator) Evaluate(_ protocol.Stage, _ int) (protocol.Stage, string, bool) {
+func (m *mockEvaluator) Evaluate(_ protocol.Stage, _ int, _ []string) (protocol.Stage, string, bool) {
 	return m.target, m.reason, m.matched
 }
 
