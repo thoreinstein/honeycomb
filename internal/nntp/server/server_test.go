@@ -424,6 +424,19 @@ func TestServer_Capabilities(t *testing.T) {
 	assert.Contains(t, lines, "READER")
 	assert.Contains(t, lines, "POST")
 	assert.Contains(t, lines, "XHDR")
+
+	// Regression: only advertise capabilities we actually implement.
+	// OVER and LIST NEWSGROUPS were previously advertised without
+	// handlers, causing 500/501 on capability-trusting clients.
+	for _, line := range lines {
+		assert.NotEqual(t, "OVER", line, "OVER must not be advertised without a handler")
+		tokens := strings.Fields(line)
+		if len(tokens) > 0 && tokens[0] == "LIST" {
+			for _, v := range tokens[1:] {
+				assert.NotEqual(t, "NEWSGROUPS", v, "LIST NEWSGROUPS must not be advertised without a handler")
+			}
+		}
+	}
 }
 
 func TestServer_Quit(t *testing.T) {

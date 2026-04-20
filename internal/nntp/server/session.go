@@ -142,16 +142,20 @@ func (s *session) handleMode(args string) {
 // handleCapabilities replies with the minimum set of capabilities a
 // Honeycomb client cares about. Matches §5.2 of RFC 3977 plus XHDR
 // (carried over from RFC 2980) since the TUI uses it for threading.
+//
+// Only advertise what the dispatch actually handles: advertising
+// capabilities we don't implement produces 500/501 responses to
+// capability-trusting clients. LIST variants beyond ACTIVE and the
+// OVER/NEWSGROUPS commands are deferred to future work.
 func (s *session) handleCapabilities() {
 	lines := []string{
 		"101 Capability list:",
 		"VERSION 2",
 		"READER",
 		"POST",
-		"LIST ACTIVE NEWSGROUPS",
+		"LIST ACTIVE",
 		"XHDR",
 		"HDR",
-		"OVER",
 		".",
 	}
 	for _, l := range lines {
