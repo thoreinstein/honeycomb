@@ -122,8 +122,13 @@ func TestLoadChatPrompt_ToolContract(t *testing.T) {
 		"prompt must name the stage failure chain so the model routes to get_run → get_stage_output")
 	assert.Contains(t, text, "Review failure",
 		"prompt must name the review failure chain so the model summarizes the review dimensions")
-	assert.Contains(t, text, "result_message_id",
-		"prompt must tell the model to bridge get_run → get_stage_output via result_message_id")
+	// The bridge field is `ResultMessageID` (PascalCase) because
+	// broker.StageRecord carries no JSON tags — Go's default marshaling
+	// preserves the exported field name. Asserting the literal string
+	// the model will see in get_run output keeps the prompt aligned
+	// with the real wire shape.
+	assert.Contains(t, text, "ResultMessageID",
+		"prompt must tell the model to bridge get_run → get_stage_output via ResultMessageID")
 
 	// The prompt must explicitly forbid the generic fallback phrases that
 	// originally triggered this contract. If one slips back in, the model
@@ -131,6 +136,7 @@ func TestLoadChatPrompt_ToolContract(t *testing.T) {
 	for _, banned := range []string{
 		"no specific details are provided",
 		"no details found",
+		"I don't have more information",
 	} {
 		assert.Contains(t, text, banned,
 			"prompt must list %q as a prohibited fallback phrase", banned)

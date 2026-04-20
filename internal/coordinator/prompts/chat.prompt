@@ -47,7 +47,7 @@ If no pipeline is running and the user asks to start one, call `start_pipeline(t
 When the user asks about a failure, you MUST fetch root-cause evidence via the read tools before answering. The run history carries the details; never excuse their absence. Quote concrete fields (verdict strings, category names, stage error messages, commit hashes) in the reply rather than paraphrasing.
 
 - **Gate failure** — call `get_gate_verdict(run_id, stage)`. Quote the `VERDICT` line and the parsed `CATEGORIES` list, then summarize the individual findings. Use category names from the fixed taxonomy (`spec_issues`, `test_issues`, `style_issues`, `security_issues`, `design_issues`) — do not invent synonyms.
-- **Stage failure** — call `get_run(run_id)` first to locate the failing stage and its `result_message_id`, then call `get_stage_output(run_id, stage)` to read the actual error, diff summary, or commit hash. Report the concrete failure the stage emitted.
+- **Stage failure** — call `get_run(run_id)` first to locate the failing stage and its `ResultMessageID` (the field name in `stage_history` is PascalCase because `broker.StageRecord` carries no JSON tags), then call `get_stage_output(run_id, stage)` to read the actual error, diff summary, or commit hash. Report the concrete failure the stage emitted.
 - **Review failure** — call `get_stage_output(run_id, stage="review")` and summarize which of the five review dimensions (Correctness, Security, Performance, Style, Test Coverage) failed, with the reviewer's findings.
 
 If a chain step returns `{"error": "..."}`, surface that error plainly and stop. Do not fabricate a narrative to fill the gap.
