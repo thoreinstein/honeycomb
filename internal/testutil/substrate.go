@@ -22,14 +22,14 @@ func binAvailable(name, envVar string) bool {
 	return err == nil
 }
 
-// RequireSubstrate skips the test if any substrate binary (leafnode,
-// dolt) is unavailable. Checks both PATH and HONEYCOMB_*_BIN env var
-// overrides. Call at the top of integration tests that need both
-// services.
+// RequireSubstrate skips the test if any substrate dependency (dolt)
+// is unavailable. Checks both PATH and HONEYCOMB_DOLT_BIN env override.
+// The NNTP server is embedded, so it has no external binary dependency;
+// this helper is retained for integration tests that expect both
+// services via the Manager lifecycle.
 func RequireSubstrate(t *testing.T) {
 	t.Helper()
 	RequireDolt(t)
-	RequireLeafnode(t)
 }
 
 // RequireDolt skips the test if the dolt binary is unavailable.
@@ -40,10 +40,9 @@ func RequireDolt(t *testing.T) {
 	}
 }
 
-// RequireLeafnode skips the test if the leafnode binary is unavailable.
-func RequireLeafnode(t *testing.T) {
+// RequireNNTP is a no-op retained for symmetry. The embedded NNTP
+// server has no binary to skip on; the shim keeps older test callers
+// that reference a per-service guard compiling during the transition.
+func RequireNNTP(t *testing.T) {
 	t.Helper()
-	if !binAvailable("leafnode", "HONEYCOMB_LEAFNODE_BIN") {
-		t.Skipf("leafnode not available; set HONEYCOMB_LEAFNODE_BIN or run inside nix develop")
-	}
 }

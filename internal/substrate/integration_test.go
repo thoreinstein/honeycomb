@@ -62,25 +62,26 @@ func TestIntegration_DoltServer_Lifecycle(t *testing.T) {
 	assert.Error(t, d.HealthCheck(ctx))
 }
 
-func TestIntegration_Leafnode_Lifecycle(t *testing.T) {
+func TestIntegration_NNTP_Lifecycle(t *testing.T) {
 	cfg := testConfig(t)
-	testutil.RequireLeafnode(t)
 	require.NoError(t, cfg.EnsureDataDirs())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	l := &Leafnode{cfg: cfg}
+	// Go through Manager so this test exercises the same wiring the
+	// real honeycomb up uses — the embedded server is now driven from
+	// Manager, not instantiated directly.
+	mgr := NewManager(cfg)
+	require.NoError(t, mgr.nntp.Start(ctx))
 
-	require.NoError(t, l.Start(ctx))
-
-	err := waitForHealthy(ctx, "leafnode", l.HealthCheck, 10*time.Second)
+	err := waitForHealthy(ctx, "nntp", mgr.nntp.HealthCheck, 10*time.Second)
 	require.NoError(t, err)
 
-	require.NoError(t, l.Stop())
+	require.NoError(t, mgr.nntp.Stop())
 
 	// After stop, health check should fail
-	assert.Error(t, l.HealthCheck(ctx))
+	assert.Error(t, mgr.nntp.HealthCheck(ctx))
 }
 
 func TestIntegration_Manager_UpDown(t *testing.T) {

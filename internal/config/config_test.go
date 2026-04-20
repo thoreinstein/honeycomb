@@ -26,10 +26,9 @@ func TestResolve_Defaults(t *testing.T) {
 
 func TestResolve_EnvOverrides(t *testing.T) {
 	envMap := map[string]string{
-		"HONEYCOMB_NNTP_PORT":    "2000",
-		"HONEYCOMB_DOLT_PORT":    "4000",
-		"HONEYCOMB_LEAFNODE_BIN": "/custom/leafnode",
-		"HONEYCOMB_DOLT_BIN":     "/custom/dolt",
+		"HONEYCOMB_NNTP_PORT": "2000",
+		"HONEYCOMB_DOLT_PORT": "4000",
+		"HONEYCOMB_DOLT_BIN":  "/custom/dolt",
 	}
 	envFunc := func(key string) string { return envMap[key] }
 
@@ -42,7 +41,6 @@ func TestResolve_EnvOverrides(t *testing.T) {
 
 	assert.Equal(t, 2000, cfg.NNTPPort)
 	assert.Equal(t, 4000, cfg.DoltPort)
-	assert.Equal(t, "/custom/leafnode", cfg.LeafnodeBin)
 	assert.Equal(t, "/custom/dolt", cfg.DoltBin)
 }
 

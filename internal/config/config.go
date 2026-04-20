@@ -22,10 +22,9 @@ type CoordinatorConfig struct {
 // Config holds all settings for honeycomb services.
 type Config struct {
 	DataDir     string // Base directory for runtime data (~/.honeycomb)
-	NNTPPort    int    // leafnode listen port
+	NNTPPort    int    // Embedded NNTP server listen port
 	DoltPort    int    // Dolt SQL server listen port
-	User        string // OS username (for leafnode run_as_user)
-	LeafnodeBin string // Path to leafnode binary
+	User        string // OS username (retained for legacy spool compat)
 	DoltBin     string // Path to dolt binary
 	Coordinator CoordinatorConfig
 }
@@ -146,9 +145,6 @@ func Resolve(opts ...Option) (*Config, error) {
 	}
 
 	// Resolve binary paths (env override or PATH lookup).
-	if cfg.LeafnodeBin == "" {
-		cfg.LeafnodeBin = resolveBin("leafnode", "HONEYCOMB_LEAFNODE_BIN", o.envFunc)
-	}
 	if cfg.DoltBin == "" {
 		cfg.DoltBin = resolveBin("dolt", "HONEYCOMB_DOLT_BIN", o.envFunc)
 	}
@@ -177,9 +173,6 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 	}
 	if err := envPort("HONEYCOMB_DOLT_PORT", &cfg.DoltPort, getenv); err != nil {
 		return err
-	}
-	if v := getenv("HONEYCOMB_LEAFNODE_BIN"); v != "" {
-		cfg.LeafnodeBin = v
 	}
 	if v := getenv("HONEYCOMB_DOLT_BIN"); v != "" {
 		cfg.DoltBin = v

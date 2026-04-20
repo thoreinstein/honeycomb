@@ -22,14 +22,14 @@ func TestStatusModel_StatusFetchedPopulates(t *testing.T) {
 
 	services := []substrate.ServiceStatus{
 		{Name: "dolt", Healthy: true, Error: ""},
-		{Name: "leafnode", Healthy: false, Error: "connection refused"},
+		{Name: "nntp", Healthy: false, Error: "connection refused"},
 	}
 
 	m, _ = m.Update(StatusFetchedMsg{Services: services})
 
 	view := m.View()
 	assert.Contains(t, view, "dolt", "view should contain dolt service name")
-	assert.Contains(t, view, "leafnode", "view should contain leafnode service name")
+	assert.Contains(t, view, "nntp", "view should contain nntp service name")
 	assert.Contains(t, view, "✓", "healthy services should show checkmark")
 	assert.Contains(t, view, "✗", "unhealthy services should show X mark")
 	assert.Contains(t, view, "connection refused", "unhealthy service error should be visible")

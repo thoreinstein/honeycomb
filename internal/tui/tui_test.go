@@ -668,7 +668,7 @@ func TestHealthFetched_UpdatesStatusBar(t *testing.T) {
 
 	services := []substrate.ServiceStatus{
 		{Name: "dolt", Healthy: false, Error: "connection refused"},
-		{Name: "leafnode", Healthy: true},
+		{Name: "nntp", Healthy: true},
 	}
 
 	next, _ := m.Update(HealthFetchedMsg{Services: services})

@@ -17,7 +17,6 @@ func TestMergeFromTOML_AllFields(t *testing.T) {
 data_dir = "/custom/data"
 nntp_port = 2119
 dolt_port = 4307
-leafnode_bin = "/opt/leafnode"
 dolt_bin = "/opt/dolt"
 `), 0600))
 
@@ -33,7 +32,6 @@ dolt_bin = "/opt/dolt"
 	assert.Equal(t, "/custom/data", cfg.DataDir)
 	assert.Equal(t, 2119, cfg.NNTPPort)
 	assert.Equal(t, 4307, cfg.DoltPort)
-	assert.Equal(t, "/opt/leafnode", cfg.LeafnodeBin)
 	assert.Equal(t, "/opt/dolt", cfg.DoltBin)
 }
 

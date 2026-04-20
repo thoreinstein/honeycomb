@@ -11,45 +11,56 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/config"
 	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/nntp/server"
 )
 
 // Manager orchestrates the lifecycle of all substrate services.
-// Up starts services in order (Dolt → leafnode).
+// Up starts services in order (Dolt → nntp).
 // Down stops them in reverse order.
 type Manager struct {
-	cfg      *config.Config
-	leafnode *Leafnode
-	dolt     *DoltServer
+	cfg  *config.Config
+	nntp *server.Server
+	dolt *DoltServer
 
 	mu      sync.RWMutex
 	running bool
 }
 
+// nntpSpoolDir returns the on-disk spool root. We keep the "leafnode"
+// path for backwards compatibility with existing data directories;
+// the embedded server walks that layout on startup.
+func nntpSpoolDir(cfg *config.Config) string {
+	return filepath.Join(cfg.DataDir, "leafnode", "spool")
+}
+
 // NewManager creates a Manager with all service structs initialized
 // but not started.
 func NewManager(cfg *config.Config) *Manager {
+	addr := fmt.Sprintf("127.0.0.1:%d", cfg.NNTPPort)
 	return &Manager{
-		cfg:      cfg,
-		leafnode: &Leafnode{cfg: cfg},
-		dolt:     &DoltServer{cfg: cfg},
+		cfg: cfg,
+		nntp: server.New(server.Options{
+			Addr:      addr,
+			SpoolRoot: nntpSpoolDir(cfg),
+		}),
+		dolt: &DoltServer{cfg: cfg},
 	}
 }
 
-// WithLogOutput directs child process output (leafnode stderr) to the given
-// file instead of os.Stderr. Must be called before Up — panics if called
-// after the substrate is running. This prevents leafnode's debug output
-// from corrupting the TUI after restoreIO gives the terminal back.
-func (m *Manager) WithLogOutput(f *os.File) *Manager {
+// WithLogOutput is retained for API compatibility with the previous
+// Leafnode implementation. The embedded NNTP server logs through slog,
+// so this option is now a no-op; it panics if called after Up so
+// callers still see a loud failure during the transition.
+func (m *Manager) WithLogOutput(_ *os.File) *Manager {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.running {
 		panic("substrate: WithLogOutput must be called before Up")
 	}
-	m.leafnode.logOutput = f
 	return m
 }
 
-// Up starts all substrate services in order: Dolt → leafnode.
+// Up starts all substrate services in order: Dolt → nntp.
 // Each service is health-checked after starting. If any service fails,
 // already-started services are rolled back (stopped in reverse order).
 func (m *Manager) Up(ctx context.Context) error {
@@ -73,7 +84,7 @@ func (m *Manager) Up(ctx context.Context) error {
 
 	services := []service{
 		{"dolt", m.dolt.Start, m.dolt.Stop, m.dolt.HealthCheck},
-		{"leafnode", m.leafnode.Start, m.leafnode.Stop, m.leafnode.HealthCheck},
+		{"nntp", m.nntp.Start, m.nntp.Stop, m.nntp.HealthCheck},
 	}
 
 	logger := hclog.FromContext(ctx)
@@ -138,7 +149,7 @@ func (m *Manager) Up(ctx context.Context) error {
 	return nil
 }
 
-// Down stops all substrate services in reverse order: leafnode → Dolt.
+// Down stops all substrate services in reverse order: nntp → Dolt.
 // Safe to call multiple times.
 func (m *Manager) Down(ctx context.Context) error {
 	m.mu.Lock()
@@ -155,7 +166,7 @@ func (m *Manager) Down(ctx context.Context) error {
 		name string
 		stop func() error
 	}{
-		{"leafnode", m.leafnode.Stop},
+		{"nntp", m.nntp.Stop},
 		{"dolt", m.dolt.Stop},
 	} {
 		logger.InfoContext(ctx, "stopping service", hclog.KeyService, svc.name)
@@ -195,7 +206,7 @@ func (m *Manager) Status() []ServiceStatus {
 		check func(context.Context) error
 	}{
 		{"dolt", m.dolt.HealthCheck},
-		{"leafnode", m.leafnode.HealthCheck},
+		{"nntp", m.nntp.HealthCheck},
 	}
 
 	statuses := make([]ServiceStatus, len(services))
@@ -217,11 +228,10 @@ func (m *Manager) Status() []ServiceStatus {
 	return statuses
 }
 
-// EnsureNewsgroups creates spool/leaf.node/groupinfo and per-group spool
-// directories so leafnode accepts POSTs to the given groups. Safe to call
-// multiple times.
+// EnsureNewsgroups registers newsgroups with the embedded NNTP server
+// so POSTs to them are accepted. Safe to call multiple times.
 func (m *Manager) EnsureNewsgroups(groups []string) error {
-	return m.leafnode.EnsureNewsgroups(groups)
+	return m.nntp.EnsureNewsgroups(groups)
 }
 
 // DoltDSN returns the DSN for connecting to the honeycomb database on the

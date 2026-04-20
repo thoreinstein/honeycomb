@@ -78,15 +78,28 @@ func TestSupervisor_DetectsCrashedServices(t *testing.T) {
 		done <- sup.Run(ctx)
 	}()
 
-	// Should get crashed events for both services (dolt, leafnode).
+	// Should get crashed events for both services (dolt, nntp) on the
+	// first tick. Subsequent ticks vary — nntp is embedded now so it
+	// may come up cleanly after a restart — but the initial detection
+	// must fire for both.
 	events := collectEvents(t, sup.Events(), 2, 5*time.Second)
-	assert.Len(t, events, 2)
+	assert.GreaterOrEqual(t, len(events), 2)
 
+	sawDolt := false
+	sawNNTP := false
 	for _, e := range events {
-		assert.Equal(t, EventServiceCrashed, e.Type)
-		assert.NotEmpty(t, e.Service)
-		assert.Error(t, e.Err)
+		if e.Type == EventServiceCrashed {
+			switch e.Service {
+			case "dolt":
+				sawDolt = true
+			case "nntp":
+				sawNNTP = true
+			}
+			assert.Error(t, e.Err)
+		}
 	}
+	assert.True(t, sawDolt, "supervisor should detect dolt down")
+	assert.True(t, sawNNTP, "supervisor should detect nntp down")
 
 	cancel()
 	<-done
@@ -110,24 +123,22 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 		done <- sup.Run(ctx)
 	}()
 
-	// First tick: 2 crashed events + restart attempts (which fail → restarting cleared).
-	// Second tick: 2 more crashes within window → 2 circuit_open events.
-	// Total: 4 crashed + 2 circuit_open = 6 events.
-	events := collectEvents(t, sup.Events(), 6, 25*time.Second)
+	// Test environment has no dolt binary, so dolt restarts fail
+	// repeatedly and trip the circuit. The embedded nntp server has no
+	// external dependency, so its first restart succeeds and it never
+	// trips. Collect enough events to capture the dolt crash + restart
+	// + circuit_open sequence across at least two ticks. nntp emits
+	// crashed + restarted on tick 1, so we need room for both services'
+	// activity plus the dolt circuit_open on tick 2.
+	events := collectEvents(t, sup.Events(), 5, 25*time.Second)
 
-	crashedCount := 0
-	circuitCount := 0
+	sawDoltCircuit := false
 	for _, e := range events {
-		switch e.Type {
-		case EventServiceCrashed:
-			crashedCount++
-		case EventCircuitOpen:
-			circuitCount++
+		if e.Type == EventCircuitOpen && e.Service == "dolt" {
+			sawDoltCircuit = true
 		}
 	}
-
-	assert.Equal(t, 2, circuitCount, "both services should trip circuit breaker")
-	assert.GreaterOrEqual(t, crashedCount, 2, "should have at least initial crash events")
+	assert.True(t, sawDoltCircuit, "dolt should trip the circuit breaker after repeated failures")
 
 	cancel()
 	<-done

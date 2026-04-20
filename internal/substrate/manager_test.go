@@ -10,19 +10,18 @@ import (
 
 func TestNewManager(t *testing.T) {
 	cfg := &config.Config{
-		DataDir:     "/tmp/test-honeycomb",
-		NNTPPort:    1119,
-		DoltPort:    3307,
-		User:        "testuser",
-		LeafnodeBin: "/usr/bin/leafnode",
-		DoltBin:     "/usr/bin/dolt",
+		DataDir:  "/tmp/test-honeycomb",
+		NNTPPort: 1119,
+		DoltPort: 3307,
+		User:     "testuser",
+		DoltBin:  "/usr/bin/dolt",
 	}
 
 	mgr := NewManager(cfg)
 
 	assert.NotNil(t, mgr)
 	assert.False(t, mgr.running)
-	assert.NotNil(t, mgr.leafnode)
+	assert.NotNil(t, mgr.nntp)
 	assert.NotNil(t, mgr.dolt)
 }
 
