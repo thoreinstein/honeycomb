@@ -1,0 +1,157 @@
+// Package server implements a minimal RFC 3977/RFC 1036 NNTP server.
+// It replaces the external leafnode binary for local Honeycomb
+// pipeline coordination. The on-disk spool layout reuses leafnode's
+// group-directory convention — one directory per newsgroup with
+// numbered article files — so operators can inspect articles with
+// familiar tooling.
+package server
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Spool describes the on-disk layout of the article store. It owns
+// path construction; nothing above it should be computing spool paths
+// directly. All methods are safe to call concurrently unless noted.
+type Spool struct {
+	Root string // e.g. ~/.honeycomb/leafnode/spool — kept for leafnode compatibility.
+}
+
+// groupDir returns the spool directory for a newsgroup. Dots become
+// path separators: "honeycomb.foo.bar" -> "honeycomb/foo/bar".
+func (s *Spool) groupDir(group string) string {
+	return filepath.Join(s.Root, filepath.FromSlash(dotToSlash(group)))
+}
+
+// articlePath returns the path to the numbered article file in a group.
+func (s *Spool) articlePath(group string, seq int) string {
+	return filepath.Join(s.groupDir(group), strconv.Itoa(seq))
+}
+
+// EnsureGroup creates the group spool directory if it doesn't exist.
+func (s *Spool) EnsureGroup(group string) error {
+	dir := s.groupDir(group)
+	if err := os.MkdirAll(dir, 0770); err != nil {
+		return fmt.Errorf("ensure group %s: %w", group, err)
+	}
+	return nil
+}
+
+// WriteArticle stores raw article bytes at the given group+seq path.
+// The caller is responsible for sequence-number allocation; Spool only
+// owns the filesystem side. The write is atomic (temp + rename) so a
+// crash mid-write can't leave a partial article that the indexer would
+// later misread.
+func (s *Spool) WriteArticle(group string, seq int, raw []byte) error {
+	if err := s.EnsureGroup(group); err != nil {
+		return err
+	}
+	dst := s.articlePath(group, seq)
+	tmp, err := os.CreateTemp(s.groupDir(group), ".article-*")
+	if err != nil {
+		return fmt.Errorf("write article: create temp: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()        //nolint:errcheck
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("write article: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("write article: close temp: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("write article: rename: %w", err)
+	}
+	return nil
+}
+
+// ReadArticle reads the raw article bytes for a group+seq path.
+func (s *Spool) ReadArticle(group string, seq int) ([]byte, error) {
+	data, err := os.ReadFile(s.articlePath(group, seq))
+	if err != nil {
+		return nil, fmt.Errorf("read article %s/%d: %w", group, seq, err)
+	}
+	return data, nil
+}
+
+// ListGroupArticles returns all numbered article file names in a group
+// directory, sorted ascending. Non-numeric entries (hidden temp files,
+// leafnode bookkeeping) are ignored so a stray file doesn't break the
+// indexer.
+func (s *Spool) ListGroupArticles(group string) ([]int, error) {
+	entries, err := os.ReadDir(s.groupDir(group))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list %s: %w", group, err)
+	}
+	var seqs []int
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		seqs = append(seqs, n)
+	}
+	sort.Ints(seqs)
+	return seqs, nil
+}
+
+// ExtractMessageID pulls the Message-ID header value from raw article
+// bytes without parsing the entire article. Returns an empty string if
+// the header is missing or malformed.
+//
+// The indexer uses this on startup to build the msgid→path map; we don't
+// want to pay for a full protocol.ParseArticle per file.
+func ExtractMessageID(raw []byte) string {
+	return ExtractHeader(raw, "Message-ID")
+}
+
+// ExtractHeader returns the trimmed value of the named header from raw
+// article bytes, or "" if the header is absent. Used by the indexer and
+// by XHDR to avoid a full article parse.
+func ExtractHeader(raw []byte, name string) string {
+	r := bufio.NewReader(strings.NewReader(string(raw)))
+	for {
+		line, err := r.ReadString('\n')
+		if line == "" && err != nil {
+			return ""
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			return "" // headers ended
+		}
+		hname, hvalue, ok := strings.Cut(line, ":")
+		if !ok {
+			if err != nil {
+				return ""
+			}
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(hname), name) {
+			return strings.TrimSpace(hvalue)
+		}
+		if err != nil {
+			return ""
+		}
+	}
+}
+
+// dotToSlash converts dotted newsgroup names to slash-separated paths.
+// Exported for tests and the substrate-level compatibility helpers.
+func dotToSlash(group string) string {
+	return strings.ReplaceAll(group, ".", "/")
+}
