@@ -108,6 +108,35 @@ func TestLoadChatPrompt_ToolContract(t *testing.T) {
 		assert.NotContains(t, text, bogus,
 			"prompt must not reference invented category %q", bogus)
 	}
+
+	// Diagnostic chaining contract. When the user asks about a failure the
+	// coordinator must follow a prescribed tool sequence instead of replying
+	// generically. These assertions lock the chaining section in place so it
+	// cannot silently regress — the prompt is the only carrier of this
+	// cognitive workflow, the tools themselves don't enforce ordering.
+	assert.Contains(t, text, "Chaining observability tools",
+		"prompt must include the diagnostic chaining section header")
+	assert.Contains(t, text, "Gate failure",
+		"prompt must name the gate failure chain so the model routes to get_gate_verdict")
+	assert.Contains(t, text, "Stage failure",
+		"prompt must name the stage failure chain so the model routes to get_run → get_stage_output")
+	assert.Contains(t, text, "Review failure",
+		"prompt must name the review failure chain so the model summarizes the review dimensions")
+	assert.Contains(t, text, "result_message_id",
+		"prompt must tell the model to bridge get_run → get_stage_output via result_message_id")
+
+	// The prompt must explicitly forbid the generic fallback phrases that
+	// originally triggered this contract. If one slips back in, the model
+	// will use it and silently regress the diagnostic chain.
+	for _, banned := range []string{
+		"no specific details are provided",
+		"no details found",
+	} {
+		assert.Contains(t, text, banned,
+			"prompt must list %q as a prohibited fallback phrase", banned)
+	}
+	assert.Contains(t, text, "Prohibited phrases",
+		"prompt must mark the banned fallback phrases under an explicit prohibition heading")
 }
 
 func TestLoadChatPrompt_CustomPath(t *testing.T) {
