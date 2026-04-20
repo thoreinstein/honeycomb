@@ -47,7 +47,8 @@
             with pkgs;
             [
               dolt
-              leafnode # local NNTP for dev/testing (production uses INN2 on chicago)
+              # NNTP is now provided by the embedded server in
+              # internal/nntp/server — no external binary required.
               lz4
               openssl.dev
               openssl.out
