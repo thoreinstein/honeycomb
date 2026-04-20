@@ -286,6 +286,31 @@ func TestVerdictFailed(t *testing.T) {
 		{"conflicting markers", "VERDICT: FAIL\nVERDICT: PASS", true},
 		{"conflicting markers reverse", "VERDICT: PASS\nVERDICT: FAIL", true},
 		{"multiple passes", "VERDICT: PASS\nVERDICT: APPROVED", false},
+
+		// Regression: a real VERDICT: footer must win over prose mentions
+		// of the string "VERDICT:". Tickets whose refine output discusses
+		// verdict handling (e.g. the review-prompt ticket) would otherwise
+		// mis-fail the gate.
+		{
+			name: "prose mention of VERDICT: in backticks doesn't override real PASS footer",
+			output: `VERDICT: PASS
+
+The spec describes changes to ` + "`" + `.honeycomb/prompts/review.md` + "`" + `: integration
+points (step 9 "Synthesize verdict", the ` + "`" + `VERDICT:` + "`" + ` footer, and ` + "`" + `review-gate.md` + "`" + `
+Rule 5) all exist in the current file.
+`,
+			want: false,
+		},
+		{
+			name:   "prose sentence containing VERDICT: in the middle with no real footer still fails",
+			output: "See the VERDICT: section for the rubric.\n",
+			want:   true,
+		},
+		{
+			name:   "blockquoted verdict still counts",
+			output: "> VERDICT: PASS\n",
+			want:   false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

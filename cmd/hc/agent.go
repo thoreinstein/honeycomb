@@ -278,18 +278,35 @@ func postVerbose(nntpAddr, verboseMsgID, runID, ticketID string, stage protocol.
 func verdictFailed(output string) bool {
 	lines := strings.Split(output, "\n")
 	foundPass := false
+	// markdownWrappers are the characters we tolerate before the
+	// VERDICT: marker on a real verdict line: Claude and friends
+	// frequently emit "**VERDICT: PASS**" or "`VERDICT: PASS`", and a
+	// leading blockquote "> VERDICT: PASS" is possible too. We tolerate
+	// these but NOT prose prefixes like "the " — the distinguishing
+	// feature of a real verdict line is that it starts with formatting
+	// or the marker itself, not with words.
+	const markdownWrappers = "`*_~#> "
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		upper := strings.ToUpper(trimmed)
 
-		// Look for the "VERDICT:" marker anywhere in the line.
-		idx := strings.Index(upper, "VERDICT:")
-		if idx == -1 {
+		// A real verdict line STARTS with "VERDICT:" after any
+		// leading markdown wrappers are stripped. Matching "VERDICT:"
+		// anywhere in a line is fail-unsafe: a spec that discusses
+		// verdict handling in prose (e.g. a ticket about the review
+		// prompt) will mention "VERDICT:" in passing, and a substring
+		// match would treat that mention as a second verdict with
+		// unrecognized content and fail the gate despite a genuine
+		// "VERDICT: PASS" footer. protocol.Verdict in
+		// internal/protocol/message.go uses HasPrefix for the same
+		// reason.
+		unwrapped := strings.TrimLeft(upper, markdownWrappers)
+		if !strings.HasPrefix(unwrapped, "VERDICT:") {
 			continue
 		}
 
-		// If found, extract everything after "VERDICT:".
-		verdictPart := strings.TrimSpace(upper[idx+len("VERDICT:"):])
+		// Extract everything after "VERDICT:".
+		verdictPart := strings.TrimSpace(unwrapped[len("VERDICT:"):])
 		if verdictPart == "" {
 			// A marker with no content is an unknown state, thus a failure.
 			return true
