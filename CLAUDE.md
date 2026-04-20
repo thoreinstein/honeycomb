@@ -6,9 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Honeycomb** is a developer's AI pipeline that orchestrates agents through a configurable development workflow. It is a sibling project to The Appiary — where the Appiary coordinates AI instances, Honeycomb builds software.
 
-Agents communicate through a local substrate of three services:
-- **ngircd (IRC)** — real-time agent coordination
-- **leafnode (NNTP)** — persistent message store for pipeline handoffs and compound knowledge
+Agents communicate through a local substrate of two services:
+- **Embedded Go NNTP server** — persistent message store for pipeline handoffs and compound knowledge (in-process; no external daemon)
 - **Dolt SQL server** — pipeline state, run history, and structured data (not ticket tracking — that's pluggable)
 
 The pipeline is configurable via `.honeycomb/pipeline.toml`. The default pipeline is:
@@ -28,8 +27,7 @@ Refine → Analyze → Implement → Review → Compound
 - **Node.js** — secondary (tooling, MCP integrations)
 - **Python 3.14** — secondary (utilities)
 - **Nix flakes** — development environment (`nix develop`)
-- **ngircd** — local IRC server
-- **leafnode** — local NNTP server
+- **Embedded NNTP server** — Go-native, in-process (no daemon to install)
 - **Dolt** — Git-for-data SQL database
 - **Ollama** — local LLM inference
 
@@ -59,7 +57,7 @@ golangci-lint run ./...
 
 ```bash
 # Start/stop the full substrate (when implemented)
-honeycomb up                 # starts ngircd + leafnode + dolt
+honeycomb up                 # starts dolt + embedded NNTP server
 honeycomb down               # stops all substrate services
 ```
 
@@ -84,8 +82,7 @@ Workflow Engine               ← interprets pipeline, drives stage transitions
     └── Coordinator LLM       ← fallback routing for novel/ambiguous situations
         ↓
 Bot Broker                    ← manages substrate services + agent processes
-    ├── ngircd (IRC)          ← real-time coordination
-    ├── leafnode (NNTP)       ← persistent messages + compound knowledge
+    ├── NNTP server (embedded) ← persistent messages + compound knowledge
     └── Dolt SQL              ← central beads database, cross-repo visibility
         ↓
 Pipeline Agents               ← one agent per stage, invoked by the engine
@@ -98,7 +95,7 @@ Pipeline Agents               ← one agent per stage, invoked by the engine
 
 ### Key Design Decisions
 
-- **Shared substrate, namespaced** — one ngircd + leafnode + Dolt instance shared across all repos. Each repo gets its own newsgroup hierarchy (e.g., `honeycomb.<repo>.pipeline.*`).
+- **Shared substrate, namespaced** — one Dolt instance plus the in-process NNTP server shared across all repos. Each repo gets its own newsgroup hierarchy (e.g., `honeycomb.<repo>.pipeline.*`).
 - **Configurable pipeline** — stages, routing rules, and agent prompts are defined in `.honeycomb/pipeline.toml`, not hardcoded.
 - **Routing: rules first, LLM fallback** — the Workflow Engine evaluates explicit routing rules; the Coordinator LLM only fires when no rule matches.
 - **Compound output is NNTP articles** — posted to `honeycomb.<repo>.knowledge` newsgroups. Federable via standard NNTP replication.
@@ -118,7 +115,8 @@ Pipeline Agents               ← one agent per stage, invoked by the engine
 ```
 cmd/                         # Binary entry points
 internal/                    # Private packages
-  substrate/                 # ngircd, leafnode, dolt management
+  substrate/                 # dolt + embedded NNTP server lifecycle
+  nntp/server/               # Embedded Go-native NNTP server
   config/                    # Cascading config resolution (TOML)
   protocol/                  # Inter-stage message contract (IRC signals + NNTP articles)
   testutil/                  # Test helpers (RequireSubstrate, etc.)
@@ -141,7 +139,7 @@ scripts/                     # Shell utilities (on PATH via flake.nix)
 - **Concurrency:** document goroutine ownership. Use `sync.RWMutex` for shutdown boundaries (see Appiary patterns).
 - **NNTP/IRC:** sanitize all protocol parameters — strip CR/LF before transmission to prevent injection.
 - **Tests:** use `testify/assert` for assertions. Use table-driven tests where there are 3+ cases.
-- **Integration tests:** use `//go:build integration` tag. Use per-service skip helpers from `internal/testutil` (`RequireDolt`, `RequireNGIRCd`, `RequireLeafnode`, `RequireSubstrate`).
+- **Integration tests:** use `//go:build integration` tag. Use per-service skip helpers from `internal/testutil` (`RequireDolt`, `RequireSubstrate`). The embedded NNTP server has no external dependency, so `RequireNNTP` is a no-op kept for symmetry.
 - **Mocks:** mockery v3 config in `.mockery.yml`. Add new interfaces to `packages` map; mocks regenerate via pre-commit hook.
 - **Interfaces:** define on the consumer side, not the provider side.
 - **Message-IDs:** use `@honeycomb.local` domain for locally-generated NNTP articles.
@@ -154,8 +152,7 @@ scripts/                     # Shell utilities (on PATH via flake.nix)
 
 ## Known Traps
 
-- **ngIRCd on macOS:** silently fails to write PID file if it can't drop to `nobody`. Set `ServerUID` and `ServerGID` in `ngircd.conf` to your local user/group.
-- **leafnode getpeername:** requires real TCP sockets, not pipes. Use a Go daemon wrapper (see Appiary's `cmd/leafnode-daemon` pattern).
+- **NNTP spool path:** the embedded server stores articles under `<DataDir>/leafnode/spool/<group-as-slash-path>/<seq>`. The directory name is historical (it matches the old leafnode layout so existing installations keep working); no external leafnode daemon is involved.
 - **`GROUPS` in Bash:** reserved read-only variable. Don't use it in scripts.
 - **mockery v3 empty config:** exits non-zero with "no packages specified" when `packages: {}` is empty. Pre-commit hook handles this; don't add dummy packages to work around it.
 

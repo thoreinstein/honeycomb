@@ -15,12 +15,17 @@ import (
 // Server.acceptLoop and owns its underlying net.Conn for the duration
 // of the connection.
 type session struct {
-	srv    *Server
-	conn   net.Conn
-	r      *bufio.Reader
-	w      *bufio.Writer
-	group  string // current newsgroup selection (empty = none)
-	closed bool
+	srv  *Server
+	conn net.Conn
+	r    *bufio.Reader
+	w    *bufio.Writer
+	// group is the currently selected newsgroup (empty = none).
+	group string
+	// currentSeq is the per-session "current article number" (RFC 3977
+	// §6.1.1) within the selected group. 0 means no current article —
+	// e.g. because no group is selected or the group is empty.
+	currentSeq int
+	closed     bool
 }
 
 // idleTimeout bounds how long a session can sit idle between commands.
@@ -157,7 +162,9 @@ func (s *session) handleCapabilities() {
 }
 
 // handleGroup selects a newsgroup. RFC 3977 §6.1.1: response is
-// "211 count first last name".
+// "211 count first last name". Per the RFC, GROUP sets the current
+// article number to the first article in the group, or to no-current
+// if the group is empty.
 func (s *session) handleGroup(args string) {
 	name := strings.TrimSpace(args)
 	if name == "" {
@@ -170,6 +177,11 @@ func (s *session) handleGroup(args string) {
 		return
 	}
 	s.group = name
+	if count > 0 {
+		s.currentSeq = first
+	} else {
+		s.currentSeq = 0
+	}
 	_ = s.writeLine(fmt.Sprintf("211 %d %d %d %s", count, first, last, name))
 }
 
@@ -221,11 +233,16 @@ func parseArticleArg(s string) (articleArg, error) {
 // resolveArticle maps an argument onto a raw article body and its
 // Message-ID + sequence (if known). The boolean distinguishes "not
 // found" from genuine errors.
-func (s *session) resolveArticle(arg articleArg) (raw []byte, msgID string, seq int, status string) {
+//
+// advanceCurrent is true when the resolved article should become the
+// session's new current article (RFC 3977 §6.2.1: successful numeric or
+// no-arg ARTICLE/HEAD/BODY/STAT advance the pointer; Message-ID form
+// does not).
+func (s *session) resolveArticle(arg articleArg) (raw []byte, msgID string, seq int, status string, advanceCurrent bool) {
 	if arg.msgID != "" {
 		ref, body, ok := s.srv.resolveByMsgID(arg.msgID)
 		if !ok {
-			return nil, "", 0, "430 no such article"
+			return nil, "", 0, "430 no such article", false
 		}
 		// Sequence only makes sense when the Message-ID is in the
 		// currently-selected group; otherwise NNTP convention is 0.
@@ -233,19 +250,27 @@ func (s *session) resolveArticle(arg articleArg) (raw []byte, msgID string, seq 
 		if s.group != "" && ref.Group == s.group {
 			n = ref.Seq
 		}
-		return body, arg.msgID, n, ""
+		return body, arg.msgID, n, "", false
 	}
-	if !arg.hasSeq {
-		return nil, "", 0, "420 no current article"
-	}
+	// Numeric or no-arg form requires a selected group. Check this
+	// before the no-current-article guard so a client that sends
+	// ARTICLE with no group gets the correct 412.
 	if s.group == "" {
-		return nil, "", 0, "412 no newsgroup selected"
+		return nil, "", 0, "412 no newsgroup selected", false
 	}
-	body, id, ok := s.srv.resolveByGroupSeq(s.group, arg.seq)
+	target := arg.seq
+	if !arg.hasSeq {
+		// No argument: use the session's current article number.
+		if s.currentSeq == 0 {
+			return nil, "", 0, "420 no current article", false
+		}
+		target = s.currentSeq
+	}
+	body, id, ok := s.srv.resolveByGroupSeq(s.group, target)
 	if !ok {
-		return nil, "", 0, "423 no such article in group"
+		return nil, "", 0, "423 no such article in group", false
 	}
-	return body, id, arg.seq, ""
+	return body, id, target, "", true
 }
 
 func (s *session) handleArticle(args string) {
@@ -254,10 +279,13 @@ func (s *session) handleArticle(args string) {
 		_ = s.writeLine("501 " + err.Error())
 		return
 	}
-	raw, msgID, seq, errLine := s.resolveArticle(arg)
+	raw, msgID, seq, errLine, advance := s.resolveArticle(arg)
 	if errLine != "" {
 		_ = s.writeLine(errLine)
 		return
+	}
+	if advance {
+		s.currentSeq = seq
 	}
 	if err := s.writeLine(fmt.Sprintf("220 %d %s article", seq, orNoID(msgID))); err != nil {
 		return
@@ -271,10 +299,13 @@ func (s *session) handleHead(args string) {
 		_ = s.writeLine("501 " + err.Error())
 		return
 	}
-	raw, msgID, seq, errLine := s.resolveArticle(arg)
+	raw, msgID, seq, errLine, advance := s.resolveArticle(arg)
 	if errLine != "" {
 		_ = s.writeLine(errLine)
 		return
+	}
+	if advance {
+		s.currentSeq = seq
 	}
 	head, _ := splitHeaderBody(raw)
 	if err := s.writeLine(fmt.Sprintf("221 %d %s head", seq, orNoID(msgID))); err != nil {
@@ -289,10 +320,13 @@ func (s *session) handleBody(args string) {
 		_ = s.writeLine("501 " + err.Error())
 		return
 	}
-	raw, msgID, seq, errLine := s.resolveArticle(arg)
+	raw, msgID, seq, errLine, advance := s.resolveArticle(arg)
 	if errLine != "" {
 		_ = s.writeLine(errLine)
 		return
+	}
+	if advance {
+		s.currentSeq = seq
 	}
 	_, body := splitHeaderBody(raw)
 	if err := s.writeLine(fmt.Sprintf("222 %d %s body", seq, orNoID(msgID))); err != nil {
@@ -307,10 +341,13 @@ func (s *session) handleStat(args string) {
 		_ = s.writeLine("501 " + err.Error())
 		return
 	}
-	_, msgID, seq, errLine := s.resolveArticle(arg)
+	_, msgID, seq, errLine, advance := s.resolveArticle(arg)
 	if errLine != "" {
 		_ = s.writeLine(errLine)
 		return
+	}
+	if advance {
+		s.currentSeq = seq
 	}
 	_ = s.writeLine(fmt.Sprintf("223 %d %s status", seq, orNoID(msgID)))
 }

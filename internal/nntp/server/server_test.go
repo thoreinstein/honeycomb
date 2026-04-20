@@ -364,6 +364,202 @@ func TestServer_Quit(t *testing.T) {
 	assert.True(t, strings.HasPrefix(readResp(t, r), "205"))
 }
 
+// postBuiltArticle is a small helper for tests that want to push
+// several articles before exercising some other verb. It assumes a
+// fresh greeting has already been consumed.
+func postBuiltArticle(t *testing.T, r *bufio.Reader, w *bufio.Writer, article []byte) {
+	t.Helper()
+	writeCmd(t, w, "POST")
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "340"), "POST prompt: %q", resp)
+	require.NoError(t, writeDotBody(w, article))
+	resp = readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "240"), "POST reply: %q", resp)
+}
+
+// TestServer_CurrentArticle_GroupThenNoArg covers RFC 3977 §6.1.1:
+// after GROUP selects a populated newsgroup, zero-argument ARTICLE
+// must return the first article without an explicit number. Prior to
+// this the session had no current-article state and always responded
+// 420.
+func TestServer_CurrentArticle_GroupThenNoArg(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.curr"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+	postBuiltArticle(t, r, w, buildArticle("<curr-1@honeycomb.local>", group, "first"))
+	postBuiltArticle(t, r, w, buildArticle("<curr-2@honeycomb.local>", group, "second"))
+
+	writeCmd(t, w, "GROUP "+group)
+	assert.True(t, strings.HasPrefix(readResp(t, r), "211"))
+
+	// Zero-argument ARTICLE should resolve to article 1 (first in
+	// group) rather than 420 no current article.
+	writeCmd(t, w, "ARTICLE")
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "220"), "ARTICLE no-arg after GROUP: %q", resp)
+	assert.Contains(t, resp, "<curr-1@honeycomb.local>")
+	body, err := readDotBody(r)
+	require.NoError(t, err)
+	assert.Contains(t, body, "first")
+}
+
+// TestServer_CurrentArticle_AdvancesAfterNumericArticle verifies that
+// a numeric ARTICLE command updates the session's current article
+// pointer, so a subsequent zero-argument HEAD/BODY/STAT references the
+// same article.
+func TestServer_CurrentArticle_AdvancesAfterNumericArticle(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.curr-advance"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+	postBuiltArticle(t, r, w, buildArticle("<adv-1@honeycomb.local>", group, "one"))
+	postBuiltArticle(t, r, w, buildArticle("<adv-2@honeycomb.local>", group, "two"))
+	postBuiltArticle(t, r, w, buildArticle("<adv-3@honeycomb.local>", group, "three"))
+
+	writeCmd(t, w, "GROUP "+group)
+	assert.True(t, strings.HasPrefix(readResp(t, r), "211"))
+
+	// Jump to article 2 explicitly.
+	writeCmd(t, w, "ARTICLE 2")
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "220"), "numeric ARTICLE: %q", resp)
+	_, err := readDotBody(r)
+	require.NoError(t, err)
+
+	// HEAD with no argument must now reference article 2.
+	writeCmd(t, w, "HEAD")
+	resp = readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "221"), "HEAD no-arg: %q", resp)
+	assert.Contains(t, resp, "<adv-2@honeycomb.local>")
+	_, err = readDotBody(r)
+	require.NoError(t, err)
+
+	// STAT with no argument should also still reference article 2 —
+	// HEAD does not re-advance the pointer.
+	writeCmd(t, w, "STAT")
+	resp = readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "223"), "STAT no-arg: %q", resp)
+	assert.Contains(t, resp, "<adv-2@honeycomb.local>")
+
+	// BODY with no argument likewise.
+	writeCmd(t, w, "BODY")
+	resp = readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "222"), "BODY no-arg: %q", resp)
+	assert.Contains(t, resp, "<adv-2@honeycomb.local>")
+	body, err := readDotBody(r)
+	require.NoError(t, err)
+	assert.Contains(t, body, "two")
+}
+
+// TestServer_CurrentArticle_NoGroupSelected covers the case where no
+// GROUP has been issued: zero-argument ARTICLE must return 412 (no
+// newsgroup selected), not 420 — the review flagged that only the
+// no-current branch was reachable previously.
+func TestServer_CurrentArticle_NoGroupSelected(t *testing.T) {
+	srv := newServer(t)
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+
+	writeCmd(t, w, "ARTICLE")
+	assert.True(t, strings.HasPrefix(readResp(t, r), "412"))
+}
+
+// TestServer_CurrentArticle_MessageIDDoesNotAdvance verifies that
+// ARTICLE <msgid> does NOT update the current-article pointer (RFC
+// 3977 §6.2.1.2). After a Message-ID retrieval, a zero-argument HEAD
+// should still return the article pointed at by the prior current.
+func TestServer_CurrentArticle_MessageIDDoesNotAdvance(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.curr-msgid"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+	postBuiltArticle(t, r, w, buildArticle("<mid-1@honeycomb.local>", group, "one"))
+	postBuiltArticle(t, r, w, buildArticle("<mid-2@honeycomb.local>", group, "two"))
+
+	writeCmd(t, w, "GROUP "+group)
+	_ = readResp(t, r) // 211 -> current=1
+
+	// Fetch article 2 by Message-ID; per RFC, this must not move the
+	// current pointer.
+	writeCmd(t, w, "ARTICLE <mid-2@honeycomb.local>")
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "220"), "ARTICLE by msgid: %q", resp)
+	_, err := readDotBody(r)
+	require.NoError(t, err)
+
+	// Zero-arg STAT must still reference article 1.
+	writeCmd(t, w, "STAT")
+	resp = readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "223"), "STAT no-arg: %q", resp)
+	assert.Contains(t, resp, "<mid-1@honeycomb.local>")
+}
+
+// TestServer_CurrentArticle_EmptyGroup covers RFC 3977 §6.1.1's empty-
+// group case: GROUP on an empty newsgroup leaves no current article,
+// so zero-argument ARTICLE must return 420.
+func TestServer_CurrentArticle_EmptyGroup(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.curr-empty"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+
+	writeCmd(t, w, "GROUP "+group)
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "211 0"), "empty GROUP: %q", resp)
+
+	writeCmd(t, w, "ARTICLE")
+	assert.True(t, strings.HasPrefix(readResp(t, r), "420"))
+}
+
+// TestServer_StopUnblocksIdleSession regression-tests the shutdown
+// path. A session parked in ReadString under the long idle deadline
+// must be force-closed by Stop() so goroutines don't leak past
+// shutdown.
+func TestServer_StopUnblocksIdleSession(t *testing.T) {
+	dir := t.TempDir()
+	srv := New(Options{SpoolRoot: dir, Addr: "127.0.0.1:0"})
+	require.NoError(t, srv.Start(t.Context()))
+
+	// Open a connection, consume the greeting, and then leave it
+	// parked — no commands, no quit. The session handler is now
+	// blocked inside bufio.Reader.ReadString.
+	conn, err := net.Dial("tcp", srv.Addr())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	r := bufio.NewReader(conn)
+	_, err = r.ReadString('\n') // greeting
+	require.NoError(t, err)
+
+	// Stop must return quickly (well under the 5s cap) because the
+	// Stop path force-closes every tracked connection.
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- srv.Stop() }()
+
+	select {
+	case err := <-stopDone:
+		assert.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop() did not return — idle session likely leaked")
+	}
+
+	// The client side should see EOF (or a read error) on the already
+	// open connection — confirm the socket was actually closed on the
+	// server side.
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = r.ReadString('\n')
+	assert.Error(t, err, "client read should fail after Stop force-closes the session")
+}
+
 func TestParseRange(t *testing.T) {
 	cases := []struct {
 		in         string

@@ -89,16 +89,20 @@ func TestEnsureDataDirs(t *testing.T) {
 		dir,
 		filepath.Join(dir, "leafnode"),
 		filepath.Join(dir, "leafnode", "spool"),
-		filepath.Join(dir, "leafnode", "spool", "failed.postings"),
-		filepath.Join(dir, "leafnode", "spool", "interesting.groups"),
-		filepath.Join(dir, "leafnode", "spool", "leaf.node"),
-		filepath.Join(dir, "leafnode", "spool", "out.going"),
-		filepath.Join(dir, "leafnode", "spool", "message.id"),
 		filepath.Join(dir, "dolt", "data"),
 	}
 	for _, d := range expectedDirs {
 		assert.DirExists(t, d, "expected dir %s", d)
 	}
+
+	// The embedded NNTP server has no use for the old leafnode
+	// bookkeeping directories or groupinfo file. Assert they are NOT
+	// created so we don't silently bring them back in a future change.
+	for _, d := range []string{"failed.postings", "interesting.groups", "leaf.node", "out.going", "message.id"} {
+		path := filepath.Join(dir, "leafnode", "spool", d)
+		assert.NoDirExists(t, path, "leafnode bookkeeping dir should not be seeded: %s", path)
+	}
+	assert.NoFileExists(t, filepath.Join(dir, "leafnode", "spool", "leaf.node", "groupinfo"))
 }
 
 func TestEnsureDataDirs_Idempotent(t *testing.T) {

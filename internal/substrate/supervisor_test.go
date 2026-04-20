@@ -2,10 +2,13 @@ package substrate
 
 import (
 	"context"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/config"
 )
 
@@ -107,6 +110,14 @@ func TestSupervisor_DetectsCrashedServices(t *testing.T) {
 
 func TestSupervisor_CircuitBreaker(t *testing.T) {
 	cfg := testSupervisorConfig(t)
+	// Pre-bind the NNTP port so every restart attempt fails with
+	// "address already in use". Without this the embedded server comes
+	// up cleanly on the first restart and never trips its circuit —
+	// that was the gap the reviewer flagged.
+	blocker, port := reserveTCPPort(t)
+	defer blocker.Close() //nolint:errcheck
+	cfg.NNTPPort = port
+
 	mgr := NewManager(cfg)
 	markRunning(mgr)
 
@@ -124,24 +135,55 @@ func TestSupervisor_CircuitBreaker(t *testing.T) {
 	}()
 
 	// Test environment has no dolt binary, so dolt restarts fail
-	// repeatedly and trip the circuit. The embedded nntp server has no
-	// external dependency, so its first restart succeeds and it never
-	// trips. Collect enough events to capture the dolt crash + restart
-	// + circuit_open sequence across at least two ticks. nntp emits
-	// crashed + restarted on tick 1, so we need room for both services'
-	// activity plus the dolt circuit_open on tick 2.
-	events := collectEvents(t, sup.Events(), 5, 25*time.Second)
+	// repeatedly and trip the circuit. We also pre-bind the NNTP port
+	// so nntp Start() returns EADDRINUSE on every retry, forcing its
+	// circuit open. Collect enough events to cover both services'
+	// crashed + circuit_open sequences across multiple ticks.
+	events := collectEvents(t, sup.Events(), 6, 25*time.Second)
 
 	sawDoltCircuit := false
+	sawNNTPCircuit := false
 	for _, e := range events {
-		if e.Type == EventCircuitOpen && e.Service == "dolt" {
-			sawDoltCircuit = true
+		if e.Type == EventCircuitOpen {
+			switch e.Service {
+			case "dolt":
+				sawDoltCircuit = true
+			case "nntp":
+				sawNNTPCircuit = true
+			}
 		}
 	}
 	assert.True(t, sawDoltCircuit, "dolt should trip the circuit breaker after repeated failures")
+	assert.True(t, sawNNTPCircuit, "nntp should trip the circuit breaker when its port is blocked")
 
 	cancel()
 	<-done
+}
+
+// reserveTCPPort binds 127.0.0.1:0 and returns the listener plus the
+// allocated port. A background goroutine accepts and immediately
+// closes connections so a probing health check sees EOF quickly
+// instead of waiting on a long read deadline — that keeps each
+// supervisor tick cheap enough to fit inside the circuit-breaker
+// window.
+func reserveTCPPort(t *testing.T) (net.Listener, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close() //nolint:errcheck
+		}
+	}()
+	return ln, port
 }
 
 func TestSupervisor_ContextCancellation(t *testing.T) {

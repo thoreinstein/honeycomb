@@ -47,6 +47,11 @@ type Server struct {
 	stopOnce sync.Once
 	stopping bool
 	wg       sync.WaitGroup
+	// conns tracks every live session connection. Keyed by pointer
+	// identity so Stop() can iterate and force-close them, unblocking
+	// sessions that are parked in ReadString under the idle deadline.
+	// Guarded by mu.
+	conns map[net.Conn]struct{}
 
 	// Index state — guarded by mu.
 	groups  map[string]*groupState // group name → state
@@ -78,6 +83,7 @@ func New(opts Options) *Server {
 		addr:    opts.Addr,
 		groups:  make(map[string]*groupState),
 		byMsgID: make(map[string]ArticleRef),
+		conns:   make(map[net.Conn]struct{}),
 		logger:  logger,
 	}
 }
@@ -121,6 +127,10 @@ func (s *Server) Start(ctx context.Context) error {
 	s.done = make(chan struct{})
 	s.stopOnce = sync.Once{}
 	s.stopping = false
+	// Reset the connection set between Start cycles; a previous Stop
+	// drained it, but defensive initialisation avoids a nil-map write
+	// if the server is reused after a partial shutdown.
+	s.conns = make(map[net.Conn]struct{})
 	s.mu.Unlock()
 
 	// Capture locally so a concurrent Stop/Start cycle can't race the
@@ -139,8 +149,10 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop closes the listener, waits for in-flight sessions to drain (with
-// a 5s cap), and returns. Safe to call multiple times.
+// Stop closes the listener, force-closes every live session
+// connection so any goroutine parked in ReadString unblocks, and
+// waits for the handler goroutines to drain (with a 5s cap as a
+// final safety net). Safe to call multiple times.
 func (s *Server) Stop() error {
 	s.mu.RLock()
 	ln := s.listener
@@ -153,11 +165,25 @@ func (s *Server) Stop() error {
 		s.mu.Lock()
 		s.stopping = true
 		done := s.done
+		// Snapshot live connections under the lock, then close them
+		// after releasing it so a concurrent deregister in a session
+		// goroutine can't deadlock on re-acquiring mu.
+		liveConns := make([]net.Conn, 0, len(s.conns))
+		for c := range s.conns {
+			liveConns = append(liveConns, c)
+		}
 		s.mu.Unlock()
 		if done != nil {
 			close(done)
 		}
 		ln.Close() //nolint:errcheck
+		// Closing the underlying connection causes any outstanding
+		// Read to return net.ErrClosed, which lets the session loop
+		// exit promptly instead of sitting on the 5-minute idle
+		// deadline.
+		for _, c := range liveConns {
+			c.Close() //nolint:errcheck
+		}
 	})
 
 	finished := make(chan struct{})
@@ -169,9 +195,11 @@ func (s *Server) Stop() error {
 	select {
 	case <-finished:
 	case <-time.After(5 * time.Second):
-		// Best-effort: we'll orphan whatever sessions are still live.
-		// Callers that care should use context cancellation on the
-		// per-session handler instead.
+		// Should be unreachable in normal operation — closing the
+		// underlying sockets above unblocks every session. Logged as
+		// a warning so we notice if a handler leaks despite the
+		// force-close.
+		s.logger.Warn("nntp stop: sessions did not drain within 5s")
 	}
 	return nil
 }
@@ -249,11 +277,20 @@ func (s *Server) acceptLoop(ln net.Listener, done <-chan struct{}) {
 			return
 		}
 		s.wg.Add(1)
+		// Register under the same lock that guards stopping so Stop()
+		// either sees the new connection and closes it, or the
+		// stopping branch above rejects the accept outright.
+		s.conns[conn] = struct{}{}
 		s.mu.Unlock()
 
 		go func(c net.Conn) {
 			defer s.wg.Done()
-			defer c.Close() //nolint:errcheck
+			defer func() {
+				c.Close() //nolint:errcheck
+				s.mu.Lock()
+				delete(s.conns, c)
+				s.mu.Unlock()
+			}()
 			newSession(s, c).run()
 		}(conn)
 	}

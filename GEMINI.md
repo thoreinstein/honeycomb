@@ -4,9 +4,8 @@
 
 **Honeycomb** is a developer's AI pipeline that orchestrates agents through a configurable development workflow. It is a sibling project to The Appiary — where the Appiary coordinates AI instances, Honeycomb builds software.
 
-The system runs on a local substrate of three services:
-- **ngircd (IRC)** — real-time agent coordination
-- **leafnode (NNTP)** — persistent message store for pipeline handoffs and compound knowledge
+The system runs on a local substrate:
+- **Embedded Go NNTP server** — persistent message store for pipeline handoffs and compound knowledge (in-process, no external daemon)
 - **Dolt SQL server** — central issue/task database (beads) with cross-repo visibility
 
 The pipeline is configurable via `.honeycomb/pipeline.toml`. The default pipeline:
@@ -20,7 +19,7 @@ Refine → Analyze → Implement → Review → Compound
 - **Node.js** — secondary (tooling, MCP integrations)
 - **Python 3.14** — secondary (utilities)
 - **Nix flakes** — development environment (`nix develop`)
-- **ngircd, leafnode, Dolt, Ollama** — substrate and inference
+- **Dolt, Ollama** — substrate (SQL) + local inference; NNTP server is embedded in the Go binary
 
 ## Key Commands
 
@@ -45,8 +44,7 @@ Workflow Engine               ← interprets pipeline, drives transitions
     └── Coordinator LLM       ← fallback for novel situations
         ↓
 Bot Broker                    ← manages substrate + agent processes
-    ├── ngircd (IRC)
-    ├── leafnode (NNTP)
+    ├── NNTP server (embedded)
     └── Dolt SQL
         ↓
 Pipeline Agents               ← one per stage, invoked by engine
@@ -72,8 +70,7 @@ Pipeline Agents               ← one per stage, invoked by engine
 
 ## Known Traps
 
-- **ngIRCd macOS PID:** set `ServerUID`/`ServerGID` to local user in `ngircd.conf`
-- **leafnode getpeername:** needs real TCP sockets, use Go daemon wrapper
+- **NNTP spool path:** embedded server stores articles under `<DataDir>/leafnode/spool/…`. Directory name is historical; no external daemon is involved.
 - **Bash `GROUPS`:** reserved read-only variable
 
 ## Documentation
@@ -82,4 +79,4 @@ All planning, research, and architectural notes live in the Obsidian vault at `/
 
 ## Relationship to The Appiary
 
-Honeycomb shares NNTP/IRC protocols with The Appiary but is a separate project. Future hive peering enables cross-system knowledge federation.
+Honeycomb shares the NNTP protocol with The Appiary but is a separate project. Future hive peering enables cross-system knowledge federation.

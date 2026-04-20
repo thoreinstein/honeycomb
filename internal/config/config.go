@@ -30,17 +30,18 @@ type Config struct {
 }
 
 // EnsureDataDirs creates the runtime data directory tree.
+//
+// The NNTP spool still lives at <DataDir>/leafnode/spool so existing
+// installations keep working untouched — the embedded server walks the
+// same layout on startup. The leafnode-specific bookkeeping dirs
+// (leaf.node/, message.id/, interesting.groups/, …) and the seeded
+// groupinfo file are no longer created; they were artefacts of the
+// external daemon and the in-process server doesn't need them.
 func (c *Config) EnsureDataDirs() error {
-	spool := filepath.Join(c.DataDir, "leafnode", "spool")
 	dirs := []string{
 		c.DataDir,
 		filepath.Join(c.DataDir, "leafnode"),
-		spool,
-		filepath.Join(spool, "failed.postings"),
-		filepath.Join(spool, "interesting.groups"),
-		filepath.Join(spool, "leaf.node"),
-		filepath.Join(spool, "out.going"),
-		filepath.Join(spool, "message.id"),
+		filepath.Join(c.DataDir, "leafnode", "spool"),
 		filepath.Join(c.DataDir, "dolt", "data"),
 	}
 	for _, d := range dirs {
@@ -48,16 +49,6 @@ func (c *Config) EnsureDataDirs() error {
 			return fmt.Errorf("create dir %s: %w", d, err)
 		}
 	}
-
-	// Seed groupinfo so leafnode doesn't warn about missing/empty file.
-	// Leafnode mmap's this file, so it needs at least a newline.
-	groupinfo := filepath.Join(spool, "leaf.node", "groupinfo")
-	if _, err := os.Stat(groupinfo); os.IsNotExist(err) {
-		if err := os.WriteFile(groupinfo, []byte("\n"), 0600); err != nil {
-			return fmt.Errorf("create %s: %w", groupinfo, err)
-		}
-	}
-
 	return nil
 }
 

@@ -10,7 +10,7 @@ import (
 
 func TestNewManager(t *testing.T) {
 	cfg := &config.Config{
-		DataDir:  "/tmp/test-honeycomb",
+		DataDir:  t.TempDir(),
 		NNTPPort: 1119,
 		DoltPort: 3307,
 		User:     "testuser",
