@@ -644,8 +644,10 @@ func orNoID(id string) string {
 	return id
 }
 
-// isNetClosed reports whether err is the canonical "use of closed
-// network connection" error that signals a graceful shutdown.
+// isNetClosed reports whether err signals a graceful network shutdown
+// — the listener or conn was closed from under us. Uses errors.Is on
+// net.ErrClosed so wrapped errors still match; the bare "use of closed
+// network connection" text was brittle across platforms and versions.
 func isNetClosed(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "use of closed network connection")
+	return errors.Is(err, net.ErrClosed)
 }

@@ -249,10 +249,12 @@ func (s *Server) HealthCheck(ctx context.Context) error {
 }
 
 // EnsureNewsgroups creates spool directories and marks each group as
-// known. Safe to call repeatedly; it's idempotent and will only bump
-// the last-seen sequence if articles already exist on disk. Invalid
-// names are rejected up front so a typo in pipeline config can't
-// silently create a non-canonical spool directory.
+// known, seeded empty (first=1, last=0). Safe to call repeatedly —
+// already-registered groups are left untouched. This is meant for
+// post-boot registration of new groups; recovery of existing on-disk
+// state is handled by reindex() at Start, not here. Invalid names
+// are rejected up front so a typo in pipeline config can't silently
+// create a non-canonical spool directory.
 func (s *Server) EnsureNewsgroups(groups []string) error {
 	// Validate every candidate before we touch any disk state — we
 	// don't want to half-create a batch and then fail partway through.
