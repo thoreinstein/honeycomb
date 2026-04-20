@@ -137,6 +137,48 @@ func (a Article) Verdict() string {
 	return ""
 }
 
+// ParseCategoriesFromBody scans a gate-result article body for a
+// "CATEGORIES:" line and returns the comma-separated category tokens.
+//
+// This is the wire-format counterpart to X-Honeycomb-Gate-Categories:
+// gate prompts (e.g. internal/defaults/prompts/review-gate.md) instruct
+// the model to emit a `CATEGORIES: a, b, c` line on FAIL. Article
+// producers call this helper on the body they are about to post and
+// attach the result to Article.Categories so the broker's routing
+// evaluator can match `gate_category:` rules.
+//
+// Matching is case-insensitive on the line prefix. Tokens are
+// whitespace-trimmed and lowercased (matching the prompt vocabulary
+// in review-gate.md). Empty tokens are skipped. Only the first
+// CATEGORIES line in the body is honoured — downstream consumers
+// use a single header, and a body with conflicting lines is a prompt
+// bug rather than a routing concern. Returns nil when no line is
+// present or the line has no non-empty tokens.
+func ParseCategoriesFromBody(body string) []string {
+	for line := range strings.SplitSeq(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(trimmed), "CATEGORIES:") {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[len("CATEGORIES:"):])
+		if rest == "" {
+			return nil
+		}
+		var out []string
+		for tok := range strings.SplitSeq(rest, ",") {
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok != "" {
+				out = append(out, tok)
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	return nil
+}
+
 // Newsgroup returns the newsgroup name for a repo and pipeline stage.
 func Newsgroup(repo string, stage Stage) string {
 	return fmt.Sprintf("honeycomb.%s.pipeline.%s", repo, stage)

@@ -650,8 +650,20 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 	return article.Body, nil
 }
 
-func postResult(nntpAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, model, body string, status protocol.Status) error {
-	article := protocol.Article{
+// buildResultArticle assembles the protocol.Article an agent posts for a
+// stage or gate result. Split out of postResult so unit tests can assert
+// the wire-level contract (in particular: that gate-result bodies with a
+// CATEGORIES: line surface X-Honeycomb-Gate-Categories on the header)
+// without needing an NNTP server.
+//
+// Categories are parsed from the body via protocol.ParseCategoriesFromBody;
+// non-gate / passing bodies simply have no CATEGORIES line and the
+// returned article has Categories == nil. The broker's routing evaluator
+// reads Categories on the fetched article to match gate_category: rules —
+// without this parse, categories stay trapped in the markdown body and
+// structural failures fall through to the generic exit:nonzero rule.
+func buildResultArticle(msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, model, body string, status protocol.Status) protocol.Article {
+	return protocol.Article{
 		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
 		Newsgroups: protocol.Newsgroup(repo, stage),
 		Subject:    fmt.Sprintf("[%s] %s %s", stage, runID, status),
@@ -665,8 +677,13 @@ func postResult(nntpAddr, msgID, runID, ticketID string, stage protocol.Stage, r
 		Repo:       repo,
 		Branch:     branch,
 		Model:      model,
+		Categories: protocol.ParseCategoriesFromBody(body),
 		Body:       body,
 	}
+}
+
+func postResult(nntpAddr, msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, model, body string, status protocol.Status) error {
+	article := buildResultArticle(msgID, runID, ticketID, stage, repo, parentMsgID, branch, model, body, status)
 
 	formatted, err := protocol.FormatArticle(article)
 	if err != nil {

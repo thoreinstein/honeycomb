@@ -1999,12 +1999,40 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	// events; kept stable so downstream consumers can recognise the path.
 	const operatorExitCode = 1
 
+	// Fetch the operator feedback article so its X-Honeycomb-Gate-Categories
+	// (if the operator included CATEGORIES: in their feedback body) can feed
+	// the routing evaluator. Mirrors the handleProcessExit pattern: unlock
+	// around the network I/O, re-lock, and re-check task state under the
+	// lock before proceeding. Fetch failures fall through as empty
+	// categories — the evaluator will then only see the exit code, which
+	// matches the pre-category behaviour of /changes.
+	var categories []string
+	if b.fetcher != nil {
+		b.mu.Unlock()
+		fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		art, fetchErr := b.fetcher.Fetch(fetchCtx, gateID)
+		cancel()
+		b.mu.Lock()
+
+		currentTask, stillExists := b.tasks[taskID]
+		if !stillExists {
+			return fmt.Errorf("task %s not found", taskID)
+		}
+		if currentTask.State != task.StateGated {
+			return fmt.Errorf("task %s is %s, not gated", taskID, currentTask.State)
+		}
+		t = currentTask
+		if fetchErr == nil {
+			categories = art.Categories
+		}
+	}
+
 	// Deterministic routing rules: check on operator-requested rejection
 	// before retry-in-place, mirroring handleGateReject so /changes can
 	// drive a reroute when a rule matches (not just retry-in-place).
 	routed := false
 	if b.evaluator != nil {
-		target, reason, matched := b.evaluator.Evaluate(t.Stage, operatorExitCode, nil)
+		target, reason, matched := b.evaluator.Evaluate(t.Stage, operatorExitCode, categories)
 		// Gate the route on the TARGET stage's max_retries — see
 		// maxRetriesFor comment for rationale.
 		if matched && t.RetryCount < maxRetriesFor(target) {

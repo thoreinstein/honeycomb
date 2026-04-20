@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/defaults"
+	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
 // roundTripperFunc adapts a bare function into an http.RoundTripper so
@@ -460,4 +462,73 @@ func TestCallOpenAI_EmbeddedPrompt(t *testing.T) {
 	assert.Equal(t, "system", system["role"])
 	assert.Equal(t, wantPromptStr, system["content"],
 		"system message must hold the embedded prompt content verbatim")
+}
+
+// TestBuildResultArticle_PopulatesCategoriesFromGateBody pins the producer
+// side of the gate-category routing contract: when a gate prompt emits
+// "VERDICT: FAIL\nCATEGORIES: ..." on a FAIL, buildResultArticle must lift
+// those categories onto protocol.Article.Categories so FormatArticle writes
+// the X-Honeycomb-Gate-Categories header. Without this, the broker fetching
+// the article sees empty Categories and gate_category: routing rules stay
+// inert — exactly the regression the previous review flagged.
+func TestBuildResultArticle_PopulatesCategoriesFromGateBody(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "review gate fail with single structural category",
+			body: "VERDICT: FAIL\nCATEGORIES: verdict_inconsistent\n\n## Deficiencies\n### Verdict Consistency\nScope mismatch.\n",
+			want: []string{"verdict_inconsistent"},
+		},
+		{
+			name: "review gate fail with multiple structural categories",
+			body: "VERDICT: FAIL\nCATEGORIES: dimensions_missing, lacks_specificity, superficial_review\n",
+			want: []string{"dimensions_missing", "lacks_specificity", "superficial_review"},
+		},
+		{
+			name: "refine pass — no CATEGORIES line, Categories nil",
+			body: "VERDICT: PASS\n\nSpec is complete.\n",
+			want: nil,
+		},
+		{
+			name: "non-gate output without verdict — Categories nil",
+			body: "Implementation notes: see files.md\n",
+			want: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			art := buildResultArticle(
+				"<res@honeycomb.local>",
+				"run-test",
+				"ticket-test",
+				protocol.StageReview,
+				"myrepo",
+				"<parent@honeycomb.local>",
+				"feat/branch",
+				"model-x",
+				tt.body,
+				protocol.StatusComplete,
+			)
+			assert.Equal(t, tt.want, art.Categories,
+				"buildResultArticle must parse CATEGORIES: from the body")
+
+			// Wire-contract check: the header must actually appear in the
+			// FormatArticle output when categories are present (and must
+			// NOT appear when they're not). This catches drift where the
+			// field is set on the struct but the formatter silently drops
+			// it.
+			raw, err := protocol.FormatArticle(art)
+			require.NoError(t, err)
+			if len(tt.want) == 0 {
+				assert.NotContains(t, raw, protocol.HeaderGateCategories+":",
+					"FormatArticle must omit the header when there are no categories")
+				return
+			}
+			assert.Contains(t, raw, protocol.HeaderGateCategories+": "+strings.Join(tt.want, ","),
+				"FormatArticle must emit X-Honeycomb-Gate-Categories with comma-joined tokens")
+		})
+	}
 }

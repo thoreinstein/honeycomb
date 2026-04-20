@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -10,20 +11,33 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/broker/process"
+	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-// categoryMockEvaluator routes review-stage gate failures based on category:
-//   - "verdict_inconsistent" → retry review (structural failure)
-//   - any other non-zero exit → back to implement (functional failure)
+// categoryMockEvaluator routes review-stage gate failures based on category.
+// Its structural category set mirrors the production rule in
+// .honeycomb/pipeline.toml:
 //
-// This mirrors the routing rules a real pipeline would express in TOML.
+//	gate_category:verdict_inconsistent,dimensions_missing,lacks_specificity,superficial_review
+//
+// — any of those routes back to review (structural failure); any other
+// non-zero exit routes back to implement (functional failure).
 type categoryMockEvaluator struct{}
+
+var structuralReviewCategories = []string{
+	"verdict_inconsistent",
+	"dimensions_missing",
+	"lacks_specificity",
+	"superficial_review",
+}
 
 func (e *categoryMockEvaluator) Evaluate(stage protocol.Stage, exitCode int, categories []string) (protocol.Stage, string, bool) {
 	if stage == protocol.StageReview {
-		if slices.Contains(categories, "verdict_inconsistent") {
-			return protocol.StageReview, "structural failure", true
+		for _, sc := range structuralReviewCategories {
+			if slices.Contains(categories, sc) {
+				return protocol.StageReview, "structural failure", true
+			}
 		}
 		if exitCode != 0 {
 			return protocol.StageImplement, "functional failure", true
@@ -125,4 +139,218 @@ func TestRun_GateFailure_WithCategory_RoutesCorrectly(t *testing.T) {
 			Body:       "VERDICT: FAIL",
 		}, protocol.StageImplement)
 	})
+}
+
+// producedGateArticle mirrors cmd/hc/agent.go's postResult exactly: it parses
+// CATEGORIES: out of the body, sets it on a fully-populated Article, runs it
+// through FormatArticle, and parses the wire text back with ParseArticle.
+//
+// This is the contract real gate producers go through: body → Article +
+// header → NNTP wire text → Article on the broker side. Any drift between
+// producer and consumer (missing helper call, missing header, header name
+// mismatch) would surface here — unlike a test that just hand-builds a
+// protocol.Article with Categories set.
+func producedGateArticle(t *testing.T, body string) protocol.Article {
+	t.Helper()
+	raw := protocol.Article{
+		From:       fmt.Sprintf("hc-agent-%s@%s", protocol.StageReview, protocol.MessageIDDomain),
+		Newsgroups: protocol.Newsgroup("myrepo", protocol.StageReview),
+		Subject:    "[review] run-test complete",
+		MessageID:  "<gate-test@honeycomb.local>",
+		Date:       time.Now().Format(time.RFC1123Z),
+		Stage:      protocol.StageReview,
+		RunID:      "run-test",
+		TicketID:   "ticket-test",
+		Status:     protocol.StatusComplete,
+		Repo:       "myrepo",
+		Categories: protocol.ParseCategoriesFromBody(body),
+		Body:       body,
+	}
+	formatted, err := protocol.FormatArticle(raw)
+	require.NoError(t, err)
+	parsed, err := protocol.ParseArticle(formatted)
+	require.NoError(t, err)
+	return parsed
+}
+
+// TestRun_GateFailure_FromRealProducerBody verifies the end-to-end producer
+// contract: a review-gate body with a CATEGORIES: line produces an article
+// whose round-tripped Categories drive the routing evaluator back to review.
+//
+// Unlike TestRun_GateFailure_WithCategory_RoutesCorrectly, this test does NOT
+// hand-build Article.Categories — it relies on the same helper
+// (ParseCategoriesFromBody) and wire format (FormatArticle/ParseArticle) the
+// real cmd/hc/agent.go postResult path uses. If a producer forgets to set
+// Categories or the wire header is dropped, this test fails even though the
+// hand-built one would still pass.
+func TestRun_GateFailure_FromRealProducerBody(t *testing.T) {
+	stages := []protocol.Stage{protocol.StageImplement, protocol.StageReview}
+	successors := map[protocol.Stage]protocol.Stage{
+		protocol.StageImplement: protocol.StageReview,
+	}
+
+	run := func(t *testing.T, body string, wantCategory string, wantSecondReroute protocol.Stage) {
+		t.Helper()
+		gateArticle := producedGateArticle(t, body)
+
+		procMgr := process.NewManager()
+		poster := &mockPoster{}
+		fetcher := &fixedFetcher{article: gateArticle}
+		evaluator := &categoryMockEvaluator{}
+
+		b := NewBroker(procMgr, stages).
+			WithRepo("myrepo").
+			WithSuccessors(successors).
+			WithNNTPPoster(poster).
+			WithNNTPFetcher(fetcher).
+			WithRouteEvaluator(evaluator).
+			WithMaxRetries(func(stage protocol.Stage) int { return 3 }).
+			WithStagePrompt(func(stage protocol.Stage) string { return "stage.md" }).
+			WithGatePrompt(func(stage protocol.Stage, gateIndex int) string { return "gate.md" }).
+			WithStageRunner(func(stage protocol.Stage) string { return "claude" }).
+			WithGateRunner(func(stage protocol.Stage, gateIndex int) string { return "claude" })
+
+		dispatched := make(chan protocol.Stage, 16)
+		b.WithStageCommand(func(stage protocol.Stage, _ string) (string, []string) {
+			dispatched <- stage
+			return "true", nil
+		})
+
+		var reviewAttempts int32
+		b.WithGateCommand(func(stage protocol.Stage, _ int, _ string) (string, []string) {
+			if stage == protocol.StageReview {
+				if atomic.AddInt32(&reviewAttempts, 1) == 1 {
+					return "false", nil
+				}
+				return "true", nil
+			}
+			return "true", nil
+		})
+
+		_, err := b.Submit(context.Background(), "ticket-cat-real")
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		err = b.Run(ctx)
+		assert.NoError(t, err)
+
+		require.GreaterOrEqual(t, len(dispatched), 3, "expected at least 3 stage dispatches")
+		assert.Equal(t, protocol.StageImplement, <-dispatched)
+		assert.Equal(t, protocol.StageReview, <-dispatched)
+		assert.Equal(t, wantSecondReroute, <-dispatched)
+
+		// Sanity-check the wire contract: the gate article actually
+		// surfaced the expected category after the round trip. Without
+		// this the test could pass for the wrong reason (e.g. evaluator
+		// falling through to the exit:nonzero default).
+		assert.Contains(t, gateArticle.Categories, wantCategory,
+			"gate article should carry %q after FormatArticle/ParseArticle", wantCategory)
+	}
+
+	t.Run("StructuralBody_RetriesReview", func(t *testing.T) {
+		run(t,
+			"VERDICT: FAIL\nCATEGORIES: verdict_inconsistent\n",
+			"verdict_inconsistent",
+			protocol.StageReview)
+	})
+
+	t.Run("StructuralBody_WithDeficiencies_RetriesReview", func(t *testing.T) {
+		// Real review-gate output includes a Deficiencies section after the
+		// CATEGORIES line. ParseCategoriesFromBody should still pick up the
+		// first CATEGORIES line regardless of what follows.
+		run(t,
+			"VERDICT: FAIL\nCATEGORIES: lacks_specificity, superficial_review\n\n## Deficiencies\n\n### Specificity\nNeeds file:line cites.\n",
+			"lacks_specificity",
+			protocol.StageReview)
+	})
+}
+
+// capturingEvaluator records the categories argument it was called with so
+// tests can assert the broker actually threaded the fetched article's
+// categories through, rather than calling Evaluate(..., nil).
+type capturingEvaluator struct {
+	target        protocol.Stage
+	reason        string
+	matched       bool
+	gotCategories []string
+}
+
+func (c *capturingEvaluator) Evaluate(_ protocol.Stage, _ int, categories []string) (protocol.Stage, string, bool) {
+	c.gotCategories = categories
+	return c.target, c.reason, c.matched
+}
+
+// TestRequestChanges_PassesFetchedCategoriesToEvaluator pins the /changes
+// path's producer-to-evaluator wiring: when the operator feedback article
+// on the gate slot carries X-Honeycomb-Gate-Categories, broker.RequestChanges
+// must fetch it and pass the parsed list to RouteEvaluator.Evaluate — not
+// nil, which would make gate_category: rules inert on the manual path.
+//
+// This directly regresses the bug the previous review flagged:
+// internal/broker/broker.go was calling Evaluate(..., nil) in the operator
+// path, so /changes could never match structural rules even though the
+// automated reject path could.
+func TestRequestChanges_PassesFetchedCategoriesToEvaluator(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, []protocol.Stage{protocol.StageRefine, protocol.StageAnalyze, protocol.StageReview})
+	b = b.WithMaxRetries(func(_ protocol.Stage) int { return 2 })
+
+	evaluator := &capturingEvaluator{
+		target:  protocol.StageReview,
+		reason:  "structural failure",
+		matched: true,
+	}
+	b = b.WithRouteEvaluator(evaluator)
+
+	// The TUI produces the operator feedback article via
+	// protocol.ParseCategoriesFromBody → FormatArticle; the broker fetches
+	// it via ParseArticle. Use the same wire round-trip here so the test
+	// can only pass when every leg of the chain wires categories through.
+	gateID := "<operator-feedback@honeycomb.local>"
+	body := "VERDICT: FAIL\nCATEGORIES: verdict_inconsistent\n\nReview keeps contradicting itself."
+	raw := protocol.Article{
+		From:       "operator@honeycomb.local",
+		Newsgroups: protocol.Newsgroup("myrepo", protocol.StageReview),
+		Subject:    "[review] run-x gate-review",
+		MessageID:  gateID,
+		Date:       time.Now().Format(time.RFC1123Z),
+		Stage:      protocol.StageReview,
+		RunID:      "run-x",
+		TicketID:   "ticket-x",
+		Status:     protocol.StatusComplete,
+		Repo:       "myrepo",
+		Categories: protocol.ParseCategoriesFromBody(body),
+		Body:       body,
+	}
+	wire, err := protocol.FormatArticle(raw)
+	require.NoError(t, err)
+	parsed, err := protocol.ParseArticle(wire)
+	require.NoError(t, err)
+
+	b = b.WithNNTPFetcher(&fixedFetcher{article: parsed})
+
+	ctx := context.Background()
+	taskID, err := b.Submit(ctx, "ticket-x")
+	require.NoError(t, err)
+
+	// Advance through refine → analyze → review so the gate slot sits on
+	// review and the evaluator sees a realistic source stage.
+	b.mu.Lock()
+	tsk := b.tasks[taskID]
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	tsk.Transition(task.EventStageStarted)  //nolint:errcheck
+	tsk.Transition(task.EventStageComplete) //nolint:errcheck
+	b.gateResultIDs[taskID] = gateID
+	b.mu.Unlock()
+
+	err = b.RequestChanges(ctx, taskID)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"verdict_inconsistent"}, evaluator.gotCategories,
+		"RequestChanges must fetch the feedback article and pass its Categories to Evaluate (was nil pre-fix)")
 }

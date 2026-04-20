@@ -67,7 +67,11 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 				42: "escalate",
 			},
 			Routing: []RoutingRule{
-				{Condition: "gate_category:structural,format", Target: "review", Reason: "structural failure"},
+				// Mirrors the production rule in .honeycomb/pipeline.toml:
+				// four review-format categories route back to review; any
+				// other non-zero exit falls through to the needs-changes
+				// label (→ implement).
+				{Condition: "gate_category:verdict_inconsistent,dimensions_missing,lacks_specificity,superficial_review", Target: "review", Reason: "structural review failure, retrying review stage"},
 				{Condition: "approved", Target: "compound", Reason: "review approved"},
 				{Condition: "needs-changes", Target: "implement", Reason: "needs more work"},
 				{Condition: "*", Target: "compound", Reason: "catch-all"},
@@ -116,13 +120,65 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 			wantReason:  "needs more work",
 			wantMatched: true,
 		},
+		// Each of the four review-format categories must route back to
+		// review individually. This mirrors the full vocabulary emitted by
+		// internal/defaults/prompts/review-gate.md and the rule configured
+		// in .honeycomb/pipeline.toml, so drift in either side is caught.
 		{
-			name:        "first match wins: gate_category before label",
+			name:        "gate_category: verdict_inconsistent routes to review",
 			stage:       "review",
 			exitCode:    1,
-			categories:  []string{"structural"},
+			categories:  []string{"verdict_inconsistent"},
 			wantTarget:  "review",
-			wantReason:  "structural failure",
+			wantReason:  "structural review failure, retrying review stage",
+			wantMatched: true,
+		},
+		{
+			name:        "gate_category: dimensions_missing routes to review",
+			stage:       "review",
+			exitCode:    1,
+			categories:  []string{"dimensions_missing"},
+			wantTarget:  "review",
+			wantReason:  "structural review failure, retrying review stage",
+			wantMatched: true,
+		},
+		{
+			name:        "gate_category: lacks_specificity routes to review",
+			stage:       "review",
+			exitCode:    1,
+			categories:  []string{"lacks_specificity"},
+			wantTarget:  "review",
+			wantReason:  "structural review failure, retrying review stage",
+			wantMatched: true,
+		},
+		{
+			name:        "gate_category: superficial_review routes to review",
+			stage:       "review",
+			exitCode:    1,
+			categories:  []string{"superficial_review"},
+			wantTarget:  "review",
+			wantReason:  "structural review failure, retrying review stage",
+			wantMatched: true,
+		},
+		{
+			// Non-structural category (e.g. tests_skipped, flags_unaddressed)
+			// must NOT match the structural rule — it falls through to the
+			// needs-changes label and routes back to implement.
+			name:        "gate_category: tests_skipped falls through to needs-changes",
+			stage:       "review",
+			exitCode:    1,
+			categories:  []string{"tests_skipped"},
+			wantTarget:  "implement",
+			wantReason:  "needs more work",
+			wantMatched: true,
+		},
+		{
+			name:        "gate_category: flags_unaddressed falls through to needs-changes",
+			stage:       "review",
+			exitCode:    1,
+			categories:  []string{"flags_unaddressed"},
+			wantTarget:  "implement",
+			wantReason:  "needs more work",
 			wantMatched: true,
 		},
 		{

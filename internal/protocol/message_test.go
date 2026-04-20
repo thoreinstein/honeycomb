@@ -92,6 +92,33 @@ func TestArticleVerdict(t *testing.T) {
 	}
 }
 
+func TestParseCategoriesFromBody(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"no line", "just text", nil},
+		{"empty body", "", nil},
+		{"verdict only", "VERDICT: FAIL", nil},
+		{"empty categories value", "VERDICT: FAIL\nCATEGORIES: ", nil},
+		{"single token", "VERDICT: FAIL\nCATEGORIES: verdict_inconsistent", []string{"verdict_inconsistent"}},
+		{"multiple tokens", "VERDICT: FAIL\nCATEGORIES: dimensions_missing, lacks_specificity, superficial_review", []string{"dimensions_missing", "lacks_specificity", "superficial_review"}},
+		{"extra whitespace", "CATEGORIES:   dimensions_missing ,  superficial_review  ", []string{"dimensions_missing", "superficial_review"}},
+		{"case insensitive prefix", "categories: verdict_inconsistent", []string{"verdict_inconsistent"}},
+		{"mixed-case prefix", "Categories: Verdict_Inconsistent", []string{"verdict_inconsistent"}},
+		{"mid-line is not a prefix", "see CATEGORIES: not a real line", nil},
+		{"first CATEGORIES wins", "CATEGORIES: a\nCATEGORIES: b", []string{"a"}},
+		{"only commas", "CATEGORIES: , , ,", nil},
+		{"surrounded by preamble and body", "## Deficiencies\nVERDICT: FAIL\nCATEGORIES: flags_unaddressed\n\nmore text", []string{"flags_unaddressed"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ParseCategoriesFromBody(tt.body))
+		})
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	tests := []struct {
 		name  string

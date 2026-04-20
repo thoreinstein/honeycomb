@@ -1883,6 +1883,14 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 			references = references + " " + stage.MessageID
 		}
 
+		// Surface any CATEGORIES: the operator included in their feedback
+		// body (e.g. "CATEGORIES: verdict_inconsistent") on the article
+		// header so the broker's routing evaluator can match
+		// gate_category: rules from the manual /changes path, just like
+		// the automated gate does. Without this the operator path would
+		// always fall through to the generic exit:nonzero rule.
+		categories := protocol.ParseCategoriesFromBody(body)
+
 		feedbackArticle := protocol.Article{
 			From:       fmt.Sprintf("operator@%s", protocol.MessageIDDomain),
 			Newsgroups: stageArticle.Newsgroups,
@@ -1898,6 +1906,7 @@ func rejectWithFeedbackCmd(nntpAddr, runID, ticketID string, stage pipeline.Stag
 			Parent:     stage.MessageID,
 			Repo:       stageArticle.Repo,
 			Feedback:   stage.GateMessageID,
+			Categories: categories,
 			Body:       body,
 		}
 		formatted, err := protocol.FormatArticle(feedbackArticle)

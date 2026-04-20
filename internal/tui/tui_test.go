@@ -1818,6 +1818,88 @@ func TestRejectWithFeedbackCmd_PostsBeforeRequestingChanges(t *testing.T) {
 	assert.Contains(t, posted.Body, "widen the scope to cover Y")
 }
 
+// TestRejectWithFeedbackCmd_PropagatesCategoriesFromBody pins the operator
+// /changes contract for category-aware routing: when the operator's feedback
+// text includes a "CATEGORIES:" line (e.g. tagging the rejection as
+// verdict_inconsistent), the posted feedback article must surface those
+// categories on the X-Honeycomb-Gate-Categories header so the broker's
+// routing evaluator can match gate_category: rules. Without this, /changes
+// would always fall through to the generic exit:nonzero rule — the
+// regression the previous review flagged.
+func TestRejectWithFeedbackCmd_PropagatesCategoriesFromBody(t *testing.T) {
+	client := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.review", "myapp"),
+	}
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
+		return client, nil
+	})
+
+	stage := pipeline.StageInfo{
+		Name:          protocol.StageReview,
+		MessageID:     "<stage-result@honeycomb.local>",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}
+
+	// Operator feedback tags the rejection with a structural category. The
+	// "CATEGORIES:" line is a first-class signal the TUI must honour, not a
+	// commentary line to surface only inside the body.
+	operatorFeedback := "CATEGORIES: verdict_inconsistent\n\nThe review's final verdict contradicts its own dimension verdicts."
+
+	msg := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		stage, operatorFeedback, func(_ context.Context) error { return nil },
+	)()
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.Err)
+
+	posted, err := protocol.ParseArticle(client.posted())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"verdict_inconsistent"}, posted.Categories,
+		"operator's CATEGORIES: must reach X-Honeycomb-Gate-Categories on the posted article")
+	assert.Contains(t, client.posted(),
+		protocol.HeaderGateCategories+": verdict_inconsistent",
+		"wire payload must include the header — without it the broker fetch returns empty Categories and gate_category: rules stay inert")
+}
+
+// TestRejectWithFeedbackCmd_OmitsCategoriesWhenAbsent pins the inverse
+// guard: if the operator's feedback has no CATEGORIES: line (the common
+// case — free-form prose), the posted article must NOT carry the header.
+// An always-on header would either be empty (rejected by FormatArticle's
+// sanitization path if populated blindly) or populated with stale data
+// from a prior reject; neither is acceptable.
+func TestRejectWithFeedbackCmd_OmitsCategoriesWhenAbsent(t *testing.T) {
+	client := &fakePostingClient{
+		stageRaw: stageResultFixture(t, "<stage-result@honeycomb.local>",
+			"honeycomb.myapp.pipeline.review", "myapp"),
+	}
+	stubNNTPDialer(t, func(_ context.Context, _ string) (postingClient, error) {
+		return client, nil
+	})
+
+	stage := pipeline.StageInfo{
+		Name:          protocol.StageReview,
+		MessageID:     "<stage-result@honeycomb.local>",
+		GateMessageID: "<gate-slot@honeycomb.local>",
+	}
+
+	msg := rejectWithFeedbackCmd(
+		"localhost:1119", "run-xyz", "ticket-xyz",
+		stage, "just try again, I wasn't happy with it", func(_ context.Context) error { return nil },
+	)()
+	result, ok := msg.(ToolResultMsg)
+	require.True(t, ok)
+	require.NoError(t, result.Err)
+
+	posted, err := protocol.ParseArticle(client.posted())
+	require.NoError(t, err)
+	assert.Nil(t, posted.Categories,
+		"plain operator feedback must leave Categories unset")
+	assert.NotContains(t, client.posted(), protocol.HeaderGateCategories,
+		"wire payload must omit the header entirely when there are no categories")
+}
+
 // TestRejectWithFeedbackCmd_ExtendsExistingReferencesChain verifies the
 // References header extends any pre-existing chain on the stage article
 // rather than replacing it, so the ancestry back to the original
