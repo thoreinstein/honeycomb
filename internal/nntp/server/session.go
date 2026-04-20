@@ -532,9 +532,14 @@ func (s *session) writeLine(line string) error {
 func (s *session) writeDotBody(raw []byte) {
 	// Iterate line-by-line so we can dot-stuff leading-period lines.
 	text := string(raw)
-	// Strip any trailing CRLF to avoid emitting a stray blank line before
-	// the terminator.
-	text = strings.TrimRight(text, "\r\n")
+	// Strip at most one trailing CRLF — a single trailing newline is
+	// normal for on-disk articles and would otherwise become a stray
+	// blank line before the dot terminator. A greedy strip here is
+	// wrong: empty-body articles end "<last header>\r\n\r\n" (the
+	// blank line IS the header/body separator), and trimming every
+	// trailing CRLF collapses the article to headers-only on the
+	// wire, breaking downstream parsers that require the separator.
+	text = strings.TrimSuffix(text, "\r\n")
 	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if strings.HasPrefix(line, ".") {

@@ -448,6 +448,52 @@ func TestServer_Quit(t *testing.T) {
 	assert.True(t, strings.HasPrefix(readResp(t, r), "205"))
 }
 
+// TestServer_ArticleEmptyBody_PreservesSeparator is a regression for the
+// writeDotBody bug that greedily stripped every trailing CRLF from an
+// article before transmission. Assignment articles (e.g. gate-review
+// dispatches) have an empty body: the stored form is "headers\r\n\r\n"
+// where the blank line IS the RFC 2822 header/body separator. A greedy
+// trim collapsed the article to headers-only on the wire, so
+// protocol.ParseArticle on the consumer side failed with "missing
+// header/body separator" and the downstream agent exited non-zero —
+// which the broker surfaced as a gate rejection even though the gate
+// process never really ran. Reproduces by storing an empty-body article
+// and asserting the ARTICLE response contains the blank separator.
+func TestServer_ArticleEmptyBody_PreservesSeparator(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.emptybody"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	// Store directly via storeArticleMulti so the regression isolates
+	// the ARTICLE read/write path from any client-side POST behaviour.
+	msgID := "<empty-body@honeycomb.local>"
+	article := buildArticle(msgID, group, "") // body arg is "" — headers + separator only.
+	_, err := srv.storeArticleMulti([]string{group}, msgID, article)
+	require.NoError(t, err)
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+
+	writeCmd(t, w, "ARTICLE "+msgID)
+	status := readResp(t, r)
+	require.True(t, strings.HasPrefix(status, "220"), "ARTICLE status: %q", status)
+	lines, err := readDotLines(r)
+	require.NoError(t, err)
+
+	// Response must include a blank line separating headers from body —
+	// even when the body is empty. Without it, downstream parsers
+	// reject the article as malformed.
+	var sawBlank bool
+	for _, line := range lines {
+		if line == "" {
+			sawBlank = true
+			break
+		}
+	}
+	assert.True(t, sawBlank,
+		"ARTICLE response must contain a blank line separating headers from body; got lines: %q", lines)
+}
+
 // postBuiltArticle is a small helper for tests that want to push
 // several articles before exercising some other verb. It assumes a
 // fresh greeting has already been consumed.
