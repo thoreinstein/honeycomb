@@ -385,14 +385,6 @@ func (s *session) handlePost() {
 		_ = s.writeLine("441 posting failed: missing Message-ID header")
 		return
 	}
-	// Deduplicate by Message-ID so retried POSTs from a flaky client
-	// don't create phantom copies of the same article. Per RFC 3977
-	// §6.3.1, 441 is appropriate for "this article was rejected".
-	if s.srv.hasMessageID(msgID) {
-		_ = s.writeLine("441 posting failed: duplicate Message-ID " + msgID)
-		return
-	}
-
 	// POST can target multiple newsgroups (comma-separated). storeArticleMulti
 	// writes every copy atomically — either all groups receive the article or
 	// none do — so partial-failure states can't be hidden behind a 240.
@@ -401,12 +393,31 @@ func (s *session) handlePost() {
 		_ = s.writeLine("441 posting failed: empty Newsgroups header")
 		return
 	}
+	// Validate every target newsgroup before we do any storage work.
+	// A non-canonical name (e.g. containing "/") would alias onto the
+	// spool path of a legitimate dotted group and change identity on
+	// the next restart. Rejecting at the protocol boundary keeps the
+	// spool layout stable across sessions.
+	for _, g := range groups {
+		if err := validateNewsgroupName(g); err != nil {
+			_ = s.writeLine("441 posting failed: invalid newsgroup name: " + err.Error())
+			return
+		}
+	}
 
 	// Canonical line endings on disk: CRLF, matching leafnode's output
 	// so external tools see the wire format they expect.
 	raw = canonicalizeCRLF(raw)
 
+	// Duplicate-Message-ID detection lives inside storeArticleMulti so
+	// the check and the commit share a single write lock — two
+	// concurrent POSTs racing with the same ID can't both win. Per
+	// RFC 3977 §6.3.1, 441 is appropriate for "this article was rejected".
 	if _, err := s.srv.storeArticleMulti(groups, msgID, raw); err != nil {
+		if errors.Is(err, ErrDuplicateMessageID) {
+			_ = s.writeLine("441 posting failed: duplicate Message-ID " + msgID)
+			return
+		}
 		_ = s.writeLine("441 posting failed: " + err.Error())
 		return
 	}

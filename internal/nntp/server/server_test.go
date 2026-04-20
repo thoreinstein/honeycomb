@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -815,6 +817,264 @@ func TestSplitGroups(t *testing.T) {
 func TestCanonicalizeCRLF(t *testing.T) {
 	assert.Equal(t, []byte("a\r\nb\r\nc"), canonicalizeCRLF([]byte("a\nb\r\nc")))
 	assert.Equal(t, []byte("a\r\nb"), canonicalizeCRLF([]byte("a\rb")))
+}
+
+// TestValidateNewsgroupName covers the canonical-name guard that keeps
+// a POSTed "foo/bar" (or other non-canonical form) from landing in the
+// same spool directory as the legitimate dotted group "foo.bar". The
+// guard is the last thing standing between externally supplied
+// Newsgroups tokens and disk paths, so every boundary case deserves a
+// regression entry.
+func TestValidateNewsgroupName(t *testing.T) {
+	cases := []struct {
+		name    string
+		wantErr bool
+	}{
+		{"honeycomb.test.group", false},
+		{"a", false},
+		{"a.b-c_d+e", false},
+		{"honeycomb.123.numeric", false},
+
+		// Rejected: empties and structural problems.
+		{"", true},
+		{".", true},
+		{".leading", true},
+		{"trailing.", true},
+		{"double..dot", true},
+
+		// Rejected: path separators and traversal.
+		{"foo/bar", true},
+		{"..", true},
+		{"foo/../bar", true},
+		{"/absolute", true},
+		{`foo\bar`, true},
+
+		// Rejected: whitespace and control characters.
+		{"foo bar", true},
+		{"foo\tbar", true},
+		{"foo\nbar", true},
+
+		// Rejected: characters outside the RFC 5536 component charset.
+		{"foo:bar", true},
+		{"foo*bar", true},
+		{"foo?bar", true},
+		{"foo!bar", true},
+		{"foo@bar", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := validateNewsgroupName(c.name)
+			if c.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestServer_Post_RejectsNonCanonicalNewsgroup is the protocol-level
+// regression: a client that puts a non-canonical name in the
+// Newsgroups header must see 441 and no spool state must be created
+// under the aliased path.
+func TestServer_Post_RejectsNonCanonicalNewsgroup(t *testing.T) {
+	srv := newServer(t)
+	const legit = "honeycomb.test.alias"
+	require.NoError(t, srv.EnsureNewsgroups([]string{legit}))
+
+	// "honeycomb/test/alias" maps onto the same on-disk directory as
+	// the legitimate "honeycomb.test.alias" group. Without the
+	// validation guard, the POST would land there and reindex would
+	// later reload it under the dotted name.
+	const nonCanonical = "honeycomb/test/alias"
+	const msgID = "<alias-attack@honeycomb.local>"
+	article := buildArticle(msgID, nonCanonical, "aliased storage attempt")
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+
+	writeCmd(t, w, "POST")
+	require.True(t, strings.HasPrefix(readResp(t, r), "340"))
+	require.NoError(t, writeDotBody(w, article))
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "441"),
+		"non-canonical newsgroup must be rejected, got %q", resp)
+	assert.Contains(t, resp, "invalid")
+
+	// Nothing must be indexed under the legitimate group either — a
+	// successful alias would cause the Message-ID to be findable via
+	// resolveByMsgID even though the client was rejected.
+	_, _, ok := srv.resolveByMsgID(msgID, "")
+	assert.False(t, ok, "rejected POST must not have indexed the Message-ID")
+
+	_, _, count, known := srv.groupInfo(legit)
+	require.True(t, known)
+	assert.Equal(t, 0, count, "legitimate group must not have received the aliased article")
+}
+
+// TestServer_EnsureNewsgroups_RejectsNonCanonical ensures invalid
+// names are rejected up front — otherwise a typo in pipeline.toml or
+// a test helper could silently create a non-canonical spool path.
+func TestServer_EnsureNewsgroups_RejectsNonCanonical(t *testing.T) {
+	srv := newServer(t)
+	err := srv.EnsureNewsgroups([]string{"honeycomb/test/bad"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid character")
+
+	// A good name mixed with a bad one must still fail — all-or-
+	// nothing validation keeps the call-site obvious.
+	err = srv.EnsureNewsgroups([]string{"honeycomb.ok", "bad..name"})
+	require.Error(t, err)
+}
+
+// TestServer_Post_ConcurrentDuplicateMessageID is the race regression.
+// Multiple goroutines POST the same article on independent
+// connections; exactly one must get 240 and the rest must get 441.
+// Before the fix, the Message-ID check lived outside the write lock
+// that committed byMsgID, so two concurrent POSTs could both pass the
+// pre-check and both persist.
+func TestServer_Post_ConcurrentDuplicateMessageID(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.concurrent.dup"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	const msgID = "<concurrent-dup@honeycomb.local>"
+	article := buildArticle(msgID, group, "concurrent")
+
+	// One connection per worker to avoid session-level serialisation
+	// making the race impossible to observe.
+	const workers = 16
+	var (
+		start     = make(chan struct{})
+		done      sync.WaitGroup
+		successes atomic.Int32
+		rejected  atomic.Int32
+		other     atomic.Int32
+	)
+
+	for i := 0; i < workers; i++ {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			conn, err := net.Dial("tcp", srv.Addr())
+			if err != nil {
+				t.Errorf("dial: %v", err)
+				return
+			}
+			defer conn.Close() //nolint:errcheck
+
+			r := bufio.NewReader(conn)
+			w := bufio.NewWriter(conn)
+			if _, err := r.ReadString('\n'); err != nil { // greeting
+				t.Errorf("read greeting: %v", err)
+				return
+			}
+
+			<-start
+
+			if _, err := fmt.Fprintf(w, "POST\r\n"); err != nil {
+				t.Errorf("POST send: %v", err)
+				return
+			}
+			if err := w.Flush(); err != nil {
+				t.Errorf("POST flush: %v", err)
+				return
+			}
+			if _, err := r.ReadString('\n'); err != nil { // 340
+				t.Errorf("POST prompt: %v", err)
+				return
+			}
+			if err := writeDotBody(w, article); err != nil {
+				t.Errorf("write body: %v", err)
+				return
+			}
+			line, err := r.ReadString('\n')
+			if err != nil {
+				t.Errorf("final resp: %v", err)
+				return
+			}
+			switch {
+			case strings.HasPrefix(line, "240"):
+				successes.Add(1)
+			case strings.HasPrefix(line, "441"):
+				rejected.Add(1)
+			default:
+				other.Add(1)
+				t.Errorf("unexpected response: %q", strings.TrimRight(line, "\r\n"))
+			}
+		}()
+	}
+
+	// Release all goroutines at once to maximise the chance of
+	// overlapping POSTs in flight.
+	close(start)
+	done.Wait()
+
+	assert.Equal(t, int32(0), other.Load(), "unexpected non-240/441 responses")
+	assert.Equal(t, int32(1), successes.Load(),
+		"exactly one POST must succeed, got %d successes and %d rejections",
+		successes.Load(), rejected.Load())
+	assert.Equal(t, int32(workers-1), rejected.Load(),
+		"remaining POSTs must be 441-rejected as duplicates")
+
+	// The spool must also show a single article on disk: a race that
+	// committed two copies would leave seq=1 and seq=2 both present.
+	_, last, count, known := srv.groupInfo(group)
+	require.True(t, known)
+	assert.Equal(t, 1, count, "only one article must be committed")
+	assert.Equal(t, 1, last, "last seq must be 1 — a race could bump it past 1")
+
+	// Spool directory must contain exactly one numbered article file.
+	groupDir := filepath.Join(srv.SpoolDir(), filepath.FromSlash(strings.ReplaceAll(group, ".", "/")))
+	entries, err := os.ReadDir(groupDir)
+	require.NoError(t, err)
+	var nums []int
+	for _, e := range entries {
+		if n, err := strconv.Atoi(e.Name()); err == nil {
+			nums = append(nums, n)
+		}
+	}
+	assert.Equal(t, []int{1}, nums, "exactly one article file must exist on disk")
+}
+
+// TestStoreArticleMulti_DuplicateMessageID is a unit-level check on
+// the new sentinel. Calling storeArticleMulti twice with the same
+// Message-ID must return ErrDuplicateMessageID on the second call and
+// must not write a second copy to disk.
+func TestStoreArticleMulti_DuplicateMessageID(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.unit.dup"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	const msgID = "<unit-dup@honeycomb.local>"
+	raw := buildArticle(msgID, group, "first")
+
+	_, err := srv.storeArticleMulti([]string{group}, msgID, raw)
+	require.NoError(t, err)
+
+	_, err = srv.storeArticleMulti([]string{group}, msgID, raw)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrDuplicateMessageID)
+
+	// Second call must not have advanced the sequence counter.
+	_, last, count, _ := srv.groupInfo(group)
+	assert.Equal(t, 1, count)
+	assert.Equal(t, 1, last)
+}
+
+// TestStoreArticleMulti_RejectsNonCanonicalGroup guards the direct
+// call path used by tests and future internal callers. We don't want
+// a caller to bypass the protocol-level check and silently land an
+// article in an aliased directory.
+func TestStoreArticleMulti_RejectsNonCanonicalGroup(t *testing.T) {
+	srv := newServer(t)
+	_, err := srv.storeArticleMulti(
+		[]string{"honeycomb/bad/group"},
+		"<x@y>",
+		buildArticle("<x@y>", "honeycomb/bad/group", "nope"),
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid character")
 }
 
 // --- helpers for reading/writing NNTP-style multi-line bodies ---

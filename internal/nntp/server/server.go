@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -14,6 +15,12 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrDuplicateMessageID is returned by storeArticleMulti when the
+// Message-ID is already present in the in-memory index. The check
+// happens under the same lock that commits byMsgID so two concurrent
+// POSTs with identical Message-IDs can't both succeed.
+var ErrDuplicateMessageID = errors.New("duplicate Message-ID")
 
 // ArticleRef points at a specific article on disk. The embedded NNTP
 // server uses one per indexed article so ARTICLE <msgid>, ARTICLE <num>,
@@ -243,15 +250,27 @@ func (s *Server) HealthCheck(ctx context.Context) error {
 
 // EnsureNewsgroups creates spool directories and marks each group as
 // known. Safe to call repeatedly; it's idempotent and will only bump
-// the last-seen sequence if articles already exist on disk.
+// the last-seen sequence if articles already exist on disk. Invalid
+// names are rejected up front so a typo in pipeline config can't
+// silently create a non-canonical spool directory.
 func (s *Server) EnsureNewsgroups(groups []string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Validate every candidate before we touch any disk state — we
+	// don't want to half-create a batch and then fail partway through.
+	trimmed := make([]string, 0, len(groups))
 	for _, g := range groups {
 		g = strings.TrimSpace(g)
 		if g == "" {
 			continue
 		}
+		if err := validateNewsgroupName(g); err != nil {
+			return fmt.Errorf("ensure newsgroups: %w", err)
+		}
+		trimmed = append(trimmed, g)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range trimmed {
 		if err := s.spool.EnsureGroup(g); err != nil {
 			return err
 		}
@@ -364,6 +383,18 @@ func (s *Server) reindex() error {
 		groupPath := filepath.Dir(rel)
 		group := strings.ReplaceAll(filepath.ToSlash(groupPath), "/", ".")
 		if group == "" || group == "." {
+			return nil
+		}
+		// Defence in depth: if a non-canonical directory somehow landed
+		// in the spool (operator tampering, migration bug), skip it
+		// rather than reindex it under a name that could alias a
+		// legitimate group on disk.
+		if err := validateNewsgroupName(group); err != nil {
+			s.logger.Warn("nntp index: skipping non-canonical group",
+				"group", group,
+				"path", path,
+				"error", err,
+			)
 			return nil
 		}
 
@@ -501,10 +532,22 @@ func (s *Server) groupSeqs(group string, from, to int) []int {
 // Duplicate groups in the input are silently deduplicated (a client
 // that says "Newsgroups: a, a" gets a single copy in `a`).
 //
-// Returns one ArticleRef per distinct group, in input order.
+// All target groups must already pass validateNewsgroupName; callers
+// are expected to validate before invoking so the error surface is
+// kept close to the protocol boundary.
+//
+// Returns one ArticleRef per distinct group, in input order. Returns
+// ErrDuplicateMessageID if the Message-ID is already indexed — the
+// check happens inside the write lock so concurrent POSTs with the
+// same Message-ID can't both succeed.
 func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([]ArticleRef, error) {
 	if len(groups) == 0 {
 		return nil, fmt.Errorf("storeArticleMulti: no groups")
+	}
+	for _, g := range groups {
+		if err := validateNewsgroupName(g); err != nil {
+			return nil, fmt.Errorf("storeArticleMulti: %w", err)
+		}
 	}
 
 	// Dedupe while preserving order so callers can still refer to a
@@ -520,6 +563,19 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 	}
 
 	s.mu.Lock()
+
+	// Authoritative duplicate-Message-ID check: performed under the
+	// write lock so two concurrent POSTs with the same ID can't both
+	// pass a cheaper pre-check and both commit. An empty msgid is
+	// unreachable from handlePost (which 441s missing IDs), but the
+	// guard lets direct callers keep using the function without
+	// collapsing every test article onto the same sentinel.
+	if msgid != "" {
+		if _, dup := s.byMsgID[msgid]; dup {
+			s.mu.Unlock()
+			return nil, ErrDuplicateMessageID
+		}
+	}
 
 	// Phase 1: ensure every group directory exists and allocate a seq
 	// for each. Allocation happens in-memory only; no state is
@@ -590,14 +646,6 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 	}
 	s.mu.Unlock()
 	return refs, nil
-}
-
-// hasMessageID reports whether a Message-ID is already indexed.
-func (s *Server) hasMessageID(msgid string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.byMsgID[msgid]
-	return ok
 }
 
 // knownGroups returns a sorted snapshot of registered newsgroup names.

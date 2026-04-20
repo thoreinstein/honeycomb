@@ -168,3 +168,39 @@ func ExtractHeader(raw []byte, name string) string {
 func dotToSlash(group string) string {
 	return strings.ReplaceAll(group, ".", "/")
 }
+
+// validateNewsgroupName rejects names that aren't in canonical dotted
+// form. A newsgroup name is treated as an identifier; callers map it
+// onto a spool path by replacing "." with "/". Without this check, a
+// client could POST to "foo/bar" and land the article in the same
+// directory as the legitimate dotted group "foo.bar" — after restart,
+// reindex would rediscover it as "foo.bar" and article identity would
+// silently change. We also reject names that could escape the spool
+// root (e.g. "..", leading dots, absolute paths).
+//
+// The accepted charset matches RFC 5536 §3.1.4 (a-z, A-Z, 0-9, "+",
+// "-", "_") plus requires each dot-separated component to be
+// non-empty. This is strict enough to keep every name round-trippable
+// between dotted form and filesystem path without aliasing.
+func validateNewsgroupName(name string) error {
+	if name == "" {
+		return fmt.Errorf("empty newsgroup name")
+	}
+	for comp := range strings.SplitSeq(name, ".") {
+		if comp == "" {
+			return fmt.Errorf("newsgroup name has empty component: %q", name)
+		}
+		for _, r := range comp {
+			switch {
+			case r >= 'a' && r <= 'z',
+				r >= 'A' && r <= 'Z',
+				r >= '0' && r <= '9',
+				r == '-', r == '_', r == '+':
+				// allowed
+			default:
+				return fmt.Errorf("invalid character %q in newsgroup name %q", r, name)
+			}
+		}
+	}
+	return nil
+}
