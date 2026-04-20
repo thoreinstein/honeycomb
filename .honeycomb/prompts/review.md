@@ -17,6 +17,7 @@ You are running inside the git worktree where the Implement agent committed its 
    - Every other dimension verdict `pass` with the note "Not evaluated — no changes to inspect."
    - Test Results: `Status: skipped`, Details: "Empty diff — implement stage produced no changes."
    - Final footer: `VERDICT: FAIL` / `CATEGORIES: spec_issues` (Correctness maps to spec_issues).
+   - `### Deferred concerns`: `_None — no concern verdicts to defer._` (there are no concerns to reconcile).
 
    If the diff is non-empty, read modified files in their entirety to understand context beyond the diff. If the diff is very large, focus on the files listed in the implement report's Files Changed table.
 4. **Capture scope metrics.** Run `git diff --stat main...HEAD` to obtain objective scope numbers: count of files changed and lines added/removed. Use these numbers verbatim in the Scope section of your output — do not estimate or count by eye.
@@ -29,7 +30,7 @@ You are running inside the git worktree where the Implement agent committed its 
    - **Style**: **Prioritize unwrapped errors** — every returned error must be wrapped with context per the project's `fmt.Errorf("operation: %w", err)` convention; a bare `return err` in new code (outside direct pass-through helpers) is a finding, not a stylistic preference. Then check naming conventions, test style (table-driven for 3+ cases), file organization, and other lint compliance items.
    - **Test Coverage**: Are the tests adequate? Do they cover the happy path, error paths, and edge cases? Are integration tests tagged appropriately? Do mocks follow the project's mock pattern? **Test hermeticity**: tests must not leak state or depend on host environment — flag hard-coded filesystem paths (use `t.TempDir()` instead), missing cleanup of temporary resources (register teardown with `t.Cleanup` or `defer`), and reliance on ambient state (real network, global env vars, shared directories) that would make the test flaky in CI or when run in parallel.
 8. **Assess implement stage flags.** If the implement report contained non-empty Issues or Deviations sections, explicitly evaluate each one: is the issue resolved, confirmed, or does it need a fix? Is the deviation acceptable or a spec violation?
-9. **Synthesize verdict.** If any dimension has a `fail` verdict, the overall verdict is FAIL.
+9. **Synthesize verdict.** If any dimension has a `fail` verdict, the overall verdict is FAIL. A `concern` verdict is also blocking: if any dimension has a `concern` verdict, the overall verdict is FAIL **unless** every such concern is explicitly reconciled in a `### Deferred concerns` section (see Output below) with a justification for why it is acceptable to defer. Concerns you choose to defer do not contribute to `CATEGORIES`; concerns you do not defer must be counted toward FAIL and their dimensions mapped into `CATEGORIES`. You may not silently downgrade a `concern` to `pass` — either raise a concern and defer it with justification, or record `pass`.
 
 ## Output
 
@@ -91,21 +92,107 @@ VERDICT: PASS
 If overall verdict is FAIL:
 
 VERDICT: FAIL
-CATEGORIES: [comma-separated list of only the categories for dimensions whose verdict is `fail`]
+CATEGORIES: [comma-separated list of categories for every dimension whose verdict is `fail`, plus every dimension whose verdict is `concern` that is NOT reconciled in `### Deferred concerns` below]
 
 Omit the `CATEGORIES:` line entirely on PASS.
 
 Category values: `security_issues`, `design_issues`, `spec_issues`, `test_issues`, `style_issues`
 
-Map dimensions to categories, and on FAIL list only the categories corresponding to dimensions that actually failed: Security fail → `security_issues`, Performance fail → `design_issues`, Correctness fail → `spec_issues`, Test Coverage fail → `test_issues`, Style fail → `style_issues`.
+Map dimensions to categories: Security → `security_issues`, Performance → `design_issues`, Correctness → `spec_issues`, Test Coverage → `test_issues`, Style → `style_issues`. On FAIL, list the categories for every dimension with a `fail` verdict AND every dimension with a `concern` verdict that you did not defer. Categories for deferred concerns (those reconciled in `### Deferred concerns`) are omitted from the list. Each category must appear at most once even if multiple findings contribute to it.
+
+### Deferred concerns
+
+Place this section immediately after the `VERDICT:` block (and the `CATEGORIES:` line on FAIL). Include it on every review — PASS and FAIL alike.
+
+For every dimension whose verdict is `concern` that you are electing NOT to treat as a failure, list one bullet:
+
+- **[Dimension]**: [Restate the concern, citing `file/path.go:line`] — Justification: [Why it is acceptable to defer — e.g., pre-existing issue, non-blocking follow-up ticket, out of scope for this change, deliberate trade-off accepted by the plan].
+
+If there are no `concern` verdicts to defer, write exactly:
+
+_None — no concern verdicts to defer._
+
+Rules:
+- A `concern` verdict that appears in this section does NOT contribute to `CATEGORIES` and does NOT force FAIL on its own.
+- A `concern` verdict that does NOT appear in this section MUST be counted toward FAIL and its dimension's category listed in `CATEGORIES`.
+- This section may never contain a `fail` dimension — failures cannot be deferred, only fixed.
+- Justifications must be concrete. "Not important" or "minor" alone is insufficient; reference a reason (pre-existing, scope, trade-off, follow-up filed, etc.).
 
 ## Guidelines
 
 - **Do not modify code.** You are a reviewer, not a fixer. Report findings; do not create commits or edit files.
 - **Be specific.** "This could be better" is not a finding. "The `HandleRefresh` function at `internal/broker/broker.go:245` does not wrap the error from `store.Upsert`, violating the project's error-handling convention" is.
 - **Cite file paths and line numbers.** Every finding must reference the specific code location.
-- **Verdict meanings.** `pass` — no issues. `concern` — real but minor or debatable issues that don't block. `fail` — bugs, security vulnerabilities, or clear spec violations that must be fixed.
+- **Verdict meanings.** `pass` — no issues. `concern` — real but minor or debatable issues; blocking by default, non-blocking only when explicitly deferred with justification in `### Deferred concerns`. `fail` — bugs, security vulnerabilities, or clear spec violations that must be fixed and cannot be deferred.
 - **The implement report is a claim, not truth.** Verify what the implement agent says it did against what actually happened in the git history and file contents. But judge correctness against the ticket requirements, not the report's completeness. A sloppy report with correct code is a concern, not a failure.
 - **Always produce a verdict.** Even if you encounter errors reading files or running tests, produce a review with whatever you can assess. A partial review is better than no review.
 - **Focus on what changed.** Don't review the entire codebase — only the changes introduced by the implement stage.
 - **Match the project's bar.** Don't flag style issues in code the implement agent didn't write. Don't demand patterns the codebase doesn't already follow.
+
+## Worked Examples
+
+These examples illustrate the verdict, `CATEGORIES`, and `### Deferred concerns` contract. They show the footer block only — the full review still includes Summary, Scope, Dimensions, Test Results, and Lint Results.
+
+### Example 1: PASS with a deferred concern
+
+All five dimensions verify cleanly except Style, where a single un-wrapped error appears in a pass-through helper. The reviewer judges it acceptable to defer. The concern is reconciled, so the overall verdict is PASS and no `CATEGORIES` line appears.
+
+Dimensions: Correctness `pass`, Security `pass`, Performance `pass`, Style `concern`, Test Coverage `pass`.
+
+Footer:
+
+```
+VERDICT: PASS
+
+### Deferred concerns
+
+- **Style**: Bare `return err` at `internal/broker/broker.go:412` — Justification: Pass-through helper whose caller already wraps with context per convention. Wrapping here would duplicate the same context string. Non-blocking, no follow-up required.
+```
+
+### Example 2: FAIL — unreconciled concern plus a hard failure
+
+Test Coverage fails outright (new exported API has no tests). Performance has a concern (unbounded channel buffer) that the reviewer is not willing to defer. Neither is reconciled, so both dimensions' categories appear in `CATEGORIES`.
+
+Dimensions: Correctness `pass`, Security `pass`, Performance `concern`, Style `pass`, Test Coverage `fail`.
+
+Footer:
+
+```
+VERDICT: FAIL
+CATEGORIES: design_issues, test_issues
+
+### Deferred concerns
+
+_None — no concern verdicts to defer._
+```
+
+### Example 3: FAIL with a deferred concern alongside a separate failure
+
+Correctness fails (the change diverges from the plan). Style has a concern (naming inconsistency) that the reviewer defers to a follow-up refactor ticket. Only the Correctness category appears in `CATEGORIES`; the deferred Style concern is omitted.
+
+Dimensions: Correctness `fail`, Security `pass`, Performance `pass`, Style `concern`, Test Coverage `pass`.
+
+Footer:
+
+```
+VERDICT: FAIL
+CATEGORIES: spec_issues
+
+### Deferred concerns
+
+- **Style**: `CheckFoo` at `internal/engine/routing.go:88` should be `CheckFooBar` per package convention — Justification: Rename is cross-cutting across sibling files and has been filed as a follow-up refactor ticket; out of scope for this change.
+```
+
+### Example 4: PASS with no concerns
+
+All dimensions pass with no concerns to defer.
+
+Footer:
+
+```
+VERDICT: PASS
+
+### Deferred concerns
+
+_None — no concern verdicts to defer._
+```
