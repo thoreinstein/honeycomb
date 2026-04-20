@@ -185,11 +185,43 @@ func copyFileAtomic(src, dst string) error {
 		os.Remove(tmpPath) //nolint:errcheck
 		return fmt.Errorf("close temp: %w", err)
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
+	if err := renameReplacingExisting(tmpPath, dst); err != nil {
 		os.Remove(tmpPath) //nolint:errcheck
 		return fmt.Errorf("rename into place: %w", err)
 	}
 	return nil
+}
+
+// renameReplacingExisting renames src to dst with overwrite semantics
+// across platforms. POSIX os.Rename already replaces an existing dst,
+// but Windows fails with ERROR_ALREADY_EXISTS. To preserve
+// copyFileAtomic's documented overwrite contract on every platform,
+// we attempt the direct rename first; on failure, we check whether
+// dst already exists and, if so, remove it and retry once.
+//
+// There's a brief TOCTOU window between the Stat and the Remove where
+// another process could create or delete dst. In Honeycomb's spool
+// the only writer is this server process and dst paths are
+// per-(group,seq) slots that nothing else allocates, so the window
+// is theoretical. If a different topology is ever introduced this
+// helper would need to be re-evaluated.
+func renameReplacingExisting(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Stat(dst); statErr != nil {
+		if os.IsNotExist(statErr) {
+			// Rename failed for some reason other than existing dst —
+			// surface the original error.
+			return err
+		}
+		return statErr
+	}
+	if removeErr := os.Remove(dst); removeErr != nil {
+		return removeErr
+	}
+	return os.Rename(src, dst)
 }
 
 // isCrossDeviceError reports whether err signals a filesystem-boundary

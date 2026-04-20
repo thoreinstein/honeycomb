@@ -92,6 +92,23 @@ func BenchmarkPostConcurrentReaders(b *testing.B) {
 				return
 			}
 			defer func() { _ = conn.Close() }()
+
+			// Watchdog: close the conn when stop fires so any
+			// in-flight ReadString/Flush returns immediately. Without
+			// this a server regression that wedged a read could hang
+			// the benchmark indefinitely instead of failing it — the
+			// stop-channel select at the top of the loop only fires
+			// between iterations, not during a blocked syscall.
+			watchdog := make(chan struct{})
+			defer close(watchdog)
+			go func() {
+				select {
+				case <-stop:
+					_ = conn.Close()
+				case <-watchdog:
+				}
+			}()
+
 			r := bufio.NewReader(conn)
 			w := bufio.NewWriter(conn)
 			if _, err := r.ReadString('\n'); err != nil { // greeting
