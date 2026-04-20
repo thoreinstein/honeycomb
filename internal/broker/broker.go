@@ -1436,7 +1436,14 @@ func (b *Broker) handleProcessExit(ctx context.Context, event process.Event) {
 
 						verdictRouted := false
 						if b.evaluator != nil {
-							target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode, art.Categories)
+							// Pass nil categories here: `art` is the STAGE result
+							// article, not the gate's. The gate approved (exit 0)
+							// and the override is driven by `VERDICT: FAIL` in the
+							// stage body, not by any gate categorisation. A stage
+							// whose body coincidentally contains a `CATEGORIES:`
+							// line would otherwise trigger `gate_category:` rules
+							// that only make sense for gate rejections.
+							target, reason, matched := b.evaluator.Evaluate(t.Stage, event.ExitCode, nil)
 							// Evaluate first, then gate on the TARGET stage's
 							// max_retries — the target is the stage being
 							// re-dispatched, so its cap is the one that should

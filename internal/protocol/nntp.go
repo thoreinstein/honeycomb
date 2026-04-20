@@ -204,7 +204,12 @@ func ParseArticle(raw string) (Article, error) {
 	if catStr := h(HeaderGateCategories); strings.TrimSpace(catStr) != "" {
 		for _, c := range strings.Split(catStr, ",") {
 			if trimmed := strings.TrimSpace(c); trimmed != "" {
-				categories = append(categories, trimmed)
+				// Lowercase to match ParseCategoriesFromBody's canonical
+				// form. Routing match (gate_category:) is case-sensitive,
+				// so any producer that emits mixed-case category tokens
+				// in the header would silently miss routing rules
+				// written in the prompt's lowercase vocabulary.
+				categories = append(categories, strings.ToLower(trimmed))
 			}
 		}
 	}

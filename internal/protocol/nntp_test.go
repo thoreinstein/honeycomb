@@ -841,6 +841,19 @@ func TestParseArticle_CategoriesHeader_AbsentYieldsNil(t *testing.T) {
 	assert.Nil(t, parsed.Categories)
 }
 
+// TestParseArticle_CategoriesHeader_LowercasesTokens pins the canonical
+// form the routing evaluator expects. ParseCategoriesFromBody already
+// lowercases; the header parser must agree or a producer that emits
+// mixed-case tokens (e.g. "Verdict_Inconsistent") would silently miss
+// routing rules that are written in the prompt vocabulary's lowercase.
+func TestParseArticle_CategoriesHeader_LowercasesTokens(t *testing.T) {
+	input := "From: f\r\nNewsgroups: g\r\nSubject: s\r\nMessage-ID: <id>\r\nDate: d\r\nX-Honeycomb-Stage: review\r\nX-Honeycomb-Run: r\r\nX-Honeycomb-Ticket: t\r\nX-Honeycomb-Status: failed\r\nX-Honeycomb-Gate-Categories: Verdict_Inconsistent, DIMENSIONS_MISSING, Superficial_Review\r\nX-Honeycomb-Repo: repo\r\n\r\nbody"
+
+	parsed, err := ParseArticle(input)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"verdict_inconsistent", "dimensions_missing", "superficial_review"}, parsed.Categories)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 
 	a := Article{
