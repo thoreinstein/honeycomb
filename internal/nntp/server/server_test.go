@@ -132,6 +132,74 @@ func TestReindex_SkipsLeafnodeBookkeeping(t *testing.T) {
 	assert.Equal(t, []string{group}, groups)
 }
 
+// TestReindex_SkipsNonCanonicalGroups is the defense-in-depth regression
+// for the skip at server.go reindex (the validateNewsgroupName guard
+// inside filepath.WalkDir). If a non-canonical directory somehow lands
+// in the spool (operator tampering, a migration from a pre-validation
+// version, or a partial restore from backup), reindex must skip it
+// rather than load it into an in-memory group whose name could alias a
+// legitimate dotted group on disk. Any article under such a directory
+// must be invisible post-restart — otherwise a smuggled Message-ID
+// would be reachable via resolveByMsgID even though POST and
+// EnsureNewsgroups rejected the name.
+func TestReindex_SkipsNonCanonicalGroups(t *testing.T) {
+	dir := t.TempDir()
+	sp := &Spool{Root: dir}
+
+	// A legitimate group co-exists in the same spool tree and must
+	// survive the walk untouched.
+	const legit = "honeycomb.unit.reindex.legit"
+	require.NoError(t, sp.WriteArticle(
+		legit, 1, buildArticle("<legit@honeycomb.local>", legit, "legit"),
+	))
+
+	// Case 1: a directory whose derived group name contains '@', which
+	// is outside the RFC 5536 component charset. The walker converts
+	// "honeycomb/unit/reindex/bad@dir/1" → group "honeycomb.unit.reindex.bad@dir",
+	// and validateNewsgroupName must reject it at the reindex guard.
+	atDir := filepath.Join(dir, "honeycomb", "unit", "reindex", "bad@dir")
+	require.NoError(t, os.MkdirAll(atDir, 0770))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(atDir, "1"),
+		buildArticle("<bogus-at@honeycomb.local>", "honeycomb.unit.reindex.bad@dir", "bogus-at"),
+		0600,
+	))
+
+	// Case 2: a directory name containing a literal dot, which when
+	// joined with its parent produces a double-dot in the derived group
+	// name ("honeycomb.unit.reindex.double..dot"). This is the shape a
+	// clumsy migration tool or manual mv could plausibly leave behind.
+	doubleDotDir := filepath.Join(dir, "honeycomb", "unit", "reindex", "double..dot")
+	require.NoError(t, os.MkdirAll(doubleDotDir, 0770))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(doubleDotDir, "1"),
+		buildArticle("<bogus-dd@honeycomb.local>", "honeycomb.unit.reindex.double..dot", "bogus-dd"),
+		0600,
+	))
+
+	srv := New(Options{SpoolRoot: dir, Addr: "127.0.0.1:0"})
+	require.NoError(t, srv.reindex())
+
+	// Only the legitimate group is known — the non-canonical directories
+	// left no trace.
+	assert.Equal(t, []string{legit}, srv.knownGroups(),
+		"reindex must skip non-canonical group directories")
+
+	first, last, count, ok := srv.groupInfo(legit)
+	require.True(t, ok, "legitimate group must be indexed")
+	assert.Equal(t, 1, first)
+	assert.Equal(t, 1, last)
+	assert.Equal(t, 1, count)
+
+	// The bogus Message-IDs must not be resolvable — the whole point of
+	// the guard is to prevent a tampered-with spool from smuggling
+	// reachable articles past restart.
+	_, _, ok = srv.resolveByMsgID("<bogus-at@honeycomb.local>", "")
+	assert.False(t, ok, "non-canonical @-group must not leak its Message-IDs")
+	_, _, ok = srv.resolveByMsgID("<bogus-dd@honeycomb.local>", "")
+	assert.False(t, ok, "double-dot group must not leak its Message-IDs")
+}
+
 // newServer starts a Server bound to an ephemeral port and returns it
 // with a cleanup registered on t.
 func newServer(t *testing.T) *Server {
