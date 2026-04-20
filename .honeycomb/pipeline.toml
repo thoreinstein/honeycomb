@@ -43,6 +43,11 @@ on_success = "compound"
 worktree = true
 
 [[stages.review.routing]]
+condition = "gate_category:verdict_inconsistent,dimensions_missing,lacks_specificity,superficial_review"
+target = "review"
+reason = "structural review failure, retrying review stage"
+
+[[stages.review.routing]]
 condition = "exit:nonzero"
 target = "implement"
 reason = "review gate rejected, returning to implement to address feedback"
