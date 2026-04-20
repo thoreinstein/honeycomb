@@ -54,8 +54,14 @@ type Server struct {
 	conns map[net.Conn]struct{}
 
 	// Index state — guarded by mu.
-	groups  map[string]*groupState // group name → state
-	byMsgID map[string]ArticleRef  // Message-ID → article location
+	groups map[string]*groupState // group name → state
+	// byMsgID tracks every (group, seq) copy of a Message-ID. A cross-
+	// posted article lives under multiple groups, and clients may select
+	// any of them before issuing ARTICLE <msgid> — we need to return the
+	// ref that matches the current group so the status line reports the
+	// right sequence number. The slice is append-only; len(refs) == 0
+	// means "not indexed".
+	byMsgID map[string][]ArticleRef
 
 	// Logging sink for slog events.
 	logger *slog.Logger
@@ -82,7 +88,7 @@ func New(opts Options) *Server {
 		spool:   Spool{Root: opts.SpoolRoot},
 		addr:    opts.Addr,
 		groups:  make(map[string]*groupState),
-		byMsgID: make(map[string]ArticleRef),
+		byMsgID: make(map[string][]ArticleRef),
 		conns:   make(map[net.Conn]struct{}),
 		logger:  logger,
 	}
@@ -304,7 +310,7 @@ func (s *Server) reindex() error {
 	defer s.mu.Unlock()
 
 	s.groups = make(map[string]*groupState)
-	s.byMsgID = make(map[string]ArticleRef)
+	s.byMsgID = make(map[string][]ArticleRef)
 
 	// Walk every regular file under the spool root. Directories that
 	// correspond to newsgroups contribute articles; non-numeric file
@@ -381,7 +387,7 @@ func (s *Server) reindex() error {
 		}
 		gs.seqs[seq] = msgid
 		if msgid != "" {
-			s.byMsgID[msgid] = ArticleRef{Group: group, Seq: seq}
+			s.byMsgID[msgid] = append(s.byMsgID[msgid], ArticleRef{Group: group, Seq: seq})
 		}
 		return nil
 	})
@@ -400,14 +406,27 @@ func (s *Server) reindex() error {
 	return nil
 }
 
-// resolveByMsgID returns the ArticleRef + raw bytes for a Message-ID,
-// or false if unknown. Read-only; uses the shared RLock.
-func (s *Server) resolveByMsgID(msgid string) (ArticleRef, []byte, bool) {
+// resolveByMsgID returns the best ArticleRef + raw bytes for a
+// Message-ID, or false if unknown. preferredGroup is an optional hint —
+// when non-empty and the article has a copy in that group, we return
+// the matching ref so the caller's status line can include the correct
+// sequence number. Otherwise the first indexed copy wins (the primary).
+// Read-only; uses the shared RLock.
+func (s *Server) resolveByMsgID(msgid, preferredGroup string) (ArticleRef, []byte, bool) {
 	s.mu.RLock()
-	ref, ok := s.byMsgID[msgid]
+	refs, ok := s.byMsgID[msgid]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || len(refs) == 0 {
 		return ArticleRef{}, nil, false
+	}
+	ref := refs[0]
+	if preferredGroup != "" {
+		for _, r := range refs {
+			if r.Group == preferredGroup {
+				ref = r
+				break
+			}
+		}
 	}
 	raw, err := s.spool.ReadArticle(ref.Group, ref.Seq)
 	if err != nil {
@@ -475,43 +494,102 @@ func (s *Server) groupSeqs(group string, from, to int) []int {
 	return out
 }
 
-// storeArticle assigns a sequence number, writes the article to disk,
-// and updates the index. Returns the assigned (group, seq) pair.
-// msgid may be empty; the indexer tolerates missing IDs though clients
-// should always supply one for Honeycomb articles.
-func (s *Server) storeArticle(group, msgid string, raw []byte) (int, error) {
-	s.mu.Lock()
-	gs, ok := s.groups[group]
-	if !ok {
-		// Posting into an unknown group is OK — create it on demand so
-		// clients can POST without an explicit EnsureNewsgroups pass.
-		if err := s.spool.EnsureGroup(group); err != nil {
-			s.mu.Unlock()
-			return 0, err
+// storeArticleMulti atomically stores an article across one or more
+// newsgroups. Either every group receives the copy or none do: if any
+// write fails, previously-written copies are rolled back before the
+// error is returned, and the in-memory index is left untouched.
+// Duplicate groups in the input are silently deduplicated (a client
+// that says "Newsgroups: a, a" gets a single copy in `a`).
+//
+// Returns one ArticleRef per distinct group, in input order.
+func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([]ArticleRef, error) {
+	if len(groups) == 0 {
+		return nil, fmt.Errorf("storeArticleMulti: no groups")
+	}
+
+	// Dedupe while preserving order so callers can still refer to a
+	// "primary" (first) group for logging.
+	seen := make(map[string]struct{}, len(groups))
+	uniq := make([]string, 0, len(groups))
+	for _, g := range groups {
+		if _, dup := seen[g]; dup {
+			continue
 		}
-		gs = &groupState{first: 1, last: 0, seqs: map[int]string{}}
-		s.groups[group] = gs
+		seen[g] = struct{}{}
+		uniq = append(uniq, g)
 	}
-	seq := gs.last + 1
-	// Keep the index consistent: write first (outside the lock would be
-	// ideal), but release mu before disk I/O would open a race where two
-	// POSTs pick the same seq. The hot path is small: we allocate the
-	// seq, hold mu, and do the disk write. Callers should not POST at a
-	// rate that makes this contention matter.
-	if err := s.spool.WriteArticle(group, seq, raw); err != nil {
-		s.mu.Unlock()
-		return 0, err
+
+	s.mu.Lock()
+
+	// Phase 1: ensure every group directory exists and allocate a seq
+	// for each. Allocation happens in-memory only; no state is
+	// mutated in the committed index until Phase 3.
+	type allocation struct {
+		group string
+		seq   int
+		gs    *groupState
 	}
-	gs.last = seq
-	if gs.first == 0 {
-		gs.first = 1
+	allocs := make([]allocation, 0, len(uniq))
+	// newGroups tracks groups we registered in s.groups during this
+	// call so rollback can remove them — a failed cross-post must not
+	// leave an empty secondary group visible to LIST.
+	newGroups := make([]string, 0)
+
+	rollbackGroups := func() {
+		for _, g := range newGroups {
+			delete(s.groups, g)
+		}
 	}
-	gs.seqs[seq] = msgid
-	if msgid != "" {
-		s.byMsgID[msgid] = ArticleRef{Group: group, Seq: seq}
+
+	for _, g := range uniq {
+		gs, ok := s.groups[g]
+		if !ok {
+			if err := s.spool.EnsureGroup(g); err != nil {
+				rollbackGroups()
+				s.mu.Unlock()
+				return nil, fmt.Errorf("ensure group %s: %w", g, err)
+			}
+			gs = &groupState{first: 1, last: 0, seqs: map[int]string{}}
+			s.groups[g] = gs
+			newGroups = append(newGroups, g)
+		}
+		allocs = append(allocs, allocation{group: g, seq: gs.last + 1, gs: gs})
+	}
+
+	// Phase 2: write every copy. On failure, delete anything already
+	// on disk and any groups we tentatively registered, then bail.
+	written := make([]allocation, 0, len(allocs))
+	for _, a := range allocs {
+		if err := s.spool.WriteArticle(a.group, a.seq, raw); err != nil {
+			for _, w := range written {
+				if remErr := s.spool.RemoveArticle(w.group, w.seq); remErr != nil {
+					s.logger.Warn("nntp store: rollback remove failed",
+						"group", w.group, "seq", w.seq, "error", remErr)
+				}
+			}
+			rollbackGroups()
+			s.mu.Unlock()
+			return nil, fmt.Errorf("write %s:%d: %w", a.group, a.seq, err)
+		}
+		written = append(written, a)
+	}
+
+	// Phase 3: commit in-memory state. Now that every copy is on
+	// disk, update group metadata and byMsgID.
+	refs := make([]ArticleRef, 0, len(allocs))
+	for _, a := range allocs {
+		a.gs.last = a.seq
+		if a.gs.first == 0 {
+			a.gs.first = 1
+		}
+		a.gs.seqs[a.seq] = msgid
+		if msgid != "" {
+			s.byMsgID[msgid] = append(s.byMsgID[msgid], ArticleRef{Group: a.group, Seq: a.seq})
+		}
+		refs = append(refs, ArticleRef{Group: a.group, Seq: a.seq})
 	}
 	s.mu.Unlock()
-	return seq, nil
+	return refs, nil
 }
 
 // hasMessageID reports whether a Message-ID is already indexed.

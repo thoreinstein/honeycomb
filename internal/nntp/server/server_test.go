@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -98,7 +99,7 @@ func TestReindex_BuildsIndexFromSpool(t *testing.T) {
 	assert.Equal(t, 3, last)
 	assert.Equal(t, 3, count)
 
-	ref, raw, ok := srv.resolveByMsgID("<b@honeycomb.local>")
+	ref, raw, ok := srv.resolveByMsgID("<b@honeycomb.local>", "")
 	require.True(t, ok)
 	assert.Equal(t, group, ref.Group)
 	assert.Equal(t, 2, ref.Seq)
@@ -228,7 +229,7 @@ func TestServer_PostAndRetrieve(t *testing.T) {
 	assert.True(t, strings.HasPrefix(readResp(t, r), "240"))
 
 	// Verify index.
-	ref, raw, ok := srv.resolveByMsgID(msgID)
+	ref, raw, ok := srv.resolveByMsgID(msgID, "")
 	require.True(t, ok)
 	assert.Equal(t, "honeycomb.test.pipeline.refine", ref.Group)
 	assert.Equal(t, 1, ref.Seq)
@@ -558,6 +559,203 @@ func TestServer_StopUnblocksIdleSession(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 	_, err = r.ReadString('\n')
 	assert.Error(t, err, "client read should fail after Stop force-closes the session")
+}
+
+// TestServer_CrossPost_SecondaryGroupStatusLine exercises the
+// previous regression where posting to "a, b" caused ARTICLE 1 in
+// group b to report "<0>" for the Message-ID instead of the real
+// value. The secondary copy must carry the same msgid as the primary
+// so the status line is honest and XHDR / HEAD / BODY / STAT behave
+// consistently across all groups the article was posted to.
+func TestServer_CrossPost_SecondaryGroupStatusLine(t *testing.T) {
+	srv := newServer(t)
+	const groupA = "honeycomb.test.cross.a"
+	const groupB = "honeycomb.test.cross.b"
+	require.NoError(t, srv.EnsureNewsgroups([]string{groupA, groupB}))
+
+	const msgID = "<cross-1@honeycomb.local>"
+	article := buildArticle(msgID, groupA+", "+groupB, "cross-posted")
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r) // greeting
+	postBuiltArticle(t, r, w, article)
+
+	// Both groups report count == 1.
+	for _, g := range []string{groupA, groupB} {
+		_, _, count, ok := srv.groupInfo(g)
+		require.True(t, ok, "group %s must be known", g)
+		assert.Equal(t, 1, count, "group %s must have one article", g)
+	}
+
+	// ARTICLE 1 in group B must report the real Message-ID, not "<0>".
+	writeCmd(t, w, "GROUP "+groupB)
+	assert.True(t, strings.HasPrefix(readResp(t, r), "211"))
+	writeCmd(t, w, "ARTICLE 1")
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "220"), "ARTICLE 1 in group B: %q", resp)
+	assert.Contains(t, resp, msgID,
+		"status line must carry the real Message-ID, not the <0> placeholder")
+	body, err := readDotBody(r)
+	require.NoError(t, err)
+	assert.Contains(t, body, "cross-posted")
+}
+
+// TestServer_CrossPost_MessageIDFromSecondaryGroup covers the second
+// half of the regression: ARTICLE <msgid> issued while the secondary
+// group is selected must return the seq for that group, not 0. NNTP's
+// §6.2.1.2 rule — "article number MUST be the one for this group" —
+// only works when byMsgID tracks all copies.
+func TestServer_CrossPost_MessageIDFromSecondaryGroup(t *testing.T) {
+	srv := newServer(t)
+	const groupA = "honeycomb.test.msgid.a"
+	const groupB = "honeycomb.test.msgid.b"
+	require.NoError(t, srv.EnsureNewsgroups([]string{groupA, groupB}))
+
+	// Put a decoy article in groupB so the secondary copy gets seq=2
+	// — otherwise both groups assign seq=1 and a buggy implementation
+	// could pass the test by accident.
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+	postBuiltArticle(t, r, w, buildArticle("<decoy@honeycomb.local>", groupB, "decoy"))
+
+	const msgID = "<cross-msgid@honeycomb.local>"
+	postBuiltArticle(t, r, w, buildArticle(msgID, groupA+", "+groupB, "cross body"))
+
+	// Primary copy is in groupA at seq=1; secondary copy is in groupB
+	// at seq=2 (after the decoy).
+	writeCmd(t, w, "GROUP "+groupB)
+	assert.True(t, strings.HasPrefix(readResp(t, r), "211"))
+
+	writeCmd(t, w, "ARTICLE "+msgID)
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "220"), "ARTICLE <msgid> in group B: %q", resp)
+	// The status line must use the seq that applies to the selected
+	// group, which is 2. A buggy implementation returns 0 here.
+	assert.Contains(t, resp, "220 2 "+msgID,
+		"ARTICLE <msgid> in selected group must report the correct sequence number, got %q", resp)
+}
+
+// TestServer_CrossPost_XHDR checks that XHDR over a secondary group
+// sees the real Message-ID values. With the prior empty-string
+// sentinel, the XHDR output for a cross-posted article in the
+// secondary group showed a blank line instead of the msgid.
+func TestServer_CrossPost_XHDR(t *testing.T) {
+	srv := newServer(t)
+	const groupA = "honeycomb.test.xhdr.a"
+	const groupB = "honeycomb.test.xhdr.b"
+	require.NoError(t, srv.EnsureNewsgroups([]string{groupA, groupB}))
+
+	const msgID = "<xhdr-cross@honeycomb.local>"
+	article := buildArticle(msgID, groupA+", "+groupB, "xhdr body")
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+	postBuiltArticle(t, r, w, article)
+
+	writeCmd(t, w, "GROUP "+groupB)
+	assert.True(t, strings.HasPrefix(readResp(t, r), "211"))
+	writeCmd(t, w, "XHDR Message-ID 1-")
+	assert.True(t, strings.HasPrefix(readResp(t, r), "221"))
+	entries, err := readDotLines(r)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "1 "+msgID, entries[0],
+		"XHDR over secondary group must emit the real Message-ID")
+}
+
+// TestServer_CrossPost_DuplicateGroups ensures a Newsgroups header
+// that repeats the same group ("a, a") yields a single copy — we
+// don't want a retry-inducing client to consume two sequence numbers
+// for the same article.
+func TestServer_CrossPost_DuplicateGroups(t *testing.T) {
+	srv := newServer(t)
+	const group = "honeycomb.test.dup.groups"
+	require.NoError(t, srv.EnsureNewsgroups([]string{group}))
+
+	const msgID = "<dup-groups@honeycomb.local>"
+	article := buildArticle(msgID, group+", "+group, "dedup")
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+	postBuiltArticle(t, r, w, article)
+
+	_, last, count, ok := srv.groupInfo(group)
+	require.True(t, ok)
+	assert.Equal(t, 1, count, "duplicate groups must produce a single copy")
+	assert.Equal(t, 1, last)
+}
+
+// TestServer_CrossPost_PartialFailureRollsBack verifies the atomic
+// store: if a write for one of the target groups fails after the
+// primary succeeds, every copy — including the primary — must be
+// rolled back and the client must see 441. Otherwise a silent
+// partial cross-post would leave the system inconsistent while the
+// client believed the post was accepted.
+func TestServer_CrossPost_PartialFailureRollsBack(t *testing.T) {
+	srv := newServer(t)
+	const groupA = "honeycomb.test.partial.a"
+	const groupB = "honeycomb.test.partial.b"
+	require.NoError(t, srv.EnsureNewsgroups([]string{groupA, groupB}))
+
+	// Sabotage the secondary group's spool directory by replacing it
+	// with a regular file, so WriteArticle for groupB fails when
+	// os.CreateTemp tries to create a temp file in a non-directory.
+	sabotage := filepath.Join(srv.SpoolDir(), "honeycomb", "test", "partial", "b")
+	// Remove the existing directory (EnsureNewsgroups created it).
+	require.NoError(t, os.RemoveAll(sabotage))
+	require.NoError(t, os.WriteFile(sabotage, []byte("not a directory"), 0600))
+
+	const msgID = "<partial@honeycomb.local>"
+	article := buildArticle(msgID, groupA+", "+groupB, "must roll back")
+
+	_, r, w := dialServer(t, srv)
+	_ = readResp(t, r)
+	writeCmd(t, w, "POST")
+	require.True(t, strings.HasPrefix(readResp(t, r), "340"))
+	require.NoError(t, writeDotBody(w, article))
+	resp := readResp(t, r)
+	require.True(t, strings.HasPrefix(resp, "441"),
+		"partial cross-post must be rejected with 441, got %q", resp)
+
+	// Neither group should show the article, and the Message-ID must
+	// not be indexed — a rollback-and-retry by the client is safe.
+	_, _, ok := srv.resolveByMsgID(msgID, "")
+	assert.False(t, ok, "Message-ID must not be indexed after rollback")
+
+	// Primary group must not have leaked a file from the rolled-back
+	// write. We can assert on the on-disk layout: no numeric file in
+	// groupA's spool dir.
+	primaryDir := filepath.Join(srv.SpoolDir(), "honeycomb", "test", "partial", "a")
+	entries, err := os.ReadDir(primaryDir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		_, numErr := strconv.Atoi(e.Name())
+		assert.Error(t, numErr, "primary dir must not contain a numbered article file: %s", e.Name())
+	}
+}
+
+// TestServer_StoreArticleMulti_AllocatesDistinctSeqs is a unit-level
+// guard on the allocation path — every group in a cross-post gets a
+// fresh seq even when the groups had different pre-existing
+// last-seen values.
+func TestServer_StoreArticleMulti_AllocatesDistinctSeqs(t *testing.T) {
+	srv := newServer(t)
+	const groupA = "honeycomb.test.alloc.a"
+	const groupB = "honeycomb.test.alloc.b"
+	require.NoError(t, srv.EnsureNewsgroups([]string{groupA, groupB}))
+
+	// Pre-populate groupB with two articles so its next seq is 3.
+	_, err := srv.storeArticleMulti([]string{groupB}, "<pre-1@x>", buildArticle("<pre-1@x>", groupB, "one"))
+	require.NoError(t, err)
+	_, err = srv.storeArticleMulti([]string{groupB}, "<pre-2@x>", buildArticle("<pre-2@x>", groupB, "two"))
+	require.NoError(t, err)
+
+	refs, err := srv.storeArticleMulti([]string{groupA, groupB}, "<xp@x>",
+		buildArticle("<xp@x>", groupA+", "+groupB, "cross"))
+	require.NoError(t, err)
+	require.Len(t, refs, 2)
+	assert.Equal(t, ArticleRef{Group: groupA, Seq: 1}, refs[0])
+	assert.Equal(t, ArticleRef{Group: groupB, Seq: 3}, refs[1])
 }
 
 func TestParseRange(t *testing.T) {

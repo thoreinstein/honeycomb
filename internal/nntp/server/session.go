@@ -240,12 +240,17 @@ func parseArticleArg(s string) (articleArg, error) {
 // does not).
 func (s *session) resolveArticle(arg articleArg) (raw []byte, msgID string, seq int, status string, advanceCurrent bool) {
 	if arg.msgID != "" {
-		ref, body, ok := s.srv.resolveByMsgID(arg.msgID)
+		// Pass the selected group as a hint so cross-posted articles
+		// resolve to the copy in the current group — otherwise
+		// ARTICLE <msgid> after GROUP b for an article cross-posted
+		// to a,b would report seq=0 even though b has its own copy.
+		ref, body, ok := s.srv.resolveByMsgID(arg.msgID, s.group)
 		if !ok {
 			return nil, "", 0, "430 no such article", false
 		}
 		// Sequence only makes sense when the Message-ID is in the
-		// currently-selected group; otherwise NNTP convention is 0.
+		// currently-selected group; otherwise NNTP convention is 0
+		// (RFC 3977 §6.2.1.2).
 		n := 0
 		if s.group != "" && ref.Group == s.group {
 			n = ref.Seq
@@ -388,10 +393,9 @@ func (s *session) handlePost() {
 		return
 	}
 
-	// POST can target multiple newsgroups (comma-separated). Store one
-	// copy per group so ARTICLE n works from any of them, and a single
-	// Message-ID mapping to the first group (which is what readers look
-	// up anyway). We treat the first group as the "primary".
+	// POST can target multiple newsgroups (comma-separated). storeArticleMulti
+	// writes every copy atomically — either all groups receive the article or
+	// none do — so partial-failure states can't be hidden behind a 240.
 	groups := splitGroups(newsgroups)
 	if len(groups) == 0 {
 		_ = s.writeLine("441 posting failed: empty Newsgroups header")
@@ -402,55 +406,11 @@ func (s *session) handlePost() {
 	// so external tools see the wire format they expect.
 	raw = canonicalizeCRLF(raw)
 
-	for i, g := range groups {
-		if i == 0 {
-			if _, err := s.srv.storeArticle(g, msgID, raw); err != nil {
-				_ = s.writeLine("441 posting failed: " + err.Error())
-				return
-			}
-			continue
-		}
-		// Secondary groups: store a copy without replacing the primary
-		// msgid mapping. We allocate a seq but do not update byMsgID to
-		// keep the original group authoritative.
-		if err := s.storeSecondary(g, raw); err != nil {
-			s.srv.logger.Warn("nntp POST: secondary store failed",
-				"group", g,
-				"error", err,
-			)
-		}
+	if _, err := s.srv.storeArticleMulti(groups, msgID, raw); err != nil {
+		_ = s.writeLine("441 posting failed: " + err.Error())
+		return
 	}
 	_ = s.writeLine("240 article received")
-}
-
-// storeSecondary stores a copy of raw in an additional group without
-// overwriting the primary byMsgID mapping. Used for cross-posted
-// articles.
-func (s *session) storeSecondary(group string, raw []byte) error {
-	s.srv.mu.Lock()
-	gs, ok := s.srv.groups[group]
-	if !ok {
-		if err := s.srv.spool.EnsureGroup(group); err != nil {
-			s.srv.mu.Unlock()
-			return err
-		}
-		gs = &groupState{first: 1, last: 0, seqs: map[int]string{}}
-		s.srv.groups[group] = gs
-	}
-	seq := gs.last + 1
-	if err := s.srv.spool.WriteArticle(group, seq, raw); err != nil {
-		s.srv.mu.Unlock()
-		return err
-	}
-	gs.last = seq
-	if gs.first == 0 {
-		gs.first = 1
-	}
-	// Record the seq with an empty msgid sentinel — XHDR over this group
-	// will still walk the file and pick up the real value via ExtractHeader.
-	gs.seqs[seq] = ""
-	s.srv.mu.Unlock()
-	return nil
 }
 
 // handleXHDR implements XHDR <header> <range> (RFC 2980 §9.5) in the

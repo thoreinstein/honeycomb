@@ -83,6 +83,19 @@ func (s *Spool) ReadArticle(group string, seq int) ([]byte, error) {
 	return data, nil
 }
 
+// RemoveArticle deletes the numbered article file for a group+seq.
+// Used by the cross-post store path to roll back partially-written
+// articles when a later copy fails. Missing files are not an error —
+// rollback must be idempotent because the write/rename sequence may
+// have failed before anything landed on disk.
+func (s *Spool) RemoveArticle(group string, seq int) error {
+	path := s.articlePath(group, seq)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove article %s/%d: %w", group, seq, err)
+	}
+	return nil
+}
+
 // ListGroupArticles returns all numbered article file names in a group
 // directory, sorted ascending. Non-numeric entries (hidden temp files,
 // leafnode bookkeeping) are ignored so a stray file doesn't break the
