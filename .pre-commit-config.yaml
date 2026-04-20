@@ -40,3 +40,12 @@ repos:
         language: system
         types: [go]
         pass_filenames: false
+      - id: prompt-linter
+        name: prompt-linter
+        entry: go test ./internal/prompts/...
+        language: system
+        # Run whenever either side of a prompt pair, the embedded
+        # defaults, or the linter itself changes. Other Go changes don't
+        # affect the sentinel contract and shouldn't pay this cost.
+        files: '^(\.honeycomb/prompts/.*\.md|internal/defaults/prompts/.*\.md|internal/defaults/defaults\.go|internal/prompts/.*\.go)$'
+        pass_filenames: false
