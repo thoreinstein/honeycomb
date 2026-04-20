@@ -48,6 +48,9 @@ func (s *Spool) EnsureGroup(group string) error {
 // owns the filesystem side. The write is atomic (temp + rename) so a
 // crash mid-write can't leave a partial article that the indexer would
 // later misread.
+//
+// Deprecated: use CreateTempArticle and LinkArticle to move slow disk
+// I/O outside the global server lock.
 func (s *Spool) WriteArticle(group string, seq int, raw []byte) error {
 	if err := s.EnsureGroup(group); err != nil {
 		return err
@@ -70,6 +73,52 @@ func (s *Spool) WriteArticle(group string, seq int, raw []byte) error {
 	if err := os.Rename(tmpPath, dst); err != nil {
 		os.Remove(tmpPath) //nolint:errcheck
 		return fmt.Errorf("write article: rename: %w", err)
+	}
+	return nil
+}
+
+// CreateTempArticle writes raw article bytes to a temporary file in the
+// spool's temp.files directory. Returns the absolute path to the temp
+// file. Callers are responsible for removing the file when done.
+func (s *Spool) CreateTempArticle(raw []byte) (string, error) {
+	dir := filepath.Join(s.Root, "temp.files")
+	tmp, err := os.CreateTemp(dir, "art-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp article: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()        //nolint:errcheck
+		os.Remove(tmpPath) //nolint:errcheck
+		return "", fmt.Errorf("create temp article: write: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return "", fmt.Errorf("create temp article: close: %w", err)
+	}
+	return tmpPath, nil
+}
+
+// LinkArticle creates a hard link from src to the group+seq article path.
+func (s *Spool) LinkArticle(src, group string, seq int) error {
+	if err := s.EnsureGroup(group); err != nil {
+		return err
+	}
+	dst := s.articlePath(group, seq)
+	if err := os.Link(src, dst); err != nil {
+		return fmt.Errorf("link article %s -> %s: %w", src, dst, err)
+	}
+	return nil
+}
+
+// RenameArticle moves src to the group+seq article path.
+func (s *Spool) RenameArticle(src, group string, seq int) error {
+	if err := s.EnsureGroup(group); err != nil {
+		return err
+	}
+	dst := s.articlePath(group, seq)
+	if err := os.Rename(src, dst); err != nil {
+		return fmt.Errorf("rename article %s -> %s: %w", src, dst, err)
 	}
 	return nil
 }

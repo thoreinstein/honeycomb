@@ -61,6 +61,16 @@ type Server struct {
 	conns map[net.Conn]struct{}
 
 	// Index state — guarded by mu.
+	//
+	// LOCKING STRATEGY:
+	// A global RWMutex (mu) protects all in-memory index state and
+	// monotonic sequence allocation. To avoid head-of-line blocking
+	// during filesystem writes, the server uses "Approach C" staged
+	// writes: articles are written to a global staging area
+	// (temp.files/) outside the lock, and then finalized into their
+	// destination groups using fast atomic operations (link/rename)
+	// under the write lock. This ensures that slow disk I/O does not
+	// serialize readers (ARTICLE/XHDR) against writers (POST).
 	groups map[string]*groupState // group name → state
 	// byMsgID tracks every (group, seq) copy of a Message-ID. A cross-
 	// posted article lives under multiple groups, and clients may select
@@ -124,6 +134,10 @@ func (s *Server) SpoolDir() string {
 func (s *Server) Start(ctx context.Context) error {
 	if err := os.MkdirAll(s.spool.Root, 0770); err != nil {
 		return fmt.Errorf("nntp start: ensure spool root: %w", err)
+	}
+	// Ensure staging area for Approach C staged writes.
+	if err := os.MkdirAll(filepath.Join(s.spool.Root, "temp.files"), 0770); err != nil {
+		return fmt.Errorf("nntp start: ensure temp dir: %w", err)
 	}
 
 	if err := s.reindex(); err != nil {
@@ -531,17 +545,11 @@ func (s *Server) groupSeqs(group string, from, to int) []int {
 // newsgroups. Either every group receives the copy or none do: if any
 // write fails, previously-written copies are rolled back before the
 // error is returned, and the in-memory index is left untouched.
-// Duplicate groups in the input are silently deduplicated (a client
-// that says "Newsgroups: a, a" gets a single copy in `a`).
 //
-// All target groups must already pass validateNewsgroupName; callers
-// are expected to validate before invoking so the error surface is
-// kept close to the protocol boundary.
-//
-// Returns one ArticleRef per distinct group, in input order. Returns
-// ErrDuplicateMessageID if the Message-ID is already indexed — the
-// check happens inside the write lock so concurrent POSTs with the
-// same Message-ID can't both succeed.
+// To avoid head-of-line blocking for concurrent readers, the actual
+// disk write happens to a staging area outside the global Server.mu
+// lock. Articles are then linked into their final positions using fast
+// atomic operations under a narrow lock.
 func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([]ArticleRef, error) {
 	if len(groups) == 0 {
 		return nil, fmt.Errorf("storeArticleMulti: no groups")
@@ -564,14 +572,18 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 		uniq = append(uniq, g)
 	}
 
+	// Phase 0: Stage the article write outside the global lock.
+	tmpPath, err := s.spool.CreateTempArticle(raw)
+	if err != nil {
+		return nil, fmt.Errorf("stage article: %w", err)
+	}
+	defer os.Remove(tmpPath) //nolint:errcheck
+
 	s.mu.Lock()
 
 	// Authoritative duplicate-Message-ID check: performed under the
 	// write lock so two concurrent POSTs with the same ID can't both
-	// pass a cheaper pre-check and both commit. An empty msgid is
-	// unreachable from handlePost (which 441s missing IDs), but the
-	// guard lets direct callers keep using the function without
-	// collapsing every test article onto the same sentinel.
+	// pass a cheaper pre-check and both commit.
 	if msgid != "" {
 		if _, dup := s.byMsgID[msgid]; dup {
 			s.mu.Unlock()
@@ -588,9 +600,6 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 		gs    *groupState
 	}
 	allocs := make([]allocation, 0, len(uniq))
-	// newGroups tracks groups we registered in s.groups during this
-	// call so rollback can remove them — a failed cross-post must not
-	// leave an empty secondary group visible to LIST.
 	newGroups := make([]string, 0)
 
 	rollbackGroups := func() {
@@ -614,22 +623,31 @@ func (s *Server) storeArticleMulti(groups []string, msgid string, raw []byte) ([
 		allocs = append(allocs, allocation{group: g, seq: gs.last + 1, gs: gs})
 	}
 
-	// Phase 2: write every copy. On failure, delete anything already
-	// on disk and any groups we tentatively registered, then bail.
-	written := make([]allocation, 0, len(allocs))
-	for _, a := range allocs {
-		if err := s.spool.WriteArticle(a.group, a.seq, raw); err != nil {
-			for _, w := range written {
-				if remErr := s.spool.RemoveArticle(w.group, w.seq); remErr != nil {
+	// Phase 2: finalize links. On failure, delete anything already
+	// linked and any groups we tentatively registered, then bail.
+	linked := make([]allocation, 0, len(allocs))
+	for i, a := range allocs {
+		var err error
+		if i == len(allocs)-1 {
+			// Last one: rename instead of link to save an I/O op and
+			// handle the temp file cleanup.
+			err = s.spool.RenameArticle(tmpPath, a.group, a.seq)
+		} else {
+			err = s.spool.LinkArticle(tmpPath, a.group, a.seq)
+		}
+
+		if err != nil {
+			for _, l := range linked {
+				if remErr := s.spool.RemoveArticle(l.group, l.seq); remErr != nil {
 					s.logger.Warn("nntp store: rollback remove failed",
-						"group", w.group, "seq", w.seq, "error", remErr)
+						"group", l.group, "seq", l.seq, "error", remErr)
 				}
 			}
 			rollbackGroups()
 			s.mu.Unlock()
-			return nil, fmt.Errorf("write %s:%d: %w", a.group, a.seq, err)
+			return nil, fmt.Errorf("finalize %s:%d: %w", a.group, a.seq, err)
 		}
-		written = append(written, a)
+		linked = append(linked, a)
 	}
 
 	// Phase 3: commit in-memory state. Now that every copy is on
