@@ -8,12 +8,15 @@ package server
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Spool describes the on-disk layout of the article store. It owns
@@ -99,28 +102,95 @@ func (s *Spool) CreateTempArticle(raw []byte) (string, error) {
 	return tmpPath, nil
 }
 
-// LinkArticle creates a hard link from src to the group+seq article path.
+// LinkArticle creates a hard link from src to the group+seq article
+// path. When the spool root and the group directory live on different
+// filesystems (e.g. an operator has mounted a separate volume under
+// the spool), os.Link fails with EXDEV. We fall back to an atomic copy
+// (temp+rename within the group dir) so Approach C still produces a
+// consistent article on disk — just at the cost of an extra read+write
+// in the rare cross-filesystem case.
 func (s *Spool) LinkArticle(src, group string, seq int) error {
 	if err := s.EnsureGroup(group); err != nil {
 		return err
 	}
 	dst := s.articlePath(group, seq)
-	if err := os.Link(src, dst); err != nil {
+	err := os.Link(src, dst)
+	if err == nil {
+		return nil
+	}
+	if !isCrossDeviceError(err) {
 		return fmt.Errorf("link article %s -> %s: %w", src, dst, err)
+	}
+	if copyErr := copyFileAtomic(src, dst); copyErr != nil {
+		return fmt.Errorf("link article %s -> %s (cross-device copy fallback): %w", src, dst, copyErr)
 	}
 	return nil
 }
 
-// RenameArticle moves src to the group+seq article path.
+// RenameArticle moves src to the group+seq article path. Falls back to
+// copy+remove if the rename crosses a filesystem boundary — see
+// LinkArticle for the rationale.
 func (s *Spool) RenameArticle(src, group string, seq int) error {
 	if err := s.EnsureGroup(group); err != nil {
 		return err
 	}
 	dst := s.articlePath(group, seq)
-	if err := os.Rename(src, dst); err != nil {
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	if !isCrossDeviceError(err) {
 		return fmt.Errorf("rename article %s -> %s: %w", src, dst, err)
 	}
+	if copyErr := copyFileAtomic(src, dst); copyErr != nil {
+		return fmt.Errorf("rename article %s -> %s (cross-device copy fallback): %w", src, dst, copyErr)
+	}
+	// Copy succeeded; remove the source so the caller's deferred
+	// cleanup has nothing to do. A remove failure is non-fatal — the
+	// article is at dst and the stray temp file will be cleaned up by
+	// the caller's os.Remove(tmpPath) deferral.
+	_ = os.Remove(src)
 	return nil
+}
+
+// copyFileAtomic writes src's contents to dst via a sibling temp file
+// and an atomic rename, matching the durability shape of WriteArticle
+// so a crash mid-copy can't leave a partial article at dst.
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open src: %w", err)
+	}
+	defer in.Close() //nolint:errcheck
+
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".article-copy-*")
+	if err != nil {
+		return fmt.Errorf("create temp: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()        //nolint:errcheck
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("copy bytes: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("close temp: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		os.Remove(tmpPath) //nolint:errcheck
+		return fmt.Errorf("rename into place: %w", err)
+	}
+	return nil
+}
+
+// isCrossDeviceError reports whether err signals a filesystem-boundary
+// crossing that os.Link / os.Rename refuses to span. syscall.EXDEV is
+// the POSIX signal; on Windows the distinction doesn't apply the same
+// way, but returning false there is safe — the non-cross-device error
+// path still surfaces the underlying failure to the caller.
+func isCrossDeviceError(err error) bool {
+	return errors.Is(err, syscall.EXDEV)
 }
 
 // ReadArticle reads the raw article bytes for a group+seq path.

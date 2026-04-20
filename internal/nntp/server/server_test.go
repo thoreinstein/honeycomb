@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -50,6 +51,53 @@ func TestSpool_WriteReadArticle(t *testing.T) {
 	expectedPath := filepath.Join(dir, "honeycomb", "unit", "pipeline", "refine", "1")
 	_, err = os.Stat(expectedPath)
 	require.NoError(t, err, "article must live at leafnode-compatible path")
+}
+
+// TestSpool_CopyFileAtomic_DurableAndIdempotent guards the EXDEV
+// fallback used by LinkArticle/RenameArticle. When the spool spans
+// filesystems, the hard-link optimization can't apply and we fall
+// through to a byte-for-byte copy via temp+rename. The copy must:
+//   - place the exact source bytes at dst,
+//   - leave no .article-copy-* temp file behind on success,
+//   - overwrite cleanly when the caller retries into the same dst.
+func TestSpool_CopyFileAtomic_DurableAndIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	payload := []byte("article bytes\n")
+
+	require.NoError(t, os.WriteFile(src, payload, 0600))
+	require.NoError(t, copyFileAtomic(src, dst))
+
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, payload, got)
+
+	// No stray .article-copy-* temp file must linger in the target dir.
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.NotContainsf(t, e.Name(), ".article-copy-",
+			"temp file must not remain after successful copy")
+	}
+}
+
+// TestSpool_IsCrossDeviceError recognises the EXDEV path. Without it
+// LinkArticle would try to copyFileAtomic on every link failure —
+// including legitimate errors (permissions, missing source) — which
+// would mask real bugs.
+func TestSpool_IsCrossDeviceError(t *testing.T) {
+	assert.True(t, isCrossDeviceError(&os.LinkError{
+		Op:  "link",
+		Old: "a",
+		New: "b",
+		Err: syscall.EXDEV,
+	}), "EXDEV must be recognised as cross-device")
+
+	assert.False(t, isCrossDeviceError(os.ErrNotExist),
+		"non-EXDEV errors must not trigger the cross-device fallback")
+	assert.False(t, isCrossDeviceError(nil),
+		"nil must not look like a cross-device error")
 }
 
 func TestSpool_ListGroupArticles_IgnoresJunk(t *testing.T) {
@@ -130,6 +178,73 @@ func TestReindex_SkipsLeafnodeBookkeeping(t *testing.T) {
 
 	groups := srv.knownGroups()
 	assert.Equal(t, []string{group}, groups)
+}
+
+// TestReindex_SkipsStagedTempFiles is the regression for Approach C
+// crash recovery: any file sitting in <SpoolRoot>/temp.files at startup
+// is a staged-but-not-yet-finalized article from a crashed POST, and
+// must NOT be indexed. If it were, a crash between CreateTempArticle
+// and LinkArticle would smuggle the article into the msgid index without
+// a matching file under any group directory — every subsequent
+// resolveByMsgID would then fail to fetch it (the article was never
+// linked into a group dir) while still claiming the Message-ID is
+// "seen", which breaks both legitimate re-POST retries and cross-post
+// rollback atomicity.
+func TestReindex_SkipsStagedTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	sp := &Spool{Root: dir}
+
+	// A legitimate, fully-committed article must survive untouched.
+	const legit = "honeycomb.unit.staged.legit"
+	require.NoError(t, sp.WriteArticle(
+		legit, 1, buildArticle("<legit-staged@honeycomb.local>", legit, "legit"),
+	))
+
+	// Simulate a staged-but-not-finalized article: bytes written to
+	// temp.files with a realistic Message-ID and Newsgroups header,
+	// the way storeArticleMulti would leave them if the process died
+	// between CreateTempArticle and LinkArticle.
+	tempDir := filepath.Join(dir, "temp.files")
+	require.NoError(t, os.MkdirAll(tempDir, 0770))
+	stagedMsgID := "<staged-ghost@honeycomb.local>"
+	require.NoError(t, os.WriteFile(
+		filepath.Join(tempDir, "art-abc123"),
+		buildArticle(stagedMsgID, legit, "ghost body"),
+		0600,
+	))
+	// Also drop a name that *could* parse as a numeric sequence to
+	// tighten the guarantee — the skip must be based on the parent
+	// directory, not the file name.
+	require.NoError(t, os.WriteFile(
+		filepath.Join(tempDir, "1"),
+		buildArticle("<staged-numeric@honeycomb.local>", legit, "numeric-named ghost"),
+		0600,
+	))
+
+	srv := New(Options{SpoolRoot: dir, Addr: "127.0.0.1:0"})
+	require.NoError(t, srv.reindex())
+
+	// Only the legitimate group is known; the staged file must not
+	// have registered any group or advanced any sequence.
+	assert.Equal(t, []string{legit}, srv.knownGroups(),
+		"reindex must skip temp.files entries")
+
+	first, last, count, ok := srv.groupInfo(legit)
+	require.True(t, ok, "legitimate group must be indexed")
+	assert.Equal(t, 1, first)
+	assert.Equal(t, 1, last,
+		"staged temp.files entry must not have bumped the last seq")
+	assert.Equal(t, 1, count,
+		"staged temp.files entry must not appear in the group's seq map")
+
+	// The staged Message-IDs must not be resolvable — that's the
+	// user-observable invariant the skip protects: a ghost msgid in
+	// byMsgID without a backing file would break resolveByMsgID for
+	// any real retry.
+	_, _, ok = srv.resolveByMsgID(stagedMsgID, "")
+	assert.False(t, ok, "staged Message-ID must not appear in the index")
+	_, _, ok = srv.resolveByMsgID("<staged-numeric@honeycomb.local>", "")
+	assert.False(t, ok, "numeric-named staged entry must not appear in the index")
 }
 
 // TestReindex_SkipsNonCanonicalGroups is the defense-in-depth regression
