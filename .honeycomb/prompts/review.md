@@ -83,7 +83,11 @@ One paragraph: what was implemented and your overall assessment.
 
 ### Verdict
 
-Use exactly one of these two footer forms:
+The footer is a required block with strict ordering. Emit, in order:
+
+1. The `VERDICT:` line — either `VERDICT: PASS` or `VERDICT: FAIL`.
+2. On FAIL only, the `CATEGORIES:` line (immediately below `VERDICT:`). On PASS, omit this line entirely — any `CATEGORIES:` line on a PASS is a protocol violation.
+3. The `### Deferred concerns` section (always present, described below).
 
 If overall verdict is PASS:
 
@@ -135,7 +139,7 @@ These examples illustrate the verdict, `CATEGORIES`, and `### Deferred concerns`
 
 ### Example 1: PASS with a deferred concern
 
-All five dimensions verify cleanly except Style, where a single un-wrapped error appears in a pass-through helper. The reviewer judges it acceptable to defer. The concern is reconciled, so the overall verdict is PASS and no `CATEGORIES` line appears.
+All five dimensions verify cleanly except Style, where a single unwrapped error appears in a pass-through helper. The reviewer judges it acceptable to defer. The concern is reconciled, so the overall verdict is PASS and no `CATEGORIES` line appears.
 
 Dimensions: Correctness `pass`, Security `pass`, Performance `pass`, Style `concern`, Test Coverage `pass`.
 
