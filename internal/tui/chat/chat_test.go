@@ -1022,21 +1022,6 @@ func TestNew_PromptMatchesLocaleCapability(t *testing.T) {
 	assert.Equal(t, want, got, "prompt should adapt to the active locale's UTF-8 support")
 }
 
-func TestView_HintFooterPresent(t *testing.T) {
-	style.Init()
-	m := New()
-	// Give the panel a realistic outer size; narrower than hintText so
-	// the truncation branch is also exercised indirectly (still contains
-	// the prefix).
-	m = m.SetSize(80, 20)
-	// Strip ANSI so we can assert on visible text without fighting color codes.
-	plain := ansi.Strip(m.View())
-	assert.Contains(t, plain, "tab: switch panel",
-		"hint footer should advertise the Tab keybinding with a size-agnostic label — the contextual next-target hint lives in the root statusbar")
-	assert.Contains(t, plain, "/run",
-		"hint footer should advertise the /run command")
-}
-
 func TestSetFocus_TogglesFocusedState(t *testing.T) {
 	style.Init()
 	m := New()
@@ -1085,39 +1070,6 @@ func TestSetFocus_AppliesBackgroundSecondary(t *testing.T) {
 	focusedAfterRefocus := m.textarea.Styles().Focused.Base
 	assert.Equal(t, wantHex, bgColorHex(focusedAfterRefocus),
 		"refocused textarea should restore BackgroundSecondary")
-}
-
-func TestHintText_LocaleFallback(t *testing.T) {
-	t.Run("UTF-8 locale uses middle dot", func(t *testing.T) {
-		t.Setenv("LC_ALL", "en_US.UTF-8")
-		t.Setenv("LC_CTYPE", "")
-		t.Setenv("LANG", "")
-		assert.Contains(t, hintText(), " · /run",
-			"UTF-8 locale should use middle-dot separator")
-	})
-	t.Run("POSIX locale falls back to ASCII period", func(t *testing.T) {
-		t.Setenv("LC_ALL", "POSIX")
-		t.Setenv("LC_CTYPE", "")
-		t.Setenv("LANG", "")
-		assert.NotContains(t, hintText(), "·",
-			"POSIX locale must not emit middle-dot")
-		assert.Contains(t, hintText(), " . /run",
-			"POSIX locale should use ASCII period separator")
-	})
-	t.Run("uses size-agnostic Tab label", func(t *testing.T) {
-		// Guard against regressing to a hardcoded enumeration of panels —
-		// the number of reachable panels depends on terminal size, so the
-		// chat footer stays non-committal and the root statusbar names the
-		// specific next target (via deriveHints).
-		t.Setenv("LC_ALL", "en_US.UTF-8")
-		t.Setenv("LC_CTYPE", "")
-		t.Setenv("LANG", "")
-		hint := hintText()
-		assert.Contains(t, hint, "tab: switch panel",
-			"hint text should advertise a size-agnostic Tab label")
-		assert.NotContains(t, hint, "chat/pipeline/events",
-			"hint text must not hardcode the three-panel cycle — that would lie on short terminals where events is hidden")
-	})
 }
 
 func TestDetectCodeLanguage_MultipleBlocks(t *testing.T) {

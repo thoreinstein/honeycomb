@@ -1429,8 +1429,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// operator input.
 		if msg.Event.Type == broker.EventGateStarted && msg.Event.GateMode == "manual" {
 			// Fallback to ASCII "->" on non-UTF-8 locales so the prompt
-			// stays legible — consistent with the chat hint footer's
-			// glyph handling (see chat.hintText).
+			// stays legible — consistent with the chat prompt's glyph
+			// handling (see chat.promptGlyph).
 			arrow := "→"
 			if !style.SupportsUTF8() {
 				arrow = "->"

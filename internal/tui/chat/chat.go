@@ -100,9 +100,16 @@ type Model struct {
 
 const (
 	separatorHeight = 1
-	textareaHeight  = 3
-	hintHeight      = 1
-	borderOverhead  = 2 // rounded border adds 1 row/col on each side
+	// textareaMinHeight is the resting height of the input field — one row
+	// so the chat viewport reclaims the vertical real estate the old 3-row
+	// default was consuming when the operator wasn't actively typing.
+	textareaMinHeight = 1
+	// textareaMaxHeight caps how tall the input can grow before it starts
+	// scrolling internally. Three rows is enough for short multi-line
+	// rationales (e.g. /changes with a couple of bullets) without eating
+	// back the viewport space we just freed up.
+	textareaMaxHeight = 3
+	borderOverhead    = 2 // rounded border adds 1 row/col on each side
 )
 
 // promptGlyph returns the leading prompt for the textarea. A bold, high-contrast
@@ -140,23 +147,6 @@ func spinnerByName(name string) spinner.Spinner {
 	}
 }
 
-// hintText returns the persistent command-discovery footer shown at the bottom
-// of the chat panel. The middle-dot separator falls back to ASCII "." on
-// non-UTF-8 locales, symmetric with promptGlyph's fallback so the whole
-// bottom row stays legible under minimal locales.
-//
-// The Tab wording stays non-committal ("switch panel") because the number of
-// reachable panels depends on terminal size — the events panel drops out
-// below minEventsSplitHeight. The root model's contextual statusbar hint
-// (deriveHints) names the specific next target.
-func hintText() string {
-	sep := " · "
-	if !style.SupportsUTF8() {
-		sep = " . "
-	}
-	return "tab: switch panel" + sep + "/run <ticket>" + sep + "/pipeline" + sep + "/history" + sep + "/approve [text]" + sep + "/changes <text>" + sep + "ctrl+l logs" + sep + "ctrl+s status" + sep + "ctrl+y history"
-}
-
 // New creates a new chat Model with a focused textarea and empty viewport.
 func New() Model {
 	ta := textarea.New()
@@ -164,7 +154,7 @@ func New() Model {
 	ta.Placeholder = "Type a message..."
 	ta.CharLimit = 0
 	ta.ShowLineNumbers = false
-	ta.SetHeight(textareaHeight)
+	ta.SetHeight(textareaMinHeight)
 
 	// Style the prompt bold + primary in both states so the chevron remains
 	// a clear anchor when focus toggles to the pipeline panel. The textarea
@@ -240,10 +230,14 @@ func (m *Model) hasLoadingMessage() bool {
 // width/height describe the full outer panel (including rounded border). The
 // panel layout from top to bottom is:
 //
-//	border (1) · viewport · separator (1) · textarea (textareaHeight) ·
-//	  hint footer (1) · border (1)
+//	border (1) · viewport · separator (1) · textarea (1..textareaMaxHeight) ·
+//	  border (1)
 //
-// The viewport absorbs whatever vertical space is left after the fixed rows.
+// The textarea's height is dynamic: it rests at textareaMinHeight and grows
+// one row at a time — up to textareaMaxHeight — as the operator types a
+// multi-line message, then scrolls internally beyond the cap so the viewport
+// can't be squeezed indefinitely. The viewport absorbs whatever vertical
+// space is left after the fixed rows and the current textarea height.
 func (m Model) SetSize(width, height int) Model {
 	m.width = width
 	m.height = height
@@ -257,7 +251,9 @@ func (m Model) SetSize(width, height int) Model {
 		innerHeight = 1
 	}
 
-	viewportHeight := innerHeight - separatorHeight - textareaHeight - hintHeight
+	taHeight := m.textareaDynamicHeight()
+
+	viewportHeight := innerHeight - separatorHeight - taHeight
 	if viewportHeight < 0 {
 		viewportHeight = 0
 	}
@@ -265,12 +261,28 @@ func (m Model) SetSize(width, height int) Model {
 	m.viewport.SetWidth(innerWidth)
 	m.viewport.SetHeight(viewportHeight)
 	m.textarea.SetWidth(innerWidth)
-	m.textarea.SetHeight(textareaHeight)
+	m.textarea.SetHeight(taHeight)
 	m.renderer.SetWidth(innerWidth)
 	m.vpWidth = innerWidth
 
 	m.renderMessages()
 	return m
+}
+
+// textareaDynamicHeight returns the current desired height for the textarea,
+// clamped between textareaMinHeight and textareaMaxHeight. The textarea's
+// LineCount tracks logical (newline-delimited) lines, which is what drives
+// growth here — beyond the cap, the textarea scrolls its own content so the
+// viewport stays stable.
+func (m Model) textareaDynamicHeight() int {
+	lines := m.textarea.LineCount()
+	if lines < textareaMinHeight {
+		return textareaMinHeight
+	}
+	if lines > textareaMaxHeight {
+		return textareaMaxHeight
+	}
+	return lines
 }
 
 // AddMessage appends a message to the history, re-renders the viewport, and
@@ -587,23 +599,20 @@ func (m *Model) applyPanelFocusStyles(focused bool) {
 func (m Model) Focused() bool { return m.focused }
 
 // View renders the full chat UI inside a bordered panel. The layout stacks
-// the viewport, a separator, the textarea, and a persistent command hint so
-// users never need to remember slash commands.
+// the viewport, a separator, and the textarea. The previous slash-command
+// hint footer was removed to recover vertical real estate — the root TUI's
+// statusbar carries the contextual keybinding hints instead.
 func (m Model) View() string {
 	innerWidth := m.width - borderOverhead
 	if innerWidth < 1 {
 		innerWidth = 1
 	}
 	separator := style.SeparatorStyle.Render(strings.Repeat("─", innerWidth))
-	hint := style.SystemStyle.
-		Width(innerWidth).
-		Render(ansiTrimToWidth(hintText(), innerWidth))
 
 	body := strings.Join([]string{
 		m.viewport.View(),
 		separator,
 		m.textarea.View(),
-		hint,
 	}, "\n")
 
 	border := style.PanelBorderStyle
@@ -631,24 +640,4 @@ func (m Model) View() string {
 		BorderLeft(true).
 		BorderRight(true).
 		Render(body)
-}
-
-// ansiTrimToWidth returns s truncated to at most w columns. Used so the hint
-// line never overflows the panel on narrow terminals.
-func ansiTrimToWidth(s string, w int) string {
-	if w <= 0 {
-		return ""
-	}
-	if lipgloss.Width(s) <= w {
-		return s
-	}
-	// lipgloss.Width works with runes, not bytes, so walk runes.
-	runes := []rune(s)
-	for i := len(runes); i > 0; i-- {
-		candidate := string(runes[:i])
-		if lipgloss.Width(candidate) <= w {
-			return candidate
-		}
-	}
-	return ""
 }
