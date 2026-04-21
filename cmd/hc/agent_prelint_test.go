@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -53,8 +54,25 @@ func writeGoMod(t *testing.T, dir string) {
 // shCommand returns an exec.Cmd running a /bin/sh -c script. Used by the
 // lint-command stub to simulate golangci-lint's observable behavior:
 // exit code (distinguishing pass from fail) and stdout+stderr output.
+//
+// Matches the pattern used elsewhere in cmd/hc's test suite
+// (installFakeGemini in agent_verbose_test.go): these stubs are
+// POSIX-only and tests that rely on them must skip on Windows rather
+// than fail. Any caller of this helper must first call
+// skipIfNoPOSIXShell(t) so the suite stays green on Windows runners.
 func shCommand(ctx context.Context, script string) *exec.Cmd {
 	return exec.CommandContext(ctx, "/bin/sh", "-c", script)
+}
+
+// skipIfNoPOSIXShell marks the current test as skipped on Windows, where
+// /bin/sh is not available. Tests that drive preLintReview through a
+// shell-based stub (anything via shCommand) must call this so `go test
+// ./...` on a Windows runner skips them cleanly instead of failing.
+func skipIfNoPOSIXShell(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script lint stub is POSIX-only; Windows doesn't ship /bin/sh")
+	}
 }
 
 func TestPreLintReview_NoGoMod_ReturnsEmpty(t *testing.T) {
@@ -64,6 +82,7 @@ func TestPreLintReview_NoGoMod_ReturnsEmpty(t *testing.T) {
 }
 
 func TestPreLintReview_CleanRun_ReportsPass(t *testing.T) {
+	skipIfNoPOSIXShell(t)
 	dir := t.TempDir()
 	writeGoMod(t, dir)
 	t.Chdir(dir)
@@ -78,6 +97,7 @@ func TestPreLintReview_CleanRun_ReportsPass(t *testing.T) {
 }
 
 func TestPreLintReview_Findings_ReportsFail(t *testing.T) {
+	skipIfNoPOSIXShell(t)
 	dir := t.TempDir()
 	writeGoMod(t, dir)
 	t.Chdir(dir)
@@ -114,6 +134,7 @@ func TestPreLintReview_BinaryMissing_ReportsUnavailable(t *testing.T) {
 }
 
 func TestPreLintReview_Timeout_ReportsTimeout(t *testing.T) {
+	skipIfNoPOSIXShell(t)
 	dir := t.TempDir()
 	writeGoMod(t, dir)
 	t.Chdir(dir)
@@ -132,6 +153,7 @@ func TestPreLintReview_Timeout_ReportsTimeout(t *testing.T) {
 }
 
 func TestPreLintReview_LargeOutput_Truncated(t *testing.T) {
+	skipIfNoPOSIXShell(t)
 	dir := t.TempDir()
 	writeGoMod(t, dir)
 	t.Chdir(dir)
@@ -157,6 +179,7 @@ func TestPreLintReview_LargeOutput_Truncated(t *testing.T) {
 }
 
 func TestPreLintReview_ParentCanceled_ReportsCanceled(t *testing.T) {
+	skipIfNoPOSIXShell(t)
 	dir := t.TempDir()
 	writeGoMod(t, dir)
 	t.Chdir(dir)

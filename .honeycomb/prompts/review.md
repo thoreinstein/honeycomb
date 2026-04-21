@@ -78,8 +78,8 @@ One paragraph: what was implemented and your overall assessment.
 
 ### Lint Results
 - Command: `golangci-lint run ./...` (copy from the `## Pre-Lint Results` section of your input; or write "Skipped — non-Go project" if that section was absent)
-- Status: pass|fail|unavailable|timeout|skipped (copy verbatim from the `## Pre-Lint Results` section)
-- Findings: [verbatim linter output from the `## Pre-Lint Results` section, or "No issues." on a clean run. If skipped, state the reason — e.g., "Non-Go project (no `go.mod` in worktree)".]
+- Status: pass|fail|unavailable|timeout|canceled|skipped (copy verbatim from the `## Pre-Lint Results` section)
+- Findings: [verbatim linter output from the `## Pre-Lint Results` section, or "No issues." on a clean run. If the status is skipped / unavailable / timeout / canceled, state the reason from the Pre-Lint Findings — e.g., "Non-Go project (no `go.mod` in worktree)".]
 
 ### Verdict
 
