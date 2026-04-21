@@ -70,13 +70,23 @@ func (m *Manager) Events() <-chan Event {
 }
 
 // Start spawns a named subprocess. Returns error if the name is already
-// in use or the process fails to start. The subprocess inherits the
-// broker's stdout/stderr.
+// in use, dir is empty, or the process fails to start. The subprocess
+// inherits the broker's stdout/stderr.
+//
+// dir is required (non-empty): every managed process must launch in an
+// explicit, intended working directory. Permitting "" would silently
+// default to the broker's cwd, which is how stages have historically
+// corrupted the user's workspace. Callers pass a per-task worktree
+// path, the repo root, or "." — never "".
 //
 // Context cancellation triggers a graceful Stop (SIGTERM), matching the
 // substrate pattern. The child is NOT started via CommandContext (which
 // would SIGKILL on cancel) — instead a goroutine watches ctx.Done().
 func (m *Manager) Start(ctx context.Context, name string, env []string, dir string, cmd string, args ...string) error {
+	if dir == "" {
+		return fmt.Errorf("start process %q: dir is required", name)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -94,9 +104,7 @@ func (m *Manager) Start(ctx context.Context, name string, env []string, dir stri
 		c.Stdout = os.Stdout
 		c.Stderr = os.Stderr
 	}
-	if dir != "" {
-		c.Dir = dir
-	}
+	c.Dir = dir
 	if len(env) > 0 {
 		c.Env = append(os.Environ(), env...)
 	}
