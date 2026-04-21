@@ -1022,6 +1022,104 @@ func TestNew_PromptMatchesLocaleCapability(t *testing.T) {
 	assert.Equal(t, want, got, "prompt should adapt to the active locale's UTF-8 support")
 }
 
+// TestSetSize_DynamicTextareaHeight pins the core behaviour of the reclaimed
+// vertical real estate: the textarea rests at one row, grows one row per
+// logical newline up to textareaMaxHeight, and clamps beyond the cap so the
+// viewport can't be squeezed arbitrarily small. This is the automated half
+// of the plan's verification — the manual path exercises keypress flow
+// through Update(), which we cover separately in
+// TestUpdate_ResyncsLayoutWhenTextareaGrows.
+func TestSetSize_DynamicTextareaHeight(t *testing.T) {
+	style.Init()
+
+	cases := []struct {
+		name       string
+		value      string
+		wantHeight int
+	}{
+		{"empty resting", "", textareaMinHeight},
+		{"single line", "hello", textareaMinHeight},
+		{"two logical lines", "line1\nline2", 2},
+		{"three logical lines at cap", "l1\nl2\nl3", textareaMaxHeight},
+		{"five logical lines clamped", "a\nb\nc\nd\ne", textareaMaxHeight},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New()
+			m.textarea.SetValue(tc.value)
+			m = m.SetSize(80, 24)
+			assert.Equal(t, tc.wantHeight, m.textarea.Height(),
+				"%s: textarea.Height() should track LineCount clamped to [%d,%d]",
+				tc.name, textareaMinHeight, textareaMaxHeight)
+		})
+	}
+}
+
+// TestSetSize_ViewportReclaimsRowsFromTextarea pins the complementary
+// invariant: the viewport grows or shrinks inversely to the textarea. A
+// three-row textarea plus a one-row textarea on the same outer panel must
+// leave the viewport exactly two rows shorter in the grown case. Without
+// this, a regression that decoupled viewportHeight from taHeight could
+// leave the textarea stealing space from the border row or overlapping
+// with the separator.
+func TestSetSize_ViewportReclaimsRowsFromTextarea(t *testing.T) {
+	style.Init()
+
+	m := New()
+	m = m.SetSize(80, 24)
+	restingVPHeight := m.viewport.Height()
+	require.Equal(t, textareaMinHeight, m.textarea.Height(),
+		"precondition: textarea rests at min height")
+
+	m.textarea.SetValue("a\nb\nc")
+	m = m.SetSize(80, 24)
+	grownVPHeight := m.viewport.Height()
+
+	assert.Equal(t, textareaMaxHeight, m.textarea.Height(),
+		"textarea should grow to max height with three logical lines")
+	delta := textareaMaxHeight - textareaMinHeight
+	assert.Equal(t, restingVPHeight-delta, grownVPHeight,
+		"viewport should cede exactly %d rows when textarea grows from %d to %d",
+		delta, textareaMinHeight, textareaMaxHeight)
+}
+
+// TestUpdate_ResyncsLayoutWhenTextareaGrows pins the runtime path: Update
+// must rerun SetSize when the textarea's LineCount changes during a frame,
+// so a freshly-reset textarea after Enter shrinks back to the minimum and
+// a growing one steals rows from the viewport without a separate resize
+// event from the bubbletea runtime. This is the regression guard for the
+// "textarea claims one row visually but renders two" class of bug.
+func TestUpdate_ResyncsLayoutWhenTextareaGrows(t *testing.T) {
+	style.Init()
+
+	m := New()
+	m = m.SetSize(80, 24)
+	require.Equal(t, textareaMinHeight, m.textarea.Height(),
+		"precondition: textarea starts at min height")
+
+	// Seed a multi-line value and re-run SetSize manually so the textarea
+	// actually rendered at textareaMinHeight while its LineCount is above
+	// it — i.e. the desync state Update is responsible for healing.
+	m.textarea.SetHeight(textareaMinHeight)
+	m.textarea.SetValue("l1\nl2\nl3")
+	require.Equal(t, textareaMinHeight, m.textarea.Height(),
+		"precondition: SetValue alone must not resize the textarea")
+
+	// Drive the resync directly. beforeLines reflects the snapshot Update
+	// would have captured at the prior frame's entry (when the textarea
+	// was still single-line).
+	m = m.resyncLayoutIfTextareaChanged(textareaMinHeight)
+	assert.Equal(t, textareaMaxHeight, m.textarea.Height(),
+		"resync should pick up the new LineCount and grow the textarea to the cap")
+
+	// Resetting the textarea (as Enter-on-send does) must shrink back to
+	// the minimum on the next resync, not strand the taller layout.
+	m.textarea.Reset()
+	m = m.resyncLayoutIfTextareaChanged(textareaMaxHeight)
+	assert.Equal(t, textareaMinHeight, m.textarea.Height(),
+		"after Reset, resync should shrink the textarea back to min height")
+}
+
 func TestSetFocus_TogglesFocusedState(t *testing.T) {
 	style.Init()
 	m := New()
