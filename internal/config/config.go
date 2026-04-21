@@ -37,12 +37,20 @@ type Config struct {
 // (leaf.node/, message.id/, interesting.groups/, …) and the seeded
 // groupinfo file are no longer created; they were artefacts of the
 // external daemon and the in-process server doesn't need them.
+//
+// The gocache/ and gomodcache/ subdirectories hold the Go build and
+// module caches for agent-spawned processes. The broker pins GOCACHE
+// and GOMODCACHE to these paths so stage processes never scribble a
+// .gocache/ into the task's worktree — the worktree must stay clean so
+// `git status` reflects only intentional code changes.
 func (c *Config) EnsureDataDirs() error {
 	dirs := []string{
 		c.DataDir,
 		filepath.Join(c.DataDir, "leafnode"),
 		filepath.Join(c.DataDir, "leafnode", "spool"),
 		filepath.Join(c.DataDir, "dolt", "data"),
+		filepath.Join(c.DataDir, "gocache"),
+		filepath.Join(c.DataDir, "gomodcache"),
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0700); err != nil {

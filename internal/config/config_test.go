@@ -90,6 +90,8 @@ func TestEnsureDataDirs(t *testing.T) {
 		filepath.Join(dir, "leafnode"),
 		filepath.Join(dir, "leafnode", "spool"),
 		filepath.Join(dir, "dolt", "data"),
+		filepath.Join(dir, "gocache"),
+		filepath.Join(dir, "gomodcache"),
 	}
 	for _, d := range expectedDirs {
 		assert.DirExists(t, d, "expected dir %s", d)

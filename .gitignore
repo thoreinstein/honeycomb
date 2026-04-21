@@ -9,5 +9,11 @@
 # Worktrees
 .worktrees/
 
+# Stray Go build/module caches accidentally written into the workspace.
+# The broker points GOCACHE/GOMODCACHE at ~/.honeycomb/{gocache,gomodcache},
+# but this is a defensive gate against misconfiguration or tools that ignore
+# those env vars and fall back to a cwd-local `.gocache/`.
+.gocache/
+
 # Go binary
 /hc
