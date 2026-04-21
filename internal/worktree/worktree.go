@@ -55,6 +55,15 @@ func (m *Manager) BaseDir() string {
 	return m.baseDir
 }
 
+// RepoRoot returns the absolute path to the repository root that the manager
+// was configured with. This is the safe "non-isolated" working directory for
+// stages that do not use a per-task worktree — handing it to the process
+// manager guarantees child processes launch with an explicit, intended dir
+// rather than inheriting the broker's cwd.
+func (m *Manager) RepoRoot() string {
+	return m.repoRoot
+}
+
 // Create creates a new worktree on a new branch.
 // Returns the absolute path to the worktree directory.
 func (m *Manager) Create(ctx context.Context, branch string) (string, error) {
