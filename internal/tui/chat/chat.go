@@ -285,6 +285,35 @@ func (m Model) textareaDynamicHeight() int {
 	return lines
 }
 
+// resyncLayoutIfTextareaChanged re-runs SetSize when the textarea's line
+// count has moved relative to beforeLines, so the dynamic taHeight picked
+// by textareaDynamicHeight can reclaim or release viewport rows as the
+// operator types. Callers snapshot LineCount at the top of Update and
+// hand it back here before returning. A no-op when the Model hasn't been
+// sized yet (width/height zero) so tests that skip SetSize don't trip
+// the resize path.
+//
+// The viewport's bottom-pinning is preserved across the resize: if the
+// operator was already at the bottom (reading the latest message or
+// their own loading placeholder), we scroll back to bottom after resizing
+// so growth of the textarea doesn't stealthily scroll older rows into
+// view. If they were scrolled up reading history, the resize leaves them
+// where they were — same invariant the spinner-tick path enforces.
+func (m Model) resyncLayoutIfTextareaChanged(beforeLines int) Model {
+	if m.textarea.LineCount() == beforeLines {
+		return m
+	}
+	if m.width <= 0 || m.height <= 0 {
+		return m
+	}
+	wasAtBottom := m.viewport.AtBottom()
+	m = m.SetSize(m.width, m.height)
+	if wasAtBottom {
+		m.viewport.GotoBottom()
+	}
+	return m
+}
+
 // AddMessage appends a message to the history, re-renders the viewport, and
 // scrolls to the bottom so the newest message is visible.
 func (m Model) AddMessage(msg Message) Model {
@@ -431,7 +460,14 @@ func (m Model) Init() tea.Cmd {
 // Update handles incoming messages. On Enter, if the textarea is non-empty the
 // content is added as a user message and the textarea is reset. All other
 // messages are delegated to the textarea and viewport.
+//
+// The textarea's line count is snapshotted at entry so every exit path can
+// resync the dynamic layout when typing (or Reset on send) changes how many
+// rows the input needs. Without that, a new newline would leave the textarea
+// claiming one visual row while rendering two, stealing the bottom of the
+// viewport.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
+	beforeLines := m.textarea.LineCount()
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
@@ -440,6 +476,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		// while at least one message is still rendering as loading. When the
 		// last loading placeholder is replaced (via ReplaceMessageAt), the
 		// returned command is nil and the tick loop terminates naturally.
+		//
+		// Spinner ticks never touch the textarea, so the dynamic-height
+		// resync is a no-op here — skipping it keeps the tick hot path
+		// allocation-free.
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		if m.hasLoadingMessage() {
@@ -476,13 +516,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 						m = m.AddMessage(Message{
 							Role: "system", Content: "usage: /run <ticket-id>", Time: time.Now(),
 						})
-						return m, nil
+						return m.resyncLayoutIfTextareaChanged(beforeLines), nil
 					}
-					return m, func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
+					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
 				case "/pipeline":
-					return m, func() tea.Msg { return PipelineCommandMsg{} }
+					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return PipelineCommandMsg{} }
 				case "/history":
-					return m, func() tea.Msg { return HistoryCommandMsg{} }
+					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return HistoryCommandMsg{} }
 				case "/changes":
 					// The feedback body must carry some content — an empty
 					// rejection would give the retry agent nothing to act on.
@@ -494,9 +534,9 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 						m = m.AddMessage(Message{
 							Role: "system", Content: "usage: /changes <feedback text>", Time: time.Now(),
 						})
-						return m, nil
+						return m.resyncLayoutIfTextareaChanged(beforeLines), nil
 					}
-					return m, func() tea.Msg { return ChangesCommandMsg{Feedback: feedback} }
+					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return ChangesCommandMsg{Feedback: feedback} }
 				case "/approve":
 					// Rationale is optional — operators who just want to
 					// approve (the legacy `a` key behaviour) should be able
@@ -504,13 +544,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					// "/approve " pre-fill case to an empty rationale so
 					// `a` + Enter remains a two-keystroke approval.
 					rationale := strings.TrimSpace(strings.TrimPrefix(input, "/approve"))
-					return m, func() tea.Msg { return ApproveCommandMsg{Rationale: rationale} }
+					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return ApproveCommandMsg{Rationale: rationale} }
 				default:
 					m = m.AddMessage(Message{
 						Role: "system", Content: "unknown command: " + parts[0], Time: time.Now(),
 					})
 				}
-				return m, nil
+				return m.resyncLayoutIfTextareaChanged(beforeLines), nil
 			}
 
 			// Normal message — emit to coordinator.
@@ -519,7 +559,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			history := buildChatHistory(m.messages, 20)
 			m = m.AddMessage(Message{Role: "user", Content: input, Time: time.Now()})
 			m.textarea.Reset()
-			return m, func() tea.Msg {
+			return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg {
 				return ChatRequestMsg{Input: input, History: history}
 			}
 		}
@@ -533,6 +573,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	m.viewport, vpCmd = m.viewport.Update(msg)
 	cmds = append(cmds, vpCmd)
 
+	m = m.resyncLayoutIfTextareaChanged(beforeLines)
 	return m, tea.Batch(cmds...)
 }
 
