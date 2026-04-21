@@ -1083,13 +1083,18 @@ func TestSetSize_ViewportReclaimsRowsFromTextarea(t *testing.T) {
 		delta, textareaMinHeight, textareaMaxHeight)
 }
 
-// TestUpdate_ResyncsLayoutWhenTextareaGrows pins the runtime path: Update
-// must rerun SetSize when the textarea's LineCount changes during a frame,
-// so a freshly-reset textarea after Enter shrinks back to the minimum and
-// a growing one steals rows from the viewport without a separate resize
-// event from the bubbletea runtime. This is the regression guard for the
-// "textarea claims one row visually but renders two" class of bug.
-func TestUpdate_ResyncsLayoutWhenTextareaGrows(t *testing.T) {
+// TestResyncLayoutIfTextareaChanged_GrowAndShrink directly exercises the
+// resync helper to pin the height math: when the clamped desired height
+// moves (e.g. 1→3 on growth, 3→1 on Reset) the textarea picks up the new
+// size on the next resync call. This guards against refactors that
+// decouple textarea.Height() from textareaDynamicHeight() or forget to
+// call resync after Reset.
+//
+// (Originally named TestUpdate_ResyncsLayoutWhenTextareaGrows, but that
+// name misrepresented what it covers — this test only exercises the
+// helper directly. Update-driven coverage lives in
+// TestUpdate_ResyncShrinksTextareaOnEnterSend below.)
+func TestResyncLayoutIfTextareaChanged_GrowAndShrink(t *testing.T) {
 	style.Init()
 
 	m := New()
@@ -1099,18 +1104,18 @@ func TestUpdate_ResyncsLayoutWhenTextareaGrows(t *testing.T) {
 
 	// Seed a multi-line value and re-run SetSize manually so the textarea
 	// actually rendered at textareaMinHeight while its LineCount is above
-	// it — i.e. the desync state Update is responsible for healing.
+	// it — i.e. the desync state the resync is responsible for healing.
 	m.textarea.SetHeight(textareaMinHeight)
 	m.textarea.SetValue("l1\nl2\nl3")
 	require.Equal(t, textareaMinHeight, m.textarea.Height(),
 		"precondition: SetValue alone must not resize the textarea")
 
-	// Drive the resync directly. beforeLines reflects the snapshot Update
-	// would have captured at the prior frame's entry (when the textarea
-	// was still single-line).
+	// Drive the resync directly. beforeHeight reflects the clamped snapshot
+	// Update would have captured at the prior frame's entry (when the
+	// textarea was still single-line).
 	m = m.resyncLayoutIfTextareaChanged(textareaMinHeight)
 	assert.Equal(t, textareaMaxHeight, m.textarea.Height(),
-		"resync should pick up the new LineCount and grow the textarea to the cap")
+		"resync should pick up the new clamped height and grow the textarea to the cap")
 
 	// Resetting the textarea (as Enter-on-send does) must shrink back to
 	// the minimum on the next resync, not strand the taller layout.
@@ -1118,6 +1123,61 @@ func TestUpdate_ResyncsLayoutWhenTextareaGrows(t *testing.T) {
 	m = m.resyncLayoutIfTextareaChanged(textareaMaxHeight)
 	assert.Equal(t, textareaMinHeight, m.textarea.Height(),
 		"after Reset, resync should shrink the textarea back to min height")
+}
+
+// TestResyncLayoutIfTextareaChanged_AboveCapIsNoop pins the Copilot-flagged
+// invariant: going from 4 logical lines to 5 (both clamped to
+// textareaMaxHeight) must NOT trigger a SetSize cycle. The previous
+// implementation compared raw LineCount and would rerun SetSize +
+// renderMessages on every newline past the cap, even though neither the
+// textarea height nor the viewport height actually changes. Comparing
+// clamped heights instead closes that loophole.
+func TestResyncLayoutIfTextareaChanged_AboveCapIsNoop(t *testing.T) {
+	style.Init()
+
+	m := New()
+	m = m.SetSize(80, 24)
+	m.textarea.SetValue("l1\nl2\nl3\nl4") // 4 lines → clamped to textareaMaxHeight
+	m = m.SetSize(80, 24)
+	require.Equal(t, textareaMaxHeight, m.textarea.Height(),
+		"precondition: textarea is clamped at max height")
+	vpHeightAtCap := m.viewport.Height()
+
+	// Adding a fifth logical line keeps the clamped height at max; the
+	// viewport must not churn.
+	m.textarea.SetValue("l1\nl2\nl3\nl4\nl5")
+	m = m.resyncLayoutIfTextareaChanged(textareaMaxHeight)
+	assert.Equal(t, textareaMaxHeight, m.textarea.Height(),
+		"textarea stays at cap when growing past max")
+	assert.Equal(t, vpHeightAtCap, m.viewport.Height(),
+		"viewport height must not change when clamped height is unchanged — avoids pointless SetSize/renderMessages cycles on every keystroke past the cap")
+}
+
+// TestUpdate_ResyncShrinksTextareaOnEnterSend drives the real Update
+// path with an Enter keypress to verify the grown→reset transition flows
+// through the production code — not just the helper. A multi-line
+// textarea sends its content on Enter (Reset is called internally) and
+// Update's deferred resync must shrink the textarea back to min height
+// before returning. Without this, a user who sends a multi-line message
+// would see the input stay tall with no content in it.
+func TestUpdate_ResyncShrinksTextareaOnEnterSend(t *testing.T) {
+	style.Init()
+
+	m := New()
+	m = m.SetSize(80, 24)
+	// Seed a multi-line value and call SetSize so the textarea is
+	// actually rendered at max height, matching the state an operator
+	// would see after typing three lines.
+	m.textarea.SetValue("first\nsecond\nthird")
+	m = m.SetSize(80, 24)
+	require.Equal(t, textareaMaxHeight, m.textarea.Height(),
+		"precondition: textarea is at max height before Enter")
+
+	// Enter through Update triggers the send branch — the content is
+	// emitted as a user message and the textarea is Reset internally.
+	updated, _ := m.Update(enterKey())
+	assert.Equal(t, textareaMinHeight, updated.textarea.Height(),
+		"Update must resync the textarea back to min height after Enter-on-send Reset; otherwise the input stays visually tall with no content in it")
 }
 
 func TestSetFocus_TogglesFocusedState(t *testing.T) {

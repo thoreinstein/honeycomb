@@ -285,13 +285,20 @@ func (m Model) textareaDynamicHeight() int {
 	return lines
 }
 
-// resyncLayoutIfTextareaChanged re-runs SetSize when the textarea's line
-// count has moved relative to beforeLines, so the dynamic taHeight picked
-// by textareaDynamicHeight can reclaim or release viewport rows as the
-// operator types. Callers snapshot LineCount at the top of Update and
-// hand it back here before returning. A no-op when the Model hasn't been
-// sized yet (width/height zero) so tests that skip SetSize don't trip
-// the resize path.
+// resyncLayoutIfTextareaChanged re-runs SetSize when the textarea's
+// desired (clamped) height has moved relative to beforeHeight, so the
+// dynamic taHeight picked by textareaDynamicHeight can reclaim or release
+// viewport rows as the operator types. Callers snapshot the clamped
+// height via textareaDynamicHeight() at the top of Update and hand it
+// back here before returning. A no-op when the Model hasn't been sized
+// yet (width/height zero) so tests that skip SetSize don't trip the
+// resize path.
+//
+// Comparing the clamped height — rather than the raw LineCount — means
+// growth past textareaMaxHeight (e.g. 3→4→5 lines, all mapping to the
+// cap of 3 rows) doesn't trigger a SetSize + renderMessages cycle. The
+// textarea scrolls internally past the cap and the viewport stays
+// stable, so there's no visible layout change to pay for.
 //
 // The viewport's bottom-pinning is preserved across the resize: if the
 // operator was already at the bottom (reading the latest message or
@@ -299,8 +306,8 @@ func (m Model) textareaDynamicHeight() int {
 // so growth of the textarea doesn't stealthily scroll older rows into
 // view. If they were scrolled up reading history, the resize leaves them
 // where they were — same invariant the spinner-tick path enforces.
-func (m Model) resyncLayoutIfTextareaChanged(beforeLines int) Model {
-	if m.textarea.LineCount() == beforeLines {
+func (m Model) resyncLayoutIfTextareaChanged(beforeHeight int) Model {
+	if m.textareaDynamicHeight() == beforeHeight {
 		return m
 	}
 	if m.width <= 0 || m.height <= 0 {
@@ -461,13 +468,15 @@ func (m Model) Init() tea.Cmd {
 // content is added as a user message and the textarea is reset. All other
 // messages are delegated to the textarea and viewport.
 //
-// The textarea's line count is snapshotted at entry so every exit path can
-// resync the dynamic layout when typing (or Reset on send) changes how many
-// rows the input needs. Without that, a new newline would leave the textarea
-// claiming one visual row while rendering two, stealing the bottom of the
-// viewport.
+// The textarea's desired (clamped) height is snapshotted at entry so every
+// exit path can resync the dynamic layout when typing (or Reset on send)
+// changes how many rows the input needs. Without that, a new newline would
+// leave the textarea claiming one visual row while rendering two, stealing
+// the bottom of the viewport. Snapshotting the clamped height rather than
+// the raw LineCount means typing past textareaMaxHeight is a no-op —
+// no pointless resize for content the textarea will scroll internally.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
-	beforeLines := m.textarea.LineCount()
+	beforeHeight := m.textareaDynamicHeight()
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
@@ -478,8 +487,12 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		// returned command is nil and the tick loop terminates naturally.
 		//
 		// Spinner ticks never touch the textarea, so the dynamic-height
-		// resync is a no-op here — skipping it keeps the tick hot path
-		// allocation-free.
+		// resync is a no-op here — skipping it avoids the extra SetSize
+		// + renderMessages work that would otherwise run on every tick.
+		// (renderMessages still fires in the loading branch below to
+		// refresh the spinner glyph, but that's unavoidable — the
+		// unnecessary work we're avoiding is a *second* renderMessages
+		// inside the skipped resync.)
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		if m.hasLoadingMessage() {
@@ -516,13 +529,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 						m = m.AddMessage(Message{
 							Role: "system", Content: "usage: /run <ticket-id>", Time: time.Now(),
 						})
-						return m.resyncLayoutIfTextareaChanged(beforeLines), nil
+						return m.resyncLayoutIfTextareaChanged(beforeHeight), nil
 					}
-					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
+					return m.resyncLayoutIfTextareaChanged(beforeHeight), func() tea.Msg { return RunCommandMsg{TicketID: parts[1]} }
 				case "/pipeline":
-					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return PipelineCommandMsg{} }
+					return m.resyncLayoutIfTextareaChanged(beforeHeight), func() tea.Msg { return PipelineCommandMsg{} }
 				case "/history":
-					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return HistoryCommandMsg{} }
+					return m.resyncLayoutIfTextareaChanged(beforeHeight), func() tea.Msg { return HistoryCommandMsg{} }
 				case "/changes":
 					// The feedback body must carry some content — an empty
 					// rejection would give the retry agent nothing to act on.
@@ -534,9 +547,9 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 						m = m.AddMessage(Message{
 							Role: "system", Content: "usage: /changes <feedback text>", Time: time.Now(),
 						})
-						return m.resyncLayoutIfTextareaChanged(beforeLines), nil
+						return m.resyncLayoutIfTextareaChanged(beforeHeight), nil
 					}
-					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return ChangesCommandMsg{Feedback: feedback} }
+					return m.resyncLayoutIfTextareaChanged(beforeHeight), func() tea.Msg { return ChangesCommandMsg{Feedback: feedback} }
 				case "/approve":
 					// Rationale is optional — operators who just want to
 					// approve (the legacy `a` key behaviour) should be able
@@ -544,13 +557,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					// "/approve " pre-fill case to an empty rationale so
 					// `a` + Enter remains a two-keystroke approval.
 					rationale := strings.TrimSpace(strings.TrimPrefix(input, "/approve"))
-					return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg { return ApproveCommandMsg{Rationale: rationale} }
+					return m.resyncLayoutIfTextareaChanged(beforeHeight), func() tea.Msg { return ApproveCommandMsg{Rationale: rationale} }
 				default:
 					m = m.AddMessage(Message{
 						Role: "system", Content: "unknown command: " + parts[0], Time: time.Now(),
 					})
 				}
-				return m.resyncLayoutIfTextareaChanged(beforeLines), nil
+				return m.resyncLayoutIfTextareaChanged(beforeHeight), nil
 			}
 
 			// Normal message — emit to coordinator.
@@ -559,7 +572,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			history := buildChatHistory(m.messages, 20)
 			m = m.AddMessage(Message{Role: "user", Content: input, Time: time.Now()})
 			m.textarea.Reset()
-			return m.resyncLayoutIfTextareaChanged(beforeLines), func() tea.Msg {
+			return m.resyncLayoutIfTextareaChanged(beforeHeight), func() tea.Msg {
 				return ChatRequestMsg{Input: input, History: history}
 			}
 		}
@@ -573,7 +586,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	m.viewport, vpCmd = m.viewport.Update(msg)
 	cmds = append(cmds, vpCmd)
 
-	m = m.resyncLayoutIfTextareaChanged(beforeLines)
+	m = m.resyncLayoutIfTextareaChanged(beforeHeight)
 	return m, tea.Batch(cmds...)
 }
 
