@@ -30,6 +30,32 @@ var defaultStages = []protocol.Stage{
 	protocol.StageCompound,
 }
 
+// envFileEnvVar names the env var that switches the test binary into
+// "write env file" helper mode. When this env var is set on a child
+// process, TestMain writes the child's GOCACHE and GOMODCACHE values
+// to the path it names and exits before running any tests. The helper
+// lets TestRun_InjectsGoCacheEnv assert the broker's injected env
+// without depending on an external shell, so the test works on
+// Windows as well as POSIX hosts.
+const envFileEnvVar = "HONEYCOMB_BROKER_TEST_WRITE_ENV_FILE"
+
+// TestMain intercepts the test binary when it is re-invoked as the
+// broker's stage child. In helper mode the process writes its
+// GOCACHE and GOMODCACHE to the path in envFileEnvVar and exits; in
+// normal mode it hands off to m.Run() unchanged.
+func TestMain(m *testing.M) {
+	if target := os.Getenv(envFileEnvVar); target != "" {
+		payload := fmt.Sprintf("GOCACHE=%s\nGOMODCACHE=%s\n",
+			os.Getenv("GOCACHE"), os.Getenv("GOMODCACHE"))
+		if err := os.WriteFile(target, []byte(payload), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 func TestNewBroker(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages)
@@ -206,29 +232,39 @@ func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
 // broker pins GOCACHE and GOMODCACHE on every stage dispatch to absolute
 // subdirectories of the data dir. This keeps Go caches outside the
 // task's worktree so `go build`/`go test` never leak a .gocache/ into
-// the diff. The test uses a real stage process (sh -c) so the assertion
-// covers the full path: broker.env() → procMgr.Start → exec.Cmd.Env.
+// the diff. The "stage child" is this very test binary re-invoked in
+// helper mode (see TestMain and envFileEnvVar) so the assertion covers
+// the full path broker.env() → procMgr.Start → exec.Cmd.Env without
+// depending on any external shell — that keeps the test portable to
+// Windows and any POSIX host alike.
 func TestRun_InjectsGoCacheEnv(t *testing.T) {
 	dataDir := t.TempDir()
 	envFile := filepath.Join(t.TempDir(), "env.txt")
+
+	// Path to this test binary; re-invoked as the stage child. os.Executable
+	// is the cross-platform equivalent of "argv[0] resolved to an absolute
+	// path" — no shell, no /tmp, no PATH lookup.
+	exe, err := os.Executable()
+	require.NoError(t, err)
+
+	// Setenv so the re-invoked test binary picks up helper mode via
+	// envFileEnvVar. t.Setenv restores the prior value at test end, so
+	// other tests in the package are unaffected.
+	t.Setenv(envFileEnvVar, envFile)
 
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement}).
 		WithEntry(protocol.StageImplement).
 		WithDataDir(dataDir).
 		WithStageCommand(func(_ protocol.Stage, _ string) (string, []string) {
-			// Write the child's GOCACHE and GOMODCACHE to envFile so the
-			// test can read them back after the stage exits. Using sh -c
-			// means the real OS environment is exercised — any regression
-			// that drops the env slice between broker and child will be
-			// caught by a missing or empty line in envFile.
-			return "sh", []string{"-c", fmt.Sprintf(
-				`printf 'GOCACHE=%%s\nGOMODCACHE=%%s\n' "$GOCACHE" "$GOMODCACHE" > %q`,
-				envFile,
-			)}
+			// Return the test binary itself. Helper mode writes GOCACHE
+			// and GOMODCACHE to envFile and exits 0; any regression that
+			// drops the env slice between broker and child surfaces as a
+			// missing or empty line in envFile.
+			return exe, nil
 		})
 
-	_, err := b.Submit(context.Background(), "ticket-env")
+	_, err = b.Submit(context.Background(), "ticket-env")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -270,8 +306,11 @@ func TestBroker_EnvReturnsFreshSlice(t *testing.T) {
 	second := b.env()
 	require.Len(t, first, 2)
 	require.Len(t, second, 2)
-	// Mutate first; second must remain intact.
-	first[0] = "GOCACHE=/tmp/poisoned"
+	// Mutate first; second must remain intact. The sentinel value is
+	// an arbitrary non-path string — the assertion only checks that the
+	// two slices don't share backing storage, so the value never touches
+	// the filesystem and doesn't need to be a valid path on any OS.
+	first[0] = "GOCACHE=POISONED"
 	assert.NotEqual(t, first[0], second[0], "env() must not share backing storage between calls")
 }
 
