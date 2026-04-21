@@ -367,10 +367,24 @@ func (b *Broker) WithReapInterval(d time.Duration) *Broker {
 // never pollute the worktree with a .gocache/ tree that would show up in
 // `git status` and bleed into PR diffs.
 //
-// Expects an absolute path; config.Resolve always produces one (it resolves
-// against the user's home directory). An empty dataDir disables injection,
-// leaving stage processes to inherit the caller's GOCACHE/GOMODCACHE.
+// Relative paths are normalized to absolute paths before being stored —
+// a relative GOCACHE would be interpreted relative to each stage's cwd
+// (typically the worktree), which would reintroduce exactly the bug this
+// setter is closing. config.Resolve generally returns an absolute path
+// already, but user-supplied TOML could set a relative data_dir; this
+// normalization guards against that failure mode. On the rare case where
+// filepath.Abs errors (e.g. os.Getwd fails), the original string is kept
+// — a pathological Getwd failure would surface at exec time rather than
+// silently succeeding with a worktree-relative cache path.
+//
+// An empty dataDir disables injection, leaving stage processes to inherit
+// the caller's GOCACHE/GOMODCACHE.
 func (b *Broker) WithDataDir(dir string) *Broker {
+	if dir != "" && !filepath.IsAbs(dir) {
+		if absDir, err := filepath.Abs(dir); err == nil {
+			dir = absDir
+		}
+	}
 	b.dataDir = dir
 	return b
 }

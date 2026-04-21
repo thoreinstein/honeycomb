@@ -30,30 +30,38 @@ var defaultStages = []protocol.Stage{
 	protocol.StageCompound,
 }
 
-// envFileEnvVar names the env var that switches the test binary into
-// "write env file" helper mode. When this env var is set on a child
-// process, TestMain writes the child's GOCACHE and GOMODCACHE values
-// to the path it names and exits before running any tests. The helper
-// lets TestRun_InjectsGoCacheEnv assert the broker's injected env
-// without depending on an external shell, so the test works on
-// Windows as well as POSIX hosts.
-const envFileEnvVar = "HONEYCOMB_BROKER_TEST_WRITE_ENV_FILE"
+// Env vars used by the helper-process pattern for
+// TestRun_InjectsGoCacheEnv. The gate (helperGateEnvVar) must be "1"
+// AND the test re-invocation must match `-test.run=^TestHelperProcess$`
+// for the helper path to run. Previously TestMain early-exited whenever
+// the file-target env var alone was set, which silently masked the
+// whole test suite if a developer or CI ever had that var in their
+// environment. The gate + test-selection pair makes that impossible
+// to trip by accident.
+const (
+	helperGateEnvVar = "GO_HONEYCOMB_BROKER_HELPER"
+	envFileEnvVar    = "HONEYCOMB_BROKER_TEST_WRITE_ENV_FILE"
+)
 
-// TestMain intercepts the test binary when it is re-invoked as the
-// broker's stage child. In helper mode the process writes its
-// GOCACHE and GOMODCACHE to the path in envFileEnvVar and exits; in
-// normal mode it hands off to m.Run() unchanged.
-func TestMain(m *testing.M) {
-	if target := os.Getenv(envFileEnvVar); target != "" {
-		payload := fmt.Sprintf("GOCACHE=%s\nGOMODCACHE=%s\n",
-			os.Getenv("GOCACHE"), os.Getenv("GOMODCACHE"))
-		if err := os.WriteFile(target, []byte(payload), 0o600); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0)
+// TestHelperProcess is the re-invocation target of
+// TestRun_InjectsGoCacheEnv. It runs only when the parent test binary
+// re-invokes this process with `-test.run=^TestHelperProcess$` AND
+// helperGateEnvVar=1, so a stray env var in a user's shell cannot
+// silently skip the rest of the package's tests.
+//
+// When active, it reads the path from envFileEnvVar, writes the
+// child's GOCACHE and GOMODCACHE to that file, then exits 0 so the
+// broker sees a clean stage completion.
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv(helperGateEnvVar) != "1" {
+		return
 	}
-	os.Exit(m.Run())
+	target := os.Getenv(envFileEnvVar)
+	require.NotEmpty(t, target, "helper mode: envFileEnvVar must name a path")
+	payload := fmt.Sprintf("GOCACHE=%s\nGOMODCACHE=%s\n",
+		os.Getenv("GOCACHE"), os.Getenv("GOMODCACHE"))
+	require.NoError(t, os.WriteFile(target, []byte(payload), 0o600))
+	os.Exit(0)
 }
 
 func TestNewBroker(t *testing.T) {
@@ -232,11 +240,15 @@ func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
 // broker pins GOCACHE and GOMODCACHE on every stage dispatch to absolute
 // subdirectories of the data dir. This keeps Go caches outside the
 // task's worktree so `go build`/`go test` never leak a .gocache/ into
-// the diff. The "stage child" is this very test binary re-invoked in
-// helper mode (see TestMain and envFileEnvVar) so the assertion covers
-// the full path broker.env() → procMgr.Start → exec.Cmd.Env without
-// depending on any external shell — that keeps the test portable to
-// Windows and any POSIX host alike.
+// the diff.
+//
+// The "stage child" is this very test binary re-invoked with
+// `-test.run=^TestHelperProcess$` (see TestHelperProcess) so the
+// assertion covers the full path broker.env() → procMgr.Start →
+// exec.Cmd.Env without depending on any external shell — that keeps
+// the test portable to Windows and any POSIX host alike. The gate env
+// var + explicit test-selection arg means a stray env var in a user's
+// shell can't silently skip the rest of the package's tests.
 func TestRun_InjectsGoCacheEnv(t *testing.T) {
 	dataDir := t.TempDir()
 	envFile := filepath.Join(t.TempDir(), "env.txt")
@@ -247,9 +259,10 @@ func TestRun_InjectsGoCacheEnv(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
 
-	// Setenv so the re-invoked test binary picks up helper mode via
-	// envFileEnvVar. t.Setenv restores the prior value at test end, so
+	// Both envs must be set so the re-invoked child runs TestHelperProcess
+	// in helper mode. t.Setenv restores prior values at test end, so
 	// other tests in the package are unaffected.
+	t.Setenv(helperGateEnvVar, "1")
 	t.Setenv(envFileEnvVar, envFile)
 
 	procMgr := process.NewManager()
@@ -257,11 +270,12 @@ func TestRun_InjectsGoCacheEnv(t *testing.T) {
 		WithEntry(protocol.StageImplement).
 		WithDataDir(dataDir).
 		WithStageCommand(func(_ protocol.Stage, _ string) (string, []string) {
-			// Return the test binary itself. Helper mode writes GOCACHE
-			// and GOMODCACHE to envFile and exits 0; any regression that
-			// drops the env slice between broker and child surfaces as a
-			// missing or empty line in envFile.
-			return exe, nil
+			// Re-invoke this test binary but restrict to TestHelperProcess
+			// only. Combined with helperGateEnvVar=1, the child writes
+			// GOCACHE/GOMODCACHE to envFile and exits 0; any regression
+			// that drops the env slice between broker and child surfaces
+			// as a missing or empty line in envFile.
+			return exe, []string{"-test.run=^TestHelperProcess$"}
 		})
 
 	_, err = b.Submit(context.Background(), "ticket-env")
