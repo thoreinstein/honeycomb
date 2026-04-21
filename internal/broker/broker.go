@@ -744,17 +744,19 @@ func formatTicketContent(c TicketContent) string {
 // ensureWorktree creates or reuses a worktree for the given task, or
 // resolves the repo-root fallback when the stage does not want isolation.
 //
-// The returned directory is always non-empty — every process dispatch must
-// launch with an explicit working directory (see process.Manager.Start).
-// Resolution order:
+// On success (second return value true) the returned directory is always
+// non-empty — every process dispatch must launch with an explicit working
+// directory (see process.Manager.Start). Resolution order on success:
 //  1. Task already has a tracked worktree → its path.
 //  2. Stage opted into worktree isolation and a manager is configured →
 //     create a new worktree under "honeycomb/<taskID>".
 //  3. No worktree: fall back to the manager's repo root.
 //  4. No manager at all (test-only path): "." as a last-resort safe default.
 //
-// The second return value is false only when worktree creation failed and
-// the task has been transitioned to FAILED.
+// On failure (second return value false) the returned directory is "" and
+// must not be forwarded to process.Manager.Start — the worktree creation
+// failed and the task has been transitioned to FAILED. Callers must check
+// the boolean before using the directory.
 func (b *Broker) ensureWorktree(ctx context.Context, t *task.Task) (string, bool) {
 	if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 		return b.worktreeMgr.Path(branch), true
