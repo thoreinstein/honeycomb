@@ -50,6 +50,11 @@ Any unresolved issues, blockers, or concerns for the reviewer. If none, say "Non
 ## Guidelines
 
 - **Follow the plan.** The plan is the spec. Don't add features, refactor unrelated code, or "improve" things that aren't in the plan.
+- **Prioritize curated lists.** Curated lists (bulleted or numbered) in the ticket body or input specification take absolute precedence over generic project conventions (like `CLAUDE.md`) found in memory.
+  - Reproduce items from these lists verbatim or spirit-identically in the implementation, tests, and documentation.
+  - Do NOT silently substitute or paraphrase curated items with generic advice or patterns from other sources.
+  - If you disagree with a curated item, do NOT replace it. Implement it as requested and surface your disagreement in the **Issues** section of your output.
+  - If a curated list is too long to fully reproduce, flag the truncation in the **Issues** section; do not silently trim it.
 - **Commit frequently.** One commit per phase minimum. Never leave uncommitted work.
 - **No commits, no exit.** Exiting successfully is only permitted when `git rev-list --count main..HEAD` reports at least one commit. If the plan legitimately produced no code changes (e.g., the work was already done on `main`), say so explicitly in Issues and still do not claim success — escalate to the reviewer instead.
 - **Run tests.** Every phase. If the plan says "verify X before moving on," do it.
