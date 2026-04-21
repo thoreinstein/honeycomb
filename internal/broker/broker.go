@@ -741,9 +741,20 @@ func formatTicketContent(c TicketContent) string {
 	return sb.String()
 }
 
-// ensureWorktree creates or reuses a worktree for the given task.
-// Returns the worktree directory path (empty if no worktree needed)
-// and false if worktree creation failed (task transitioned to FAILED).
+// ensureWorktree creates or reuses a worktree for the given task, or
+// resolves the repo-root fallback when the stage does not want isolation.
+//
+// The returned directory is always non-empty — every process dispatch must
+// launch with an explicit working directory (see process.Manager.Start).
+// Resolution order:
+//  1. Task already has a tracked worktree → its path.
+//  2. Stage opted into worktree isolation and a manager is configured →
+//     create a new worktree under "honeycomb/<taskID>".
+//  3. No worktree: fall back to the manager's repo root.
+//  4. No manager at all (test-only path): "." as a last-resort safe default.
+//
+// The second return value is false only when worktree creation failed and
+// the task has been transitioned to FAILED.
 func (b *Broker) ensureWorktree(ctx context.Context, t *task.Task) (string, bool) {
 	if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
 		return b.worktreeMgr.Path(branch), true
@@ -761,7 +772,14 @@ func (b *Broker) ensureWorktree(ctx context.Context, t *task.Task) (string, bool
 		b.worktrees[t.ID] = branch
 		return wtPath, true
 	}
-	return "", true
+	if b.worktreeMgr != nil {
+		return b.worktreeMgr.RepoRoot(), true
+	}
+	// Test-only path: broker constructed without a worktree manager.
+	// Production always configures one (see cmd/hc/pipeline.go). "." keeps
+	// these tests compatible while still satisfying the process manager's
+	// non-empty-dir requirement.
+	return ".", true
 }
 
 // processName returns a unique name for a stage process.
@@ -1128,9 +1146,17 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		gateArgs = append(gateArgs, gateAssignMsgID)
 	}
 
-	gateDir := ""
-	if branch, ok := b.worktrees[t.ID]; ok && b.worktreeMgr != nil {
-		gateDir = b.worktreeMgr.Path(branch)
+	// Gates must launch in an explicit directory — prefer the task's
+	// isolated worktree, fall back to the repo root (or "." if the test
+	// didn't configure a worktree manager). Mirrors ensureWorktree so
+	// gate reviews run in the same dir as the stage they're reviewing.
+	gateDir := "."
+	if b.worktreeMgr != nil {
+		if branch, ok := b.worktrees[t.ID]; ok {
+			gateDir = b.worktreeMgr.Path(branch)
+		} else {
+			gateDir = b.worktreeMgr.RepoRoot()
+		}
 	}
 	name := gateProcessName(t.ID, t.Stage)
 	if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
