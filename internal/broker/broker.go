@@ -127,6 +127,7 @@ type Broker struct {
 	worktreeTTL     time.Duration                        // age threshold for automated worktree reaping (0 disables)
 	reapInterval    time.Duration                        // interval between reap cycles (0 uses defaultReapInterval)
 	reapInFlight    atomic.Bool                          // guards against overlapping reaper goroutines
+	dataDir         string                               // absolute path to honeycomb data dir; used to pin stage/gate GOCACHE/GOMODCACHE outside worktrees
 }
 
 // defaultReapInterval is the default tick cadence of the automated worktree reaper.
@@ -356,6 +357,37 @@ func (b *Broker) WithWorktreeTTL(ttl time.Duration) *Broker {
 func (b *Broker) WithReapInterval(d time.Duration) *Broker {
 	b.reapInterval = d
 	return b
+}
+
+// WithDataDir sets the Honeycomb data directory used to pin the Go build
+// and module caches for agent-spawned processes. When set (non-empty),
+// every stage and gate dispatch receives GOCACHE=<dataDir>/gocache and
+// GOMODCACHE=<dataDir>/gomodcache in its environment. This keeps caches
+// outside per-task worktrees so `go build`, `go test`, and `go mod download`
+// never pollute the worktree with a .gocache/ tree that would show up in
+// `git status` and bleed into PR diffs.
+//
+// Expects an absolute path; config.Resolve always produces one (it resolves
+// against the user's home directory). An empty dataDir disables injection,
+// leaving stage processes to inherit the caller's GOCACHE/GOMODCACHE.
+func (b *Broker) WithDataDir(dir string) *Broker {
+	b.dataDir = dir
+	return b
+}
+
+// env returns the environment variables the broker injects into every
+// stage and gate dispatch. Currently just the Go cache pinning pair —
+// returned as a fresh slice each call so callers can append without
+// aliasing broker state. Returns nil when dataDir is unset, which
+// preserves the legacy behaviour of inheriting the parent's env only.
+func (b *Broker) env() []string {
+	if b.dataDir == "" {
+		return nil
+	}
+	return []string{
+		"GOCACHE=" + filepath.Join(b.dataDir, "gocache"),
+		"GOMODCACHE=" + filepath.Join(b.dataDir, "gomodcache"),
+	}
 }
 
 // WithObserver adds an event observer. Events are sent via non-blocking
@@ -1161,7 +1193,7 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 		}
 	}
 	name := gateProcessName(t.ID, t.Stage)
-	if err := b.procMgr.Start(ctx, name, nil, gateDir, cmd, gateArgs...); err != nil {
+	if err := b.procMgr.Start(ctx, name, b.env(), gateDir, cmd, gateArgs...); err != nil {
 		logger.ErrorContext(ctx, "gate process failed to start",
 			hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, "gate_index", gateIndex, hclog.KeyError, err)
 		event.ExitCode = -1
@@ -1249,7 +1281,7 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 		// first scheduling slice. Overwritten per retry since each dispatch
 		// is a separate pipeline_stages row.
 		b.stageStartedAt[t.ID] = time.Now()
-		if err := b.procMgr.Start(ctx, name, nil, dir, cmd, agentArgs...); err != nil {
+		if err := b.procMgr.Start(ctx, name, b.env(), dir, cmd, agentArgs...); err != nil {
 			logger.ErrorContext(ctx, "stage failed to start", hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
 			// Capture stage + gate index BEFORE the failure transition so
 			// the history row records the dispatch that failed to launch,

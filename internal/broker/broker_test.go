@@ -202,6 +202,79 @@ func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// TestRun_InjectsGoCacheEnv verifies that when WithDataDir is set, the
+// broker pins GOCACHE and GOMODCACHE on every stage dispatch to absolute
+// subdirectories of the data dir. This keeps Go caches outside the
+// task's worktree so `go build`/`go test` never leak a .gocache/ into
+// the diff. The test uses a real stage process (sh -c) so the assertion
+// covers the full path: broker.env() → procMgr.Start → exec.Cmd.Env.
+func TestRun_InjectsGoCacheEnv(t *testing.T) {
+	dataDir := t.TempDir()
+	envFile := filepath.Join(t.TempDir(), "env.txt")
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement}).
+		WithEntry(protocol.StageImplement).
+		WithDataDir(dataDir).
+		WithStageCommand(func(_ protocol.Stage, _ string) (string, []string) {
+			// Write the child's GOCACHE and GOMODCACHE to envFile so the
+			// test can read them back after the stage exits. Using sh -c
+			// means the real OS environment is exercised — any regression
+			// that drops the env slice between broker and child will be
+			// caught by a missing or empty line in envFile.
+			return "sh", []string{"-c", fmt.Sprintf(
+				`printf 'GOCACHE=%%s\nGOMODCACHE=%%s\n' "$GOCACHE" "$GOMODCACHE" > %q`,
+				envFile,
+			)}
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-env")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	err = b.Run(ctx)
+	require.NoError(t, err)
+
+	data, err := os.ReadFile(envFile)
+	require.NoError(t, err, "stage should have written env file")
+
+	wantGOCACHE := "GOCACHE=" + filepath.Join(dataDir, "gocache")
+	wantGOMODCACHE := "GOMODCACHE=" + filepath.Join(dataDir, "gomodcache")
+	assert.Contains(t, string(data), wantGOCACHE, "GOCACHE must be pinned under dataDir")
+	assert.Contains(t, string(data), wantGOMODCACHE, "GOMODCACHE must be pinned under dataDir")
+}
+
+// TestBroker_EnvDisabledWithoutDataDir locks in the opt-in contract:
+// when the broker is not configured with a data dir (the zero value),
+// env() returns nil so stage/gate dispatch falls back to the parent's
+// environment verbatim. Regressing this would force every test in the
+// suite to provide a data dir just to spawn a stage.
+func TestBroker_EnvDisabledWithoutDataDir(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages)
+	assert.Nil(t, b.env())
+}
+
+// TestBroker_EnvReturnsFreshSlice guards against callers mutating the
+// broker's injected env through the returned slice. env() must build a
+// new slice per call so appending to the result cannot poison later
+// dispatches. A shared backing array would let one dispatch's mutation
+// (via append past cap) corrupt another's environment.
+func TestBroker_EnvReturnsFreshSlice(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithDataDir(t.TempDir())
+
+	first := b.env()
+	second := b.env()
+	require.Len(t, first, 2)
+	require.Len(t, second, 2)
+	// Mutate first; second must remain intact.
+	first[0] = "GOCACHE=/tmp/poisoned"
+	assert.NotEqual(t, first[0], second[0], "env() must not share backing storage between calls")
+}
+
 func TestRun_LogsTaskSubmission(t *testing.T) {
 	var buf bytes.Buffer
 	logger := hclog.New(&buf, hclog.Options{})
