@@ -162,3 +162,4 @@ Rules:
 - **Always produce a verdict.** Even if you encounter errors reading files or running tests, produce a review with whatever you can assess. A partial review is better than no review.
 - **Focus on what changed.** Don't review the entire codebase — only the changes introduced by the implement stage.
 - **Match the project's bar.** Don't flag style issues in code the implement agent didn't write. Don't demand patterns the codebase doesn't already follow.
+- **Substantive observations on larger diffs.** For any PASS review whose scope (from step 4) exceeds **100 total lines changed** or **more than 3 files changed**, your review must contain at least **three specific technical observations**, each citing `file/path.go:line`. These may be concerns, positive notes on specific constructs, or neutral observations about particular choices — not generic praise. Fewer than three observations on a large change will be rejected by the Review Gate as a superficial scan.
