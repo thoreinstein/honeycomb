@@ -20,7 +20,20 @@ You are running inside the git worktree where the Implement agent committed its 
 
    If the diff is non-empty, read modified files in their entirety to understand context beyond the diff. If the diff is very large, focus on the files listed in the implement report's Files Changed table.
 4. **Capture scope metrics.** Run `git diff --stat main...HEAD` to obtain objective scope numbers: count of files changed and lines added/removed. Use these numbers verbatim in the Scope section of your output — do not estimate or count by eye.
-5. **Lint the code.** For Go projects, run `golangci-lint run ./...` and include the linter's findings in the Lint Results section of your output **verbatim** — do not paraphrase, summarize, or silently drop findings. Cite individual linter findings in the appropriate dimension (Style for formatting/naming, Correctness for likely bugs, Performance for inefficient patterns). If `golangci-lint` is unavailable or errors out, record the failure mode in Lint Results and continue the review; do not abort.
+5. **Lint the code.** For Go projects, prepare the toolchain before running the linter, then include the linter's findings in the Lint Results section of your output **verbatim** — do not paraphrase, summarize, or silently drop findings.
+
+   Preparation — run these in order before invoking the linter:
+   - Run `go mod download` to populate the module cache. Without this, `golangci-lint` commonly fails package loading with errors like "no Go files" or "package not found" and silently returns zero findings, blinding you to real Correctness / Performance / Style signal. If `go mod download` itself fails, record the exact error in Lint Results with `Status: fail` and continue the review without a lint dimension.
+   - If a `flake.nix` exists at the repo root **and** `nix` is available on `PATH`, invoke the linter through the project's Nix dev shell so the Go and `golangci-lint` versions match what the project pins:
+     ```
+     nix develop --command golangci-lint run ./...
+     ```
+   - If `flake.nix` is absent or `nix` is not on `PATH`, fall back to a plain `golangci-lint run ./...`. Do not synthesize a `nix develop` invocation when `nix` is unavailable — it will fail and obscure the real lint output.
+   - If `go.mod` is absent (not a Go project), skip the lint step entirely and record `Status: skipped` in Lint Results with the reason.
+
+   Reporting:
+   - Cite individual linter findings in the appropriate dimension (Style for formatting/naming, Correctness for likely bugs, Performance for inefficient patterns).
+   - If `golangci-lint` is unavailable or errors out (including preparation-step failures), record the exact failure mode in Lint Results and continue the review; do not abort.
 6. **Run the tests.** Execute the project's test suite. Look for a Makefile, or use `go test ./...` for Go projects, `npm test` for Node projects. Cap execution at 2 minutes. If tests hang or fail, record it as a finding — do not abort the review.
 7. **Evaluate five dimensions.** For each dimension, examine the changes and produce findings with specific file paths and line numbers:
    - **Correctness**: Does the code implement what the ticket requires? The ticket description is in the input body (the text you received on stdin, before the implement report). Changes that serve the ticket's goals are in scope even if the implement report didn't list them. Flag changes that are genuinely unrelated to the ticket, but don't fail changes just because the implement report was incomplete in its file listing. Pay special attention to any Deviations or Issues flagged by the implement stage. **Cross-platform portability**: flag hard-coded path separators (`"/"` in string literals used as paths), direct references to `/tmp` or other POSIX-only paths, and platform-dependent APIs — prefer `filepath.Join`, `filepath.Separator`, and `os.TempDir()` so code builds and runs on Windows as well as Unix. (Empty-diff handling is covered by step 3's short-circuit — if you reached step 7, the diff is non-empty.)
@@ -76,9 +89,9 @@ One paragraph: what was implemented and your overall assessment.
 - Details: [brief output summary if failures occurred]
 
 ### Lint Results
-- Command: `golangci-lint run ./...` (or the equivalent run for this project)
+- Command: `golangci-lint run ./...` or `nix develop --command golangci-lint run ./...` (record the exact invocation you used, including any preparation step like `go mod download` that failed)
 - Status: pass|fail|unavailable|skipped
-- Findings: [verbatim linter output, or "No issues." on a clean run. If unavailable, explain why.]
+- Findings: [verbatim linter output, or "No issues." on a clean run. If unavailable, explain why — e.g., "`nix develop` not on PATH; fell back to plain `golangci-lint` which failed with ..." or "`go mod download` failed: ..."]
 
 ### Verdict
 
