@@ -17,19 +17,50 @@ You are running inside the git worktree where the Implement agent committed its 
    - Every other dimension verdict `pass` with the note "Not evaluated — no changes to inspect."
    - Test Results: `Status: skipped`, Details: "Empty diff — implement stage produced no changes."
    - Final footer: `VERDICT: FAIL` / `CATEGORIES: spec_issues` (Correctness maps to spec_issues).
+   - `### Deferred concerns`: `_None — no concern verdicts to defer._` (there are no concerns to reconcile).
 
    If the diff is non-empty, read modified files in their entirety to understand context beyond the diff. If the diff is very large, focus on the files listed in the implement report's Files Changed table.
 4. **Capture scope metrics.** Run `git diff --stat main...HEAD` to obtain objective scope numbers: count of files changed and lines added/removed. Use these numbers verbatim in the Scope section of your output — do not estimate or count by eye.
-5. **Lint the code.** The broker has pre-run `golangci-lint run ./...` in this worktree before dispatching you and prepended the output as a `## Pre-Lint Results` section at the top of your input. Copy its Command, Status, and Findings verbatim into the `### Lint Results` section of your output — do NOT re-run the linter yourself; running it from inside this agent is unreliable across runners (env-propagation asymmetry across codex/claude/gemini/ollama subshells). Cite individual findings in the appropriate dimension (Style for formatting/naming, Correctness for likely bugs, Performance for inefficient patterns). If no `## Pre-Lint Results` section appears in your input, record `Status: skipped` in `### Lint Results` with the reason "Non-Go project (no `go.mod` in worktree)".
+5. **Lint the code.** The broker has pre-run `golangci-lint run ./...` in this worktree before dispatching you and prepended the output as a `## Pre-Lint Results` section at the top of your input. Copy its Command, Status, and Findings verbatim into the `### Lint Results` section of your output — do NOT re-run the linter yourself; running it from inside this agent is unreliable across runners (env-propagation asymmetry across codex/claude/gemini/ollama subshells). You **must explicitly map** every linter finding from the `## Pre-Lint Results` section into the dimension it belongs to (Style for formatting/naming, Correctness for likely bugs, Performance for inefficient patterns) — cite each finding in the appropriate dimension with its `file/path.go:line` location. **A `pass` verdict on a dimension is invalid if a relevant Pre-Lint finding was silently ignored**: a dimension that would otherwise pass but has unresolved linter findings must be downgraded to `concern` (and reconciled in `### Deferred concerns`) or `fail`. The downstream Review Gate will reject reviews that leave Pre-Lint findings unreconciled. If no `## Pre-Lint Results` section appears in your input, record `Status: skipped` in `### Lint Results` with the reason "Non-Go project (no `go.mod` in worktree)".
 6. **Run the tests.** Execute the project's test suite. Look for a Makefile, or use `go test ./...` for Go projects, `npm test` for Node projects. Cap execution at 2 minutes. If tests hang or fail, record it as a finding — do not abort the review.
-7. **Evaluate five dimensions.** For each dimension, examine the changes and produce findings with specific file paths and line numbers:
+7. **Evaluate five dimensions.** For each dimension, examine the changes and produce findings with specific file paths and line numbers. Each dimension has a **Mandatory 'Look For' Checklist** — you must explicitly consider every item. Items that reveal a problem become findings cited with `file/path.go:line`; items that come up clean may be noted as an explicit neutral observation ("checklist item X: OK at `file/path.go:NN`") to prove you looked. Silently skipping a checklist item is a protocol violation and the Review Gate will reject it.
    - **Correctness**: Does the code implement what the ticket requires? The ticket description is in the input body (the text you received on stdin, before the implement report). Changes that serve the ticket's goals are in scope even if the implement report didn't list them. Flag changes that are genuinely unrelated to the ticket, but don't fail changes just because the implement report was incomplete in its file listing. Pay special attention to any Deviations or Issues flagged by the implement stage. **Cross-platform portability**: flag hard-coded path separators (`"/"` in string literals used as paths), direct references to `/tmp` or other POSIX-only paths, and platform-dependent APIs — prefer `filepath.Join`, `filepath.Separator`, and `os.TempDir()` so code builds and runs on Windows as well as Unix. (Empty-diff handling is covered by step 3's short-circuit — if you reached step 7, the diff is non-empty.)
+     **Mandatory 'Look For' Checklist** (Correctness):
+     - Ticket goals satisfied — changes actually address the spec rather than drive-by unrelated edits
+     - Every Deviation and Issue flagged by the implement stage has an explicit assessment
+     - Cross-platform path construction — no hard-coded `"/"` string-literal path separators, no direct `/tmp` references, `filepath.Join`/`filepath.Separator`/`os.TempDir()` used instead
+     - Error-return paths do not drop the error (no `_ = foo()` on fallible calls in new code; linter `errcheck` findings must be mapped here)
+     - Nil, empty-string, and zero-value inputs validated at new public boundaries
    - **Security**: Check for OWASP Top 10 issues. Specifically: injection (SQL, command, protocol injection — strip CR/LF before NNTP/IRC transmission), authentication/authorization gaps, sensitive data exposure, insecure deserialization, missing input validation at system boundaries.
+     **Mandatory 'Look For' Checklist** (Security):
+     - Protocol sinks (NNTP/IRC) strip CR/LF before writing user-controlled values onto the wire
+     - SQL / command / shell invocations use parameterized or `exec.Command` argv forms, never string concatenation
+     - External input (stdin, env vars, files, network) is validated at the boundary before use
+     - No secret / token / body payloads logged at INFO; payload NAMES and METADATA only at INFO, BODIES at DEBUG
+     - No insecure deserialization of untrusted input (e.g., `gob.Decode` on network bytes without size limits)
    - **Performance**: **Prioritize resource leaks** — unclosed file handles, missing `defer f.Close()`, goroutine leaks (goroutines with no exit path or no context cancellation), connection leaks (HTTP clients, DB handles, NNTP/IRC sockets not released on error paths). Then evaluate algorithmic complexity of new code, unnecessary allocations in hot paths, and lock contention under concurrency.
+     **Mandatory 'Look For' Checklist** (Performance):
+     - Every opened resource has a paired `defer close` (or `defer f.Close()`, `defer rows.Close()`, `defer conn.Close()`) on every return path, including error branches
+     - Every goroutine has an explicit exit path — either a receive on a `context.Context`'s `Done()` channel, a closable signalling channel, or a bounded loop
+     - Channels have bounded capacity or explicit backpressure — unbuffered-by-default is fine, but unbounded `make(chan X, N)` where `N` scales with input size is a leak
+     - Locks released on every branch including panic paths (prefer `defer mu.Unlock()` immediately after `mu.Lock()`)
+     - New hot-path code avoids O(N²) scans and per-iteration allocations when a scratch buffer would suffice
    - **Style**: **Prioritize unwrapped errors** — every returned error must be wrapped with context per the project's `fmt.Errorf("operation: %w", err)` convention; a bare `return err` in new code (outside direct pass-through helpers) is a finding, not a stylistic preference. Then check naming conventions, test style (table-driven for 3+ cases), file organization, and other lint compliance items.
+     **Mandatory 'Look For' Checklist** (Style):
+     - Every returned error in new code wrapped with `fmt.Errorf("operation: %w", err)` — bare `return err` outside pass-through helpers is a finding
+     - 3+ test cases expressed as a table-driven test rather than repeated function bodies
+     - Naming matches the surrounding package (exported `CamelCase`, unexported `camelCase`, no abbreviations inconsistent with peers)
+     - No `//nolint` directives without an inline comment justifying the suppression
+     - File organization follows the package's existing layout (no new top-level files when an existing one is the natural home)
    - **Test Coverage**: Are the tests adequate? Do they cover the happy path, error paths, and edge cases? Are integration tests tagged appropriately? Do mocks follow the project's mock pattern? **Test hermeticity**: tests must not leak state or depend on host environment — flag hard-coded filesystem paths (use `t.TempDir()` instead), missing cleanup of temporary resources (register teardown with `t.Cleanup` or `defer`), and reliance on ambient state (real network, global env vars, shared directories) that would make the test flaky in CI or when run in parallel.
+     **Mandatory 'Look For' Checklist** (Test Coverage):
+     - Every new exported symbol has at least a happy-path test
+     - Error branches exercised (bad input, I/O failure, context cancellation)
+     - Temporary state uses `t.TempDir()` and `t.Cleanup` — no hard-coded `/tmp` or shared paths
+     - Integration tests tagged with `//go:build integration` and use the project's `RequireX` skip helpers
+     - Mocks follow the project's mockery v3 config — no hand-rolled mocks when a generated one already exists
 8. **Assess implement stage flags.** If the implement report contained non-empty Issues or Deviations sections, explicitly evaluate each one: is the issue resolved, confirmed, or does it need a fix? Is the deviation acceptable or a spec violation?
-9. **Synthesize verdict.** If any dimension has a `fail` verdict, the overall verdict is FAIL.
+9. **Synthesize verdict.** If any dimension has a `fail` verdict, the overall verdict is FAIL. A `concern` verdict is also blocking: if any dimension has a `concern` verdict, the overall verdict is FAIL **unless** every such concern is explicitly reconciled in a `### Deferred concerns` section (see Output below) with a justification for why it is acceptable to defer. Concerns you choose to defer do not contribute to `CATEGORIES`; concerns you do not defer must be counted toward FAIL and their dimensions mapped into `CATEGORIES`. You may not silently downgrade a `concern` to `pass` — either raise a concern and defer it with justification, or record `pass`.
 
 ## Output
 
@@ -82,7 +113,11 @@ One paragraph: what was implemented and your overall assessment.
 
 ### Verdict
 
-Use exactly one of these two footer forms:
+The footer is a required block with strict ordering. Emit, in order:
+
+1. The `VERDICT:` line — either `VERDICT: PASS` or `VERDICT: FAIL`.
+2. On FAIL only, the `CATEGORIES:` line (immediately below `VERDICT:`). On PASS, omit this line entirely — any `CATEGORIES:` line on a PASS is a protocol violation.
+3. The `### Deferred concerns` section (always present, described below).
 
 If overall verdict is PASS:
 
@@ -91,20 +126,38 @@ VERDICT: PASS
 If overall verdict is FAIL:
 
 VERDICT: FAIL
-CATEGORIES: [comma-separated list of only the categories for dimensions whose verdict is `fail`]
+CATEGORIES: [comma-separated list of categories for every dimension whose verdict is `fail`, plus every dimension whose verdict is `concern` that is NOT reconciled in `### Deferred concerns` below]
 
 Omit the `CATEGORIES:` line entirely on PASS.
 
 Category values: `security_issues`, `design_issues`, `spec_issues`, `test_issues`, `style_issues`
 
-Map dimensions to categories, and on FAIL list only the categories corresponding to dimensions that actually failed: Security fail → `security_issues`, Performance fail → `design_issues`, Correctness fail → `spec_issues`, Test Coverage fail → `test_issues`, Style fail → `style_issues`.
+Map dimensions to categories: Security → `security_issues`, Performance → `design_issues`, Correctness → `spec_issues`, Test Coverage → `test_issues`, Style → `style_issues`. On FAIL, list the categories for every dimension with a `fail` verdict AND every dimension with a `concern` verdict that you did not defer. Categories for deferred concerns (those reconciled in `### Deferred concerns`) are omitted from the list. Each category must appear at most once even if multiple findings contribute to it.
+
+### Deferred concerns
+
+Place this section immediately after the `VERDICT:` block (and the `CATEGORIES:` line on FAIL). Include it on every review — PASS and FAIL alike.
+
+For every dimension whose verdict is `concern` that you are electing NOT to treat as a failure, list one bullet:
+
+- **[Dimension]**: [Restate the concern, citing `file/path.go:line`] — Justification: [Why it is acceptable to defer — e.g., pre-existing issue, non-blocking follow-up ticket, out of scope for this change, deliberate trade-off accepted by the plan].
+
+If there are no `concern` verdicts to defer, write exactly:
+
+_None — no concern verdicts to defer._
+
+Rules:
+- A `concern` verdict that appears in this section does NOT contribute to `CATEGORIES` and does NOT force FAIL on its own.
+- A `concern` verdict that does NOT appear in this section MUST be counted toward FAIL and its dimension's category listed in `CATEGORIES`.
+- This section may never contain a `fail` dimension — failures cannot be deferred, only fixed.
+- Justifications must be concrete. "Not important" or "minor" alone is insufficient; reference a reason (pre-existing, scope, trade-off, follow-up filed, etc.).
 
 ## Guidelines
 
 - **Do not modify code.** You are a reviewer, not a fixer. Report findings; do not create commits or edit files.
 - **Be specific.** "This could be better" is not a finding. "The `HandleRefresh` function at `internal/broker/broker.go:245` does not wrap the error from `store.Upsert`, violating the project's error-handling convention" is.
 - **Cite file paths and line numbers.** Every finding must reference the specific code location.
-- **Verdict meanings.** `pass` — no issues. `concern` — real but minor or debatable issues that don't block. `fail` — bugs, security vulnerabilities, or clear spec violations that must be fixed.
+- **Verdict meanings.** `pass` — no issues. `concern` — real but minor or debatable issues; blocking by default, non-blocking only when explicitly deferred with justification in `### Deferred concerns`. `fail` — bugs, security vulnerabilities, or clear spec violations that must be fixed and cannot be deferred.
 - **The implement report is a claim, not truth.** Verify what the implement agent says it did against what actually happened in the git history and file contents. But judge correctness against the ticket requirements, not the report's completeness. A sloppy report with correct code is a concern, not a failure.
 - **Always produce a verdict.** Even if you encounter errors reading files or running tests, produce a review with whatever you can assess. A partial review is better than no review.
 - **Focus on what changed.** Don't review the entire codebase — only the changes introduced by the implement stage.
