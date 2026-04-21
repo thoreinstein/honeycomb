@@ -107,6 +107,22 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 		}
 	}
 
+	// 2a'. For the review stage (not its gate), pre-run golangci-lint in
+	// this cwd (the implement worktree) and prepend the output as a
+	// `## Pre-Lint Results` section. Running lint in-process here — rather
+	// than asking the review LLM to shell out to golangci-lint — makes the
+	// invocation deterministic across every runner. Codex, Claude, Gemini,
+	// and Ollama each spawn their own subshell with their own env shaping
+	// before any tool call the LLM requests, and that asymmetry was
+	// causing `golangci-lint run ./...` to silently fail with
+	// "no go files to analyze" for the full review population (see
+	// hc-zwj).
+	if string(stage) == "review" && !gate {
+		if section := preLintReview(ctx); section != "" {
+			input = section + input
+		}
+	}
+
 	// 2b. Fail fast if a parent exists but produced no content.
 	// An empty parent body means the prior stage completed without output,
 	// which would cause this stage to run blind.
@@ -233,6 +249,62 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	}
 
 	return nil
+}
+
+// preLintReview runs golangci-lint in the current working directory (the
+// review stage's worktree, set by the broker's process manager) and
+// returns a markdown-formatted `## Pre-Lint Results` section ready to
+// prepend to the review agent's stdin.
+//
+// Returns the empty string for non-Go projects (no `go.mod` in cwd); the
+// review prompt treats an absent Pre-Lint section as `Status: skipped`
+// with a non-Go-project justification.
+//
+// Capped at a 2-minute timeout so a misbehaving linter can't wedge the
+// review stage. The timeout, a missing binary, and a non-zero exit are
+// each reported as distinct statuses in the returned section so the
+// review agent's Lint Results reflects the actual failure mode rather
+// than collapsing them all into "unavailable".
+func preLintReview(ctx context.Context) string {
+	if _, err := os.Stat("go.mod"); err != nil {
+		return ""
+	}
+
+	lintCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	out, runErr := exec.CommandContext(lintCtx, "golangci-lint", "run", "./...").CombinedOutput()
+
+	var status, findings string
+	switch {
+	case lintCtx.Err() != nil:
+		status = "timeout"
+		findings = fmt.Sprintf("golangci-lint exceeded 2-minute timeout\n\n%s", strings.TrimSpace(string(out)))
+	case runErr != nil:
+		// golangci-lint exits non-zero when it finds issues — that's the
+		// "fail" case with real findings on stdout. Exec errors (binary
+		// missing, permission denied, etc.) surface as non-ExitError types
+		// and are reported as "unavailable" so the operator can tell the
+		// difference from an ordinary lint failure.
+		if _, isExit := runErr.(*exec.ExitError); isExit {
+			status = "fail"
+			findings = strings.TrimSpace(string(out))
+			if findings == "" {
+				findings = fmt.Sprintf("golangci-lint exited non-zero with no output: %v", runErr)
+			}
+		} else {
+			status = "unavailable"
+			findings = fmt.Sprintf("failed to invoke golangci-lint: %v", runErr)
+		}
+	default:
+		status = "pass"
+		findings = strings.TrimSpace(string(out))
+		if findings == "" {
+			findings = "No issues."
+		}
+	}
+
+	return fmt.Sprintf("## Pre-Lint Results\n\n- Command: `golangci-lint run ./...`\n- Status: %s\n- Findings:\n\n```\n%s\n```\n\n---\n\n", status, findings)
 }
 
 func postVerbose(nntpAddr, verboseMsgID, runID, ticketID string, stage protocol.Stage, repo, primaryMsgID, branch, model, body string) error {
