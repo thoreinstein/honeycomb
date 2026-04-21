@@ -129,6 +129,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		WithEntry(pc.Entry).
 		WithSuccessors(eng.Successors(pc)).
 		WithRunStore(store).
+		WithDataDir(cfg.DataDir).
 		WithTicketFetcher(ticketFetcher).
 		WithStageCommand(eng.StageCommand(pc)).
 		WithRouteEvaluator(eng.RouteEvaluator(pc)).
