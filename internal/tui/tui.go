@@ -1482,6 +1482,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case pipeline.SpinnerTickMsg:
+		// Forward the 100ms Braille-spinner tick to the pipeline sub-model so
+		// it can advance the animation frame and re-issue the next tick. Without
+		// this case the spinner stays frozen on frame 0 for the duration of a
+		// run — the pipeline component schedules the first tick when a stage
+		// enters StateRunning, but the tick never reaches it to either rotate
+		// the frame or reschedule itself, so the loop dies on the first hop.
+		if m.pipeline != nil {
+			var cmd tea.Cmd
+			p := *m.pipeline
+			p, cmd = p.Update(msg)
+			m.pipeline = &p
+			return m, cmd
+		}
+		return m, nil
+
 	case pipeline.ArticleFetchedMsg:
 		if m.pipeline != nil {
 			var cmd tea.Cmd
