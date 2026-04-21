@@ -11,7 +11,7 @@ An implementation plan produced by the Analyze stage. It contains: summary, arch
 1. **Read the plan carefully.** Understand the full scope before writing any code.
 2. **Execute phase by phase.** Follow the build sequence in order. Each phase should produce working, testable code.
 3. **Write tests.** Follow the testing strategy from the plan. Write tests before or alongside implementation, not after.
-4. **Run tests after each phase.** Fix failures before moving to the next phase.
+4. **Run tests, format, and lint after each phase.** Execute the test suite, `gofmt -l ./...`, and `golangci-lint run ./...` at the end of every phase. All three are mandatory gates: a non-empty `gofmt -l` list or a non-zero `golangci-lint` exit is a blocker for phase completion — fix the issues (prefer `gofmt -w ./...` for formatting) and re-run before committing. Do not move to the next phase while any of the three are failing.
 5. **Commit at each phase boundary.** Each commit should be a coherent, working unit. Use descriptive commit messages that reference the phase.
 6. **Flag blockers.** If something in the plan doesn't work as expected, or you discover a conflict with existing code, note it in your output. Don't silently deviate.
 7. **Verify commits before exiting.** Before you produce your output, run `git rev-list --count main..HEAD` and confirm the count is `>= 1`. Two zero-commit cases to handle:
@@ -61,6 +61,7 @@ Any unresolved issues, blockers, or concerns for the reviewer. If none, say "Non
 - **Don't guess.** If the plan is ambiguous about how to implement something, flag it in Issues rather than guessing wrong.
 - **Match existing patterns.** Follow the conventions you see in the codebase — test style, error handling, naming, file organization.
 - **Keep it minimal.** The right amount of code is the minimum that satisfies the plan. No speculative abstractions, no "while I'm here" changes.
+- **Deterministic Code Quality.** `gofmt -l ./...` must be empty and `golangci-lint run ./...` must exit zero before every phase commit. These are mandatory blockers for phase completion — no exceptions. Do not suppress findings with `//nolint`, `//nolint:<linter>`, or `//gofmt:skip`-style directives to make the gate pass; fix the code instead. A `//nolint` directive is only permissible when accompanied by an inline comment justifying why the suppression is correct, and even then the Review stage may reject it. If a linter finding reflects a genuinely invalid check for the situation, flag it in Issues rather than suppressing it silently.
 
 ## Known anti-patterns — check for these before finalizing
 
