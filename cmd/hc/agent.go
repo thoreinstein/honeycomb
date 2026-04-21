@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -117,7 +118,7 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	// causing `golangci-lint run ./...` to silently fail with
 	// "no go files to analyze" for the full review population (see
 	// hc-zwj).
-	if string(stage) == "review" && !gate {
+	if stage == protocol.StageReview && !gate {
 		if section := preLintReview(ctx); section != "" {
 			input = section + input
 		}
@@ -251,44 +252,77 @@ func runAgent(ctx context.Context, assignmentMsgID string, gate bool) error {
 	return nil
 }
 
+// Production defaults for preLintReview. Held as package-level vars so
+// tests can substitute fakes without requiring a real golangci-lint binary
+// or sitting through a two-minute deadline to exercise the timeout path.
+var (
+	// lintCommand builds the golangci-lint invocation. Tests swap in
+	// shell scripts via exec.CommandContext to exercise each branch.
+	lintCommand = func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "golangci-lint", "run", "./...")
+	}
+	// lintTimeout caps the linter's wall-clock runtime. Shrunk by tests
+	// to exercise the timeout path without blocking the suite.
+	lintTimeout = 2 * time.Minute
+	// lintOutputCap is the maximum number of bytes of linter output that
+	// are included verbatim in the Pre-Lint Results section. Anything
+	// past the cap is replaced with a visible truncation marker so a
+	// noisy repo can't balloon the review agent's input (and the API
+	// bill that goes with it).
+	lintOutputCap = 64 * 1024 // 64 KiB
+)
+
 // preLintReview runs golangci-lint in the current working directory (the
 // review stage's worktree, set by the broker's process manager) and
 // returns a markdown-formatted `## Pre-Lint Results` section ready to
 // prepend to the review agent's stdin.
 //
-// Returns the empty string for non-Go projects (no `go.mod` in cwd); the
-// review prompt treats an absent Pre-Lint section as `Status: skipped`
-// with a non-Go-project justification.
+// Returns the empty string when `go.mod` is genuinely absent (non-Go
+// project — the review prompt treats an absent section as `Status:
+// skipped`). Other stat errors (permission denied, transient IO) are
+// reported as `Status: unavailable` with the stat error so operators can
+// tell them apart from a skipped non-Go run.
 //
-// Capped at a 2-minute timeout so a misbehaving linter can't wedge the
-// review stage. The timeout, a missing binary, and a non-zero exit are
-// each reported as distinct statuses in the returned section so the
+// Capped at lintTimeout so a misbehaving linter can't wedge the review
+// stage. Context-deadline, parent-cancel, a missing binary, and a
+// non-zero lint exit are each reported as distinct statuses so the
 // review agent's Lint Results reflects the actual failure mode rather
-// than collapsing them all into "unavailable".
+// than collapsing everything into "unavailable".
+//
+// Linter output beyond lintOutputCap bytes is replaced with a truncation
+// marker so large repos don't balloon the review agent's input.
 func preLintReview(ctx context.Context) string {
 	if _, err := os.Stat("go.mod"); err != nil {
-		return ""
+		if errors.Is(err, fs.ErrNotExist) {
+			return ""
+		}
+		return formatPreLintSection("unavailable", fmt.Sprintf("failed to stat go.mod: %v", err))
 	}
 
-	lintCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	lintCtx, cancel := context.WithTimeout(ctx, lintTimeout)
 	defer cancel()
 
-	out, runErr := exec.CommandContext(lintCtx, "golangci-lint", "run", "./...").CombinedOutput()
+	out, runErr := lintCommand(lintCtx).CombinedOutput()
+	captured := truncateLintOutput(out, lintOutputCap)
 
 	var status, findings string
 	switch {
-	case lintCtx.Err() != nil:
+	case errors.Is(lintCtx.Err(), context.DeadlineExceeded):
 		status = "timeout"
-		findings = fmt.Sprintf("golangci-lint exceeded 2-minute timeout\n\n%s", strings.TrimSpace(string(out)))
+		findings = fmt.Sprintf("golangci-lint exceeded %s timeout\n\n%s", lintTimeout, strings.TrimSpace(captured))
+	case errors.Is(lintCtx.Err(), context.Canceled):
+		status = "canceled"
+		findings = fmt.Sprintf("golangci-lint canceled before completion: %v\n\n%s", lintCtx.Err(), strings.TrimSpace(captured))
 	case runErr != nil:
 		// golangci-lint exits non-zero when it finds issues — that's the
 		// "fail" case with real findings on stdout. Exec errors (binary
-		// missing, permission denied, etc.) surface as non-ExitError types
-		// and are reported as "unavailable" so the operator can tell the
-		// difference from an ordinary lint failure.
-		if _, isExit := runErr.(*exec.ExitError); isExit {
+		// missing, permission denied, etc.) surface as non-ExitError
+		// types and are reported as "unavailable" so the operator can
+		// tell the difference from an ordinary lint failure.
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
 			status = "fail"
-			findings = strings.TrimSpace(string(out))
+			findings = strings.TrimSpace(captured)
 			if findings == "" {
 				findings = fmt.Sprintf("golangci-lint exited non-zero with no output: %v", runErr)
 			}
@@ -298,13 +332,30 @@ func preLintReview(ctx context.Context) string {
 		}
 	default:
 		status = "pass"
-		findings = strings.TrimSpace(string(out))
+		findings = strings.TrimSpace(captured)
 		if findings == "" {
 			findings = "No issues."
 		}
 	}
 
+	return formatPreLintSection(status, findings)
+}
+
+// formatPreLintSection produces the canonical `## Pre-Lint Results` block
+// the review prompt expects to consume.
+func formatPreLintSection(status, findings string) string {
 	return fmt.Sprintf("## Pre-Lint Results\n\n- Command: `golangci-lint run ./...`\n- Status: %s\n- Findings:\n\n```\n%s\n```\n\n---\n\n", status, findings)
+}
+
+// truncateLintOutput returns out unchanged if its length is within cap;
+// otherwise returns the first cap bytes followed by an explicit marker
+// that names the number of bytes omitted. cap <= 0 disables truncation.
+func truncateLintOutput(out []byte, cap int) string {
+	if cap <= 0 || len(out) <= cap {
+		return string(out)
+	}
+	omitted := len(out) - cap
+	return string(out[:cap]) + fmt.Sprintf("\n\n... [truncated: lint output exceeded %d bytes, %d bytes omitted] ...\n", cap, omitted)
 }
 
 func postVerbose(nntpAddr, verboseMsgID, runID, ticketID string, stage protocol.Stage, repo, primaryMsgID, branch, model, body string) error {
