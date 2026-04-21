@@ -19,7 +19,7 @@ import (
 // Its structural category set mirrors the production rule in
 // .honeycomb/pipeline.toml:
 //
-//	gate_category:verdict_inconsistent,dimensions_missing,lacks_specificity,superficial_review
+//	gate_category:verdict_inconsistent,dimensions_missing,lacks_specificity,superficial_review,lint_unreconciled
 //
 // — any of those routes back to review (structural failure); any other
 // non-zero exit routes back to implement (functional failure).
@@ -30,6 +30,7 @@ var structuralReviewCategories = []string{
 	"dimensions_missing",
 	"lacks_specificity",
 	"superficial_review",
+	"lint_unreconciled",
 }
 
 func (e *categoryMockEvaluator) Evaluate(stage protocol.Stage, exitCode int, categories []string) (protocol.Stage, string, bool) {
@@ -129,6 +130,17 @@ func TestRun_GateFailure_WithCategory_RoutesCorrectly(t *testing.T) {
 	t.Run("StructuralFailure_RetriesReview", func(t *testing.T) {
 		run(t, protocol.Article{
 			Categories: []string{"verdict_inconsistent"},
+			Body:       "VERDICT: FAIL",
+		}, protocol.StageReview)
+	})
+
+	// lint_unreconciled is emitted by review-gate.md when the reviewer
+	// copies the Pre-Lint findings into ### Lint Results but fails to map
+	// them into the dimension sections. It is a reviewer-quality failure,
+	// so it must retry review — not fall through to implement.
+	t.Run("StructuralFailure_LintUnreconciled_RetriesReview", func(t *testing.T) {
+		run(t, protocol.Article{
+			Categories: []string{"lint_unreconciled"},
 			Body:       "VERDICT: FAIL",
 		}, protocol.StageReview)
 	})
@@ -263,6 +275,17 @@ func TestRun_GateFailure_FromRealProducerBody(t *testing.T) {
 		run(t,
 			"VERDICT: FAIL\nCATEGORIES: lacks_specificity, superficial_review\n\n## Deficiencies\n\n### Specificity\nNeeds file:line cites.\n",
 			"lacks_specificity",
+			protocol.StageReview)
+	})
+
+	// End-to-end producer contract for lint_unreconciled: the gate body
+	// names the category, ParseCategoriesFromBody extracts it, FormatArticle
+	// puts it on the wire, ParseArticle recovers it, and the evaluator must
+	// route back to review (not fall through to implement).
+	t.Run("StructuralBody_LintUnreconciled_RetriesReview", func(t *testing.T) {
+		run(t,
+			"VERDICT: FAIL\nCATEGORIES: lint_unreconciled\n\n## Deficiencies\n\n### Lint Reconciliation\nPre-Lint findings were copied verbatim but not mapped into Style.\n",
+			"lint_unreconciled",
 			protocol.StageReview)
 	})
 }

@@ -68,10 +68,10 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 			},
 			Routing: []RoutingRule{
 				// Mirrors the production rule in .honeycomb/pipeline.toml:
-				// four review-format categories route back to review; any
+				// five review-format categories route back to review; any
 				// other non-zero exit falls through to the needs-changes
 				// label (→ implement).
-				{Condition: "gate_category:verdict_inconsistent,dimensions_missing,lacks_specificity,superficial_review", Target: "review", Reason: "structural review failure, retrying review stage"},
+				{Condition: "gate_category:verdict_inconsistent,dimensions_missing,lacks_specificity,superficial_review,lint_unreconciled", Target: "review", Reason: "structural review failure, retrying review stage"},
 				{Condition: "approved", Target: "compound", Reason: "review approved"},
 				{Condition: "needs-changes", Target: "implement", Reason: "needs more work"},
 				{Condition: "*", Target: "compound", Reason: "catch-all"},
@@ -156,6 +156,19 @@ func TestRuleEvaluator_Evaluate(t *testing.T) {
 			stage:       "review",
 			exitCode:    1,
 			categories:  []string{"superficial_review"},
+			wantTarget:  "review",
+			wantReason:  "structural review failure, retrying review stage",
+			wantMatched: true,
+		},
+		{
+			// lint_unreconciled is a reviewer-quality failure (the reviewer
+			// left Pre-Lint findings unmapped), so it must retry review —
+			// otherwise it falls through to needs-changes and routes to
+			// implement, which cannot fix a review-stage defect.
+			name:        "gate_category: lint_unreconciled routes to review",
+			stage:       "review",
+			exitCode:    1,
+			categories:  []string{"lint_unreconciled"},
 			wantTarget:  "review",
 			wantReason:  "structural review failure, retrying review stage",
 			wantMatched: true,
