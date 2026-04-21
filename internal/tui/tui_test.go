@@ -69,6 +69,42 @@ func attachPipeline(m Model) Model {
 	return m
 }
 
+// TestUpdate_ForwardsSpinnerTickToPipeline pins the routing bug fixed
+// by hc-j3m: the root Model.Update must forward pipeline.SpinnerTickMsg
+// to the pipeline sub-model so the Braille-spinner animation advances
+// and reschedules itself. Before the fix, the tick fell through the
+// root type-switch, the pipeline never saw it, and the spinner froze
+// on frame 0 for the entire run.
+//
+// The pipeline-package tests (internal/tui/pipeline/pipeline_test.go)
+// drive SpinnerTickMsg straight into pipeline.Update and pass whether
+// or not the root forwards the message. This test closes that gap by
+// sending the tick to the *root* model — if the routing case is
+// missing, the returned cmd is nil and this assertion fails.
+func TestUpdate_ForwardsSpinnerTickToPipeline(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	// Move a stage into StateRunning so pipeline.Update's SpinnerTickMsg
+	// handler takes the "has running stages" branch and returns
+	// spinnerTickCmd (the reschedule). With no running stages the
+	// handler would clear spinnerActive and return nil, making the
+	// routing assertion below unreliable.
+	next, _ := m.Update(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:  broker.EventStageStarted,
+		Stage: protocol.StageRefine,
+	}})
+	m = asModel(t, next)
+
+	// Dispatch the tick to the root. If the routing forwards it to
+	// pipeline.Update, pipeline returns spinnerTickCmd() and cmd is
+	// non-nil. If the routing case is missing, the message falls
+	// through and cmd is nil.
+	_, cmd := m.Update(pipeline.SpinnerTickMsg{Time: time.Now()})
+	assert.NotNil(t, cmd,
+		"root Update must forward pipeline.SpinnerTickMsg so the tick reschedules itself; nil cmd means the routing case is missing and the Braille spinner will freeze on frame 0")
+}
+
 func TestTab_SwitchesFocusAndUpdatesChildBorders(t *testing.T) {
 	m := sizeModel(New())
 	m = attachPipeline(m)
