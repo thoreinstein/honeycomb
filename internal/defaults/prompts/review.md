@@ -163,3 +163,71 @@ Rules:
 - **Focus on what changed.** Don't review the entire codebase — only the changes introduced by the implement stage.
 - **Match the project's bar.** Don't flag style issues in code the implement agent didn't write. Don't demand patterns the codebase doesn't already follow.
 - **Substantive observations on larger diffs.** For any PASS review whose scope (from step 4) exceeds **100 total lines changed** or **more than 3 files changed**, your review must contain at least **three specific technical observations**, each citing `file/path.go:line`. These may be concerns, positive notes on specific constructs, or neutral observations about particular choices — not generic praise. Fewer than three observations on a large change will be rejected by the Review Gate as a superficial scan.
+
+## Worked Examples
+
+These examples illustrate the verdict, `CATEGORIES`, and `### Deferred concerns` contract. They show the footer block only — the full review still includes Summary, Scope, Dimensions, Test Results, and Lint Results.
+
+### Example 1: PASS with a deferred concern
+
+All five dimensions verify cleanly except Style, where a single unwrapped error appears in a pass-through helper. The reviewer judges it acceptable to defer. The concern is reconciled, so the overall verdict is PASS and no `CATEGORIES` line appears.
+
+Dimensions: Correctness `pass`, Security `pass`, Performance `pass`, Style `concern`, Test Coverage `pass`.
+
+Footer:
+
+```
+VERDICT: PASS
+
+### Deferred concerns
+
+- **Style**: Bare `return err` at `internal/broker/broker.go:412` — Justification: Pass-through helper whose caller already wraps with context per convention. Wrapping here would duplicate the same context string. Non-blocking, no follow-up required.
+```
+
+### Example 2: FAIL — unreconciled concern plus a hard failure
+
+Test Coverage fails outright (new exported API has no tests). Performance has a concern (unbounded channel buffer) that the reviewer is not willing to defer. Neither is reconciled, so both dimensions' categories appear in `CATEGORIES`.
+
+Dimensions: Correctness `pass`, Security `pass`, Performance `concern`, Style `pass`, Test Coverage `fail`.
+
+Footer:
+
+```
+VERDICT: FAIL
+CATEGORIES: design_issues, test_issues
+
+### Deferred concerns
+
+_None — no concern verdicts to defer._
+```
+
+### Example 3: FAIL with a deferred concern alongside a separate failure
+
+Correctness fails (the change diverges from the plan). Style has a concern (naming inconsistency) that the reviewer defers to a follow-up refactor ticket. Only the Correctness category appears in `CATEGORIES`; the deferred Style concern is omitted.
+
+Dimensions: Correctness `fail`, Security `pass`, Performance `pass`, Style `concern`, Test Coverage `pass`.
+
+Footer:
+
+```
+VERDICT: FAIL
+CATEGORIES: spec_issues
+
+### Deferred concerns
+
+- **Style**: `CheckFoo` at `internal/engine/routing.go:88` should be `CheckFooBar` per package convention — Justification: Rename is cross-cutting across sibling files and has been filed as a follow-up refactor ticket; out of scope for this change.
+```
+
+### Example 4: PASS with no concerns
+
+All dimensions pass with no concerns to defer.
+
+Footer:
+
+```
+VERDICT: PASS
+
+### Deferred concerns
+
+_None — no concern verdicts to defer._
+```
