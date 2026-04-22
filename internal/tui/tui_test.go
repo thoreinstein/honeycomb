@@ -3138,3 +3138,145 @@ func TestResizeStressTransitions(t *testing.T) {
 			"canSplit must reflect layoutMode + pipeVisible at width=%d", w)
 	}
 }
+
+// TestCanSplitEvents_CompactNeverReportsEventsVisible pins the Copilot
+// nit on canSplitEvents: LayoutCompact deliberately omits the events
+// panel from the vertical stack (three stacked panels would crush every
+// section). canSplitEvents must return false at LayoutCompact too,
+// otherwise deriveHints would advertise "Tab: events" and the Tab
+// handler would cycle focus into an off-screen pane. LayoutFull with
+// a tall terminal is the only tier where events are actually reachable.
+func TestCanSplitEvents_CompactNeverReportsEventsVisible(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 90, Height: 60})
+	m = asModel(t, updated)
+	m = attachPipeline(m)
+	mainHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
+	require.Equal(t, LayoutCompact, m.layoutMode, "precondition: 90 cols must be LayoutCompact")
+	assert.False(t, m.canSplitEvents(mainHeight),
+		"LayoutCompact must not report events as visible — the tier's View path doesn't render events")
+
+	updated, _ = New().Update(tea.WindowSizeMsg{Width: 120, Height: 60})
+	m = asModel(t, updated)
+	m = attachPipeline(m)
+	mainHeight = m.height - m.headerbar.Height() - m.statusbar.Height()
+	require.Equal(t, LayoutFull, m.layoutMode, "precondition: 120 cols must be LayoutFull")
+	assert.True(t, m.canSplitEvents(mainHeight),
+		"LayoutFull with tall terminal should still report events visible — unchanged")
+}
+
+// TestLayoutNarrow_PipelineToggle guards the nit Copilot flagged about
+// LayoutNarrow making the pipeline unreachable. Pre-hc-k3t.14, 60–79
+// cols rendered a cramped horizontal split, so the pipeline was visible.
+// The toggle fix: at LayoutNarrow with an attached pipeline, m.focus
+// picks which panel owns the screen and Tab swaps between them.
+func TestLayoutNarrow_PipelineToggle(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 70, Height: 40})
+	m = asModel(t, updated)
+	m = attachPipeline(m)
+	require.Equal(t, LayoutNarrow, m.layoutMode, "precondition: 70 cols must be LayoutNarrow")
+	require.False(t, m.canSplit(), "precondition: LayoutNarrow must not permit a side-by-side split")
+	require.True(t, m.narrowPipelineAvailable(),
+		"a visible pipeline at LayoutNarrow must be reachable via the toggle")
+
+	require.Equal(t, FocusChat, m.focus)
+	require.False(t, m.narrowShowsPipeline(), "default focus should keep chat on screen")
+
+	next, _ := m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusPipeline, m.focus,
+		"Tab at LayoutNarrow must cycle focus into the pipeline")
+	assert.True(t, m.narrowShowsPipeline(),
+		"with focus on pipeline, the narrow-toggle must surface it")
+
+	next, _ = m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, FocusChat, m.focus,
+		"Tab from FocusPipeline at narrow must wrap back to chat (no events at narrow)")
+	assert.False(t, m.narrowShowsPipeline())
+}
+
+// TestLayoutNarrow_NoPipelineStaysChatOnly guards the other half of the
+// toggle predicate: without an attached pipeline, LayoutNarrow must
+// collapse to chat-only and Tab must stay a no-op. Otherwise Tab would
+// flip focus into an unreachable FocusPipeline state.
+func TestLayoutNarrow_NoPipelineStaysChatOnly(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 70, Height: 40})
+	m = asModel(t, updated)
+
+	require.Equal(t, LayoutNarrow, m.layoutMode)
+	require.False(t, m.narrowPipelineAvailable(),
+		"without an attached pipeline, the narrow-toggle must be unavailable")
+
+	before := m.focus
+	next, _ := m.Update(tabKey())
+	m = asModel(t, next)
+	assert.Equal(t, before, m.focus,
+		"Tab at LayoutNarrow with no pipeline must no-op so focus never leaves chat")
+}
+
+// TestLayoutCompact_ShortHeightFallsBackToChatOnly pins the Copilot nit
+// on the vertical stack overflowing on short terminals. When the
+// workspace is < 2 rows, verticalSplitHeights returns (mainHeight, 0)
+// and the old forcing-up logic pushed chatH+pipeH past mainHeight,
+// spilling the alt-screen buffer. The fix falls back to chat-only
+// rendering; recalcSizes blurs the pipeline, and View() skips the
+// JoinVertical via its matching height guard.
+func TestLayoutCompact_ShortHeightFallsBackToChatOnly(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 90, Height: 3})
+	m = asModel(t, updated)
+	m = attachPipeline(m)
+
+	require.Equal(t, LayoutCompact, m.layoutMode)
+
+	lines := renderedLines(m)
+	assert.LessOrEqual(t, lines, 3,
+		"LayoutCompact with workspaceHeight < 2 must fall back so the view doesn't overflow; got %d lines for height=3", lines)
+}
+
+// TestMinimalNoticeText_ASCIIFallback verifies the Copilot-flagged UTF-8
+// fallback on the "too narrow" notice: the ≥ glyph degrades to ">="
+// when the locale doesn't advertise UTF-8, so the notice stays legible
+// on terminals that would otherwise render a replacement char.
+func TestMinimalNoticeText_ASCIIFallback(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	_, hint := minimalNoticeText()
+	assert.Contains(t, hint, ">=",
+		"non-UTF-8 locale must emit the ASCII >= fallback instead of ≥")
+	assert.NotContains(t, hint, "≥",
+		"non-UTF-8 locale must not emit the Unicode ≥ glyph")
+}
+
+// TestDeriveHints_ASCIIFallback verifies the Copilot-flagged UTF-8
+// fallback on the narrow-mode hints. Under a non-UTF-8 locale the
+// shorthand must read as ASCII ("Tab", "u/d", "ok", "no") so the
+// status bar doesn't show replacement characters on terminals that
+// can't render the glyphs.
+func TestDeriveHints_ASCIIFallback(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 70, Height: 40})
+	m = asModel(t, updated)
+	m = attachPipeline(m)
+	require.Equal(t, LayoutNarrow, m.layoutMode)
+
+	hints := m.deriveHints()
+	joined := strings.Join(hints, " | ")
+
+	for _, glyph := range []string{"⇥", "↕", "✓", "✗"} {
+		assert.NotContains(t, joined, glyph,
+			"non-UTF-8 locale must not emit %q in narrow hints", glyph)
+	}
+
+	assert.Contains(t, joined, "Tab",
+		"non-UTF-8 narrow hints must name Tab by its ASCII label")
+}

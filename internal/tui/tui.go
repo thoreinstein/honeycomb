@@ -409,6 +409,26 @@ func (m Model) canSplit() bool {
 	return m.pipeVisible && m.pipeline != nil && m.layoutMode >= LayoutCompact
 }
 
+// narrowPipelineAvailable reports whether LayoutNarrow has a pipeline the
+// operator can switch to via single-panel toggle. At widths 60–79 the
+// terminal can't hold both panels on screen (canSplit is false), but
+// making the pipeline unreachable would be a regression — pre-hc-k3t.14
+// the same widths rendered a cramped horizontal split, so the pipeline
+// was visible, just cramped. With this predicate, Tab at LayoutNarrow
+// swaps the single visible panel between chat and pipeline instead of
+// being a no-op.
+func (m Model) narrowPipelineAvailable() bool {
+	return m.layoutMode == LayoutNarrow && m.pipeVisible && m.pipeline != nil
+}
+
+// narrowShowsPipeline reports whether LayoutNarrow is currently rendering
+// the pipeline panel instead of chat. Driven by m.focus so the operator
+// keeps direct control over which panel owns the screen; the panels
+// themselves still preserve their internal state while blurred.
+func (m Model) narrowShowsPipeline() bool {
+	return m.narrowPipelineAvailable() && m.focus == FocusPipeline
+}
+
 // splitWidths returns the chat and pipeline panel widths when the pipeline is
 // visible side-by-side. Both panels render their own borders — the seam
 // between them is formed by two adjacent border columns rather than a
@@ -798,11 +818,17 @@ func brokerEventLoadingText(e broker.BrokerEvent) string {
 const minEventsSplitHeight = 10
 
 // canSplitEvents reports whether the pipeline column can be split vertically
-// to show both the pipeline overview and the events log. This is a stricter
-// gate than canSplit — it additionally requires enough vertical room for
-// both panels to carry a header, border, and viewport content.
+// to show both the pipeline overview and the events log. Stricter than
+// canSplit: it additionally requires enough vertical room for both panels
+// to carry a header, border, and viewport content, AND requires LayoutFull
+// so the events panel isn't advertised in layouts that don't render it.
+//
+// Without the LayoutFull guard, LayoutCompact (chat above pipeline,
+// vertical stack) would still report eventsVisible=true here because its
+// canSplit() is true — causing deriveHints to suggest "Tab: events" and
+// the Tab handler to cycle focus into an off-screen events panel.
 func (m Model) canSplitEvents(mainHeight int) bool {
-	return m.canSplit() && mainHeight >= minEventsSplitHeight
+	return m.canSplit() && m.layoutMode == LayoutFull && mainHeight >= minEventsSplitHeight
 }
 
 // eventsHeights returns the pipeline and events panel heights when the
@@ -889,11 +915,34 @@ func (m *Model) recalcSizes() {
 	narrow := m.layoutMode == LayoutNarrow
 
 	if !m.canSplit() {
-		// Pipeline hidden, missing, or terminal too narrow — chat owns the
-		// full width. Force focus back to chat so keystrokes don't continue
-		// routing to an invisible pipeline panel, and blur the pipeline
-		// and events sub-models so they don't retain focused-border state
-		// when the terminal is later widened.
+		// LayoutNarrow single-panel toggle: when the pipeline is visible
+		// and available, let m.focus pick which of chat/pipeline owns the
+		// screen. Tab in the root handler cycles focus between them.
+		// Events is never rendered at this tier, so snap off it first.
+		if m.narrowPipelineAvailable() {
+			if m.focus == FocusEvents {
+				m.focus = FocusPipeline
+			}
+			m.events = m.events.SetFocus(false).SetDimmed(dimmed)
+			if m.focus == FocusPipeline {
+				m.chat = m.chat.SetSize(m.width, childH).SetFocus(false).SetDimmed(dimmed)
+				p := m.pipeline.SetSize(m.width, childH).SetFocus(true).SetDimmed(dimmed).SetNarrow(narrow)
+				m.pipeline = &p
+				return
+			}
+			m.focus = FocusChat
+			p := m.pipeline.SetFocus(false).SetDimmed(dimmed).SetNarrow(narrow)
+			m.pipeline = &p
+			m.chat = m.chat.SetSize(m.width, childH).SetFocus(true).SetDimmed(dimmed)
+			return
+		}
+
+		// Pipeline hidden, missing, or terminal too narrow to even render
+		// a single pipeline panel — chat owns the full width. Force focus
+		// back to chat so keystrokes don't continue routing to an
+		// invisible pipeline panel, and blur the pipeline and events
+		// sub-models so they don't retain focused-border state when the
+		// terminal is later widened.
 		m.focus = FocusChat
 		if m.pipeline != nil {
 			p := m.pipeline.SetFocus(false).SetDimmed(dimmed).SetNarrow(narrow)
@@ -914,11 +963,21 @@ func (m *Model) recalcSizes() {
 			m.focus = FocusPipeline
 		}
 		chatH, pipeH := m.verticalSplitHeights(mainHeight)
+		// verticalSplitHeights returns (mainHeight, 0) when mainHeight < 2
+		// — the stack physically can't hold two panels with their own
+		// borders. Forcing pipeH up to 1 here would make chatH+pipeH
+		// exceed mainHeight and spill the alt-screen buffer; fall back
+		// to chat-only rendering instead. The View() Compact branch has
+		// the symmetric guard so the join path matches.
+		if pipeH < 1 {
+			m.chat = m.chat.SetSize(m.width, childH).SetFocus(m.focus == FocusChat).SetDimmed(dimmed)
+			p := m.pipeline.SetFocus(false).SetDimmed(dimmed).SetNarrow(narrow)
+			m.pipeline = &p
+			m.events = m.events.SetFocus(false).SetDimmed(dimmed)
+			return
+		}
 		if chatH < 1 {
 			chatH = 1
-		}
-		if pipeH < 1 {
-			pipeH = 1
 		}
 		m.chat = m.chat.SetSize(m.width, chatH).SetFocus(m.focus == FocusChat).SetDimmed(dimmed)
 		p := m.pipeline.SetSize(m.width, pipeH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed).SetNarrow(narrow)
@@ -1987,12 +2046,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// surface the shortcut only in that focus state.
 		switch msg.String() {
 		case "tab":
-			// Tab only toggles focus when at least the chat + pipeline split
-			// is on screen. canSplit() gates on pipeVisible, pipeline != nil,
-			// AND terminal width — so a narrow terminal that collapsed to
-			// chat-only won't let Tab silently shift focus into an invisible
-			// pipeline pane. When the events panel is also visible, Tab
-			// cycles Chat → Pipeline → Events → Chat.
+			// Tab toggles focus whenever the pipeline is reachable —
+			// either both panels are on screen (canSplit) or
+			// LayoutNarrow is rendering a single panel we can swing
+			// between chat and pipeline (narrowPipelineAvailable). In
+			// LayoutFull with events visible the cycle is
+			// Chat → Pipeline → Events → Chat; everywhere else it's
+			// Chat ↔ Pipeline. A narrow terminal that can't even render
+			// a single pipeline panel still no-ops on Tab so focus
+			// never slips into an unreachable pane.
 			if m.canSplit() {
 				mainHeight := m.height - m.statusbar.Height()
 				if mainHeight < 1 {
@@ -2000,6 +2062,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				eventsVisible := m.canSplitEvents(mainHeight)
 				return m.cycleFocus(eventsVisible)
+			}
+			if m.narrowPipelineAvailable() {
+				// Events never renders at LayoutNarrow, so pass
+				// eventsVisible=false — cycleFocus already wraps
+				// Chat → Pipeline → Chat in that case.
+				return m.cycleFocus(false)
 			}
 		case "[", "]":
 			// Operator-adjustable split ratio. Only fires when chat is NOT
@@ -2505,8 +2573,28 @@ func (m Model) deriveStatusBar() statusbar.Model {
 // row stays legible without forcing the centre/right sections off the bar
 // via composeRow's drop-fallback. The labels stay decipherable because
 // the keybindings themselves don't change — only the surface text does.
+//
+// The Unicode shorthand glyphs (⇥ for Tab, ↕ for up/down, ✓/✗ for
+// yes/no) all carry ASCII fallbacks selected by style.SupportsUTF8 so
+// non-UTF-8 locales don't render replacement characters in the status
+// bar. The fallbacks are slightly longer but still fit the narrow row.
 func (m Model) deriveHints() []string {
 	narrow := m.layoutMode == LayoutNarrow
+	utf8 := style.SupportsUTF8()
+
+	// Narrow-tier glyphs with UTF-8 fallbacks. Kept local so each hint
+	// branch below can assemble the right shorthand without peppering
+	// the branches with SupportsUTF8 checks.
+	tabGlyph := "Tab"
+	scrollGlyph := "u/d"
+	checkGlyph := "ok"
+	crossGlyph := "no"
+	if utf8 {
+		tabGlyph = "⇥"
+		scrollGlyph = "↕"
+		checkGlyph = "✓"
+		crossGlyph = "✗"
+	}
 
 	// When an overlay is active, Esc is the only way back so it leads.
 	if m.overlay != nil {
@@ -2520,18 +2608,19 @@ func (m Model) deriveHints() []string {
 	// users don't lose track of what the coordinator proposed.
 	if m.pendingProposal != nil {
 		if narrow {
-			return []string{"yes ✓", "else ✗", "^C q"}
+			return []string{"yes " + checkGlyph, "else " + crossGlyph, "^C q"}
 		}
 		return []string{"yes: confirm", "anything else: cancel", "Ctrl+C: quit"}
 	}
 
 	var hints []string
-	// Tab only does something meaningful when both panels are actually on
-	// screen. canSplit() also checks terminal width, so a narrow terminal
-	// that collapsed to chat-only won't advertise a no-op Tab hint. When
-	// the events panel is also visible, Tab cycles Chat → Pipeline → Events
-	// → Chat, so the hint describes the next target in that cycle.
-	if m.canSplit() {
+	// Tab does something meaningful whenever the pipeline is reachable —
+	// either both panels are on screen (canSplit) or LayoutNarrow is
+	// rendering a single panel we can swing between chat and pipeline.
+	// When the events panel is also visible (LayoutFull only, since
+	// canSplitEvents gates on it), Tab cycles Chat → Pipeline → Events →
+	// Chat; otherwise it toggles Chat ↔ Pipeline.
+	if m.canSplit() || m.narrowPipelineAvailable() {
 		mainHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
 		if mainHeight < 1 {
 			mainHeight = 1
@@ -2539,12 +2628,12 @@ func (m Model) deriveHints() []string {
 		eventsVisible := m.canSplitEvents(mainHeight)
 		switch m.focus {
 		case FocusChat:
-			hints = append(hints, narrowOr(narrow, "⇥ pipe", "Tab: pipeline"))
+			hints = append(hints, narrowOr(narrow, tabGlyph+" pipe", "Tab: pipeline"))
 		case FocusPipeline:
 			if eventsVisible {
-				hints = append(hints, narrowOr(narrow, "⇥ ev", "Tab: events"))
+				hints = append(hints, narrowOr(narrow, tabGlyph+" ev", "Tab: events"))
 			} else {
-				hints = append(hints, narrowOr(narrow, "⇥ chat", "Tab: chat"))
+				hints = append(hints, narrowOr(narrow, tabGlyph+" chat", "Tab: chat"))
 			}
 			// a/r only fire through the pipeline sub-model's handler, so
 			// advertise the shortcut only when the pipeline panel is focused —
@@ -2557,8 +2646,8 @@ func (m Model) deriveHints() []string {
 			}
 		case FocusEvents:
 			hints = append(hints,
-				narrowOr(narrow, "⇥ chat", "Tab: chat"),
-				narrowOr(narrow, "j/k ↕", "j/k: scroll"))
+				narrowOr(narrow, tabGlyph+" chat", "Tab: chat"),
+				narrowOr(narrow, "j/k "+scrollGlyph, "j/k: scroll"))
 		}
 	}
 	if narrow {
@@ -2659,8 +2748,16 @@ func (m Model) derivePipelineProgress() (ticketID, stageLabel string, stageIndex
 // Two lines: a headline and a hint pointing at the threshold the operator
 // needs to clear (minWidthNarrow). Centralised so both the renderer and the
 // tests reference the same strings.
+//
+// The ≥ glyph falls back to ">=" in non-UTF-8 locales so the notice stays
+// legible on terminals that can't render the Unicode sign — the Minimal
+// tier is specifically the one where clarity matters most.
 func minimalNoticeText() (headline, hint string) {
-	return "Terminal too narrow", fmt.Sprintf("(need ≥ %d cols)", minWidthNarrow)
+	op := ">="
+	if style.SupportsUTF8() {
+		op = "≥"
+	}
+	return "Terminal too narrow", fmt.Sprintf("(need %s %d cols)", op, minWidthNarrow)
 }
 
 // viewMinimal renders the LayoutMinimal placeholder view: a centred "Terminal
@@ -2748,12 +2845,18 @@ func (m Model) View() tea.View {
 	content := "loading..."
 	if m.ready {
 		switch {
-		case m.canSplit() && m.layoutMode == LayoutCompact:
+		case m.canSplit() && m.layoutMode == LayoutCompact && workspaceHeight >= 2:
 			// LayoutCompact: chat on top, pipeline below. Both panels carry
 			// their own borders so the seam is the two adjacent border rows
 			// — symmetric with the horizontal split's seam columns. The
 			// events panel is omitted at this width tier; recalcSizes
 			// already blurred it.
+			//
+			// The workspaceHeight >= 2 guard mirrors the same fallback in
+			// recalcSizes: when the terminal reports fewer than 2 usable
+			// rows, the vertical stack can't hold both panels' borders and
+			// forcing it would overflow. Fall through to the chat-only
+			// default branch below.
 			content = lipgloss.JoinVertical(lipgloss.Left, m.chat.View(), m.pipeline.View())
 		case m.canSplit():
 			// LayoutFull (or any future tier where canSplit is true with a
@@ -2768,7 +2871,16 @@ func (m Model) View() tea.View {
 			}
 			content = lipgloss.JoinHorizontal(lipgloss.Top, m.chat.View(), rightCol)
 		default:
-			content = m.chat.View()
+			// Single-panel fallback: LayoutNarrow with focus on pipeline
+			// shows the pipeline full-width; everything else shows chat.
+			// The narrow-toggle check lets the operator swing Tab between
+			// chat and pipeline at 60–79 cols without losing either
+			// sub-model's state.
+			if m.narrowShowsPipeline() {
+				content = m.pipeline.View()
+			} else {
+				content = m.chat.View()
+			}
 		}
 	}
 

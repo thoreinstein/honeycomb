@@ -112,10 +112,11 @@ type Model struct {
 	focused          bool           // true when this panel has the outer keyboard focus
 	dimmed           bool           // true when an overlay is masking the workspace; trumps the "normal" (unfocused) border
 	// narrow flips the overview into a space-saving rendering: the
-	// "Pipeline: <ticket>  [N/M stages done]" header drops the ticket id
-	// and progress counter so a constrained terminal can still surface
-	// the stage list legibly. Toggled by the root TUI from the
-	// LayoutNarrow tier.
+	// "Pipeline: <ticket>  [N/M stages done]" header drops the
+	// "Pipeline: <ticket>" prefix so a constrained terminal's inner
+	// width is dominated by the stage list, not metadata. The progress
+	// counter is kept — operators need to see progress at any width.
+	// Toggled by the root TUI from the LayoutNarrow tier.
 	narrow bool
 }
 
