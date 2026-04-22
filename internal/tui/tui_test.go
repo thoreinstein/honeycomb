@@ -3048,3 +3048,93 @@ func TestDeriveHeaderBar_PushesNarrowFlag(t *testing.T) {
 	assert.NotContains(t, view, "Pipeline",
 		"deriveHeaderBar must push SetNarrow(true) when layoutMode == LayoutNarrow so the centre label drops even when the row could fit it")
 }
+
+// TestKeyPress_AltRTriggersAutoSize covers the Alt+r auto-size trigger:
+// when fired against a model with a visible pipeline panel, splitRatio
+// must shift to give the pipeline its RecommendedWidth (with the residual
+// going to chat). The test asserts the resulting splitRatio matches what
+// the recommendation would produce — that's the contract the operator
+// relies on for the binding's "fit the panel exactly" promise.
+func TestKeyPress_AltRTriggersAutoSize(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	require.True(t, m.canSplit(), "precondition: pipeline must be visible")
+
+	// Capture the recommended width before firing the binding so the
+	// test asserts exactly the ratio the auto-size path would compute.
+	rec := m.pipeline.RecommendedWidth()
+	require.Greater(t, rec, 0, "precondition: pipeline must yield a recommendation")
+
+	expected := clampSplitRatio(float64(m.width-rec) / float64(m.width))
+
+	next, _ := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModAlt})
+	m = asModel(t, next)
+
+	assert.InDelta(t, expected, m.splitRatio, 1e-9,
+		"Alt+r must set splitRatio so the pipeline gets exactly its RecommendedWidth, with chat taking the residual")
+}
+
+// TestKeyPress_AltRNoOpWhenPipelineHidden pins the safety guard: the
+// binding must be a no-op when there's no split to adjust. Otherwise a
+// stray Alt+r in chat-only mode would silently mutate splitRatio with
+// no visible effect, surfacing as a layout drift the next time the
+// pipeline appears.
+func TestKeyPress_AltRNoOpWhenPipelineHidden(t *testing.T) {
+	m := sizeModel(New())
+	require.False(t, m.canSplit(), "precondition: no pipeline attached, canSplit must be false")
+	before := m.splitRatio
+
+	next, _ := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModAlt})
+	m = asModel(t, next)
+
+	assert.Equal(t, before, m.splitRatio,
+		"Alt+r must be a no-op when canSplit is false — there's no split to adjust")
+}
+
+// TestResizeStressTransitions walks the terminal through every layout
+// tier and back, asserting the layout state stays internally consistent
+// at every step. The motivating scenario is a tmux user dragging the
+// window across tier boundaries — the TUI must not panic, leave panels
+// stuck in old focus states, or render content past the configured
+// dimensions.
+func TestResizeStressTransitions(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+
+	// Walk down the size ladder, then back up — every tier transitions
+	// through this sequence as the operator drags a tmux pane border.
+	widths := []int{120, 100, 90, 80, 70, 60, 50, 60, 70, 80, 90, 100, 120}
+	for _, w := range widths {
+		updated, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: 30})
+		m = asModel(t, updated)
+
+		// Layout mode must stay consistent with width — checked by the
+		// dedicated boundary test, but reasserted here so a stress
+		// regression that flips one tier wrong surfaces in this loop too.
+		assert.Equal(t, calculateLayoutMode(w), m.layoutMode,
+			"layoutMode must always equal calculateLayoutMode(width=%d)", w)
+
+		// View() must not exceed the terminal height; the trim backstop
+		// is reasserted on every resize so a regression that started
+		// emitting embedded newlines surfaces here.
+		view := ansi.Strip(m.View().Content)
+		lines := strings.Split(view, "\n")
+		assert.LessOrEqual(t, len(lines), 30,
+			"View must not exceed terminal height after resize to width=%d", w)
+
+		// Every visible line must respect the configured width — overrun
+		// would push the alt buffer to scroll on an SIGWINCH burst.
+		for i, line := range lines {
+			assert.LessOrEqual(t, ansi.StringWidth(line), w,
+				"line %d at width=%d must respect configured width — overrun would push alt buffer to scroll",
+				i, w)
+		}
+
+		// canSplit must remain consistent with layoutMode + pipeVisible.
+		// A regression here would surface as Tab cycling into an
+		// off-screen pipeline panel.
+		expectSplit := m.pipeVisible && m.pipeline != nil && m.layoutMode >= LayoutCompact
+		assert.Equal(t, expectSplit, m.canSplit(),
+			"canSplit must reflect layoutMode + pipeVisible at width=%d", w)
+	}
+}

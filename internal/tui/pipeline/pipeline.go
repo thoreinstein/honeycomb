@@ -10,6 +10,7 @@ import (
 
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/engine"
@@ -703,6 +704,79 @@ func (m Model) SetNarrow(narrow bool) Model {
 // narrow header. Exposed for tests that need to verify the toggle without
 // inspecting ANSI escape codes from View().
 func (m Model) Narrow() bool { return m.narrow }
+
+// RecommendedWidth returns the smallest panel width (including the two
+// border columns) at which every visible overview row renders without
+// truncation of the stage label, status indicator, or elapsed time.
+// The auto-sizing trigger in the root TUI uses this to pick a splitRatio
+// that gives the pipeline panel exactly the room it needs and no more —
+// chat then expands into the residual width.
+//
+// The calculation walks the full row set (stage rows + gate rows + the
+// header line) and takes the max natural width. We don't subtract for
+// dot-leader compression: a panel sized to RecommendedWidth has at least
+// one column of dots between label and right side, which is the minimum
+// legible separator.
+//
+// Returns 0 when there are no rows yet (no pipeline started); callers
+// fall back to the default split in that case.
+func (m Model) RecommendedWidth() int {
+	if len(m.rows) == 0 {
+		return 0
+	}
+
+	// Header line baseline: " Pipeline: <ticket>  [N/M stages done]".
+	// Computed even in narrow mode so the recommendation reflects the
+	// panel's full-width potential — narrow rendering is a render-time
+	// choice, not a sizing constraint. Width arithmetic uses ANSI-aware
+	// helpers so embedded styles in completionRatio() don't inflate the
+	// count.
+	header := fmt.Sprintf(" Pipeline: %s  %s", m.ticketID, m.completionRatio())
+	maxRow := lipgloss.Width(header)
+
+	iterCounts := m.iterationCounts()
+
+	// Build a worst-case spinner string so running stages don't under-
+	// recommend during a frame where spinnerChar is empty (e.g. when
+	// invoked from a test or before the first SpinnerTick lands).
+	spinnerChar := "⏱" // stopwatch — same width category as Braille frames
+
+	for _, row := range m.rows {
+		si := m.stages[row.StageIndex]
+		if row.Kind == RowStage {
+			name := string(si.Name)
+			if iterCounts[si.Name] > 1 && si.Iteration > 0 {
+				name = fmt.Sprintf("%s (%d)", name, si.Iteration)
+			}
+			icon := stageIcon(si.State, spinnerChar)
+			status := stageStatus(si.State)
+			elapsed := formatDuration(si.Elapsed)
+			right := ""
+			if elapsed != "" {
+				right = status + "  " + elapsed
+			} else if si.State != StatePending {
+				right = status
+			}
+			// 2 (cursor) + icon + 1 (space) + name + 1 (space) + 1 (min
+			// dots) + 1 (space) + right.
+			rowW := 2 + lipgloss.Width(icon) + 1 + lipgloss.Width(name) + 1 + 1 + 1 + lipgloss.Width(right)
+			if rowW > maxRow {
+				maxRow = rowW
+			}
+		} else {
+			// Gate row layout: "  " + "  ├─ gate: " + state + " " + icon.
+			text := fmt.Sprintf("  ├─ gate: %s %s", si.GateState, gateIcon(si.GateState, si.GateMode))
+			rowW := 2 + lipgloss.Width(text)
+			if rowW > maxRow {
+				maxRow = rowW
+			}
+		}
+	}
+
+	// Add the panel's two border columns. The caller compares against
+	// total terminal width to derive a split ratio.
+	return maxRow + 2
+}
 
 // findOrInsertStage finds an existing pending stage for the given event or
 // inserts a new iteration if the stage has already run. Returns a pointer

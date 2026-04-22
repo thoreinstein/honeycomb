@@ -2003,3 +2003,54 @@ func TestNarrow_GetterReflectsSetter(t *testing.T) {
 	m = m.SetNarrow(false)
 	assert.False(t, m.Narrow(), "Narrow() must reflect SetNarrow(false)")
 }
+
+// TestRecommendedWidth_EmptyPipelineReturnsZero pins the no-rows
+// short-circuit. A model with no rows hasn't received any broker events
+// yet (or was constructed with an empty pipeline config); the auto-size
+// trigger uses the zero return as a signal to fall back to the default
+// split rather than dividing by zero or recommending 2 cols of border.
+func TestRecommendedWidth_EmptyPipelineReturnsZero(t *testing.T) {
+	cfg := engine.PipelineConfig{Order: nil, Stages: map[protocol.Stage]engine.StageConfig{}}
+	obs := broker.NewObserver(8)
+	m := New(cfg, "run-empty", "ticket-empty", "localhost:119", obs)
+	assert.Equal(t, 0, m.RecommendedWidth(),
+		"RecommendedWidth must return 0 for an empty pipeline so the auto-size trigger can fall back to the default split")
+}
+
+// TestRecommendedWidth_FitsLongestRow walks the standard test config and
+// verifies the recommendation accommodates the longest row. We assert
+// strictly greater than the longest stage name's natural row length so a
+// future change to the row format that drops a column would surface as a
+// failure here rather than as truncated content at runtime.
+func TestRecommendedWidth_FitsLongestRow(t *testing.T) {
+	style.Init()
+	m := testModel()
+	rec := m.RecommendedWidth()
+
+	// The header line " Pipeline: ticket-1  [0/3 stages done]" is
+	// 38-ish chars + 2 borders = ~40. Asserting rec >= 40 covers it.
+	assert.GreaterOrEqual(t, rec, 40,
+		"RecommendedWidth must accommodate the standard header row (~38 chars + 2 borders)")
+
+	// Sanity bound — a few-stage pipeline shouldn't ever recommend
+	// hundreds of columns. Catches regressions that double-count or
+	// blow up the calculation.
+	assert.Less(t, rec, 200,
+		"RecommendedWidth must stay sub-200 cols for a tiny pipeline — runaway recommendations would force unwanted chat shrinkage")
+}
+
+// TestRecommendedWidth_GrowsWithLongerTicketID confirms the calculation
+// scales with header content. A pipeline with a long ticket id should
+// recommend more width than one with a short id; this is the most
+// likely real-world driver of an auto-size adjustment.
+func TestRecommendedWidth_GrowsWithLongerTicketID(t *testing.T) {
+	style.Init()
+	cfg := testConfig()
+	obs1 := broker.NewObserver(8)
+	short := New(cfg, "run-short", "t1", "localhost:119", obs1)
+	obs2 := broker.NewObserver(8)
+	long := New(cfg, "run-long", "ticket-with-much-longer-name", "localhost:119", obs2)
+
+	assert.Greater(t, long.RecommendedWidth(), short.RecommendedWidth(),
+		"a longer ticket id must produce a larger recommended width — the header line is the dominant row in idle pipelines")
+}

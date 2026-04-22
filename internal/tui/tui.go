@@ -2015,6 +2015,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.recalcSizes()
 				return m, nil
 			}
+		case "alt+r":
+			// Auto-size: ask the pipeline panel for the smallest width
+			// that renders every visible row without label / status
+			// truncation, then derive a splitRatio that gives chat the
+			// residual width. Only meaningful when canSplit is true (a
+			// split exists to adjust) and the pipeline has rows to
+			// measure (RecommendedWidth returns 0 before any pipeline
+			// starts). On no-op the binding is silently ignored — we
+			// don't want a stray Alt+r to fire a confusing toast.
+			if m.canSplit() && m.pipeline != nil {
+				rec := m.pipeline.RecommendedWidth()
+				if rec > 0 && m.width > 0 {
+					m.splitRatio = clampSplitRatio(float64(m.width-rec) / float64(m.width))
+					m.recalcSizes()
+					return m, nil
+				}
+			}
 		}
 
 		// Route to focused model. Guard on canSplit() rather than pipeVisible
