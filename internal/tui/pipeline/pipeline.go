@@ -691,6 +691,22 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 		return nil
 	}
 
+	// Compute the iteration number from observed history rather than
+	// e.RetryCount. The broker's EventStageStarted does not populate
+	// RetryCount (see broker.go:1242 — it's only set on EventGateRejected
+	// and a couple of terminal events), so relying on it here would
+	// stamp every start as Iteration=1 and render duplicate "(1)"
+	// labels on real retries. Counting prior non-pending entries for
+	// this stage name is authoritative: it reflects what the UI has
+	// observed, independent of which broker events happen to carry
+	// the counter.
+	iteration := 1
+	for _, existing := range m.stages {
+		if existing.Name == e.Stage && existing.State != StatePending {
+			iteration++
+		}
+	}
+
 	// Find the first pending stage in the current list.
 	firstPendingIdx := -1
 	for i, s := range m.stages {
@@ -704,7 +720,7 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 	// forward progress. Just update it.
 	if firstPendingIdx != -1 && m.stages[firstPendingIdx].Name == e.Stage {
 		s := &m.stages[firstPendingIdx]
-		s.Iteration = e.RetryCount + 1
+		s.Iteration = iteration
 		m.stageIdx[e.Stage] = firstPendingIdx
 		return s
 	}
@@ -739,11 +755,13 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 	}
 	m.stages = m.stages[:n]
 
-	// 2. Append the new iteration.
+	// 2. Append the new iteration. Iteration was computed above from
+	// observed history in m.stages; the prune above only removes
+	// pending entries (iteration=0), so the count is unaffected.
 	si := StageInfo{
 		Name:        e.Stage,
 		Description: sc.Description,
-		Iteration:   e.RetryCount + 1,
+		Iteration:   iteration,
 		State:       StatePending, // Will be set to Running by the caller
 		HasGate:     len(sc.Gates) > 0,
 		GateState:   GateWaiting,

@@ -1774,3 +1774,115 @@ func TestLoopBack_ClearsStaleStageIdxForPrunedStages(t *testing.T) {
 	assert.Equal(t, implementBefore, m.stages[0],
 		"pruned-stage events must not mutate the surviving stage via a stale stageIdx entry")
 }
+
+// TestCompletionRatio_ExcludesStagesWithActiveIteration pins the nit Copilot
+// flagged: "[N/M stages done]" must not count a stage as done while ANY
+// iteration of it is still active. A stage with iteration 1 completed
+// but iteration 2 running must remain uncounted until the retry resolves.
+// Without this, the header would over-report progress the moment a
+// loop-back iteration started running.
+func TestCompletionRatio_ExcludesStagesWithActiveIteration(t *testing.T) {
+	m := testModel()
+	m.stages = []StageInfo{
+		{Name: protocol.StageRefine, State: StateCompleted, Iteration: 1, GateState: GateApproved},
+		{Name: protocol.StageAnalyze, State: StateCompleted, Iteration: 1, GateState: GateWaiting},
+		{Name: protocol.StageRefine, State: StateRunning, Iteration: 2, GateState: GateWaiting},
+		{Name: protocol.StageImplement, State: StatePending, GateState: GateWaiting},
+	}
+
+	// Without the active-iteration guard, refine would be counted
+	// (iter 1 completed) and the header would read "[2/3 stages done]"
+	// — invented progress, since refine iter 2 is still running. With
+	// the guard, refine is excluded and only analyze counts.
+	ratio := m.completionRatio()
+	assert.Contains(t, ratio, "[1/3 stages done]",
+		"a stage with any active iteration must not be counted as done")
+
+	// Separate case: a stage with a GateWaiting iteration is also
+	// active. Same predicate as Finished() and ManualGateActive —
+	// GateWaiting means a decision is pending, not that the stage
+	// has resolved.
+	m.stages = []StageInfo{
+		{Name: protocol.StageRefine, State: StateCompleted, Iteration: 1, GateState: GateApproved},
+		{Name: protocol.StageRefine, State: StateGated, Iteration: 2, GateState: GateWaiting},
+		{Name: protocol.StageAnalyze, State: StatePending, GateState: GateWaiting},
+		{Name: protocol.StageImplement, State: StatePending, GateState: GateWaiting},
+	}
+	ratio = m.completionRatio()
+	assert.Contains(t, ratio, "[0/3 stages done]",
+		"a gate-waiting iteration keeps its stage out of the done count")
+}
+
+// TestFindOrInsertStage_DerivesIterationFromHistory pins the nit Copilot
+// flagged: iteration numbers must be derived from observed history in
+// m.stages, not from e.RetryCount. The broker's EventStageStarted does
+// not populate RetryCount (see broker.go:1242), so an iteration derived
+// from the event payload would stamp every retry as Iteration=1 and
+// render duplicate "(1)" labels. Driving events with RetryCount=0
+// (the real broker shape) and asserting the correct iteration number
+// guards against a regression that swaps the local count back out for
+// the broker field.
+func TestFindOrInsertStage_DerivesIterationFromHistory(t *testing.T) {
+	m := testModel()
+	now := time.Now()
+
+	// First run: refine starts (broker does not set RetryCount). The
+	// iteration must still land at 1 by virtue of there being no
+	// prior non-pending refine entry.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: now,
+	}})
+	require.Equal(t, 1, m.stages[m.stageIdx[protocol.StageRefine]].Iteration,
+		"first start of refine must land at Iteration=1 even when RetryCount is zero")
+
+	// refine completes.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: now.Add(time.Second),
+	}})
+
+	// Loop back to refine. Broker's EventStageStarted payload still
+	// carries RetryCount=0 in real runs; the iteration must advance
+	// to 2 based on the prior completed refine entry in m.stages.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: now.Add(2 * time.Second),
+	}})
+
+	// Locate the second refine iteration: it's the one currently
+	// running (the prior entry is Completed).
+	var iter2 *StageInfo
+	for i, s := range m.stages {
+		if s.Name == protocol.StageRefine && s.State == StateRunning {
+			iter2 = &m.stages[i]
+			break
+		}
+	}
+	require.NotNil(t, iter2, "loop-back must leave a running refine iteration in m.stages")
+	assert.Equal(t, 2, iter2.Iteration,
+		"second start of refine must land at Iteration=2 — derived from history, not e.RetryCount")
+
+	// Third run: prior completed + prior running (not yet resolved)
+	// would both count as non-pending, so the next iteration is 3.
+	// Drive a gate rejection on iter 2 to move it out of Running and
+	// then re-start — iteration 3 must come from counting both
+	// resolved entries.
+	m.stages[1].State = StateGated
+	m.stages[1].GateState = GateRejected
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: now.Add(3 * time.Second),
+	}})
+
+	var iter3 *StageInfo
+	for i, s := range m.stages {
+		if s.Name == protocol.StageRefine && s.State == StateRunning {
+			iter3 = &m.stages[i]
+			break
+		}
+	}
+	require.NotNil(t, iter3, "second retry must produce another running refine iteration")
+	assert.Equal(t, 3, iter3.Iteration,
+		"third start of refine must land at Iteration=3 — one per prior non-pending entry")
+}

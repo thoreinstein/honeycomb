@@ -86,10 +86,27 @@ func formatDuration(d time.Duration) string {
 }
 
 // completionRatio returns a formatted "[N/M stages done]" string.
-// Counts completed, failed, and aborted stages as "done" (no longer running).
+// A stage name is counted as "done" only when no iteration of it is
+// currently active — i.e., not Running and not Gated+Waiting. A stage
+// with a completed iteration 1 but a running iteration 2 is NOT done;
+// the header would otherwise over-count the moment a retry lands
+// against a stage that already completed once.
 func (m Model) completionRatio() string {
+	active := make(map[protocol.Stage]bool)
+	for _, s := range m.stages {
+		// GateWaiting is the "pending a decision" shape used by
+		// Finished() and ManualGateActive — reuse it here so all three
+		// "is something still in flight" call sites agree on the
+		// predicate.
+		if s.State == StateRunning || (s.State == StateGated && s.GateState == GateWaiting) {
+			active[s.Name] = true
+		}
+	}
 	done := make(map[protocol.Stage]bool)
 	for _, s := range m.stages {
+		if active[s.Name] {
+			continue
+		}
 		if s.State == StateCompleted || s.State == StateFailed || s.State == StateAborted {
 			done[s.Name] = true
 		}
@@ -97,15 +114,17 @@ func (m Model) completionRatio() string {
 	return fmt.Sprintf("[%d/%d stages done]", len(done), len(m.config.Order))
 }
 
-// stageCount returns the total number of iterations for the given stage name.
-func (m Model) stageCount(name protocol.Stage) int {
-	count := 0
+// iterationCounts returns a map from stage name to the total number of
+// iterations currently tracked in m.stages. Callers precompute this
+// once per render and then do O(1) lookups per row; the previous
+// per-row stageCount scan made renderOverview O(n²) in loop-heavy
+// runs where m.stages grows with every retry.
+func (m Model) iterationCounts() map[protocol.Stage]int {
+	counts := make(map[protocol.Stage]int, len(m.stages))
 	for _, s := range m.stages {
-		if s.Name == name {
-			count++
-		}
+		counts[s.Name]++
 	}
-	return count
+	return counts
 }
 
 // pipelineSeparator returns a horizontal rule for between stage cards.
@@ -135,13 +154,19 @@ func (m Model) renderOverview() string {
 	lines = append(lines, fmt.Sprintf(" Pipeline: %s  %s", m.ticketID, style.StagePendingStyle.Render(m.completionRatio())))
 	lines = append(lines, pipelineSeparator(innerWidth))
 
+	// Precompute iteration counts so the per-row label lookup is O(1).
+	// Without this, every row scanned m.stages to count its siblings,
+	// making renderOverview O(n²) in loop-heavy runs where m.stages
+	// grows with each retry.
+	iterCounts := m.iterationCounts()
+
 	for ri, row := range m.rows {
 		si := m.stages[row.StageIndex]
 
 		if row.Kind == RowStage {
 			name := string(si.Name)
 			// Append iteration number if this stage has run more than once.
-			if m.stageCount(si.Name) > 1 && si.Iteration > 0 {
+			if iterCounts[si.Name] > 1 && si.Iteration > 0 {
 				name = fmt.Sprintf("%s (%d)", name, si.Iteration)
 			}
 			icon := stageIcon(si.State, spinnerChar)
@@ -284,7 +309,7 @@ func (m Model) renderDetail() string {
 	}
 	si := m.stages[m.detailStageIndex]
 	name := string(si.Name)
-	if m.stageCount(si.Name) > 1 && si.Iteration > 0 {
+	if counts := m.iterationCounts(); counts[si.Name] > 1 && si.Iteration > 0 {
 		name = fmt.Sprintf("%s (%d)", name, si.Iteration)
 	}
 	header := fmt.Sprintf(" %s ", name)
