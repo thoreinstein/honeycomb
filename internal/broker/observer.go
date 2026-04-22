@@ -22,6 +22,23 @@ const (
 	EventTaskCancelled  BrokerEventType = "task_cancelled"
 	EventRouting        BrokerEventType = "routing"
 	EventRouteDecided   BrokerEventType = "route_decided"
+
+	// EventPROpened fires on the first observation of a PR for a run.
+	// Subsequent observations of the same PR do not re-emit.
+	EventPROpened BrokerEventType = "pr_opened"
+	// EventPRMerged fires on the OPEN -> MERGED transition. The broker
+	// uses this as the trigger for downstream cleanup (worktree reap,
+	// run completion); see hc-4ni.5.
+	EventPRMerged BrokerEventType = "pr_merged"
+	// EventPRClosed fires on the OPEN -> CLOSED (un-merged) transition.
+	EventPRClosed BrokerEventType = "pr_closed"
+	// EventPRReopened fires on the CLOSED -> OPEN transition. GitHub
+	// has no merged -> open arc so we don't model one.
+	EventPRReopened BrokerEventType = "pr_reopened"
+	// EventPRCommented fires once per new PR issue-comment ID.
+	EventPRCommented BrokerEventType = "pr_commented"
+	// EventPRReviewed fires once per new PR review ID.
+	EventPRReviewed BrokerEventType = "pr_reviewed"
 )
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.
@@ -42,7 +59,15 @@ type BrokerEvent struct {
 	GateResult    string // "approved", "rejected", "auto-approved"
 	MessageID     string // NNTP message-ID of the stage result article
 	GateMessageID string // NNTP message-ID of the gate review article
-	Timestamp     time.Time
+	// PR fields populate on EventPR* events. PRNumber and PRURL are set
+	// on every PR event so observers can deep-link without another
+	// lookup; PRCommentID / PRReviewID are populated only on the
+	// corresponding activity events.
+	PRNumber    int
+	PRURL       string
+	PRCommentID int64
+	PRReviewID  int64
+	Timestamp   time.Time
 }
 
 // Observer receives BrokerEvent notifications via a buffered channel.

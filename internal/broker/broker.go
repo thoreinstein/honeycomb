@@ -146,7 +146,34 @@ type Broker struct {
 	reapInterval    time.Duration                        // interval between reap cycles (0 uses defaultReapInterval)
 	reapInFlight    atomic.Bool                          // guards against overlapping reaper goroutines
 	dataDir         string                               // absolute path to honeycomb data dir; used to pin stage/gate GOCACHE/GOMODCACHE outside worktrees
+	prPoller        PRPoller                             // optional poller that emits PR lifecycle events (hc-4ni.1)
+	prPollInterval  time.Duration                        // tick cadence for PR polling; clamped to prPollMinInterval
+	prPollInFlight  atomic.Bool                          // guards against overlapping PR poll cycles
 }
+
+// PRPoller is the narrow interface the broker uses to drive PR
+// polling. The default implementation is *github.Poller, but any
+// source of PR lifecycle events can satisfy this — e.g. a future
+// webhook-driven pusher. Poll(ctx) returns an error describing any
+// per-run failures but does not stop the broker; the broker logs at
+// WARN and continues its event loop.
+type PRPoller interface {
+	Poll(ctx context.Context) error
+}
+
+// prPollMinInterval is the floor on the PR poll tick cadence. GitHub's
+// rate limit is 5000 req/hr per token; with N active runs and two gh
+// invocations each (list + view), the worst case at 5s over 10 runs is
+// ~7200 req/hr — still over budget but within the short-circuit fast
+// path (list-only) that most ticks hit. Values below this floor are
+// clamped up so an operator setting prPollInterval=100ms in config
+// can't accidentally fire gh 10× per second.
+const prPollMinInterval = 5 * time.Second
+
+// prPollDefaultInterval is the cadence used when WithPRPollInterval is
+// not set. 30 seconds balances "noticed within a minute" responsiveness
+// against rate-limit headroom on real repos with a dozen active runs.
+const prPollDefaultInterval = 30 * time.Second
 
 // StageKnowledge is the broker-facing view of a stage's prior-art
 // injection configuration. The engine translates its richer
@@ -403,6 +430,25 @@ func (b *Broker) WithReapInterval(d time.Duration) *Broker {
 	return b
 }
 
+// WithPRPoller registers a PR poller that runs on the broker's event
+// loop. A nil poller is ignored — polling is optional and only
+// meaningful for deployments with a GitHub ticket adapter configured.
+// The broker owns the poll cadence; the poller is expected to be
+// idempotent on repeated calls.
+func (b *Broker) WithPRPoller(p PRPoller) *Broker {
+	b.prPoller = p
+	return b
+}
+
+// WithPRPollInterval overrides the PR poll tick cadence. Values below
+// prPollMinInterval are clamped up in Run() rather than here so a
+// test that wants to set 100ms still gets a deterministic floor.
+// Zero (the default) inherits prPollDefaultInterval.
+func (b *Broker) WithPRPollInterval(d time.Duration) *Broker {
+	b.prPollInterval = d
+	return b
+}
+
 // WithDataDir sets the Honeycomb data directory used to pin the Go build
 // and module caches for agent-spawned processes. When set (non-empty),
 // every stage and gate dispatch receives GOCACHE=<dataDir>/gocache and
@@ -597,6 +643,24 @@ func (b *Broker) Run(ctx context.Context) error {
 		reaperTick = ticker.C
 	}
 
+	// Spin up the PR poller only when one is wired. Same nil-channel
+	// pattern as the reaper so deployments without a github adapter
+	// pay nothing. The floor (prPollMinInterval) prevents a misconfigured
+	// 100ms interval from firing gh 10× per second.
+	var prPollTick <-chan time.Time
+	if b.prPoller != nil {
+		interval := b.prPollInterval
+		if interval <= 0 {
+			interval = prPollDefaultInterval
+		}
+		if interval < prPollMinInterval {
+			interval = prPollMinInterval
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		prPollTick = ticker.C
+	}
+
 	for {
 		b.mu.RLock()
 		empty := len(b.tasks) == 0
@@ -623,6 +687,20 @@ func (b *Broker) Run(ctx context.Context) error {
 				go func() {
 					defer b.reapInFlight.Store(false)
 					b.reapWorktrees(ctx)
+				}()
+			}
+		case <-prPollTick:
+			// Same off-the-event-loop pattern as the reaper. Each poll
+			// shells out to gh once per active run (plus one ViewPR for
+			// each PR that moved), which can dwarf any latency-sensitive
+			// work the event loop is doing. The atomic guard prevents a
+			// slow poll from starting a second one when a tick fires
+			// mid-cycle — overlap would double the rate-limit budget and
+			// race on SaveState for the same run.
+			if b.prPollInFlight.CompareAndSwap(false, true) {
+				go func() {
+					defer b.prPollInFlight.Store(false)
+					b.runPRPoll(ctx)
 				}()
 			}
 		case <-ctx.Done():
@@ -1498,6 +1576,24 @@ func (b *Broker) reapWorktrees(ctx context.Context) {
 		}
 		logger.InfoContext(ctx, "worktree reaper pruned stale worktrees",
 			"count", len(pruned), "branches", branches)
+	}
+}
+
+// runPRPoll invokes the PR poller once, logging any error at WARN. A
+// poll error is never fatal: the PR poller is advisory (missing gh, a
+// transient network blip, or an unexpected JSON shape should not stop
+// the broker from making progress on its pipeline work). The atomic
+// prPollInFlight guard in Run() ensures this is never called
+// concurrently with itself.
+func (b *Broker) runPRPoll(ctx context.Context) {
+	if b.prPoller == nil {
+		return
+	}
+	logger := hclog.FromContext(ctx)
+	if err := b.prPoller.Poll(ctx); err != nil {
+		// Per-run failures are joined inside Poll(); the caller sees a
+		// single error describing every run that failed this tick.
+		logger.WarnContext(ctx, "pr poll tick failed", hclog.KeyError, err)
 	}
 }
 
