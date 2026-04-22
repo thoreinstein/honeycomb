@@ -271,7 +271,22 @@ func cmdTUI(ctx context.Context) error {
 	// RunStore-only rendering when the addr is unset, which keeps
 	// unit tests (that construct the TUI without wiring a substrate)
 	// working without further changes.
-	p := tea.NewProgram(tui.NewWithDeps(ring, mgr, setupFunc, chatter, toolSet, cfg.Coordinator.Model, store).WithNNTPAddr(nntpAddr))
+	//
+	// The header bar's session section takes repo name (derived from
+	// cfg.RepoRoot) and branch (read from git). Both degrade to empty
+	// strings — the component collapses the section on its own when a
+	// field is missing, so a greenfield invocation outside a repo still
+	// renders a clean header.
+	repoName := ""
+	if cfg.RepoRoot != "" {
+		repoName = filepath.Base(cfg.RepoRoot)
+	}
+	branchName := detectBranch(ctx, nil, cfg.RepoRoot)
+	p := tea.NewProgram(
+		tui.NewWithDeps(ring, mgr, setupFunc, chatter, toolSet, cfg.Coordinator.Model, store).
+			WithNNTPAddr(nntpAddr).
+			WithRepoInfo(repoName, branchName),
+	)
 
 	// Translate SIGTERM into a graceful bubbletea quit so deferred
 	// cleanup (mgr.Down) runs.
