@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -694,4 +695,72 @@ enbaled = true
 	_, err := parsePipelineFile(data)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown knowledge field")
+}
+
+// TestParsePipelineFile_KnowledgeLimitBounds verifies that the limit
+// field is range-checked during decode. A negative limit is caller
+// error (the downstream short-circuit on limit <= 0 would mask it as
+// "injection happened but fetched nothing") and a value larger than
+// MaxInt would wrap silently on a 32-bit cast — both must surface as
+// explicit parse errors instead.
+func TestParsePipelineFile_KnowledgeLimitBounds(t *testing.T) {
+	t.Run("negative limit", func(t *testing.T) {
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.a.knowledge]
+limit = -1
+`)
+		_, err := parsePipelineFile(data)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "negative value",
+			"negative limit must be rejected with a message naming the cause")
+	})
+
+	t.Run("overflow limit", func(t *testing.T) {
+		// 2^62 is representable as int64 but exceeds math.MaxInt32 so
+		// the old cast would wrap on 32-bit platforms. The decoder
+		// must refuse regardless of platform width.
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.a.knowledge]
+limit = 4611686018427387904
+`)
+		// Skip on platforms where int is 64-bit because 2^62 fits;
+		// the overflow check only fires when int is narrower.
+		if strconv.IntSize >= 64 {
+			t.Skip("int is 64-bit on this platform; overflow path not reachable with this fixture")
+		}
+		_, err := parsePipelineFile(data)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds platform int range",
+			"overflowing limit must be rejected with a message naming the cause")
+	})
+
+	t.Run("zero limit is valid", func(t *testing.T) {
+		// limit = 0 is the downstream "don't inject" knob — valid as
+		// a config shape even though fetchPriorArt treats it as
+		// disabled.
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.a.knowledge]
+limit = 0
+`)
+		_, err := parsePipelineFile(data)
+		require.NoError(t, err, "limit = 0 must decode cleanly; it's the explicit no-inject form")
+	})
 }

@@ -789,6 +789,33 @@ func TestCanonicalKnowledgeType(t *testing.T) {
 	}
 }
 
+// TestCanonicaliseTypeFilters_RejectsEmbeddedCRLF pins the CR/LF
+// validation: a filter value containing \r or \n anywhere must be
+// rejected even when surrounded by whitespace that TrimSpace would
+// strip. Checking the trimmed value would let "Pattern\r\n" slip
+// through because TrimSpace removes trailing \r\n — the guard must
+// fire on the raw input before trimming.
+func TestCanonicaliseTypeFilters_RejectsEmbeddedCRLF(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"trailing CRLF", "Pattern\r\n"},
+		{"leading CR", "\rPattern"},
+		{"embedded LF", "Pat\ntern"},
+		{"embedded CR", "Pat\rtern"},
+		{"bare newline after canonical", "Trap\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := canonicaliseTypeFilters([]string{tc.input})
+			require.Error(t, err, "CR/LF in %q must be rejected", tc.input)
+			require.Contains(t, err.Error(), "control characters",
+				"error must name the failure mode")
+		})
+	}
+}
+
 // TestKnowledgeTypeMatches pins the classification fallback table:
 // header authority, subject prefix (three shapes), case insensitivity,
 // and non-match on unrelated types. Two subtle bits worth pinning:

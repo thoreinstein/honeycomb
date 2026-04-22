@@ -488,10 +488,16 @@ func canonicaliseTypeFilters(filters []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(filters))
 	out := make([]string, 0, len(filters))
 	for _, f := range filters {
-		trimmed := strings.TrimSpace(f)
-		if strings.ContainsAny(trimmed, "\r\n") {
+		// Check CR/LF on the *untrimmed* value. TrimSpace strips
+		// leading/trailing \r and \n, so a filter like "Pattern\r\n"
+		// would be silently trimmed back to "Pattern" and accepted —
+		// defeating the guard when a caller accidentally wires in a
+		// line-oriented value. Reject any CR/LF anywhere in the raw
+		// input; trim only after the check passes.
+		if strings.ContainsAny(f, "\r\n") {
 			return nil, fmt.Errorf("type filter contains control characters: %q", f)
 		}
+		trimmed := strings.TrimSpace(f)
 		if trimmed == "" {
 			return nil, fmt.Errorf("type filter is empty")
 		}

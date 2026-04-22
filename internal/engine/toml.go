@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
@@ -395,16 +396,28 @@ func decodeKnowledge(v interface{}) (*knowledgeTOML, error) {
 		case "limit":
 			// go-toml/v2 decodes TOML integers as int64 when the target
 			// is interface{}. Accept both int and int64 to be robust to
-			// small version differences.
-			var n int
+			// small version differences, but validate bounds before
+			// narrowing: a naked int64→int cast wraps silently on
+			// 32-bit platforms, and a negative limit would produce
+			// surprising downstream behaviour (fetchPriorArt already
+			// short-circuits on limit <= 0, so negatives are caller
+			// error rather than "inject zero articles").
+			var n64 int64
 			switch typed := val.(type) {
 			case int64:
-				n = int(typed)
+				n64 = typed
 			case int:
-				n = typed
+				n64 = int64(typed)
 			default:
 				return nil, fmt.Errorf("limit: expected integer, got %T", val)
 			}
+			if n64 < 0 {
+				return nil, fmt.Errorf("limit: negative value %d not allowed", n64)
+			}
+			if n64 > int64(math.MaxInt) {
+				return nil, fmt.Errorf("limit: value %d exceeds platform int range", n64)
+			}
+			n := int(n64)
 			k.Limit = &n
 		case "types":
 			arr, ok := val.([]interface{})
