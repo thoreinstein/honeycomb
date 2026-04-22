@@ -123,6 +123,18 @@ func resolveTheme() {
 		Background(currentTheme.BackgroundSecondary).
 		Foreground(currentTheme.Muted)
 
+	// Header bar. Mirrors the status bar surface (secondary background +
+	// muted foreground) so both pinned rows read as the same chrome; any
+	// emphasised segment (branding) opts into HeaderBrandingStyle, which
+	// keeps the same background and swaps the foreground to Primary.
+	HeaderBarStyle = lipgloss.NewStyle().
+		Background(currentTheme.BackgroundSecondary).
+		Foreground(currentTheme.Muted)
+	HeaderBrandingStyle = lipgloss.NewStyle().
+		Background(currentTheme.BackgroundSecondary).
+		Foreground(currentTheme.Primary).
+		Bold(true)
+
 	// Toast notifications. Each severity reuses the semantic palette so
 	// toasts read at a glance: info stays anchored on the primary color,
 	// warnings pick up the Warning hue, errors/critical pick up Danger.
@@ -240,6 +252,10 @@ var (
 	StatusBarStyle          lipgloss.Style
 	HealthDotHealthyStyle   lipgloss.Style
 	HealthDotUnhealthyStyle lipgloss.Style
+
+	// Header bar.
+	HeaderBarStyle      lipgloss.Style
+	HeaderBrandingStyle lipgloss.Style
 
 	// Toast notifications — severity-keyed borders/foregrounds. See the
 	// assignments in resolveTheme for the role-to-color mapping; these
