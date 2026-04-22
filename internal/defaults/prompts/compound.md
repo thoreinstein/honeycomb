@@ -28,9 +28,21 @@ You are running in the git worktree where the implementation lives. You have acc
 
 ## Output
 
-Produce one or more knowledge articles, each with this structure:
+Produce one or more knowledge articles. Each article MUST begin with a
+machine-readable `KNOWLEDGE_TYPE:` line whose value is exactly one of
+`Pattern`, `Trap`, or `ArchitecturalTruth` — no other spellings, no
+synonyms, no free text. The broker lifts this line onto the NNTP
+`X-Honeycomb-Knowledge-Type` header so consumers (e.g. later pipeline
+stages fetching prior knowledge) can filter by type without parsing
+bodies; a missing or unrecognized line means the article is unclassified
+and will not match any type filter.
 
-### [Knowledge Type]: [Descriptive Title]
+Use this structure for every article:
+
+```
+KNOWLEDGE_TYPE: Pattern|Trap|ArchitecturalTruth
+
+### [Pattern|Trap|ArchitecturalTruth]: [Descriptive Title]
 
 **Context:** [One sentence: what work prompted this discovery]
 
@@ -39,10 +51,14 @@ Produce one or more knowledge articles, each with this structure:
 **Evidence:** [Specific code references, commit hashes, or review findings that support this]
 
 **Recommendation:** [What to do with this knowledge — when to apply the pattern, how to avoid the trap, what the architectural truth implies for future work]
+```
 
----
+The heading's type word MUST match the `KNOWLEDGE_TYPE:` value exactly.
 
-Separate multiple articles with `---`.
+Separate multiple articles with `---`. When you emit multiple articles
+in one output, only the first `KNOWLEDGE_TYPE:` line classifies the
+NNTP post (best-effort); keep the subsequent `KNOWLEDGE_TYPE:` lines so
+a future body-parsing consumer can still recover per-article types.
 
 ## Guidelines
 

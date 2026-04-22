@@ -119,6 +119,37 @@ func TestParseCategoriesFromBody(t *testing.T) {
 	}
 }
 
+func TestParseKnowledgeTypeFromBody(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"no line", "just text", ""},
+		{"empty body", "", ""},
+		{"empty value", "KNOWLEDGE_TYPE: ", ""},
+		{"pattern canonical", "KNOWLEDGE_TYPE: Pattern", KnowledgeTypePattern},
+		{"trap canonical", "KNOWLEDGE_TYPE: Trap", KnowledgeTypeTrap},
+		{"architectural truth canonical", "KNOWLEDGE_TYPE: ArchitecturalTruth", KnowledgeTypeArchitecturalTruth},
+		{"pattern lowercase canonicalizes", "KNOWLEDGE_TYPE: pattern", KnowledgeTypePattern},
+		{"pattern upper canonicalizes", "KNOWLEDGE_TYPE: PATTERN", KnowledgeTypePattern},
+		{"architectural truth any case canonicalizes", "KNOWLEDGE_TYPE: architecturaltruth", KnowledgeTypeArchitecturalTruth},
+		{"case insensitive prefix", "knowledge_type: Pattern", KnowledgeTypePattern},
+		{"mixed-case prefix", "Knowledge_Type: Trap", KnowledgeTypeTrap},
+		{"leading whitespace on line", "   KNOWLEDGE_TYPE: Pattern", KnowledgeTypePattern},
+		{"trailing whitespace on value", "KNOWLEDGE_TYPE: Pattern   ", KnowledgeTypePattern},
+		{"mid-line is not a prefix", "see KNOWLEDGE_TYPE: Pattern in context", ""},
+		{"first KNOWLEDGE_TYPE wins on multi-article body", "KNOWLEDGE_TYPE: Pattern\n...\n---\nKNOWLEDGE_TYPE: Trap", KnowledgeTypePattern},
+		{"unknown value rejected", "KNOWLEDGE_TYPE: Insight", ""},
+		{"surrounded by preamble and body", "## Compound output\nKNOWLEDGE_TYPE: Trap\n\n### Trap: Resolver Starvation\nbody text", KnowledgeTypeTrap},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ParseKnowledgeTypeFromBody(tt.body))
+		})
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	tests := []struct {
 		name  string

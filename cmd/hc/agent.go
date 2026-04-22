@@ -793,8 +793,10 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 // buildResultArticle assembles the protocol.Article an agent posts for a
 // stage or gate result. Split out of postResult so unit tests can assert
 // the wire-level contract (in particular: that gate-result bodies with a
-// CATEGORIES: line surface X-Honeycomb-Gate-Categories on the header)
-// without needing an NNTP server.
+// CATEGORIES: line surface X-Honeycomb-Gate-Categories on the header,
+// and that compound-stage bodies with a KNOWLEDGE_TYPE: line surface
+// X-Honeycomb-Knowledge-Type on the header) without needing an NNTP
+// server.
 //
 // Categories are parsed from the body via protocol.ParseCategoriesFromBody;
 // non-gate / passing bodies simply have no CATEGORIES line and the
@@ -802,23 +804,41 @@ func fetchInput(nntpAddr, parentMsgID string) (string, error) {
 // reads Categories on the fetched article to match gate_category: rules —
 // without this parse, categories stay trapped in the markdown body and
 // structural failures fall through to the generic exit:nonzero rule.
+//
+// KnowledgeType is parsed from the body via
+// protocol.ParseKnowledgeTypeFromBody but ONLY for the compound stage.
+// This is the producer side of the typed-knowledge contract: the
+// compound prompt emits `KNOWLEDGE_TYPE: Pattern|Trap|ArchitecturalTruth`
+// at the top of each knowledge article, the builder lifts the first such
+// line onto Article.KnowledgeType, and FormatArticle writes the
+// X-Honeycomb-Knowledge-Type header. Non-compound stages never set
+// the header — a refine or review article that happens to contain the
+// token shouldn't be mis-classified as knowledge. Unknown values (e.g.
+// a model that invented "Insight") are silently dropped by
+// ParseKnowledgeTypeFromBody and leave KnowledgeType empty rather than
+// smuggling a bogus tag onto the wire.
 func buildResultArticle(msgID, runID, ticketID string, stage protocol.Stage, repo, parentMsgID, branch, model, body string, status protocol.Status) protocol.Article {
+	var knowledgeType string
+	if stage == protocol.StageCompound {
+		knowledgeType = protocol.ParseKnowledgeTypeFromBody(body)
+	}
 	return protocol.Article{
-		From:       fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
-		Newsgroups: protocol.Newsgroup(repo, stage),
-		Subject:    fmt.Sprintf("[%s] %s %s", stage, runID, status),
-		MessageID:  msgID,
-		Date:       time.Now().Format(time.RFC1123Z),
-		Stage:      stage,
-		RunID:      runID,
-		TicketID:   ticketID,
-		Status:     status,
-		Parent:     parentMsgID,
-		Repo:       repo,
-		Branch:     branch,
-		Model:      model,
-		Categories: protocol.ParseCategoriesFromBody(body),
-		Body:       body,
+		From:          fmt.Sprintf("hc-agent-%s@%s", stage, protocol.MessageIDDomain),
+		Newsgroups:    protocol.Newsgroup(repo, stage),
+		Subject:       fmt.Sprintf("[%s] %s %s", stage, runID, status),
+		MessageID:     msgID,
+		Date:          time.Now().Format(time.RFC1123Z),
+		Stage:         stage,
+		RunID:         runID,
+		TicketID:      ticketID,
+		Status:        status,
+		Parent:        parentMsgID,
+		Repo:          repo,
+		Branch:        branch,
+		Model:         model,
+		Categories:    protocol.ParseCategoriesFromBody(body),
+		KnowledgeType: knowledgeType,
+		Body:          body,
 	}
 }
 

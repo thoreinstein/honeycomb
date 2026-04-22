@@ -564,3 +564,117 @@ func TestBuildResultArticle_PopulatesCategoriesFromGateBody(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildResultArticle_PopulatesKnowledgeTypeFromCompoundBody pins the
+// producer side of the typed-knowledge contract: when the compound prompt
+// emits `KNOWLEDGE_TYPE: Pattern|Trap|ArchitecturalTruth` at the top of a
+// knowledge article, buildResultArticle must lift that tag onto
+// protocol.Article.KnowledgeType so FormatArticle writes the
+// X-Honeycomb-Knowledge-Type header. Without this, the knowledge fetcher's
+// XHDR filter never sees the header on production articles and the
+// typed-article half of hc-pbb.3 stays aspirational.
+//
+// Non-compound stages must NOT have a KnowledgeType even if the token
+// appears in their body — a refine or review article is not knowledge.
+func TestBuildResultArticle_PopulatesKnowledgeTypeFromCompoundBody(t *testing.T) {
+	tests := []struct {
+		name  string
+		stage protocol.Stage
+		body  string
+		want  string
+	}{
+		{
+			name:  "compound single Pattern article",
+			stage: protocol.StageCompound,
+			body:  "KNOWLEDGE_TYPE: Pattern\n\n### Pattern: Scripted NNTP fakes\n**Context:** hermetic tests.\n",
+			want:  protocol.KnowledgeTypePattern,
+		},
+		{
+			name:  "compound single Trap article",
+			stage: protocol.StageCompound,
+			body:  "KNOWLEDGE_TYPE: Trap\n\n### Trap: Resolver Starvation\n**Context:** context deadline.\n",
+			want:  protocol.KnowledgeTypeTrap,
+		},
+		{
+			name:  "compound single ArchitecturalTruth article",
+			stage: protocol.StageCompound,
+			body:  "KNOWLEDGE_TYPE: ArchitecturalTruth\n\n### ArchitecturalTruth: Broker owns NNTP dial\n",
+			want:  protocol.KnowledgeTypeArchitecturalTruth,
+		},
+		{
+			name:  "compound lowercase value canonicalizes",
+			stage: protocol.StageCompound,
+			body:  "KNOWLEDGE_TYPE: pattern\n\n### Pattern: foo\n",
+			want:  protocol.KnowledgeTypePattern,
+		},
+		{
+			name:  "compound multi-article body uses first KNOWLEDGE_TYPE",
+			stage: protocol.StageCompound,
+			body:  "KNOWLEDGE_TYPE: Pattern\n### Pattern: A\n---\nKNOWLEDGE_TYPE: Trap\n### Trap: B\n",
+			want:  protocol.KnowledgeTypePattern,
+		},
+		{
+			name:  "compound empty body leaves KnowledgeType empty",
+			stage: protocol.StageCompound,
+			body:  "",
+			want:  "",
+		},
+		{
+			name:  "compound no KNOWLEDGE_TYPE line leaves KnowledgeType empty",
+			stage: protocol.StageCompound,
+			body:  "No novel knowledge extracted — implementation matched plan without significant deviations or discoveries.\n",
+			want:  "",
+		},
+		{
+			name:  "compound unrecognized value leaves KnowledgeType empty (no bogus tag on wire)",
+			stage: protocol.StageCompound,
+			body:  "KNOWLEDGE_TYPE: Insight\n\n### Insight: something\n",
+			want:  "",
+		},
+		{
+			name:  "refine stage never sets KnowledgeType even when token present",
+			stage: protocol.StageRefine,
+			body:  "KNOWLEDGE_TYPE: Pattern\n\nSpec body.\n",
+			want:  "",
+		},
+		{
+			name:  "review stage never sets KnowledgeType even when token present",
+			stage: protocol.StageReview,
+			body:  "KNOWLEDGE_TYPE: Trap\nVERDICT: PASS\n",
+			want:  "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			art := buildResultArticle(
+				"<res@honeycomb.local>",
+				"run-test",
+				"ticket-test",
+				tt.stage,
+				"myrepo",
+				"<parent@honeycomb.local>",
+				"feat/branch",
+				"model-x",
+				tt.body,
+				protocol.StatusComplete,
+			)
+			assert.Equal(t, tt.want, art.KnowledgeType,
+				"buildResultArticle must parse KNOWLEDGE_TYPE: from compound bodies only")
+
+			// Wire-contract check: the header must actually appear in the
+			// FormatArticle output when KnowledgeType is set (and must NOT
+			// appear when it isn't). Without this, a field set on the
+			// struct but silently dropped by the formatter would be a
+			// regression invisible to the struct-level assertion above.
+			raw, err := protocol.FormatArticle(art)
+			require.NoError(t, err)
+			if tt.want == "" {
+				assert.NotContains(t, raw, protocol.HeaderKnowledgeType+":",
+					"FormatArticle must omit the header when KnowledgeType is empty")
+				return
+			}
+			assert.Contains(t, raw, protocol.HeaderKnowledgeType+": "+tt.want,
+				"FormatArticle must emit X-Honeycomb-Knowledge-Type with the canonical value")
+		})
+	}
+}

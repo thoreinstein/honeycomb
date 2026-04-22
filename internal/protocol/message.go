@@ -202,6 +202,56 @@ func ParseCategoriesFromBody(body string) []string {
 	return nil
 }
 
+// ParseKnowledgeTypeFromBody scans a compound-stage article body for a
+// "KNOWLEDGE_TYPE:" line and returns the canonical knowledge type
+// (Pattern / Trap / ArchitecturalTruth) when present, or "" otherwise.
+//
+// This is the wire-format counterpart to X-Honeycomb-Knowledge-Type:
+// compound prompts (internal/defaults/prompts/compound.md and
+// .honeycomb/prompts/compound.md) instruct the model to emit a
+// `KNOWLEDGE_TYPE: <type>` line at the top of each knowledge article.
+// Article producers call this helper on the body they are about to post
+// and attach the result to Article.KnowledgeType so FormatArticle writes
+// the X-Honeycomb-Knowledge-Type header. Downstream, the broker's
+// knowledge fetcher uses that header (via XHDR) to filter recent
+// articles by type without parsing bodies.
+//
+// Matching is case-insensitive on the line prefix AND on the value:
+// "Pattern", "PATTERN", and "pattern" all map to the canonical
+// KnowledgeTypePattern string. Unknown values are rejected (return "")
+// rather than passed through; an article that can't be classified
+// should not carry a misleading header. Only the first KNOWLEDGE_TYPE
+// line in the body is honoured — a compound output containing several
+// knowledge articles headers the NNTP post with the first article's
+// type (best-effort classification for XHDR filtering; consumers that
+// need exact per-article types parse the body).
+func ParseKnowledgeTypeFromBody(body string) string {
+	for line := range strings.SplitSeq(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(trimmed), "KNOWLEDGE_TYPE:") {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[len("KNOWLEDGE_TYPE:"):])
+		if rest == "" {
+			return ""
+		}
+		// Canonicalize to the exact KnowledgeType* constant spelling so
+		// the emitted header value is always one of the three documented
+		// tokens regardless of how the model capitalised it.
+		switch strings.ToLower(rest) {
+		case strings.ToLower(KnowledgeTypePattern):
+			return KnowledgeTypePattern
+		case strings.ToLower(KnowledgeTypeTrap):
+			return KnowledgeTypeTrap
+		case strings.ToLower(KnowledgeTypeArchitecturalTruth):
+			return KnowledgeTypeArchitecturalTruth
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
 // Newsgroup returns the newsgroup name for a repo and pipeline stage.
 func Newsgroup(repo string, stage Stage) string {
 	return fmt.Sprintf("honeycomb.%s.pipeline.%s", repo, stage)
