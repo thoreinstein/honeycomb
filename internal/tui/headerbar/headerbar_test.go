@@ -175,9 +175,9 @@ func TestHeight_IsOne(t *testing.T) {
 }
 
 // indexOf returns the byte offset of needle within haystack, or len(haystack)
-// when absent. Helper for ordering assertions; keeps the test file free of an
-// additional strings.Index import for readers who grep for the literal
-// "indexOf".
+// when absent. Thin wrapper over strings.Index — kept because the ordering
+// assertions read more naturally as `indexOf(row, "honeycomb") < indexOf(row,
+// "Pipeline")` than as repeated strings.Index calls.
 func indexOf(haystack, needle string) int {
 	return strings.Index(haystack, needle)
 }

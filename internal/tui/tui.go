@@ -696,20 +696,31 @@ func eventsHeights(mainHeight int) (pipelineH, eventsH int) {
 // for the persistent status bar, so the main workspace renders into
 // mainHeight rows — two less than the terminal. Both bars always span the
 // full width even when the workspace is split.
+//
+// When the terminal is too short to hold both pinned bars plus a workspace
+// row, mainHeight drops to 0 and the renderer omits the workspace section
+// entirely (View() gates on workspaceHeight > 0). Child sub-models still
+// get a 1-row floor on their SetSize calls so their internal layouts stay
+// well-formed for the next resize — chat's viewport/textarea split, for
+// instance, assumes an inner height of at least 1 — but that sizing is
+// internal state only; it does not put rows on screen at degenerate heights.
 func (m *Model) recalcSizes() {
 	mainHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
-	if mainHeight < 1 {
-		// Degenerate terminal — give the main workspace one row and let the
-		// header and status bars clamp to whatever remains. This keeps
-		// layout math safe when the terminal momentarily reports height=0
-		// or height=1 during resize; the headerbar/statusbar components
-		// themselves short-circuit to empty output when their configured
-		// width is non-positive so we don't double-render on the row we
-		// handed off to the workspace.
-		mainHeight = 1
+	if mainHeight < 0 {
+		mainHeight = 0
 	}
 	m.statusbar = m.statusbar.SetWidth(m.width)
 	m.headerbar = m.headerbar.SetWidth(m.width)
+
+	// Children always get at least 1 row so their internal geometry
+	// (borders, textarea+viewport split, …) doesn't have to handle a
+	// zero-row case. View() decides whether that internal render
+	// actually reaches the screen, so a 1-row child sized behind a
+	// 0-row workspace is invisible rather than overlapping the bars.
+	childH := mainHeight
+	if childH < 1 {
+		childH = 1
+	}
 
 	if !m.canSplit() {
 		// Pipeline hidden, missing, or terminal too narrow — chat owns the
@@ -723,16 +734,19 @@ func (m *Model) recalcSizes() {
 			m.pipeline = &p
 		}
 		m.events = m.events.SetFocus(false)
-		m.chat = m.chat.SetSize(m.width, mainHeight).SetFocus(true)
+		m.chat = m.chat.SetSize(m.width, childH).SetFocus(true)
 		return
 	}
 	cw, pw := m.splitWidths()
-	m.chat = m.chat.SetSize(cw, mainHeight).SetFocus(m.focus == FocusChat)
+	m.chat = m.chat.SetSize(cw, childH).SetFocus(m.focus == FocusChat)
 
 	// Split the pipeline column vertically when the terminal has room for
 	// both the pipeline overview and the events log. Below minEventsSplitHeight
 	// the events panel is hidden (but still holds its accumulated log) and the
 	// pipeline takes the full column — same pattern as the horizontal collapse.
+	// The split decision uses the real mainHeight (not childH) so a terminal
+	// that genuinely has zero workspace rows doesn't falsely pass the split
+	// threshold on the back of the 1-row child floor.
 	if m.canSplitEvents(mainHeight) {
 		pipelineH, eventsH := eventsHeights(mainHeight)
 		p := m.pipeline.SetSize(pw, pipelineH).SetFocus(m.focus == FocusPipeline)
@@ -744,7 +758,7 @@ func (m *Model) recalcSizes() {
 		if m.focus == FocusEvents {
 			m.focus = FocusPipeline
 		}
-		p := m.pipeline.SetSize(pw, mainHeight).SetFocus(m.focus == FocusPipeline)
+		p := m.pipeline.SetSize(pw, childH).SetFocus(m.focus == FocusPipeline)
 		m.pipeline = &p
 		m.events = m.events.SetFocus(false)
 	}
@@ -2421,25 +2435,58 @@ func (m Model) View() tea.View {
 		content = toast.PlaceToasts(content, toastView, m.width, workspaceHeight)
 	}
 
+	// Clamp workspace content to its allocation before joining so an
+	// oversized child (chat's textarea + separator run at the minimum
+	// innerHeight of 1 already consume 2 rows) can't push the pinned
+	// status bar off-screen. When workspaceHeight is 0 the section is
+	// omitted entirely — the pinned bars are the whole view at that
+	// point.
+	if workspaceHeight > 0 {
+		lines := strings.SplitN(content, "\n", workspaceHeight+1)
+		if len(lines) > workspaceHeight {
+			lines = lines[:workspaceHeight]
+			content = strings.Join(lines, "\n")
+		}
+	}
+
 	sections := make([]string, 0, 3)
 	if showHeader {
 		sections = append(sections, m.deriveHeaderBar().View())
 	}
-	sections = append(sections, content, m.deriveStatusBar().View())
+	if workspaceHeight > 0 {
+		sections = append(sections, content)
+	}
+	sections = append(sections, m.deriveStatusBar().View())
 	full := lipgloss.JoinVertical(lipgloss.Left, sections...)
 
-	// Final safety clamp: never emit more rows than the terminal reported.
-	// Children (notably chat at degenerate heights) can overshoot the
-	// workspace allocation despite recalcSizes' efforts — on the alt
-	// screen that shows up as flicker or unwanted scrolling. Slicing here
-	// keeps the invariant "rendered rows ≤ m.height" uniformly true
-	// regardless of any child's per-frame misbehaviour.
+	// Paranoia backstop: the pre-join clamp above should hold for every
+	// well-behaved child, but if some future view emits embedded
+	// newlines that SplitN didn't catch, still guarantee the rendered
+	// output fits in m.height — and do it in a way that preserves the
+	// pinned rows. Trim the workspace (middle) rather than tail-slicing
+	// the assembled view, since the tail is where the status bar lives.
 	if m.height > 0 {
-		lines := strings.SplitN(full, "\n", m.height+1)
+		lines := strings.Split(full, "\n")
 		if len(lines) > m.height {
-			lines = lines[:m.height]
+			switch {
+			case m.height == 1:
+				// Only room for one row — keep the status bar.
+				lines = lines[len(lines)-1:]
+			case showHeader:
+				// Keep the header on top and the tail (ending in status
+				// bar) on the bottom; drop workspace rows from the middle.
+				tailStart := len(lines) - (m.height - 1)
+				if tailStart < 1 {
+					tailStart = 1
+				}
+				lines = append([]string{lines[0]}, lines[tailStart:]...)
+			default:
+				// No header shown — keep the bottom m.height rows so the
+				// status bar stays pinned to the final row.
+				lines = lines[len(lines)-m.height:]
+			}
+			full = strings.Join(lines, "\n")
 		}
-		full = strings.Join(lines, "\n")
 	} else {
 		full = ""
 	}

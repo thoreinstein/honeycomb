@@ -664,6 +664,11 @@ func TestDeriveMode_BranchesOnState(t *testing.T) {
 // emitted more rows than the terminal could hold — which on an alt-screen
 // shows up as flicker or unwanted scrolling. With the header-drop fix in
 // place, total rendered rows must never exceed the reported height.
+//
+// The clamp also has to preserve the status bar specifically (not just any
+// row): a naïve "keep the first m.height lines" implementation would drop
+// the pinned bottom row, which is the one carrying substrate health. The
+// last-line assertion pins that behaviour.
 func TestView_ShortHeightDoesNotOverflow(t *testing.T) {
 	for _, h := range []int{1, 2, 3} {
 		t.Run("height="+strconv.Itoa(h), func(t *testing.T) {
@@ -672,6 +677,21 @@ func TestView_ShortHeightDoesNotOverflow(t *testing.T) {
 			m = asModel(t, updated)
 			assert.LessOrEqual(t, renderedLines(m), h,
 				"rendered lines must never exceed terminal height; header must drop when both bars plus one workspace row don't fit")
+
+			// Last rendered row must be the status bar (not a workspace
+			// row or the header). The status bar is constructed fresh per
+			// frame by deriveStatusBar, and its final line is what should
+			// survive the clamp when the terminal can't hold everything.
+			view := ansi.Strip(m.View().Content)
+			lines := strings.Split(view, "\n")
+			last := lines[len(lines)-1]
+
+			statusView := ansi.Strip(m.deriveStatusBar().View())
+			statusLines := strings.Split(statusView, "\n")
+			wantLast := statusLines[len(statusLines)-1]
+
+			assert.Equal(t, wantLast, last,
+				"bottom row must be the status bar — the clamp must trim the middle, not tail-slice the pinned row off")
 		})
 	}
 }
