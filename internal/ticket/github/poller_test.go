@@ -735,6 +735,97 @@ func TestPoller_StatusCheck_ShortCircuitsWhenRollupUnchanged(t *testing.T) {
 	assert.Empty(t, client.viewCalls, "short-circuit must still bypass ViewPR")
 }
 
+func TestPoller_StatusCheck_LegacyPendingDoesNotDedupLaterTerminal(t *testing.T) {
+	// Regression guard for the legacy-commit-status PENDING bug:
+	//
+	//   - Tick 1: gh reports a legacy status with state=PENDING. After
+	//     client normalisation this must arrive at the poller with an
+	//     empty Conclusion (the in-flight signal), so diffAndEmit must
+	//     NOT persist the check name in CompletedCheckNames and must
+	//     NOT emit a pr_status_check event.
+	//
+	//   - Tick 2 (simulated by running a fresh Poll against the state
+	//     Tick 1 saved): the legacy status is now SUCCESS. The check
+	//     name is absent from CompletedCheckNames, so dedup doesn't
+	//     suppress it, and a single pr_status_check event fires.
+	//
+	// Before the toPRStatusCheck fix, Tick 1 would have leaked
+	// Conclusion="PENDING" through and persisted the name as
+	// "completed", silently dropping the Tick-2 SUCCESS event.
+	prPending := basePR()
+	prPending.UpdatedAt = prPending.UpdatedAt.Add(time.Minute)
+	prPending.StatusChecks = []PRStatusCheck{
+		// This mirrors the client's normalised output for a gh legacy
+		// status with state=PENDING: empty Conclusion == in-flight.
+		{Name: "legacy/lint", Conclusion: ""},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{prPending}
+	client.viewByNumber[prPending.Number] = prPending
+
+	// Prior state deliberately reflects a cold baseline where the PR is
+	// already known (so the comment / review baselines don't fire), but
+	// no checks have terminally completed yet.
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:          prPending.Number,
+			LastState:         prPending.State,
+			LastObservedUpdAt: prPending.UpdatedAt.Add(-time.Hour),
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	// Tick 1 invariants: nothing terminal observed, nothing persisted.
+	for _, ev := range sink.events {
+		assert.NotEqual(t, PREventStatusCheck, ev.Type,
+			"legacy PENDING must not emit a status-check event on its own")
+	}
+	savedAfterPending := sink.saved["run-abc"]
+	assert.Empty(t, savedAfterPending.CompletedCheckNames,
+		"legacy PENDING must not be persisted as a completed check")
+
+	// Tick 2: the same check now reports SUCCESS. Feed the new state
+	// through a fresh Poll and reuse the Tick-1 persisted state as the
+	// snapshot baseline (mirrors how the broker hands observations to
+	// the poller across ticks).
+	prSuccess := prPending
+	prSuccess.StatusChecks = []PRStatusCheck{
+		{Name: "legacy/lint", Conclusion: PRCheckSuccess, DetailsURL: "https://legacy/lint"},
+	}
+	prSuccess.UpdatedAt = prPending.UpdatedAt.Add(time.Minute)
+	client.listByBranch["honeycomb/run-abc"] = []PR{prSuccess}
+	client.viewByNumber[prSuccess.Number] = prSuccess
+
+	sink.runs = []RunSnapshot{{
+		RunID:          "run-abc",
+		Branch:         "honeycomb/run-abc",
+		LastObservedPR: savedAfterPending,
+	}}
+	// Reset event/save buffers so the Tick-2 assertions are unambiguous.
+	sink.events = nil
+	sink.saved = make(map[string]PRPersistedState)
+
+	require.NoError(t, poller.Poll(t.Context()))
+
+	var checkEvents []PollerEvent
+	for _, ev := range sink.events {
+		if ev.Type == PREventStatusCheck {
+			checkEvents = append(checkEvents, ev)
+		}
+	}
+	require.Len(t, checkEvents, 1,
+		"legacy PENDING -> SUCCESS transition must emit exactly one status-check event")
+	assert.Equal(t, "legacy/lint", checkEvents[0].CheckName)
+	assert.Equal(t, PRCheckSuccess, checkEvents[0].CheckConclusion)
+	savedAfterSuccess := sink.saved["run-abc"]
+	assert.Equal(t, []string{"legacy/lint"}, savedAfterSuccess.CompletedCheckNames)
+}
+
 func TestPoller_StatusCheck_EmitsOnFlipBackToInFlight(t *testing.T) {
 	// When a previously-terminal check re-enters the in-flight state
 	// (empty Conclusion after a rerun), the terminal-check set shrinks

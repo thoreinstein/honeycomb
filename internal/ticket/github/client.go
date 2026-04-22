@@ -299,8 +299,16 @@ type ghPR struct {
 //   - Name: prefer `name` (Checks API); fall back to `context` (legacy).
 //     One of the two is always non-empty for valid entries.
 //   - Conclusion: prefer `conclusion` (Checks API); fall back to
-//     `state` (legacy). gh emits both as uppercase strings, so we
-//     uppercase defensively in case a future gh release changes case.
+//     `state` (legacy) — but NOT when that state is "PENDING", which is
+//     the legacy API's in-flight signal. The Checks API expresses
+//     in-flight as an empty conclusion, and downstream consumers
+//     (poller.diffAndEmit, terminalCheckNames) key dedup off "non-empty
+//     Conclusion means terminal". If a legacy PENDING leaked through as
+//     Conclusion="PENDING", that check would be persisted as terminally
+//     completed and the later real terminal event (SUCCESS/FAILURE/ERROR)
+//     for the same check name would be deduped-dropped. gh emits both
+//     strings as uppercase, so we uppercase defensively in case a future
+//     gh release changes case.
 //   - DetailsURL: prefer `detailsUrl` (Checks API); fall back to
 //     `targetUrl` (legacy commit-status convention).
 func (g ghStatusCheck) toPRStatusCheck() PRStatusCheck {
@@ -309,7 +317,7 @@ func (g ghStatusCheck) toPRStatusCheck() PRStatusCheck {
 		name = g.Context
 	}
 	conclusion := g.Conclusion
-	if conclusion == "" {
+	if conclusion == "" && !strings.EqualFold(g.State, "PENDING") {
 		conclusion = g.State
 	}
 	detailsURL := g.DetailsURL

@@ -557,3 +557,46 @@ func TestViewPR_ParsesStatusCheckRollup(t *testing.T) {
 	assert.Equal(t, PRCheckFailure, pr.StatusChecks[2].Conclusion)
 	assert.Equal(t, "https://legacy/lint", pr.StatusChecks[2].DetailsURL)
 }
+
+func TestViewPR_LegacyPendingIsNotTerminal(t *testing.T) {
+	// Legacy commit statuses (Travis-style) use `state` with one of
+	// {pending, success, failure, error}. The Checks API's equivalent
+	// "this check is still running" signal is an empty `conclusion`.
+	// toPRStatusCheck must translate legacy PENDING into empty
+	// Conclusion, not leak it through as a non-empty (and therefore
+	// "terminal") value — otherwise the poller persists the check as
+	// completed and the later SUCCESS/FAILURE/ERROR for the same check
+	// name is silently deduped and dropped.
+	//
+	// gh is known to emit legacy state in either upper- or lower-case
+	// across versions, so we cover both. We also cover the "status: in
+	// progress but Checks API sent empty conclusion" case alongside
+	// the legacy PENDING cases to lock the in-flight contract in for
+	// every known flavor.
+	body := `{
+		"number":42,"state":"OPEN","title":"t","body":"","headRefName":"b",
+		"author":{"login":"a"},"url":"u","isDraft":false,
+		"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z",
+		"mergedAt":null,"closedAt":null,"comments":[],"reviews":[],
+		"statusCheckRollup":[
+			{"context":"legacy/lint","state":"PENDING","targetUrl":"https://legacy/lint"},
+			{"context":"legacy/deploy","state":"pending","targetUrl":"https://legacy/deploy"},
+			{"name":"test","status":"QUEUED","conclusion":"","detailsUrl":"https://ci/test/2"}
+		]
+	}`
+	c := NewClient("owner/repo", WithRunner(stubRunner(body)))
+	pr, err := c.ViewPR(t.Context(), 42)
+	require.NoError(t, err)
+	require.Len(t, pr.StatusChecks, 3)
+
+	for i, ck := range pr.StatusChecks {
+		assert.Equal(t, PRCheckConclusion(""), ck.Conclusion,
+			"checks[%d] (%q): legacy PENDING / Checks API empty must not be terminal",
+			i, ck.Name)
+	}
+	// Name / DetailsURL fallbacks still apply for the legacy entries
+	// even though the terminal flag is suppressed.
+	assert.Equal(t, "legacy/lint", pr.StatusChecks[0].Name)
+	assert.Equal(t, "https://legacy/lint", pr.StatusChecks[0].DetailsURL)
+	assert.Equal(t, "legacy/deploy", pr.StatusChecks[1].Name)
+}
