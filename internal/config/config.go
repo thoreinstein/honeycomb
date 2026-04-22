@@ -147,7 +147,18 @@ func Resolve(opts ...Option) (*Config, error) {
 		// stored path points at the repo, not the config file. Downstream
 		// consumers (the TUI header bar) use filepath.Base on this to
 		// render a "you are here" label.
-		cfg.RepoRoot = filepath.Dir(filepath.Dir(repoConfigPath))
+		//
+		// Normalise to an absolute path so the struct doc's "absolute path"
+		// promise holds even when WithWorkDir was given a relative dir
+		// (common in tests). filepath.Abs failing is genuinely unusual —
+		// keep the un-normalised value so we don't lose the location
+		// entirely, matching the "silently skip" posture of the other
+		// cascade layers.
+		repoRoot := filepath.Dir(filepath.Dir(repoConfigPath))
+		if abs, err := filepath.Abs(repoRoot); err == nil {
+			repoRoot = abs
+		}
+		cfg.RepoRoot = repoRoot
 	}
 
 	// Layer 4: Environment variable overrides.

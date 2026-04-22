@@ -129,19 +129,30 @@ func composeRow(left, center, right string, width int) string {
 
 	// Degenerate case: the branding alone doesn't fit. Truncate it and emit
 	// only whatever survives — further sections would just clip at render
-	// time. The bar still occupies exactly `width` columns so the caller's
-	// layout math (recalcSizes subtracts one row) stays consistent.
+	// time. Keep the surviving branding highlighted so the "branding is
+	// always highlighted" invariant still holds even in very narrow widths.
+	// The bar still occupies exactly `width` columns so the caller's layout
+	// math (recalcSizes subtracts one row) stays consistent.
 	if leftW > width {
 		truncated := ansi.Truncate(left, width, "")
-		return style.HeaderBarStyle.Render(truncated)
+		return style.HeaderBrandingStyle.Render(truncated)
 	}
 
 	// Try full layout: left  center (centered)  right.
 	if leftW+centerW+rightW+2 <= width { // +2 reserves at least one space on each side of centre
-		centerStart := max((width-centerW)/2, leftW)
-		rightStart := max(width-rightW, centerStart+centerW)
+		// Clamp the centre's starting column so it can never butt up
+		// against the branding on the left or the session info on the
+		// right. The outer guard guarantees there is room for at least
+		// a 1-column gap on each side of centre; this clamp is what
+		// actually enforces it on narrow terminals where the naïve
+		// midpoint would otherwise fall inside the branding.
+		minCenterStart := leftW + 1
+		maxCenterStart := width - rightW - 1 - centerW
+		centerStart := (width - centerW) / 2
+		centerStart = max(centerStart, minCenterStart)
+		centerStart = min(centerStart, maxCenterStart)
 		pad1 := centerStart - leftW
-		pad2 := rightStart - (centerStart + centerW)
+		pad2 := width - rightW - (centerStart + centerW)
 		return renderSections(left, center, right, pad1, pad2)
 	}
 

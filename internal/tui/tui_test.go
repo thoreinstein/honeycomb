@@ -3,6 +3,9 @@ package tui
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,9 +19,11 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/engine"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
+	"github.com/theappiary/honeycomb/internal/tui/overlay"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 	"github.com/theappiary/honeycomb/internal/tui/toast"
 )
@@ -561,24 +566,114 @@ func TestHeaderBar_ReservesTopRow(t *testing.T) {
 
 // TestDeriveMode_BranchesOnState pins the mode-derivation behaviour so the
 // header's centre label stays meaningful as focus and overlay state
-// change. Pipeline takes precedence over focus, overlay takes precedence
-// over everything.
+// change. The precedence rule is: overlay wins over pipeline, and pipeline
+// wins over focus. Each overlay case installs the overlay on top of an
+// attached pipeline so the assertion proves the overlay actually masks the
+// "Pipeline: …" label rather than passively rendering in its absence.
 func TestDeriveMode_BranchesOnState(t *testing.T) {
-	m := sizeModel(New())
+	ring := hclog.NewRingHandler(slog.NewTextHandler(io.Discard, nil), 16)
 
-	// Before ready (pre-WindowSizeMsg) the mode is empty — no distinguishing
-	// state to name yet. sizeModel already handled the window-size message,
-	// so ready is true and we expect "Chat" as the default focus.
-	assert.Equal(t, "Chat", m.deriveMode(),
-		"default focus should map to 'Chat' when no pipeline or overlay is active")
+	base := func() Model { return sizeModel(New()) }
+	withPipe := func() Model { return attachPipeline(base()) }
 
-	// Attaching a pipeline swings the mode to a Pipeline label that
-	// includes the task id so operators can cross-reference with tickets.
-	m = attachPipeline(m)
-	assert.Contains(t, m.deriveMode(), "Pipeline",
-		"attached pipeline must surface as a 'Pipeline' mode label")
-	assert.Contains(t, m.deriveMode(), "run-tui-test",
-		"pipeline mode should include the task id for cross-referencing")
+	withLogs := func() Model {
+		m := withPipe()
+		o := overlay.NewLogs(ring, 80, 20)
+		m.overlay = &o
+		return m
+	}
+	withStatus := func() Model {
+		m := withPipe()
+		o := overlay.NewStatus(80, 20)
+		m.overlay = &o
+		return m
+	}
+	withHistory := func() Model {
+		m := withPipe()
+		o := overlay.NewHistory(80, 20)
+		m.overlay = &o
+		return m
+	}
+	withDiagnostic := func() Model {
+		m := withPipe()
+		o := overlay.NewDiagnostic("run-tui-test", 80, 20)
+		m.overlay = &o
+		return m
+	}
+
+	cases := []struct {
+		name         string
+		model        Model
+		wantContains []string
+		wantMissing  []string
+	}{
+		{
+			name:         "default focus renders Chat",
+			model:        base(),
+			wantContains: []string{"Chat"},
+		},
+		{
+			name:         "pipeline beats focus and surfaces the run id",
+			model:        withPipe(),
+			wantContains: []string{"Pipeline", "run-tui-test"},
+		},
+		{
+			name:         "logs overlay masks pipeline",
+			model:        withLogs(),
+			wantContains: []string{"Logs"},
+			wantMissing:  []string{"Pipeline"},
+		},
+		{
+			name:         "status overlay masks pipeline",
+			model:        withStatus(),
+			wantContains: []string{"Status"},
+			wantMissing:  []string{"Pipeline"},
+		},
+		{
+			name:         "history overlay masks pipeline",
+			model:        withHistory(),
+			wantContains: []string{"History"},
+			wantMissing:  []string{"Pipeline"},
+		},
+		{
+			name:         "diagnostic overlay masks pipeline",
+			model:        withDiagnostic(),
+			wantContains: []string{"Diagnostic"},
+			wantMissing:  []string{"Pipeline"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.model.deriveMode()
+			for _, want := range tc.wantContains {
+				assert.Contains(t, got, want,
+					"deriveMode() = %q; expected to contain %q", got, want)
+			}
+			for _, missing := range tc.wantMissing {
+				assert.NotContains(t, got, missing,
+					"deriveMode() = %q; expected it NOT to contain %q (precedence rule violated)", got, missing)
+			}
+		})
+	}
+}
+
+// TestView_ShortHeightDoesNotOverflow guards the resize edge case Copilot
+// flagged: when the terminal momentarily reports a height smaller than
+// headerbar + statusbar, the old View() still joined all three sections and
+// emitted more rows than the terminal could hold — which on an alt-screen
+// shows up as flicker or unwanted scrolling. With the header-drop fix in
+// place, total rendered rows must never exceed the reported height.
+func TestView_ShortHeightDoesNotOverflow(t *testing.T) {
+	for _, h := range []int{1, 2, 3} {
+		t.Run("height="+strconv.Itoa(h), func(t *testing.T) {
+			m := New()
+			updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: h})
+			m = asModel(t, updated)
+			assert.LessOrEqual(t, renderedLines(m), h,
+				"rendered lines must never exceed terminal height; header must drop when both bars plus one workspace row don't fit")
+		})
+	}
 }
 
 func TestDeriveHints_NoOverlay_NoPipeline(t *testing.T) {

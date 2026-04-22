@@ -2357,8 +2357,20 @@ func (m Model) derivePipelineProgress() (ticketID, stageLabel string, stageIndex
 // status bar anchors the bottom. Overlays composite on top of the workspace
 // only so both pinned rows remain visible while logs/status overlays are
 // open.
+//
+// When the terminal is too short to hold both pinned rows plus at least
+// one row of workspace content (m.height < headerH + statusH + 1), the
+// header is dropped first — the status bar carries the substrate health
+// the operator needs most, and pinning either bar beyond the terminal
+// height would cause the alt screen to scroll.
 func (m Model) View() tea.View {
-	workspaceHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
+	headerH := m.headerbar.Height()
+	statusH := m.statusbar.Height()
+	showHeader := m.height >= headerH+statusH+1
+	if !showHeader {
+		headerH = 0
+	}
+	workspaceHeight := m.height - headerH - statusH
 	if workspaceHeight < 0 {
 		workspaceHeight = 0
 	}
@@ -2409,12 +2421,28 @@ func (m Model) View() tea.View {
 		content = toast.PlaceToasts(content, toastView, m.width, workspaceHeight)
 	}
 
-	full := lipgloss.JoinVertical(
-		lipgloss.Left,
-		m.deriveHeaderBar().View(),
-		content,
-		m.deriveStatusBar().View(),
-	)
+	sections := make([]string, 0, 3)
+	if showHeader {
+		sections = append(sections, m.deriveHeaderBar().View())
+	}
+	sections = append(sections, content, m.deriveStatusBar().View())
+	full := lipgloss.JoinVertical(lipgloss.Left, sections...)
+
+	// Final safety clamp: never emit more rows than the terminal reported.
+	// Children (notably chat at degenerate heights) can overshoot the
+	// workspace allocation despite recalcSizes' efforts — on the alt
+	// screen that shows up as flicker or unwanted scrolling. Slicing here
+	// keeps the invariant "rendered rows ≤ m.height" uniformly true
+	// regardless of any child's per-frame misbehaviour.
+	if m.height > 0 {
+		lines := strings.SplitN(full, "\n", m.height+1)
+		if len(lines) > m.height {
+			lines = lines[:m.height]
+		}
+		full = strings.Join(lines, "\n")
+	} else {
+		full = ""
+	}
 
 	v := tea.NewView(full)
 	v.AltScreen = true

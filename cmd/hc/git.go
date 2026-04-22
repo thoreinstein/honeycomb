@@ -10,9 +10,9 @@ import (
 // gitRunner executes a git invocation and returns its combined stdout/stderr.
 // Mirrors the CommandRunner pattern used elsewhere in the codebase
 // (internal/worktree, internal/ticket/github) so tests can swap a stub in
-// without touching exec.Command. Tests don't exist yet for the TUI bootstrap
-// path but the indirection is cheap and keeps the style consistent — future
-// callers that need a deterministic seam have somewhere to plug in.
+// without touching exec.Command. The indirection is cheap, keeps the style
+// consistent, and gives both current tests and future callers a deterministic
+// seam to plug into.
 type gitRunner func(ctx context.Context, args ...string) ([]byte, error)
 
 // defaultGitRunner runs git with the supplied args under context cancellation.
