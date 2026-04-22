@@ -522,6 +522,65 @@ func TestStatusBar_RendersOnBottomRow(t *testing.T) {
 		"coordinator model must appear on the final row so it's visually pinned to the terminal bottom")
 }
 
+// TestHeaderBar_RendersOnTopRow pins the companion of the status-bar test:
+// after sizing, the header bar must occupy the first terminal row so
+// branding and session info stay visible even when chat scrollback pushes
+// the welcome message out of view. The test wires in WithRepoInfo so the
+// right-hand section has content, then asserts the first line carries the
+// branding label and the repo @ branch combo.
+func TestHeaderBar_RendersOnTopRow(t *testing.T) {
+	m := New().WithRepoInfo("honeycomb", "feat/header")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = asModel(t, updated)
+
+	view := ansi.Strip(m.View().Content)
+	lines := strings.Split(view, "\n")
+	require.Len(t, lines, 40, "view must render 40 lines for a 40-row terminal")
+
+	firstLine := lines[0]
+	assert.Contains(t, firstLine, "honeycomb",
+		"branding must land on the first row so the window self-identifies")
+	assert.Contains(t, firstLine, "feat/header",
+		"session (repo @ branch) must land on the first row so the operator can distinguish worktrees at a glance")
+}
+
+// TestHeaderBar_ReservesTopRow is the counterpart to TestStatusBar_ReservesBottomRow.
+// With both bars in place the terminal must split into 1 (header) + N (workspace)
+// + 1 (status) = reported height. If recalcSizes forgot to subtract the header
+// row, the chat panel would render into a 39-row viewport and the joined output
+// would spill to 41 rows, causing the terminal to scroll unexpectedly.
+func TestHeaderBar_ReservesTopRow(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = asModel(t, updated)
+
+	assert.Equal(t, 40, renderedLines(m),
+		"root View must span exactly the terminal height after WindowSizeMsg; "+
+			"header bar must come out of the main workspace, not in addition to it")
+}
+
+// TestDeriveMode_BranchesOnState pins the mode-derivation behaviour so the
+// header's centre label stays meaningful as focus and overlay state
+// change. Pipeline takes precedence over focus, overlay takes precedence
+// over everything.
+func TestDeriveMode_BranchesOnState(t *testing.T) {
+	m := sizeModel(New())
+
+	// Before ready (pre-WindowSizeMsg) the mode is empty — no distinguishing
+	// state to name yet. sizeModel already handled the window-size message,
+	// so ready is true and we expect "Chat" as the default focus.
+	assert.Equal(t, "Chat", m.deriveMode(),
+		"default focus should map to 'Chat' when no pipeline or overlay is active")
+
+	// Attaching a pipeline swings the mode to a Pipeline label that
+	// includes the task id so operators can cross-reference with tickets.
+	m = attachPipeline(m)
+	assert.Contains(t, m.deriveMode(), "Pipeline",
+		"attached pipeline must surface as a 'Pipeline' mode label")
+	assert.Contains(t, m.deriveMode(), "run-tui-test",
+		"pipeline mode should include the task id for cross-referencing")
+}
+
 func TestDeriveHints_NoOverlay_NoPipeline(t *testing.T) {
 	m := sizeModel(New())
 	hints := m.deriveHints()

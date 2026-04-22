@@ -22,6 +22,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui/chat"
 	"github.com/theappiary/honeycomb/internal/tui/events"
+	"github.com/theappiary/honeycomb/internal/tui/headerbar"
 	"github.com/theappiary/honeycomb/internal/tui/overlay"
 	"github.com/theappiary/honeycomb/internal/tui/pipeline"
 	"github.com/theappiary/honeycomb/internal/tui/statusbar"
@@ -192,11 +193,18 @@ type Model struct {
 	pipelineState     *coordinator.PipelineContext // pipeline state for coordinator, independent of UI panel
 	cancelInFlight    bool                         // true between cancel_pipeline confirmation and the background runPipelineCmd settling; suppresses the duplicate "complete"/"failed" toast
 	statusbar         statusbar.Model              // persistent bottom status row
-	coordinatorModel  string                       // coordinator model name surfaced in the status bar
-	gateActionPending bool                         // single-flight guard for approve/reject dispatch
-	toasts            toast.Model                  // transient severity-tagged overlay notifications
-	toolSet           *coordinator.ToolSet         // optional tools for coordinator
-	runStore          broker.RunStore              // optional run store for /history overlay (may be nil in tests)
+	headerbar         headerbar.Model              // persistent top header row
+	// repoName and branchName are displayed in the header bar's session
+	// section ("repo @ branch"). Both are optional — the component
+	// collapses gracefully when either or both are empty (see
+	// internal/tui/headerbar for the truncation priority).
+	repoName          string
+	branchName        string
+	coordinatorModel  string               // coordinator model name surfaced in the status bar
+	gateActionPending bool                 // single-flight guard for approve/reject dispatch
+	toasts            toast.Model          // transient severity-tagged overlay notifications
+	toolSet           *coordinator.ToolSet // optional tools for coordinator
+	runStore          broker.RunStore      // optional run store for /history overlay (may be nil in tests)
 	// nntpAddr is the host:port of the shared NNTP substrate, used by the
 	// diagnostic run viewer to resolve stage result articles + discover
 	// verbose-log children for historical runs. Empty means "no NNTP
@@ -218,6 +226,7 @@ func New() Model {
 		chatPlaceholderAt: -1,
 		toolPlaceholderAt: -1,
 		statusbar:         statusbar.New(),
+		headerbar:         headerbar.New(),
 		toasts:            toast.New(),
 	}
 }
@@ -242,6 +251,7 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		chatPlaceholderAt: -1,
 		toolPlaceholderAt: -1,
 		statusbar:         statusbar.New(),
+		headerbar:         headerbar.New(),
 		coordinatorModel:  coordinatorModel,
 		toasts:            toast.New(),
 		runStore:          runStore,
@@ -259,6 +269,25 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 //	m := tui.NewWithDeps(...).WithNNTPAddr("localhost:11119")
 func (m Model) WithNNTPAddr(addr string) Model {
 	m.nntpAddr = addr
+	return m
+}
+
+// WithRepoInfo returns a copy of the model configured to display repoName
+// and branchName in the header bar. Both arguments are optional:
+//
+//   - Empty repoName suppresses the session section entirely, which is the
+//     right behaviour when the TUI is started outside a known repository
+//     (e.g. unit tests or greenfield invocations).
+//   - Empty branchName renders the repo name without a trailing "@ branch",
+//     which is the right behaviour in non-git environments where the branch
+//     can't be determined.
+//
+// Setter-style mirrors WithNNTPAddr so the caller chain stays readable:
+//
+//	m := tui.NewWithDeps(...).WithRepoInfo("honeycomb", "main")
+func (m Model) WithRepoInfo(repoName, branchName string) Model {
+	m.repoName = repoName
+	m.branchName = branchName
 	return m
 }
 
@@ -318,12 +347,12 @@ func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 
 // overlayDimensions returns the width and height for overlay panels,
 // approximately 80% x 70% of the compositing area, clamped to min 3x5 and
-// capped at the workspace (terminal minus the status bar row). Capping on
-// workspace rather than terminal height prevents the overlay being drawn
-// into the status-bar row on very short terminals, which would otherwise
-// clip it at render time.
+// capped at the workspace (terminal minus the header and status bar rows).
+// Capping on workspace rather than terminal height prevents the overlay
+// being drawn into either pinned row on very short terminals, which would
+// otherwise clip it at render time.
 func (m Model) overlayDimensions() (w, h int) {
-	workspaceH := m.height - m.statusbar.Height()
+	workspaceH := m.height - m.headerbar.Height() - m.statusbar.Height()
 	if workspaceH < 0 {
 		workspaceH = 0
 	}
@@ -663,18 +692,24 @@ func eventsHeights(mainHeight int) (pipelineH, eventsH int) {
 // the borders stay consistent with m.focus after every window-size or
 // visibility change.
 //
-// The bottom row is reserved for the persistent status bar, so the main
-// workspace renders into mainHeight rows — one less than the terminal. The
-// status bar always spans the full width even when the workspace is split.
+// The top row is reserved for the persistent header bar and the bottom row
+// for the persistent status bar, so the main workspace renders into
+// mainHeight rows — two less than the terminal. Both bars always span the
+// full width even when the workspace is split.
 func (m *Model) recalcSizes() {
-	mainHeight := m.height - m.statusbar.Height()
+	mainHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
 	if mainHeight < 1 {
 		// Degenerate terminal — give the main workspace one row and let the
-		// status bar clamp to whatever remains. This keeps layout math safe
-		// when the terminal momentarily reports height=0 during resize.
+		// header and status bars clamp to whatever remains. This keeps
+		// layout math safe when the terminal momentarily reports height=0
+		// or height=1 during resize; the headerbar/statusbar components
+		// themselves short-circuit to empty output when their configured
+		// width is non-positive so we don't double-render on the row we
+		// handed off to the workspace.
 		mainHeight = 1
 	}
 	m.statusbar = m.statusbar.SetWidth(m.width)
+	m.headerbar = m.headerbar.SetWidth(m.width)
 
 	if !m.canSplit() {
 		// Pipeline hidden, missing, or terminal too narrow — chat owns the
@@ -2124,6 +2159,64 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 	}
 }
 
+// deriveHeaderBar returns the header bar model refreshed with the current
+// mode label and session info. The session info comes from WithRepoInfo
+// (set once at startup) so it survives every render; the mode is derived
+// from focus/overlay state on every call so the bar always reflects the
+// current view without Update branches having to push it manually.
+func (m Model) deriveHeaderBar() headerbar.Model {
+	return m.headerbar.
+		SetWidth(m.width).
+		SetMode(m.deriveMode()).
+		SetSession(m.repoName, m.branchName)
+}
+
+// deriveMode maps the current focus + overlay state to a human-readable
+// mode label for the header bar's centre section. Order matters: overlays
+// are the most "modal" state the TUI can be in, so they take precedence
+// over focus — when the user has opened Logs or Status the header should
+// reflect that even though the underlying focus hasn't changed.
+//
+// Returns an empty string when no distinguishing mode is worth naming
+// (e.g. the initial pre-ready frame); the component collapses that
+// section when the label is empty so there's no dangling placeholder.
+func (m Model) deriveMode() string {
+	if !m.ready {
+		return ""
+	}
+	// Overlays are strictly modal — name them first so operators have a
+	// pointer back to what they opened.
+	switch m.overlay.(type) {
+	case *overlay.LogsModel:
+		return "Logs"
+	case *overlay.StatusModel:
+		return "Status"
+	case *overlay.HistoryModel:
+		return "History"
+	case *overlay.DiagnosticModel:
+		return "Diagnostic"
+	}
+	// Pipeline takes precedence over focus so a coordinator kicking off a
+	// run surfaces the run ID in the header even while the operator is
+	// still typing in the chat column. Without this, the header would read
+	// "Chat" during a pipeline, which is misleading — the pipeline is the
+	// more consequential state.
+	if m.pipeline != nil {
+		if taskID := m.pipeline.TaskID(); taskID != "" {
+			return "Pipeline: " + taskID
+		}
+		return "Pipeline"
+	}
+	switch m.focus {
+	case FocusPipeline:
+		return "Pipeline"
+	case FocusEvents:
+		return "Events"
+	default:
+		return "Chat"
+	}
+}
+
 // deriveStatusBar returns the status bar model refreshed with hints and
 // pipeline metadata derived from the current Model state. Service health and
 // coordinator model name are preserved from the persistent status bar so
@@ -2166,7 +2259,7 @@ func (m Model) deriveHints() []string {
 	// the events panel is also visible, Tab cycles Chat → Pipeline → Events
 	// → Chat, so the hint describes the next target in that cycle.
 	if m.canSplit() {
-		mainHeight := m.height - m.statusbar.Height()
+		mainHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
 		if mainHeight < 1 {
 			mainHeight = 1
 		}
@@ -2259,12 +2352,13 @@ func (m Model) derivePipelineProgress() (ticketID, stageLabel string, stageIndex
 // AltScreen is set declaratively so the TUI always runs in the alternate
 // screen buffer, including the initial loading state.
 //
-// Layout is stacked vertically: the main workspace (chat and optional
-// pipeline panel) occupies all but the last row, and the status bar anchors
-// to the bottom. Overlays composite on top of the workspace only so the
-// status bar remains visible while logs/status overlays are open.
+// Layout is stacked vertically: the header bar anchors the top, the main
+// workspace (chat and optional pipeline panel) fills the middle, and the
+// status bar anchors the bottom. Overlays composite on top of the workspace
+// only so both pinned rows remain visible while logs/status overlays are
+// open.
 func (m Model) View() tea.View {
-	workspaceHeight := m.height - m.statusbar.Height()
+	workspaceHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
 	if workspaceHeight < 0 {
 		workspaceHeight = 0
 	}
@@ -2315,7 +2409,12 @@ func (m Model) View() tea.View {
 		content = toast.PlaceToasts(content, toastView, m.width, workspaceHeight)
 	}
 
-	full := lipgloss.JoinVertical(lipgloss.Left, content, m.deriveStatusBar().View())
+	full := lipgloss.JoinVertical(
+		lipgloss.Left,
+		m.deriveHeaderBar().View(),
+		content,
+		m.deriveStatusBar().View(),
+	)
 
 	v := tea.NewView(full)
 	v.AltScreen = true

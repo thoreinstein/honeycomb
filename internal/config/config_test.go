@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -140,4 +141,41 @@ func TestResolve_CoordinatorDefaults(t *testing.T) {
 	assert.Equal(t, 30, cfg.Coordinator.TimeoutSeconds)
 	assert.Empty(t, cfg.Coordinator.Model)
 	assert.Empty(t, cfg.Coordinator.APIKey)
+}
+
+func TestResolve_RepoRootSetWhenConfigFound(t *testing.T) {
+	// Resolve must stash the repo root — the directory that holds the
+	// .honeycomb/config.toml — so downstream consumers (the TUI header
+	// bar) can derive a display label without re-walking the filesystem.
+	// This test writes a config into a temp repo, invokes Resolve with
+	// that dir as the working dir, and asserts RepoRoot points at the
+	// repo (not the config file, not the .honeycomb/ subdir).
+	repo := t.TempDir()
+	hcDir := filepath.Join(repo, ".honeycomb")
+	require.NoError(t, os.MkdirAll(hcDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(hcDir, "config.toml"), []byte("[substrate]"), 0600))
+
+	cfg, err := Resolve(
+		WithHomeDir(t.TempDir()),
+		WithWorkDir(repo),
+		WithEnvFunc(noEnv),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, repo, cfg.RepoRoot,
+		"RepoRoot must be the directory containing .honeycomb/, not the config file or the .honeycomb/ subdir")
+}
+
+func TestResolve_RepoRootEmptyWhenNoConfig(t *testing.T) {
+	// Without a .honeycomb/config.toml in the walk path RepoRoot stays
+	// empty — the header bar treats that as "no repo context", which the
+	// component renders as a collapsed session section rather than a
+	// dangling "@".
+	cfg, err := Resolve(
+		WithHomeDir(t.TempDir()),
+		WithWorkDir(t.TempDir()),
+		WithEnvFunc(noEnv),
+	)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.RepoRoot,
+		"RepoRoot should be empty when Resolve didn't find a repo config")
 }

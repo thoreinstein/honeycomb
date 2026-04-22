@@ -21,11 +21,17 @@ type CoordinatorConfig struct {
 
 // Config holds all settings for honeycomb services.
 type Config struct {
-	DataDir     string // Base directory for runtime data (~/.honeycomb)
-	NNTPPort    int    // Embedded NNTP server listen port
-	DoltPort    int    // Dolt SQL server listen port
-	User        string // OS username (retained for legacy spool compat)
-	DoltBin     string // Path to dolt binary
+	DataDir  string // Base directory for runtime data (~/.honeycomb)
+	NNTPPort int    // Embedded NNTP server listen port
+	DoltPort int    // Dolt SQL server listen port
+	User     string // OS username (retained for legacy spool compat)
+	DoltBin  string // Path to dolt binary
+	// RepoRoot is the absolute path to the repository root — the directory
+	// containing the .honeycomb/config.toml that was merged, or empty when
+	// the resolver didn't find one (tests, greenfield invocations). Stored
+	// so downstream consumers (the TUI header bar, for one) can derive a
+	// display-worthy repo name without re-walking the filesystem.
+	RepoRoot    string
 	Coordinator CoordinatorConfig
 }
 
@@ -136,6 +142,12 @@ func Resolve(opts ...Option) (*Config, error) {
 		if err := mergeFromTOML(cfg, repoConfigPath); err != nil {
 			return nil, fmt.Errorf("repo config: %w", err)
 		}
+		// RepoRoot is the directory that holds the .honeycomb/ dir — strip
+		// the trailing "/.honeycomb/config.toml" from the match so the
+		// stored path points at the repo, not the config file. Downstream
+		// consumers (the TUI header bar) use filepath.Base on this to
+		// render a "you are here" label.
+		cfg.RepoRoot = filepath.Dir(filepath.Dir(repoConfigPath))
 	}
 
 	// Layer 4: Environment variable overrides.
