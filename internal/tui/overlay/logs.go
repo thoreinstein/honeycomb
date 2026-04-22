@@ -118,7 +118,9 @@ func (m LogsModel) View() string {
 
 	body := title + "\n" + m.viewport.View() + "\n" + hint
 
-	return style.PanelBorderStyle.
+	// Overlays use OverlayBorderStyle (Highlight / purple) so the modal
+	// reads as a distinct visual layer above the dimmed workspace.
+	return style.OverlayBorderStyle.
 		Width(m.width).
 		Height(m.height).
 		Render(body)

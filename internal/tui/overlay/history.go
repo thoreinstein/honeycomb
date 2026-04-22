@@ -303,7 +303,9 @@ func (m HistoryModel) View() string {
 		body.WriteString("\n j/k=scroll  g/G=top/bottom  /=filter  s=state  S=stage  c=clear  Enter=select  Esc=close")
 	}
 
-	return style.PanelBorderStyle.
+	// Overlays use OverlayBorderStyle (Highlight / purple) so the modal
+	// reads as a distinct visual layer above the dimmed workspace.
+	return style.OverlayBorderStyle.
 		Width(m.width).
 		Height(m.height).
 		Render(body.String())

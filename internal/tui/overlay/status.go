@@ -96,7 +96,10 @@ func (m StatusModel) View() string {
 		fmt.Fprintf(&body, "\n  Pipeline: %s\n", m.taskInfo)
 	}
 
-	return style.PanelBorderStyle.
+	// Overlays use OverlayBorderStyle (Highlight / purple) so the modal
+	// reads as its own visual layer, distinct from the Muted/Subtle
+	// borders the dimmed workspace panels are wearing beneath it.
+	return style.OverlayBorderStyle.
 		Width(m.width).
 		Height(m.height).
 		Render(body.String())

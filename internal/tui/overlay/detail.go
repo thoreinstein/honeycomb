@@ -272,9 +272,9 @@ func (m DiagnosticModel) handleKey(msg tea.KeyPressMsg) (DiagnosticModel, tea.Cm
 }
 
 // View renders the panel: title + run summary, viewport, and a hint
-// line, wrapped in the shared PanelBorderStyle. Matches the LogsModel
-// and HistoryModel visual contract so all three overlays share a
-// consistent chrome.
+// line, wrapped in the shared OverlayBorderStyle. Matches the LogsModel
+// and HistoryModel visual contract so all four overlays share a
+// consistent purple-anchored chrome.
 func (m DiagnosticModel) View() string {
 	var body strings.Builder
 
@@ -297,7 +297,9 @@ func (m DiagnosticModel) View() string {
 	body.WriteString("\n")
 	body.WriteString(m.hintLine())
 
-	return style.PanelBorderStyle.
+	// Overlays use OverlayBorderStyle (Highlight / purple) so the modal
+	// reads as a distinct visual layer above the dimmed workspace.
+	return style.OverlayBorderStyle.
 		Width(m.width).
 		Height(m.height).
 		Render(body.String())
