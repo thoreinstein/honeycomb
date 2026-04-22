@@ -7,6 +7,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
@@ -87,13 +88,24 @@ func formatDuration(d time.Duration) string {
 // completionRatio returns a formatted "[N/M stages done]" string.
 // Counts completed, failed, and aborted stages as "done" (no longer running).
 func (m Model) completionRatio() string {
-	done := 0
+	done := make(map[protocol.Stage]bool)
 	for _, s := range m.stages {
 		if s.State == StateCompleted || s.State == StateFailed || s.State == StateAborted {
-			done++
+			done[s.Name] = true
 		}
 	}
-	return fmt.Sprintf("[%d/%d stages done]", done, len(m.stages))
+	return fmt.Sprintf("[%d/%d stages done]", len(done), len(m.config.Order))
+}
+
+// stageCount returns the total number of iterations for the given stage name.
+func (m Model) stageCount(name protocol.Stage) int {
+	count := 0
+	for _, s := range m.stages {
+		if s.Name == name {
+			count++
+		}
+	}
+	return count
 }
 
 // pipelineSeparator returns a horizontal rule for between stage cards.
@@ -128,6 +140,10 @@ func (m Model) renderOverview() string {
 
 		if row.Kind == RowStage {
 			name := string(si.Name)
+			// Append iteration number if this stage has run more than once.
+			if m.stageCount(si.Name) > 1 && si.Iteration > 0 {
+				name = fmt.Sprintf("%s (%d)", name, si.Iteration)
+			}
 			icon := stageIcon(si.State, spinnerChar)
 			status := stageStatus(si.State)
 			elapsed := formatDuration(si.Elapsed)
@@ -258,12 +274,16 @@ func (m Model) borderStyle() lipgloss.Style {
 
 // renderDetail renders the drill-in detail view for a single stage.
 func (m Model) renderDetail() string {
-	header := fmt.Sprintf(" %s ", m.detailStage)
+	si := m.stages[m.detailStageIndex]
+	name := string(si.Name)
+	if m.stageCount(si.Name) > 1 && si.Iteration > 0 {
+		name = fmt.Sprintf("%s (%d)", name, si.Iteration)
+	}
+	header := fmt.Sprintf(" %s ", name)
 
 	// For gated stages, show tab-like focus indicators.
 	hint := style.StagePendingStyle.Render("Esc to return")
-	idx, hasStage := m.stageIdx[m.detailStage]
-	if hasStage && m.stages[idx].HasGate {
+	if si.HasGate {
 		var stageTab, gateTab string
 		if m.detailFocus == FocusStage {
 			stageTab = style.StageSelectedStyle.Render("[Stage]")

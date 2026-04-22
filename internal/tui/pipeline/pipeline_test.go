@@ -362,7 +362,7 @@ func TestUpdate_EnterDrillsIntoDetail(t *testing.T) {
 	m, cmd := m.Update(specialKey(tea.KeyEnter))
 
 	assert.Equal(t, ViewDetail, m.mode)
-	assert.Equal(t, protocol.StageRefine, m.detailStage)
+	assert.Equal(t, protocol.StageRefine, m.stages[m.detailStageIndex].Name)
 	assert.NotNil(t, cmd, "enter should produce a fetch command")
 }
 
@@ -439,7 +439,7 @@ func TestUpdate_EnterOnGateRowOpenGateDetail(t *testing.T) {
 	m, cmd := m.Update(specialKey(tea.KeyEnter))
 
 	assert.Equal(t, ViewDetail, m.mode)
-	assert.Equal(t, protocol.StageRefine, m.detailStage)
+	assert.Equal(t, protocol.StageRefine, m.stages[m.detailStageIndex].Name)
 	assert.Equal(t, FocusGate, m.detailFocus)
 	assert.NotNil(t, cmd, "enter on gate row should produce fetch commands")
 }
@@ -459,7 +459,7 @@ func TestUpdate_EnterOnStageRowOpensStageDetail(t *testing.T) {
 	m, cmd := m.Update(specialKey(tea.KeyEnter))
 
 	assert.Equal(t, ViewDetail, m.mode)
-	assert.Equal(t, protocol.StageRefine, m.detailStage)
+	assert.Equal(t, protocol.StageRefine, m.stages[m.detailStageIndex].Name)
 	assert.Equal(t, FocusStage, m.detailFocus)
 	assert.NotNil(t, cmd, "enter on stage row should produce fetch commands")
 }
@@ -487,7 +487,7 @@ func TestUpdate_ArticleFetchedUpdatesCorrectPane(t *testing.T) {
 
 	// Set up detail mode with a gated stage.
 	m.mode = ViewDetail
-	m.detailStage = protocol.StageRefine
+	m.detailStageIndex = 0
 	m.detailFocus = FocusStage
 	m.stageContent = "Loading\u2026"
 	m.gateContent = "Loading\u2026"
@@ -514,7 +514,7 @@ func TestUpdate_TabSwitchesDetailFocus(t *testing.T) {
 
 	// Set up a gated stage in detail.
 	m.mode = ViewDetail
-	m.detailStage = protocol.StageRefine
+	m.detailStageIndex = 0
 	m.detailFocus = FocusStage
 	m.stageContent = "stage body"
 	m.gateContent = "gate body"
@@ -533,7 +533,7 @@ func TestUpdate_TabNoopForUngatedStage(t *testing.T) {
 
 	// Set up an ungated stage (implement) in detail.
 	m.mode = ViewDetail
-	m.detailStage = protocol.StageImplement
+	m.detailStageIndex = 2
 	m.detailFocus = FocusStage
 
 	// Tab should be a no-op for ungated stages.
@@ -741,17 +741,19 @@ func TestEnterDetail_UngatedPendingStageBlocked(t *testing.T) {
 func TestArticleFetched_StaleForDifferentStage(t *testing.T) {
 	m := testModel()
 
-	// Set up detail mode for refine.
+	// Set up detail mode for refine iteration 1.
+	m.stages[0].MessageID = "<refine-1@honeycomb.local>"
 	m.mode = ViewDetail
-	m.detailStage = protocol.StageRefine
+	m.detailStageIndex = 0
 	m.detailFocus = FocusStage
 	m.stageContent = "Loading\u2026"
 
-	// Article arrives for a different stage (analyze).
+	// Article arrives for a different stage/iteration.
 	m, cmd := m.Update(ArticleFetchedMsg{
-		Stage:   protocol.StageAnalyze,
-		Article: protocol.Article{Body: "wrong stage body"},
-		IsGate:  false,
+		Stage:     protocol.StageAnalyze,
+		MessageID: "<analyze-1@honeycomb.local>",
+		Article:   protocol.Article{Body: "wrong stage body"},
+		IsGate:    false,
 	})
 
 	assert.Equal(t, "Loading\u2026", m.stageContent, "stale fetch should be ignored")
@@ -765,9 +767,10 @@ func TestArticleFetched_IgnoredInOverviewMode(t *testing.T) {
 	assert.Equal(t, ViewOverview, m.mode)
 
 	m, cmd := m.Update(ArticleFetchedMsg{
-		Stage:   protocol.StageRefine,
-		Article: protocol.Article{Body: "some body"},
-		IsGate:  false,
+		Stage:     protocol.StageRefine,
+		MessageID: "<refine-1@honeycomb.local>",
+		Article:   protocol.Article{Body: "some body"},
+		IsGate:    false,
 	})
 
 	// Should be silently ignored.
@@ -779,17 +782,20 @@ func TestArticleFetched_UpdatesNonFocusedPane(t *testing.T) {
 	m := testModel()
 
 	// Detail mode focused on stage pane.
+	m.stages[0].MessageID = "<refine-1@honeycomb.local>"
+	m.stages[0].GateMessageID = "<refine-1-gate@honeycomb.local>"
 	m.mode = ViewDetail
-	m.detailStage = protocol.StageRefine
+	m.detailStageIndex = 0
 	m.detailFocus = FocusStage
 	m.stageContent = "Loading\u2026"
 	m.gateContent = "Loading\u2026"
 
 	// Gate article arrives while focused on stage.
 	m, _ = m.Update(ArticleFetchedMsg{
-		Stage:   protocol.StageRefine,
-		Article: protocol.Article{Body: "gate review body"},
-		IsGate:  true,
+		Stage:     protocol.StageRefine,
+		MessageID: "<refine-1-gate@honeycomb.local>",
+		Article:   protocol.Article{Body: "gate review body"},
+		IsGate:    true,
 	})
 
 	assert.Contains(t, stripANSI(m.gateContent), "gate review body", "gate content should be stored")
@@ -799,9 +805,10 @@ func TestArticleFetched_UpdatesNonFocusedPane(t *testing.T) {
 
 	// Now stage article arrives.
 	m, _ = m.Update(ArticleFetchedMsg{
-		Stage:   protocol.StageRefine,
-		Article: protocol.Article{Body: "stage output body"},
-		IsGate:  false,
+		Stage:     protocol.StageRefine,
+		MessageID: "<refine-1@honeycomb.local>",
+		Article:   protocol.Article{Body: "stage output body"},
+		IsGate:    false,
 	})
 
 	assert.Contains(t, stripANSI(m.stageContent), "stage output body", "stage content should be stored")
@@ -811,24 +818,28 @@ func TestArticleFetched_UpdatesNonFocusedPane(t *testing.T) {
 func TestArticleFetched_ErrorSetsErrorContent(t *testing.T) {
 	m := testModel()
 
+	m.stages[0].MessageID = "<refine-1@honeycomb.local>"
+	m.stages[0].GateMessageID = "<refine-1-gate@honeycomb.local>"
 	m.mode = ViewDetail
-	m.detailStage = protocol.StageRefine
+	m.detailStageIndex = 0
 	m.detailFocus = FocusStage
 
 	// Stage fetch fails.
 	m, _ = m.Update(ArticleFetchedMsg{
-		Stage:  protocol.StageRefine,
-		Err:    fmt.Errorf("connection refused"),
-		IsGate: false,
+		Stage:     protocol.StageRefine,
+		MessageID: "<refine-1@honeycomb.local>",
+		Err:       fmt.Errorf("connection refused"),
+		IsGate:    false,
 	})
 	assert.Equal(t, "Error: connection refused", m.stageContent)
 
 	// Gate fetch fails.
 	m.detailFocus = FocusGate
 	m, _ = m.Update(ArticleFetchedMsg{
-		Stage:  protocol.StageRefine,
-		Err:    fmt.Errorf("timeout"),
-		IsGate: true,
+		Stage:     protocol.StageRefine,
+		MessageID: "<refine-1-gate@honeycomb.local>",
+		Err:       fmt.Errorf("timeout"),
+		IsGate:    true,
 	})
 	assert.Equal(t, "Error: timeout", m.gateContent)
 }
@@ -838,7 +849,7 @@ func TestTabToggle_ContentPersistence(t *testing.T) {
 
 	// Set up detail with both panes populated.
 	m.mode = ViewDetail
-	m.detailStage = protocol.StageRefine
+	m.detailStageIndex = 0
 	m.detailFocus = FocusStage
 	m.stageContent = "stage body"
 	m.gateContent = "gate body"
@@ -882,7 +893,7 @@ func TestDetailFocus_DoesNotLeakBetweenStages(t *testing.T) {
 	m.cursor = 2 // analyze stage row
 	m, _ = m.Update(specialKey(tea.KeyEnter))
 	assert.Equal(t, ViewDetail, m.mode)
-	assert.Equal(t, protocol.StageAnalyze, m.detailStage)
+	assert.Equal(t, protocol.StageAnalyze, m.stages[m.detailStageIndex].Name)
 	assert.Equal(t, FocusStage, m.detailFocus, "focus should reset to stage, not leak gate focus from previous detail")
 }
 
@@ -1248,4 +1259,153 @@ func TestFormatDuration(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestUpdate_BrokerEventHandlesIterations(t *testing.T) {
+	m := testModel() // Initial stages: refine(gate), analyze(gate), implement
+
+	// 1. First iteration of refine starts.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		Timestamp: time.Now(),
+	}})
+
+	// Should still have 3 stages, but the first one is running.
+	require.Len(t, m.stages, 3)
+	assert.Equal(t, StateRunning, m.stages[0].State)
+	require.Len(t, m.rows, 5)
+
+	// 2. Refine completes and is gated.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageCompleted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventGateStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		Timestamp: time.Now(),
+	}})
+	assert.Equal(t, StateGated, m.stages[0].State)
+
+	// 3. Gate is rejected, causing a retry (Iteration 2).
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:       broker.EventGateRejected,
+		Stage:      protocol.StageRefine,
+		TicketID:   "ticket-1",
+		RetryCount: 1, // Second iteration
+		Timestamp:  time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:       broker.EventStageStarted,
+		Stage:      protocol.StageRefine,
+		TicketID:   "ticket-1",
+		RetryCount: 1,
+		Timestamp:  time.Now(),
+	}})
+
+	// NOW we should have a NEW stage entry for the second iteration.
+	// Expected stages: Refine(1, Completed/Failed), Refine(2, Running), Analyze(Pending), Implement(Pending)
+	// Actually, the previous iteration might be marked Gated/Rejected.
+	require.Len(t, m.stages, 4, "should have added a new stage for the retry")
+	assert.Equal(t, protocol.StageRefine, m.stages[0].Name)
+	assert.Equal(t, GateRejected, m.stages[0].GateState)
+
+	assert.Equal(t, protocol.StageRefine, m.stages[1].Name)
+	assert.Equal(t, StateRunning, m.stages[1].State)
+
+	assert.Equal(t, protocol.StageAnalyze, m.stages[2].Name)
+	assert.Equal(t, protocol.StageImplement, m.stages[3].Name)
+
+	// Rows should also have increased.
+	// Refine(1) + Gate, Refine(2) + Gate, Analyze + Gate, Implement = 7 rows.
+	require.Len(t, m.rows, 7)
+}
+
+func TestView_RendersIterationNumbers(t *testing.T) {
+	m := testModel()
+	m.width = 60
+	m.height = 20
+
+	// Simulate two iterations of refine.
+	// Iteration 1 (Rejected)
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventGateRejected,
+		Stage:     protocol.StageRefine,
+		Timestamp: time.Now(),
+	}})
+
+	// Iteration 2 (Running)
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:       broker.EventStageStarted,
+		Stage:      protocol.StageRefine,
+		RetryCount: 1,
+		Timestamp:  time.Now(),
+	}})
+
+	view := m.View()
+	plain := stripANSI(view)
+
+	// Should show "refine (1)" and "refine (2)".
+	assert.Contains(t, plain, "refine (1)")
+	assert.Contains(t, plain, "refine (2)")
+
+	// Analyze should still be "analyze" (only one iteration).
+	assert.Contains(t, plain, "analyze")
+	assert.NotContains(t, plain, "analyze (1)")
+}
+
+func TestUpdate_BrokerEventHandlesLoops(t *testing.T) {
+	m := testModel() // Initial: refine, analyze, implement
+
+	// 1. Refine starts.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageCompleted,
+		Stage:     protocol.StageRefine,
+		Timestamp: time.Now(),
+	}})
+
+	// 2. Analyze starts.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageAnalyze,
+		Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageCompleted,
+		Stage:     protocol.StageAnalyze,
+		Timestamp: time.Now(),
+	}})
+
+	// 3. Routing sends back to Refine.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:       broker.EventStageStarted,
+		Stage:      protocol.StageRefine,
+		RetryCount: 1,
+		Timestamp:  time.Now(),
+	}})
+
+	// Stages should be: Refine(1), Analyze(1), Refine(2), Analyze(Pending), Implement(Pending)
+	require.Len(t, m.stages, 5)
+	assert.Equal(t, protocol.StageRefine, m.stages[0].Name)
+	assert.Equal(t, protocol.StageAnalyze, m.stages[1].Name)
+	assert.Equal(t, protocol.StageRefine, m.stages[2].Name)
+	assert.Equal(t, StateRunning, m.stages[2].State)
+	assert.Equal(t, protocol.StageAnalyze, m.stages[3].Name)
+	assert.Equal(t, StatePending, m.stages[3].State)
+	assert.Equal(t, protocol.StageImplement, m.stages[4].Name)
 }

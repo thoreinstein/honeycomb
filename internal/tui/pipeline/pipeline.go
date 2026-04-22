@@ -73,6 +73,7 @@ type StageInfo struct {
 	Name          protocol.Stage
 	Description   string
 	State         StageState
+	Iteration     int
 	HasGate       bool
 	GateState     GateState
 	GateMode      string // "manual" or empty (default)
@@ -86,29 +87,29 @@ type StageInfo struct {
 
 // Model is the Bubble Tea model for the pipeline viewer panel.
 type Model struct {
-	config        engine.PipelineConfig
-	stages        []StageInfo
-	stageIdx      map[protocol.Stage]int
-	rows          []Row // selectable items in overview
-	mode          ViewMode
-	cursor        int
-	detail        viewport.Model
-	detailStage   protocol.Stage
-	detailFocus   DetailFocus
-	stageContent  string // fetched or status text for stage pane
-	gateContent   string // fetched or status text for gate pane
-	runID         string
-	ticketID      string
-	nntpAddr      string
-	observer      *broker.Observer
-	done          chan struct{} // closed on dismiss to unblock StartListening
-	width         int
-	height        int
-	spinner       int            // current frame index into brailleFrames
-	spinnerActive bool           // true when a spinner tick loop is in-flight
-	renderer      *chat.Renderer // shared markdown renderer for detail content
-	focused       bool           // true when this panel has the outer keyboard focus
-	dimmed        bool           // true when an overlay is masking the workspace; trumps the "normal" (unfocused) border
+	config           engine.PipelineConfig
+	stages           []StageInfo
+	stageIdx         map[protocol.Stage]int
+	rows             []Row // selectable items in overview
+	mode             ViewMode
+	cursor           int
+	detail           viewport.Model
+	detailStageIndex int // index into m.stages for current detail view
+	detailFocus      DetailFocus
+	stageContent     string // fetched or status text for stage pane
+	gateContent      string // fetched or status text for gate pane
+	runID            string
+	ticketID         string
+	nntpAddr         string
+	observer         *broker.Observer
+	done             chan struct{} // closed on dismiss to unblock StartListening
+	width            int
+	height           int
+	spinner          int            // current frame index into brailleFrames
+	spinnerActive    bool           // true when a spinner tick loop is in-flight
+	renderer         *chat.Renderer // shared markdown renderer for detail content
+	focused          bool           // true when this panel has the outer keyboard focus
+	dimmed           bool           // true when an overlay is masking the workspace; trumps the "normal" (unfocused) border
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -231,11 +232,17 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		if msg.Event.TicketID != "" && msg.Event.TicketID != m.ticketID {
 			return m, StartListening(m.observer, m.done)
 		}
-		idx, ok := m.stageIdx[msg.Event.Stage]
-		if !ok {
-			return m, StartListening(m.observer, m.done)
+
+		var s *StageInfo
+		if msg.Event.Type == broker.EventStageStarted {
+			s = m.findOrInsertStage(msg.Event)
+		} else {
+			idx, ok := m.stageIdx[msg.Event.Stage]
+			if !ok {
+				return m, StartListening(m.observer, m.done)
+			}
+			s = &m.stages[idx]
 		}
-		s := &m.stages[idx]
 
 		switch msg.Event.Type {
 		case broker.EventStageStarted:
@@ -324,7 +331,11 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case ArticleFetchedMsg:
 		// Ignore stale fetch results if user navigated away or drilled into
 		// a different stage while the fetch was in-flight.
-		if m.mode != ViewDetail || msg.Stage != m.detailStage {
+		if m.mode != ViewDetail {
+			return m, nil
+		}
+		si := m.stages[m.detailStageIndex]
+		if msg.MessageID != si.MessageID && msg.MessageID != si.GateMessageID {
 			return m, nil
 		}
 
@@ -426,7 +437,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 // enterDetail transitions from overview into the detail view for the given row.
 // It fetches both stage and gate articles when available.
 func (m Model) enterDetail(row Row, s StageInfo) (Model, tea.Cmd) {
-	m.detailStage = s.Name
+	m.detailStageIndex = row.StageIndex
 
 	// Determine initial content and focus.
 	m.stageContent = ""
@@ -486,12 +497,8 @@ func (m Model) enterDetail(row Row, s StageInfo) (Model, tea.Cmd) {
 // switchDetailFocus toggles between stage and gate panes in the detail view.
 // Only applicable for gated stages.
 func (m Model) switchDetailFocus() (Model, tea.Cmd) {
-	idx, ok := m.stageIdx[m.detailStage]
-	if !ok {
-		return m, nil
-	}
-	s := m.stages[idx]
-	if !s.HasGate {
+	si := m.stages[m.detailStageIndex]
+	if !si.HasGate {
 		return m, nil
 	}
 
@@ -626,3 +633,81 @@ func (m Model) SetDimmed(dimmed bool) Model {
 // treatment. Exposed for tests that need to verify overlay transitions
 // without inspecting ANSI escape codes from View().
 func (m Model) Dimmed() bool { return m.dimmed }
+
+// findOrInsertStage finds an existing pending stage for the given event or
+// inserts a new iteration if the stage has already run. Returns a pointer
+// to the StageInfo entry to be updated by the caller.
+func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
+	// Find the first pending stage in the current list.
+	firstPendingIdx := -1
+	for i, s := range m.stages {
+		if s.State == StatePending {
+			firstPendingIdx = i
+			break
+		}
+	}
+
+	// If the event matches the very next pending stage, this is normal
+	// forward progress. Just update it.
+	if firstPendingIdx != -1 && m.stages[firstPendingIdx].Name == e.Stage {
+		s := &m.stages[firstPendingIdx]
+		s.Iteration = e.RetryCount + 1
+		m.stageIdx[e.Stage] = firstPendingIdx
+		return s
+	}
+
+	// Otherwise, this is a loop-back or a retry of an already-started stage.
+	// 1. Remove all pending placeholders to refresh the upcoming plan.
+	n := 0
+	for _, s := range m.stages {
+		if s.State != StatePending {
+			m.stages[n] = s
+			n++
+		}
+	}
+	m.stages = m.stages[:n]
+
+	// 2. Find template info (description, HasGate) from the config.
+	sc, ok := m.config.Stages[e.Stage]
+	if !ok {
+		// Safety fallback: should not happen if event stage is valid.
+		return nil
+	}
+
+	// 3. Append the new iteration.
+	si := StageInfo{
+		Name:        e.Stage,
+		Description: sc.Description,
+		Iteration:   e.RetryCount + 1,
+		State:       StatePending, // Will be set to Running by the caller
+		HasGate:     len(sc.Gates) > 0,
+		GateState:   GateWaiting,
+	}
+	m.stages = append(m.stages, si)
+
+	// 4. Restore the rest of the pipeline as pending placeholders.
+	found := false
+	for _, name := range m.config.Order {
+		if found {
+			nextSc := m.config.Stages[name]
+			m.stages = append(m.stages, StageInfo{
+				Name:        name,
+				Description: nextSc.Description,
+				State:       StatePending,
+				HasGate:     len(nextSc.Gates) > 0,
+				GateState:   GateWaiting,
+			})
+		}
+		if name == e.Stage {
+			found = true
+		}
+	}
+
+	// 5. Rebuild index and rows.
+	for i, s := range m.stages {
+		m.stageIdx[s.Name] = i
+	}
+	m.rows = m.buildRows()
+
+	return &m.stages[m.stageIdx[e.Stage]]
+}

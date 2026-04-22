@@ -50,20 +50,20 @@ func fetchArticleCmd(addr, messageID string, stage protocol.Stage, isGate bool) 
 	return func() tea.Msg {
 		client, err := nntp.Dial(addr)
 		if err != nil {
-			return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Err: fmt.Errorf("dial: %w", err)}
+			return ArticleFetchedMsg{Stage: stage, MessageID: messageID, IsGate: isGate, Err: fmt.Errorf("dial: %w", err)}
 		}
 		defer client.Close() //nolint:errcheck // best-effort cleanup
 
 		raw, err := client.ArticleByID(messageID)
 		if err != nil {
-			return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Err: fmt.Errorf("fetch: %w", err)}
+			return ArticleFetchedMsg{Stage: stage, MessageID: messageID, IsGate: isGate, Err: fmt.Errorf("fetch: %w", err)}
 		}
 
 		article, err := protocol.ParseArticle(raw)
 		if err != nil {
-			return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Err: fmt.Errorf("parse: %w", err)}
+			return ArticleFetchedMsg{Stage: stage, MessageID: messageID, IsGate: isGate, Err: fmt.Errorf("parse: %w", err)}
 		}
 
-		return ArticleFetchedMsg{Stage: stage, IsGate: isGate, Article: article}
+		return ArticleFetchedMsg{Stage: stage, MessageID: messageID, IsGate: isGate, Article: article}
 	}
 }

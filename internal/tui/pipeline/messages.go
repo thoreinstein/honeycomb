@@ -20,10 +20,11 @@ type TickMsg struct {
 
 // ArticleFetchedMsg carries the result of an NNTP article fetch for drill-in.
 type ArticleFetchedMsg struct {
-	Stage   protocol.Stage
-	Article protocol.Article
-	Err     error
-	IsGate  bool // true when this fetch is for a gate review article
+	Stage     protocol.Stage
+	MessageID string
+	Article   protocol.Article
+	Err       error
+	IsGate    bool // true when this fetch is for a gate review article
 }
 
 // SpinnerTickMsg fires every 100ms to advance the Braille spinner on active stages.
