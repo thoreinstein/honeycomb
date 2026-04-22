@@ -1,0 +1,498 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// fakePRClient is an in-memory PRClient for the poller tests. It keeps
+// per-branch ListPRs responses and per-number ViewPR responses so a
+// single test can script a full polling cycle (list → view) without
+// touching gh.
+type fakePRClient struct {
+	listByBranch map[string][]PR
+	viewByNumber map[int]PR
+	listErr      error
+	viewErr      error
+	// listCalls / viewCalls are appended to on every invocation so
+	// tests can assert on call count (e.g. short-circuit should not
+	// invoke ViewPR).
+	listCalls []string
+	viewCalls []int
+}
+
+func newFakePRClient() *fakePRClient {
+	return &fakePRClient{
+		listByBranch: make(map[string][]PR),
+		viewByNumber: make(map[int]PR),
+	}
+}
+
+func (f *fakePRClient) ListPRs(_ context.Context, branch string) ([]PR, error) {
+	f.listCalls = append(f.listCalls, branch)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.listByBranch[branch], nil
+}
+
+func (f *fakePRClient) ViewPR(_ context.Context, number int) (PR, error) {
+	f.viewCalls = append(f.viewCalls, number)
+	if f.viewErr != nil {
+		return PR{}, f.viewErr
+	}
+	return f.viewByNumber[number], nil
+}
+
+// fakeStateSink is an in-memory StateSink. It captures emitted events
+// in order and exposes the last-persisted state per run.
+type fakeStateSink struct {
+	runs       []RunSnapshot
+	runsErr    error
+	events     []PollerEvent
+	saved      map[string]PRPersistedState
+	saveErr    error
+	savedOrder []string
+}
+
+func newFakeStateSink(runs ...RunSnapshot) *fakeStateSink {
+	return &fakeStateSink{
+		runs:  runs,
+		saved: make(map[string]PRPersistedState),
+	}
+}
+
+func (f *fakeStateSink) ActiveRuns(_ context.Context) ([]RunSnapshot, error) {
+	if f.runsErr != nil {
+		return nil, f.runsErr
+	}
+	return f.runs, nil
+}
+
+func (f *fakeStateSink) SaveState(_ context.Context, runID string, state PRPersistedState) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	f.saved[runID] = state
+	f.savedOrder = append(f.savedOrder, runID)
+	return nil
+}
+
+func (f *fakeStateSink) EmitEvent(_ context.Context, ev PollerEvent) {
+	f.events = append(f.events, ev)
+}
+
+// basePR is the prototype used across tests; individual tests clone it
+// and override specific fields so the common shape stays DRY.
+func basePR() PR {
+	updated := time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC)
+	return PR{
+		Number:      42,
+		State:       PRStateOpen,
+		Title:       "Add feature",
+		HeadRefName: "honeycomb/run-abc",
+		Author:      "alice",
+		URL:         "https://example/pull/42",
+		CreatedAt:   updated.Add(-time.Hour),
+		UpdatedAt:   updated,
+	}
+}
+
+func TestPoller_ColdStart_EmitsOpenedOnly(t *testing.T) {
+	pr := basePR()
+	// Even when the cold-start observation includes historical comments
+	// and reviews, we should NOT emit per-item events — only the single
+	// PREventOpened baseline.
+	pr.Comments = []PRComment{{ID: 1, Author: "x", CreatedAt: pr.UpdatedAt}}
+	pr.Reviews = []PRReview{{ID: 100, Author: "y", State: PRReviewApproved, SubmittedAt: pr.UpdatedAt}}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[42] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	require.Len(t, sink.events, 1, "cold-start should emit exactly one PREventOpened")
+	assert.Equal(t, PREventOpened, sink.events[0].Type)
+	assert.Equal(t, "run-abc", sink.events[0].RunID)
+	assert.Equal(t, 42, sink.events[0].PRNumber)
+
+	saved := sink.saved["run-abc"]
+	assert.Equal(t, 42, saved.PRNumber)
+	assert.Equal(t, PRStateOpen, saved.LastState)
+	assert.True(t, pr.UpdatedAt.Equal(saved.LastObservedUpdAt))
+	assert.Equal(t, []int64{1}, saved.SeenCommentIDs, "cold-start comments should be marked seen")
+	assert.Equal(t, []int64{100}, saved.SeenReviewIDs, "cold-start reviews should be marked seen")
+}
+
+func TestPoller_NoPR_NoEvents(t *testing.T) {
+	client := newFakePRClient()
+	// no PR configured for the branch
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	assert.Empty(t, sink.events)
+	assert.Empty(t, sink.saved, "no PR should mean no state save")
+	assert.Empty(t, client.viewCalls, "no PR means no ViewPR needed")
+}
+
+func TestPoller_ShortCircuit_UpdatedAtUnchanged(t *testing.T) {
+	pr := basePR()
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	// Intentionally misconfigure viewByNumber so if the poller falls
+	// through to ViewPR despite the short-circuit, the test fails.
+	client.viewErr = errors.New("ViewPR should not be called when updatedAt is unchanged")
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:          pr.Number,
+			LastState:         pr.State,
+			LastObservedUpdAt: pr.UpdatedAt,
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	assert.Empty(t, sink.events, "unchanged updatedAt should emit no events")
+	assert.Empty(t, sink.saved, "unchanged updatedAt should persist nothing new")
+	assert.Empty(t, client.viewCalls, "short-circuit must bypass ViewPR")
+}
+
+func TestPoller_NewComments_EmitsPerID(t *testing.T) {
+	pr := basePR()
+	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute) // triggers the non-short-circuit path
+	pr.Comments = []PRComment{
+		{ID: 1, Author: "a", Body: "old", CreatedAt: pr.UpdatedAt.Add(-time.Hour)},
+		{ID: 2, Author: "b", Body: "new1", CreatedAt: pr.UpdatedAt.Add(-time.Minute)},
+		{ID: 3, Author: "c", Body: "new2", CreatedAt: pr.UpdatedAt},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:          pr.Number,
+			LastState:         pr.State,
+			LastObservedUpdAt: pr.UpdatedAt.Add(-time.Hour),
+			SeenCommentIDs:    []int64{1},
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	// Expect one event per NEW comment (IDs 2 and 3); ID 1 was seen.
+	var commentEvents []int64
+	for _, ev := range sink.events {
+		if ev.Type == PREventComment {
+			commentEvents = append(commentEvents, ev.CommentID)
+		}
+	}
+	assert.ElementsMatch(t, []int64{2, 3}, commentEvents)
+
+	saved := sink.saved["run-abc"]
+	assert.Equal(t, []int64{1, 2, 3}, saved.SeenCommentIDs, "all three comment IDs should be marked seen")
+}
+
+func TestPoller_NewReviews_EmitsPerID(t *testing.T) {
+	pr := basePR()
+	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
+	pr.Reviews = []PRReview{
+		{ID: 100, Author: "a", State: PRReviewCommented, SubmittedAt: pr.UpdatedAt},
+		{ID: 101, Author: "b", State: PRReviewApproved, SubmittedAt: pr.UpdatedAt},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:          pr.Number,
+			LastState:         pr.State,
+			LastObservedUpdAt: pr.UpdatedAt.Add(-time.Hour),
+			SeenReviewIDs:     []int64{100},
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	var reviewEvents []int64
+	for _, ev := range sink.events {
+		if ev.Type == PREventReview {
+			reviewEvents = append(reviewEvents, ev.ReviewID)
+		}
+	}
+	assert.Equal(t, []int64{101}, reviewEvents, "only the new review ID should emit")
+
+	saved := sink.saved["run-abc"]
+	assert.Equal(t, []int64{100, 101}, saved.SeenReviewIDs)
+}
+
+func TestPoller_StateTransitions(t *testing.T) {
+	tests := []struct {
+		name      string
+		prior     PRState
+		current   PRState
+		wantEvent PollerEventType
+		noEvent   bool
+	}{
+		{name: "open to merged", prior: PRStateOpen, current: PRStateMerged, wantEvent: PREventMerged},
+		{name: "open to closed", prior: PRStateOpen, current: PRStateClosed, wantEvent: PREventClosed},
+		{name: "closed to open (reopen)", prior: PRStateClosed, current: PRStateOpen, wantEvent: PREventReopened},
+		{name: "open stays open", prior: PRStateOpen, current: PRStateOpen, noEvent: true},
+		{name: "merged stays merged", prior: PRStateMerged, current: PRStateMerged, noEvent: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pr := basePR()
+			pr.State = tt.current
+			pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
+
+			client := newFakePRClient()
+			client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+			client.viewByNumber[pr.Number] = pr
+
+			sink := newFakeStateSink(RunSnapshot{
+				RunID:  "run-abc",
+				Branch: "honeycomb/run-abc",
+				LastObservedPR: PRPersistedState{
+					PRNumber:          pr.Number,
+					LastState:         tt.prior,
+					LastObservedUpdAt: pr.UpdatedAt.Add(-time.Hour),
+				},
+			})
+
+			poller := NewPoller(client, sink)
+			require.NoError(t, poller.Poll(t.Context()))
+
+			var kinds []PollerEventType
+			for _, ev := range sink.events {
+				kinds = append(kinds, ev.Type)
+			}
+			if tt.noEvent {
+				assert.Empty(t, kinds, "same-state observation should emit no transition")
+				return
+			}
+			assert.Contains(t, kinds, tt.wantEvent)
+		})
+	}
+}
+
+func TestPoller_EmitsEventsBeforeSaveState(t *testing.T) {
+	// Regression guard for the idempotency contract in hc-4ni.1:
+	// events MUST be emitted before the new snapshot is persisted, so a
+	// crash between the two re-emits rather than silently dropping.
+	pr := basePR()
+	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
+	pr.Comments = []PRComment{{ID: 7, Author: "a", Body: "new", CreatedAt: pr.UpdatedAt}}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	// Custom sink that records the order of calls so we can assert
+	// emit-before-save explicitly.
+	type call struct {
+		kind string
+		id   int64
+	}
+	var calls []call
+	sink := &orderedSink{
+		runs: []RunSnapshot{{
+			RunID:  "run-abc",
+			Branch: "honeycomb/run-abc",
+			LastObservedPR: PRPersistedState{
+				PRNumber:          pr.Number,
+				LastState:         pr.State,
+				LastObservedUpdAt: pr.UpdatedAt.Add(-time.Hour),
+				SeenCommentIDs:    []int64{},
+			},
+		}},
+		record: func(kind string, id int64) {
+			calls = append(calls, call{kind, id})
+		},
+	}
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	require.GreaterOrEqual(t, len(calls), 2)
+	assert.Equal(t, "emit", calls[0].kind, "first call should be EmitEvent")
+	assert.Equal(t, "save", calls[len(calls)-1].kind, "final call should be SaveState")
+}
+
+// orderedSink records emit/save in call order so the ordering guarantee
+// can be asserted explicitly.
+type orderedSink struct {
+	runs   []RunSnapshot
+	record func(kind string, id int64)
+}
+
+func (o *orderedSink) ActiveRuns(_ context.Context) ([]RunSnapshot, error) {
+	return o.runs, nil
+}
+func (o *orderedSink) SaveState(_ context.Context, _ string, _ PRPersistedState) error {
+	o.record("save", 0)
+	return nil
+}
+func (o *orderedSink) EmitEvent(_ context.Context, ev PollerEvent) {
+	o.record("emit", ev.CommentID)
+}
+
+func TestPoller_PerRunErrorsDoNotAbortLoop(t *testing.T) {
+	// Run A fails in ListPRs; Run B should still be processed.
+	client := &conditionalClient{
+		listByBranch: map[string][]PR{
+			"honeycomb/run-ok": {basePR()},
+		},
+		listErrBranch: "honeycomb/run-bad",
+		listErr:       errors.New("gh network blip"),
+		viewByNumber: map[int]PR{
+			42: basePR(),
+		},
+	}
+
+	sink := newFakeStateSink(
+		RunSnapshot{RunID: "run-bad", Branch: "honeycomb/run-bad"},
+		RunSnapshot{RunID: "run-ok", Branch: "honeycomb/run-ok"},
+	)
+
+	poller := NewPoller(client, sink)
+	err := poller.Poll(t.Context())
+	require.Error(t, err, "failing runs should surface a joined error")
+	assert.Contains(t, err.Error(), "run-bad")
+
+	// run-ok must still have been processed end-to-end.
+	_, ok := sink.saved["run-ok"]
+	assert.True(t, ok, "run-ok should have been saved despite run-bad failing")
+	assert.NotEmpty(t, sink.events)
+}
+
+// conditionalClient fails list calls only for a designated branch so
+// we can assert that the poller continues past transient errors.
+type conditionalClient struct {
+	listByBranch  map[string][]PR
+	listErrBranch string
+	listErr       error
+	viewByNumber  map[int]PR
+}
+
+func (c *conditionalClient) ListPRs(_ context.Context, branch string) ([]PR, error) {
+	if branch == c.listErrBranch {
+		return nil, c.listErr
+	}
+	return c.listByBranch[branch], nil
+}
+func (c *conditionalClient) ViewPR(_ context.Context, number int) (PR, error) {
+	return c.viewByNumber[number], nil
+}
+
+func TestPoller_NilClientOrSink_ReturnsError(t *testing.T) {
+	t.Run("nil client", func(t *testing.T) {
+		p := NewPoller(nil, newFakeStateSink())
+		err := p.Poll(t.Context())
+		require.Error(t, err)
+	})
+	t.Run("nil sink", func(t *testing.T) {
+		p := NewPoller(newFakePRClient(), nil)
+		err := p.Poll(t.Context())
+		require.Error(t, err)
+	})
+}
+
+func TestPoller_ContextCancelled(t *testing.T) {
+	// With a cancelled context, Poll should return quickly without
+	// invoking any client methods beyond the ActiveRuns call.
+	client := newFakePRClient()
+	sink := newFakeStateSink(
+		RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1"},
+		RunSnapshot{RunID: "run-2", Branch: "honeycomb/run-2"},
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // cancelled before Poll even begins
+
+	poller := NewPoller(client, sink)
+	err := poller.Poll(ctx)
+	// Either "context canceled" surfaces directly or ActiveRuns short-circuits
+	// before we even reach the loop; both are acceptable outcomes.
+	if err != nil {
+		assert.Contains(t, err.Error(), "context canceled")
+	}
+	assert.Empty(t, client.listCalls, "cancelled context should not invoke ListPRs")
+}
+
+func TestPoller_EmptyBranch_Skipped(t *testing.T) {
+	client := newFakePRClient()
+	sink := newFakeStateSink(
+		RunSnapshot{RunID: "run-1", Branch: ""},
+		RunSnapshot{RunID: "run-2", Branch: "honeycomb/run-2"},
+	)
+	client.listByBranch["honeycomb/run-2"] = []PR{basePR()}
+	client.viewByNumber[42] = basePR()
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+	require.Len(t, client.listCalls, 1, "empty-branch runs should be skipped")
+	assert.Equal(t, "honeycomb/run-2", client.listCalls[0])
+}
+
+func TestPoller_MultipleRuns_DeterministicSavedIDs(t *testing.T) {
+	// A tick over two runs should save both and the seen-id lists
+	// should be sorted and stable across repeated polls.
+	prA := basePR()
+	prA.Number = 10
+	prA.HeadRefName = "honeycomb/run-A"
+	prA.Comments = []PRComment{{ID: 3}, {ID: 1}, {ID: 2}}
+
+	prB := basePR()
+	prB.Number = 20
+	prB.HeadRefName = "honeycomb/run-B"
+	prB.Reviews = []PRReview{{ID: 300, State: PRReviewApproved}, {ID: 100, State: PRReviewCommented}}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-A"] = []PR{prA}
+	client.listByBranch["honeycomb/run-B"] = []PR{prB}
+	client.viewByNumber[10] = prA
+	client.viewByNumber[20] = prB
+
+	sink := newFakeStateSink(
+		RunSnapshot{RunID: "run-A", Branch: "honeycomb/run-A"},
+		RunSnapshot{RunID: "run-B", Branch: "honeycomb/run-B"},
+	)
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	assert.Equal(t, []int64{1, 2, 3}, sink.saved["run-A"].SeenCommentIDs)
+	assert.Equal(t, []int64{100, 300}, sink.saved["run-B"].SeenReviewIDs)
+}
