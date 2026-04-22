@@ -432,8 +432,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			case "esc":
 				m.mode = ViewOverview
 				return m, nil
-			case "tab":
-				return m.switchDetailFocus()
+			case "left", "h":
+				if m.detailFocus == FocusGate {
+					return m.switchDetailFocus()
+				}
+			case "right", "l":
+				if m.detailFocus == FocusStage {
+					return m.switchDetailFocus()
+				}
 			case "j", "down", "k", "up":
 				var cmd tea.Cmd
 				m.detail, cmd = m.detail.Update(msg)
@@ -512,10 +518,10 @@ func (m Model) enterDetail(row Row, s StageInfo) (Model, tea.Cmd) {
 // switchDetailFocus toggles between stage and gate panes in the detail view.
 // Only applicable for gated stages.
 func (m Model) switchDetailFocus() (Model, tea.Cmd) {
-	// Defensive bounds check mirroring renderDetail — the tab key is
-	// gated on m.mode == ViewDetail and findOrInsertStage keeps the index
-	// repaired, but a stale handler firing in between should no-op rather
-	// than panic.
+	// Defensive bounds check mirroring renderDetail — the arrow/vim keys
+	// are gated on m.mode == ViewDetail and findOrInsertStage keeps the
+	// index repaired, but a stale handler firing in between should no-op
+	// rather than panic.
 	if m.detailStageIndex < 0 || m.detailStageIndex >= len(m.stages) {
 		return m, nil
 	}

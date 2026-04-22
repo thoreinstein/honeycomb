@@ -341,7 +341,7 @@ func (m Model) renderDetail() string {
 			stageTab = style.StagePendingStyle.Render(" Stage ")
 			gateTab = style.StageSelectedStyle.Render("[Gate]")
 		}
-		hint = stageTab + "  " + gateTab + "  " + style.StagePendingStyle.Render("Tab to switch \u00b7 Esc to return")
+		hint = stageTab + "  " + gateTab + "  " + style.StagePendingStyle.Render("\u2190/\u2192 switch \u00b7 Esc to return")
 	}
 
 	body := header + "\n" + hint + "\n\n" + m.detail.View()

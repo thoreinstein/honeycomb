@@ -509,7 +509,7 @@ func TestUpdate_ArticleFetchedUpdatesCorrectPane(t *testing.T) {
 	assert.Contains(t, stripANSI(m.gateContent), "gate review body")
 }
 
-func TestUpdate_TabSwitchesDetailFocus(t *testing.T) {
+func TestUpdate_ArrowKeysSwitchDetailFocus(t *testing.T) {
 	m := testModel()
 
 	// Set up a gated stage in detail.
@@ -519,16 +519,24 @@ func TestUpdate_TabSwitchesDetailFocus(t *testing.T) {
 	m.stageContent = "stage body"
 	m.gateContent = "gate body"
 
-	// Tab switches to gate.
-	m, _ = m.Update(specialKey(tea.KeyTab))
+	// Right switches to gate.
+	m, _ = m.Update(specialKey(tea.KeyRight))
 	assert.Equal(t, FocusGate, m.detailFocus)
 
-	// Tab switches back to stage.
-	m, _ = m.Update(specialKey(tea.KeyTab))
+	// Left switches back to stage.
+	m, _ = m.Update(specialKey(tea.KeyLeft))
+	assert.Equal(t, FocusStage, m.detailFocus)
+
+	// 'l' switches to gate.
+	m, _ = m.Update(keyPress('l'))
+	assert.Equal(t, FocusGate, m.detailFocus)
+
+	// 'h' switches back to stage.
+	m, _ = m.Update(keyPress('h'))
 	assert.Equal(t, FocusStage, m.detailFocus)
 }
 
-func TestUpdate_TabNoopForUngatedStage(t *testing.T) {
+func TestUpdate_ArrowKeysNoopForUngatedStage(t *testing.T) {
 	m := testModel()
 
 	// Set up an ungated stage (implement) in detail.
@@ -536,9 +544,56 @@ func TestUpdate_TabNoopForUngatedStage(t *testing.T) {
 	m.detailStageIndex = 2
 	m.detailFocus = FocusStage
 
-	// Tab should be a no-op for ungated stages.
-	m, _ = m.Update(specialKey(tea.KeyTab))
+	// Right should be a no-op for ungated stages.
+	m, _ = m.Update(specialKey(tea.KeyRight))
 	assert.Equal(t, FocusStage, m.detailFocus)
+}
+
+// TestUpdate_TabIsIgnoredInDetailView pins the contract that Tab no longer
+// toggles the stage/gate sub-tabs; the parent TUI owns Tab for global focus
+// cycling, so pipeline.Update must let it bubble up untouched.
+func TestUpdate_TabIsIgnoredInDetailView(t *testing.T) {
+	m := testModel()
+
+	// Set up a gated stage in detail so switchDetailFocus would otherwise apply.
+	m.mode = ViewDetail
+	m.detailStageIndex = 0
+	m.detailFocus = FocusStage
+	m.stageContent = "stage body"
+	m.gateContent = "gate body"
+
+	// Tab must not mutate detailFocus, regardless of starting side.
+	m, _ = m.Update(specialKey(tea.KeyTab))
+	assert.Equal(t, FocusStage, m.detailFocus, "Tab from Stage must not toggle focus")
+
+	m.detailFocus = FocusGate
+	m, _ = m.Update(specialKey(tea.KeyTab))
+	assert.Equal(t, FocusGate, m.detailFocus, "Tab from Gate must not toggle focus")
+}
+
+// TestUpdate_ArrowKeysAreIdempotent verifies directed navigation: repeated
+// presses in the same direction stay on the target tab rather than oscillating
+// the way a toggle-style Tab binding would.
+func TestUpdate_ArrowKeysAreIdempotent(t *testing.T) {
+	m := testModel()
+
+	m.mode = ViewDetail
+	m.detailStageIndex = 0
+	m.detailFocus = FocusStage
+	m.stageContent = "stage body"
+	m.gateContent = "gate body"
+
+	// Right twice must land on Gate and stay there.
+	m, _ = m.Update(specialKey(tea.KeyRight))
+	assert.Equal(t, FocusGate, m.detailFocus)
+	m, _ = m.Update(specialKey(tea.KeyRight))
+	assert.Equal(t, FocusGate, m.detailFocus, "second Right must be a no-op on Gate")
+
+	// Left twice must land on Stage and stay there.
+	m, _ = m.Update(specialKey(tea.KeyLeft))
+	assert.Equal(t, FocusStage, m.detailFocus)
+	m, _ = m.Update(specialKey(tea.KeyLeft))
+	assert.Equal(t, FocusStage, m.detailFocus, "second Left must be a no-op on Stage")
 }
 
 func TestUpdate_BrokerEventTracksGateMessageID(t *testing.T) {
@@ -844,7 +899,7 @@ func TestArticleFetched_ErrorSetsErrorContent(t *testing.T) {
 	assert.Equal(t, "Error: timeout", m.gateContent)
 }
 
-func TestTabToggle_ContentPersistence(t *testing.T) {
+func TestArrowToggle_ContentPersistence(t *testing.T) {
 	m := testModel()
 
 	// Set up detail with both panes populated.
@@ -854,14 +909,14 @@ func TestTabToggle_ContentPersistence(t *testing.T) {
 	m.stageContent = "stage body"
 	m.gateContent = "gate body"
 
-	// Tab to gate.
-	m, _ = m.Update(specialKey(tea.KeyTab))
+	// Right to gate.
+	m, _ = m.Update(specialKey(tea.KeyRight))
 	assert.Equal(t, FocusGate, m.detailFocus)
 	assert.Equal(t, "stage body", m.stageContent, "stage content should persist")
 	assert.Equal(t, "gate body", m.gateContent, "gate content should persist")
 
-	// Tab back to stage.
-	m, _ = m.Update(specialKey(tea.KeyTab))
+	// Left back to stage.
+	m, _ = m.Update(specialKey(tea.KeyLeft))
 	assert.Equal(t, FocusStage, m.detailFocus)
 	assert.Equal(t, "stage body", m.stageContent, "stage content should still persist")
 	assert.Equal(t, "gate body", m.gateContent, "gate content should still persist")
