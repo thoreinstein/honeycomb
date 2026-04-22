@@ -190,6 +190,7 @@ func TestPRPollerSink_EmitEvent_MapsEveryEventType(t *testing.T) {
 		{"reopened", github.PREventReopened, EventPRReopened},
 		{"commented", github.PREventComment, EventPRCommented},
 		{"reviewed", github.PREventReview, EventPRReviewed},
+		{"status_check", github.PREventStatusCheck, EventPRStatusCheck},
 	}
 
 	for _, tt := range tests {
@@ -235,6 +236,49 @@ func TestPRPollerSink_EmitEvent_CommentAndReviewIDs(t *testing.T) {
 	assert.Zero(t, events[0].PRReviewID, "non-review event should not set PRReviewID")
 	assert.Equal(t, int64(200), events[1].PRReviewID)
 	assert.Zero(t, events[1].PRCommentID)
+}
+
+func TestPRPollerSink_EmitEvent_MergeCommitOIDPropagated(t *testing.T) {
+	// Regression guard for the hc-4ni.1 review finding: pr_merged events
+	// must carry the merge commit OID through to the broker observer.
+	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1"})
+	var captured BrokerEvent
+	sink := NewPRPollerSink(store, func(e BrokerEvent) { captured = e })
+
+	sink.EmitEvent(t.Context(), github.PollerEvent{
+		Type:           github.PREventMerged,
+		RunID:          "run-1",
+		PRNumber:       42,
+		MergeCommitOID: "abcdef0123456789",
+	})
+
+	assert.Equal(t, EventPRMerged, captured.Type)
+	assert.Equal(t, "abcdef0123456789", captured.PRMergeCommitOID,
+		"merge events must surface the merge commit OID on the broker event")
+}
+
+func TestPRPollerSink_EmitEvent_StatusCheckFieldsPropagated(t *testing.T) {
+	// pr_status_check events should round-trip the check name,
+	// conclusion, and details URL so observers can render them
+	// without re-fetching gh.
+	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1"})
+	var captured BrokerEvent
+	sink := NewPRPollerSink(store, func(e BrokerEvent) { captured = e })
+
+	sink.EmitEvent(t.Context(), github.PollerEvent{
+		Type:            github.PREventStatusCheck,
+		RunID:           "run-1",
+		PRNumber:        42,
+		CheckName:       "build",
+		CheckConclusion: github.PRCheckSuccess,
+		CheckDetailsURL: "https://ci/build/1",
+	})
+
+	assert.Equal(t, EventPRStatusCheck, captured.Type)
+	assert.Equal(t, "build", captured.PRCheckName)
+	assert.Equal(t, "SUCCESS", captured.PRCheckConclusion,
+		"check conclusion should round-trip as the gh-emitted uppercase string")
+	assert.Equal(t, "https://ci/build/1", captured.PRCheckDetailsURL)
 }
 
 func TestPRPollerSink_EmitEvent_MissingRunStillEmits(t *testing.T) {

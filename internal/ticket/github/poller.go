@@ -39,12 +39,21 @@ type RunSnapshot struct {
 // carries extra metadata) so the github package doesn't import broker
 // and vice versa. Callers adapt between the two at the integration
 // boundary.
+//
+// CompletedCheckNames tracks the set of status-check names that have
+// reached a terminal Conclusion. The poller emits a pr_status_check
+// event the first time a check name appears here; subsequent
+// observations of the same conclusion are no-ops. A check that
+// transitions back to in-flight (re-run) is removed from the set on
+// the next observation so a fresh terminal conclusion fires the
+// event again.
 type PRPersistedState struct {
-	PRNumber          int
-	LastState         PRState
-	LastObservedUpdAt time.Time
-	SeenCommentIDs    []int64
-	SeenReviewIDs     []int64
+	PRNumber            int
+	LastState           PRState
+	LastObservedUpdAt   time.Time
+	SeenCommentIDs      []int64
+	SeenReviewIDs       []int64
+	CompletedCheckNames []string
 }
 
 // IsZero reports whether this state is the cold-start zero value
@@ -53,7 +62,8 @@ type PRPersistedState struct {
 // subsequent observations emit transition events relative to it.
 func (p PRPersistedState) IsZero() bool {
 	return p.PRNumber == 0 && p.LastState == "" && p.LastObservedUpdAt.IsZero() &&
-		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0
+		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0 &&
+		len(p.CompletedCheckNames) == 0
 }
 
 // StateSink persists poller output and is consulted for the list of
@@ -109,12 +119,32 @@ const (
 	// PREventReview fires once per new review ID. Same dedup semantics
 	// as PREventComment.
 	PREventReview PollerEventType = "pr_reviewed"
+	// PREventStatusCheck fires once per check-name transition from
+	// "in-flight or absent" to a non-empty terminal Conclusion. A
+	// re-run that flips a previously-completed check back to in-flight
+	// resets the dedup, so the next terminal conclusion fires the
+	// event again — operators see CI churn rather than a one-shot
+	// stale signal.
+	PREventStatusCheck PollerEventType = "pr_status_check"
 )
 
 // PollerEvent carries a detected PR lifecycle signal back to the broker.
 // PR is the snapshot that triggered the event; callers that need more
 // than the transition itself (e.g. to surface the PR URL in the TUI)
 // read it directly.
+//
+// MergeCommitOID is populated on PREventMerged with the SHA gh
+// reported in the PR's `mergeCommit` field — the commit GitHub
+// created when the PR landed (squash, rebase, or merge-commit). Empty
+// on every other event so consumers can distinguish "no merge yet"
+// from "we don't know the commit". Persisting the OID at the event
+// boundary lets the worktree reaper / knowledge stage pin to a
+// specific commit without re-deriving it from the branch tip later.
+//
+// CheckName / CheckConclusion / CheckDetailsURL populate
+// PREventStatusCheck. CheckName is the gh-normalised name (Checks
+// API `name` or legacy `context`); the broker uses it as the dedup
+// key in CompletedCheckNames so re-runs are observable.
 type PollerEvent struct {
 	Type     PollerEventType
 	RunID    string
@@ -123,9 +153,14 @@ type PollerEvent struct {
 	PR       PR
 	// CommentID / ReviewID populate the corresponding event types;
 	// zero for non-activity transitions.
-	CommentID int64
-	ReviewID  int64
-	Timestamp time.Time
+	CommentID      int64
+	ReviewID       int64
+	MergeCommitOID string
+	// Status-check fields. Populated only on PREventStatusCheck.
+	CheckName       string
+	CheckConclusion PRCheckConclusion
+	CheckDetailsURL string
+	Timestamp       time.Time
 }
 
 // Poller queries GitHub for the PR state of each active run and
@@ -275,9 +310,13 @@ func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PR) PRPers
 	case prior.LastState != pr.State:
 		switch pr.State {
 		case PRStateMerged:
+			// Surface the merge commit OID directly on the event so
+			// downstream consumers (worktree reaper, knowledge stage)
+			// don't have to re-fetch the PR or chase the branch tip.
 			p.sink.EmitEvent(ctx, PollerEvent{
 				Type: PREventMerged, RunID: run.RunID, PRNumber: pr.Number,
-				State: pr.State, PR: pr, Timestamp: now,
+				State: pr.State, PR: pr, MergeCommitOID: pr.MergeCommitOID,
+				Timestamp: now,
 			})
 		case PRStateClosed:
 			p.sink.EmitEvent(ctx, PollerEvent{
@@ -331,12 +370,50 @@ func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PR) PRPers
 		seenReviews[r.ID] = struct{}{}
 	}
 
+	// Status checks: emit one PREventStatusCheck per check name that
+	// transitions to a non-empty terminal Conclusion. We track names
+	// (not IDs) because gh's statusCheckRollup doesn't expose stable
+	// run IDs, and the reviewer / merge-blocking semantics are scoped
+	// per check name on the PR's head commit anyway.
+	priorCompleted := nameSet(prior.CompletedCheckNames)
+	currentCompleted := make(map[string]struct{})
+	for _, ck := range pr.StatusChecks {
+		if ck.Name == "" || ck.Conclusion == "" {
+			// In-flight or unnamed entries are not yet terminal; skip
+			// so a re-run that flips a previously-completed check back
+			// to in-flight drops out of the persisted set and a fresh
+			// terminal conclusion fires the event again.
+			continue
+		}
+		currentCompleted[ck.Name] = struct{}{}
+		if _, alreadyEmitted := priorCompleted[ck.Name]; alreadyEmitted {
+			continue
+		}
+		if prior.IsZero() {
+			// Cold-start: capture the baseline without spamming an
+			// event for every historical CI run.
+			continue
+		}
+		ts := ck.CompletedAt
+		if ts.IsZero() {
+			ts = now
+		}
+		p.sink.EmitEvent(ctx, PollerEvent{
+			Type: PREventStatusCheck, RunID: run.RunID, PRNumber: pr.Number,
+			State: pr.State, PR: pr,
+			CheckName: ck.Name, CheckConclusion: ck.Conclusion,
+			CheckDetailsURL: ck.DetailsURL,
+			Timestamp:       ts,
+		})
+	}
+
 	return PRPersistedState{
-		PRNumber:          pr.Number,
-		LastState:         pr.State,
-		LastObservedUpdAt: pr.UpdatedAt,
-		SeenCommentIDs:    sortedIDs(seenComments),
-		SeenReviewIDs:     sortedIDs(seenReviews),
+		PRNumber:            pr.Number,
+		LastState:           pr.State,
+		LastObservedUpdAt:   pr.UpdatedAt,
+		SeenCommentIDs:      sortedIDs(seenComments),
+		SeenReviewIDs:       sortedIDs(seenReviews),
+		CompletedCheckNames: sortedNames(currentCompleted),
 	}
 }
 
@@ -361,4 +438,28 @@ func sortedIDs(set map[int64]struct{}) []int64 {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+// nameSet builds a membership set from a string slice. Mirrors idSet
+// but for status-check names — those are identified by string, not
+// numeric ID, because gh's statusCheckRollup keys on the human-
+// authored check name.
+func nameSet(names []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		out[n] = struct{}{}
+	}
+	return out
+}
+
+// sortedNames returns the set's names as a sorted []string. Same
+// stability rationale as sortedIDs: persisted JSON is diff-friendly
+// and the test assertions compare byte-for-byte.
+func sortedNames(set map[string]struct{}) []string {
+	names := make([]string, 0, len(set))
+	for n := range set {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return names
 }

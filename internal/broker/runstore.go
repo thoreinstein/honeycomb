@@ -34,12 +34,18 @@ var ErrVerdictNotFound = errors.New("verdict not found")
 // SeenCommentIDs / SeenReviewIDs are the set of IDs the poller has
 // already emitted events for; a sorted slice (not a map) so the JSON
 // encoding is stable and diffable by operators.
+//
+// CompletedCheckNames mirrors the poller's status-check dedup set —
+// names of checks already reported with a terminal Conclusion. A
+// re-run that flips a check back to in-flight drops out of the set,
+// so a fresh terminal conclusion fires the event again.
 type PRState struct {
-	PRNumber          int       `json:"pr_number,omitempty"`
-	LastState         string    `json:"last_state,omitempty"`
-	LastObservedUpdAt time.Time `json:"last_observed_updated_at,omitzero"`
-	SeenCommentIDs    []int64   `json:"seen_comment_ids,omitempty"`
-	SeenReviewIDs     []int64   `json:"seen_review_ids,omitempty"`
+	PRNumber            int       `json:"pr_number,omitempty"`
+	LastState           string    `json:"last_state,omitempty"`
+	LastObservedUpdAt   time.Time `json:"last_observed_updated_at,omitzero"`
+	SeenCommentIDs      []int64   `json:"seen_comment_ids,omitempty"`
+	SeenReviewIDs       []int64   `json:"seen_review_ids,omitempty"`
+	CompletedCheckNames []string  `json:"completed_check_names,omitempty"`
 }
 
 // IsZero reports whether this PRState has never been populated (i.e.,
@@ -48,7 +54,8 @@ type PRState struct {
 // discriminator — currently it's PRNumber, but that could change.
 func (p PRState) IsZero() bool {
 	return p.PRNumber == 0 && p.LastState == "" && p.LastObservedUpdAt.IsZero() &&
-		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0
+		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0 &&
+		len(p.CompletedCheckNames) == 0
 }
 
 // RunRecord is a snapshot of a pipeline run's current state.

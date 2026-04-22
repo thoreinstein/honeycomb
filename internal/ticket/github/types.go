@@ -48,26 +48,65 @@ const (
 	PRReviewDismissed        PRReviewState = "DISMISSED"
 )
 
+// PRCheckConclusion enumerates the terminal outcomes of a GitHub
+// status check (combined commit status + check run). Empty string
+// means the check is still in flight (gh reports `conclusion: null`
+// for queued / in_progress checks); the poller treats only non-empty
+// conclusions as "completed". Matches gh's `--json statusCheckRollup`
+// `conclusion` field strings verbatim so the broker can route on the
+// raw value without re-interpreting an internal enum.
+type PRCheckConclusion string
+
+const (
+	PRCheckSuccess        PRCheckConclusion = "SUCCESS"
+	PRCheckFailure        PRCheckConclusion = "FAILURE"
+	PRCheckCancelled      PRCheckConclusion = "CANCELLED"
+	PRCheckSkipped        PRCheckConclusion = "SKIPPED"
+	PRCheckTimedOut       PRCheckConclusion = "TIMED_OUT"
+	PRCheckActionRequired PRCheckConclusion = "ACTION_REQUIRED"
+	PRCheckNeutral        PRCheckConclusion = "NEUTRAL"
+	// PRCheckStale is observed on rerun-pending checks; gh emits the
+	// uppercase string so we mirror it as-is.
+	PRCheckStale PRCheckConclusion = "STALE"
+)
+
 // PR captures the fields Honeycomb needs from a GitHub pull request.
 // Comments and reviews are the PR's review/discussion activity; the
 // poller diffs their IDs against persisted state to emit "new comment"
 // or "new review" events without re-emitting old ones.
+//
+// MergeCommitOID is the SHA of the commit GitHub created when the PR
+// was merged (squash, rebase, or merge-commit — gh reports the same
+// field for all three). Empty until the PR transitions to MERGED;
+// surfaced on the broker's pr_merged event so downstream tooling
+// (worktree reaper, knowledge-extraction stage) can pin to the exact
+// commit the merge produced rather than re-deriving it from the
+// branch tip after a rebase.
+//
+// StatusChecks is the rolled-up commit status set: combined statuses
+// + check runs, exactly as gh's `statusCheckRollup` JSON field
+// reports them. The poller diffs `Conclusion` per check name to
+// emit one pr_status_check event per terminal-conclusion transition
+// without re-emitting checks that were already terminal on the prior
+// observation.
 type PR struct {
-	Number      int
-	State       PRState
-	Title       string
-	Body        string
-	HeadRefName string
-	Author      string
-	URL         string
-	IsDraft     bool
-	Merged      bool
-	MergedAt    time.Time
-	ClosedAt    time.Time
-	UpdatedAt   time.Time
-	CreatedAt   time.Time
-	Comments    []PRComment
-	Reviews     []PRReview
+	Number         int
+	State          PRState
+	Title          string
+	Body           string
+	HeadRefName    string
+	Author         string
+	URL            string
+	IsDraft        bool
+	Merged         bool
+	MergedAt       time.Time
+	ClosedAt       time.Time
+	UpdatedAt      time.Time
+	CreatedAt      time.Time
+	MergeCommitOID string
+	Comments       []PRComment
+	Reviews        []PRReview
+	StatusChecks   []PRStatusCheck
 }
 
 // PRComment is a single issue-style comment on a PR. (GitHub models
@@ -88,6 +127,44 @@ type PRReview struct {
 	State       PRReviewState
 	Body        string
 	SubmittedAt time.Time
+}
+
+// PRStatusCheck is one entry in gh's `statusCheckRollup` array.
+// GitHub fuses two heterogeneous concepts here — legacy commit
+// statuses (Travis-style "context" + "state") and the newer Checks
+// API (named "name" with a richer status/conclusion lifecycle) —
+// into a single JSON shape. We follow gh's normalization and key on
+// `Name` (which gh fills from either "context" or "name") so the
+// poller can dedupe across reruns of the same check without caring
+// which API surfaced it.
+//
+// Conclusion is the field the poller diffs against persisted state.
+// Empty Conclusion ("") indicates an in-flight check (status is one
+// of QUEUED / IN_PROGRESS / PENDING). The poller emits a
+// pr_status_check event only when Conclusion transitions from empty
+// (or absent) to a non-empty terminal value, so a long-running check
+// generates one event when it finishes — never per-tick noise.
+type PRStatusCheck struct {
+	// Name uniquely identifies this check on the PR's head commit.
+	// gh fills it from `name` (Checks API) or `context` (legacy
+	// commit-status API). The poller treats Name as the dedup key.
+	Name string
+	// Status is the lifecycle phase ("QUEUED", "IN_PROGRESS",
+	// "COMPLETED", or empty for legacy commit statuses where gh only
+	// reports `state` + `context`).
+	Status string
+	// Conclusion is the terminal outcome once Status == COMPLETED;
+	// empty while in flight. See PRCheckConclusion for the canonical
+	// strings.
+	Conclusion PRCheckConclusion
+	// DetailsURL points operators at the upstream check page (CI run,
+	// external service dashboard) so PR_STATUS_CHECK events can deep-
+	// link without the broker having to assemble one.
+	DetailsURL string
+	// CompletedAt is gh's `completedAt` for Checks API entries; zero
+	// for legacy commit statuses. Used as the event timestamp when
+	// non-zero.
+	CompletedAt time.Time
 }
 
 // CommandRunner executes an external command and returns its stdout.

@@ -466,6 +466,188 @@ func TestPoller_EmptyBranch_Skipped(t *testing.T) {
 	assert.Equal(t, "honeycomb/run-2", client.listCalls[0])
 }
 
+func TestPoller_MergedTransition_CarriesMergeCommitOID(t *testing.T) {
+	// hc-4ni.1 requires that pr_merged events carry the merge commit
+	// OID gh reports — downstream consumers (worktree reaper, knowledge
+	// stage) need it to pin to the exact landed commit rather than
+	// re-deriving it from the moving branch tip.
+	pr := basePR()
+	pr.State = PRStateMerged
+	pr.MergeCommitOID = "deadbeefcafe1234"
+	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:          pr.Number,
+			LastState:         PRStateOpen,
+			LastObservedUpdAt: pr.UpdatedAt.Add(-time.Hour),
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	var merged *PollerEvent
+	for i := range sink.events {
+		if sink.events[i].Type == PREventMerged {
+			merged = &sink.events[i]
+			break
+		}
+	}
+	require.NotNil(t, merged, "open->merged should emit PREventMerged")
+	assert.Equal(t, "deadbeefcafe1234", merged.MergeCommitOID,
+		"merge events must surface the gh-reported merge commit OID")
+}
+
+func TestPoller_StatusCheck_EmitsOnFirstTerminalConclusion(t *testing.T) {
+	// A check that newly transitions to a terminal Conclusion should
+	// emit one PREventStatusCheck. A check still in flight (empty
+	// Conclusion) should emit nothing.
+	completedAt := time.Date(2026, 4, 22, 10, 30, 0, 0, time.UTC)
+	pr := basePR()
+	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "build", Conclusion: PRCheckSuccess, DetailsURL: "https://ci/1", CompletedAt: completedAt},
+		{Name: "test", Conclusion: ""}, // in flight: should NOT emit
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:          pr.Number,
+			LastState:         pr.State,
+			LastObservedUpdAt: pr.UpdatedAt.Add(-time.Hour),
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	var checkEvents []PollerEvent
+	for _, ev := range sink.events {
+		if ev.Type == PREventStatusCheck {
+			checkEvents = append(checkEvents, ev)
+		}
+	}
+	require.Len(t, checkEvents, 1, "only the terminal check should emit")
+	assert.Equal(t, "build", checkEvents[0].CheckName)
+	assert.Equal(t, PRCheckSuccess, checkEvents[0].CheckConclusion)
+	assert.Equal(t, "https://ci/1", checkEvents[0].CheckDetailsURL)
+	assert.True(t, completedAt.Equal(checkEvents[0].Timestamp),
+		"event timestamp should track completedAt when present")
+
+	saved := sink.saved["run-abc"]
+	assert.Equal(t, []string{"build"}, saved.CompletedCheckNames,
+		"only terminally-completed checks belong in the dedup set")
+}
+
+func TestPoller_StatusCheck_DedupesAcrossPolls(t *testing.T) {
+	// Same terminal conclusion observed twice should emit exactly once.
+	pr := basePR()
+	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "build", Conclusion: PRCheckSuccess},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:            pr.Number,
+			LastState:           pr.State,
+			LastObservedUpdAt:   pr.UpdatedAt.Add(-time.Hour),
+			CompletedCheckNames: []string{"build"}, // already emitted
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	for _, ev := range sink.events {
+		assert.NotEqual(t, PREventStatusCheck, ev.Type,
+			"already-completed checks must not re-emit")
+	}
+}
+
+func TestPoller_StatusCheck_RerunResetsAndReFires(t *testing.T) {
+	// A check that flips back to in-flight (gh emits empty Conclusion
+	// during a rerun) should drop out of the persisted set so a fresh
+	// terminal conclusion fires the event again on the next poll.
+	pr := basePR()
+	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
+	// Currently in-flight: empty Conclusion
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "build", Conclusion: ""},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:            pr.Number,
+			LastState:           pr.State,
+			LastObservedUpdAt:   pr.UpdatedAt.Add(-time.Hour),
+			CompletedCheckNames: []string{"build"}, // was completed previously
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	saved := sink.saved["run-abc"]
+	assert.Empty(t, saved.CompletedCheckNames,
+		"a check that flipped back to in-flight should drop out of the dedup set")
+}
+
+func TestPoller_StatusCheck_ColdStartDoesNotEmit(t *testing.T) {
+	// Cold-start: capture the baseline without spamming events for
+	// every historical CI run.
+	pr := basePR()
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "build", Conclusion: PRCheckSuccess},
+		{Name: "test", Conclusion: PRCheckFailure},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	for _, ev := range sink.events {
+		assert.NotEqual(t, PREventStatusCheck, ev.Type,
+			"cold-start should not emit status-check events")
+	}
+	saved := sink.saved["run-abc"]
+	assert.ElementsMatch(t, []string{"build", "test"}, saved.CompletedCheckNames,
+		"cold-start should still mark historical checks as seen")
+}
+
 func TestPoller_MultipleRuns_DeterministicSavedIDs(t *testing.T) {
 	// A tick over two runs should save both and the seen-id lists
 	// should be sorted and stable across repeated polls.

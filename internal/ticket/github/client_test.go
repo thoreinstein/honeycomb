@@ -434,3 +434,98 @@ func TestViewPR_PassesCorrectArgs(t *testing.T) {
 		"--json", prFields,
 	}, (*calls)[0])
 }
+
+func TestPRFields_IncludesNewKeys(t *testing.T) {
+	// Regression guard: the broker requires the merge commit OID and
+	// status-check rollup on every PR fetch — if a refactor drops these
+	// keys from the gh query, the corresponding poller events go dark.
+	assert.Contains(t, prFields, "mergeCommit",
+		"prFields must include `mergeCommit` so pr_merged events can carry the OID")
+	assert.Contains(t, prFields, "statusCheckRollup",
+		"prFields must include `statusCheckRollup` so pr_status_check events can fire")
+}
+
+func TestViewPR_ParsesMergeCommit(t *testing.T) {
+	body := `{
+		"number":99,
+		"state":"MERGED",
+		"title":"Squash landed",
+		"body":"",
+		"headRefName":"feature/x",
+		"author":{"login":"alice"},
+		"url":"u",
+		"isDraft":false,
+		"mergedAt":"2026-04-22T12:00:00Z",
+		"closedAt":"2026-04-22T12:00:00Z",
+		"updatedAt":"2026-04-22T12:00:00Z",
+		"createdAt":"2026-04-22T11:00:00Z",
+		"mergeCommit":{"oid":"abcdef0123456789"},
+		"comments":[],
+		"reviews":[],
+		"statusCheckRollup":[]
+	}`
+	c := NewClient("owner/repo", WithRunner(stubRunner(body)))
+	pr, err := c.ViewPR(t.Context(), 99)
+	require.NoError(t, err)
+	assert.Equal(t, "abcdef0123456789", pr.MergeCommitOID,
+		"mergeCommit.oid should be parsed onto MergeCommitOID")
+	assert.True(t, pr.Merged)
+}
+
+func TestViewPR_AbsentMergeCommit_IsEmpty(t *testing.T) {
+	// Open PRs have `mergeCommit: null` (or it's omitted entirely).
+	// Both shapes must decode to an empty MergeCommitOID without
+	// panicking on the nil pointer.
+	body := `{
+		"number":42,"state":"OPEN","title":"t","body":"","headRefName":"b",
+		"author":{"login":"a"},"url":"u","isDraft":false,
+		"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z",
+		"mergedAt":null,"closedAt":null,
+		"mergeCommit":null,
+		"comments":[],"reviews":[],"statusCheckRollup":[]
+	}`
+	c := NewClient("owner/repo", WithRunner(stubRunner(body)))
+	pr, err := c.ViewPR(t.Context(), 42)
+	require.NoError(t, err)
+	assert.Empty(t, pr.MergeCommitOID)
+}
+
+func TestViewPR_ParsesStatusCheckRollup(t *testing.T) {
+	// gh's statusCheckRollup mixes Checks API entries (with `name`,
+	// `status`, `conclusion`, `detailsUrl`, `completedAt`) with legacy
+	// commit-status entries (with `context`, `state`, `targetUrl`).
+	// Both should normalise into PRStatusCheck via toPRStatusCheck's
+	// fallback rules.
+	body := `{
+		"number":42,"state":"OPEN","title":"t","body":"","headRefName":"b",
+		"author":{"login":"a"},"url":"u","isDraft":false,
+		"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z",
+		"mergedAt":null,"closedAt":null,"comments":[],"reviews":[],
+		"statusCheckRollup":[
+			{"name":"build","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://ci/build/1","completedAt":"2026-04-22T09:30:00Z"},
+			{"name":"test","status":"IN_PROGRESS","conclusion":"","detailsUrl":"https://ci/test/2"},
+			{"context":"legacy/lint","state":"FAILURE","targetUrl":"https://legacy/lint"}
+		]
+	}`
+	c := NewClient("owner/repo", WithRunner(stubRunner(body)))
+	pr, err := c.ViewPR(t.Context(), 42)
+	require.NoError(t, err)
+	require.Len(t, pr.StatusChecks, 3)
+
+	// Checks API entry with terminal conclusion.
+	assert.Equal(t, "build", pr.StatusChecks[0].Name)
+	assert.Equal(t, "COMPLETED", pr.StatusChecks[0].Status)
+	assert.Equal(t, PRCheckSuccess, pr.StatusChecks[0].Conclusion)
+	assert.Equal(t, "https://ci/build/1", pr.StatusChecks[0].DetailsURL)
+	assert.False(t, pr.StatusChecks[0].CompletedAt.IsZero())
+
+	// Checks API entry still in flight: empty Conclusion is the signal.
+	assert.Equal(t, "test", pr.StatusChecks[1].Name)
+	assert.Equal(t, PRCheckConclusion(""), pr.StatusChecks[1].Conclusion)
+
+	// Legacy commit-status entry: name, conclusion, and details URL all
+	// fall back to the legacy fields.
+	assert.Equal(t, "legacy/lint", pr.StatusChecks[2].Name)
+	assert.Equal(t, PRCheckFailure, pr.StatusChecks[2].Conclusion)
+	assert.Equal(t, "https://legacy/lint", pr.StatusChecks[2].DetailsURL)
+}

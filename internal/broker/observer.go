@@ -39,6 +39,10 @@ const (
 	EventPRCommented BrokerEventType = "pr_commented"
 	// EventPRReviewed fires once per new PR review ID.
 	EventPRReviewed BrokerEventType = "pr_reviewed"
+	// EventPRStatusCheck fires once per check-name transition to a
+	// terminal Conclusion (gh `statusCheckRollup`). A re-run resets
+	// the dedup so a fresh terminal conclusion fires the event again.
+	EventPRStatusCheck BrokerEventType = "pr_status_check"
 )
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.
@@ -67,7 +71,19 @@ type BrokerEvent struct {
 	PRURL       string
 	PRCommentID int64
 	PRReviewID  int64
-	Timestamp   time.Time
+	// PRMergeCommitOID is populated on EventPRMerged with the SHA gh
+	// reported in the PR's `mergeCommit` field. Empty on every other
+	// event so observers can distinguish "no merge yet" from "merged
+	// at this commit".
+	PRMergeCommitOID string
+	// PRCheckName, PRCheckConclusion, PRCheckDetailsURL populate on
+	// EventPRStatusCheck. PRCheckName is the dedup key (gh's
+	// `statusCheckRollup.name` or legacy `context`); Conclusion is
+	// the terminal value gh reported (SUCCESS, FAILURE, …).
+	PRCheckName       string
+	PRCheckConclusion string
+	PRCheckDetailsURL string
+	Timestamp         time.Time
 }
 
 // Observer receives BrokerEvent notifications via a buffered channel.

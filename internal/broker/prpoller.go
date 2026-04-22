@@ -134,6 +134,14 @@ func (s *PRPollerSink) EmitEvent(ctx context.Context, ev github.PollerEvent) {
 	if ev.ReviewID != 0 {
 		out.PRReviewID = ev.ReviewID
 	}
+	if ev.MergeCommitOID != "" {
+		out.PRMergeCommitOID = ev.MergeCommitOID
+	}
+	if ev.CheckName != "" {
+		out.PRCheckName = ev.CheckName
+		out.PRCheckConclusion = string(ev.CheckConclusion)
+		out.PRCheckDetailsURL = ev.CheckDetailsURL
+	}
 	// Enrich with task metadata when available. This keeps PR events
 	// shaped like stage events so TUI observers can render them through
 	// the same pipeline.
@@ -169,6 +177,8 @@ func pollerEventTypeToBroker(t github.PollerEventType) BrokerEventType {
 		return EventPRCommented
 	case github.PREventReview:
 		return EventPRReviewed
+	case github.PREventStatusCheck:
+		return EventPRStatusCheck
 	default:
 		return ""
 	}
@@ -179,11 +189,12 @@ func pollerEventTypeToBroker(t github.PollerEventType) BrokerEventType {
 // this helper is the only place the mapping lives.
 func toPollerState(p PRState) github.PRPersistedState {
 	return github.PRPersistedState{
-		PRNumber:          p.PRNumber,
-		LastState:         github.PRState(p.LastState),
-		LastObservedUpdAt: p.LastObservedUpdAt,
-		SeenCommentIDs:    p.SeenCommentIDs,
-		SeenReviewIDs:     p.SeenReviewIDs,
+		PRNumber:            p.PRNumber,
+		LastState:           github.PRState(p.LastState),
+		LastObservedUpdAt:   p.LastObservedUpdAt,
+		SeenCommentIDs:      p.SeenCommentIDs,
+		SeenReviewIDs:       p.SeenReviewIDs,
+		CompletedCheckNames: p.CompletedCheckNames,
 	}
 }
 
@@ -193,11 +204,12 @@ func toPollerState(p PRState) github.PRPersistedState {
 // read the row can decode without depending on the github package.
 func fromPollerState(p github.PRPersistedState) PRState {
 	return PRState{
-		PRNumber:          p.PRNumber,
-		LastState:         string(p.LastState),
-		LastObservedUpdAt: p.LastObservedUpdAt,
-		SeenCommentIDs:    p.SeenCommentIDs,
-		SeenReviewIDs:     p.SeenReviewIDs,
+		PRNumber:            p.PRNumber,
+		LastState:           string(p.LastState),
+		LastObservedUpdAt:   p.LastObservedUpdAt,
+		SeenCommentIDs:      p.SeenCommentIDs,
+		SeenReviewIDs:       p.SeenReviewIDs,
+		CompletedCheckNames: p.CompletedCheckNames,
 	}
 }
 

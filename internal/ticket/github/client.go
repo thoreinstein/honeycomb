@@ -181,7 +181,16 @@ func (c *Client) SetStatus(ctx context.Context, number string, status Status) er
 // prFields is the JSON field list passed to `gh pr view --json`. Centralising
 // it here keeps ListPRs and ViewPR in lockstep — they hand the same fields
 // to the same decoder, so a field rename only happens in one place.
-const prFields = "number,state,title,body,headRefName,author,url,isDraft,mergedAt,closedAt,updatedAt,createdAt,comments,reviews"
+//
+// `mergeCommit` carries the SHA of the merge commit (squash, rebase, or
+// merge — gh uses the same field for all three) so the broker's
+// pr_merged event can pin downstream tooling to the exact OID rather
+// than re-deriving it from the branch tip.
+//
+// `statusCheckRollup` carries the union of legacy commit statuses and
+// Checks API entries; the poller diffs them per name to emit one
+// pr_status_check event per terminal-conclusion transition.
+const prFields = "number,state,title,body,headRefName,author,url,isDraft,mergedAt,closedAt,updatedAt,createdAt,mergeCommit,comments,reviews,statusCheckRollup"
 
 // ghPRAuthor is gh's nested author object for PRs, comments, and reviews.
 // The `login` field is "app/..." for apps, so we don't assume it's a human.
@@ -209,24 +218,85 @@ type ghPRReview struct {
 	SubmittedAt time.Time  `json:"submittedAt"`
 }
 
+// ghMergeCommit is gh's nested mergeCommit object. gh omits the field
+// entirely when the PR has not been merged, so this is a pointer field
+// on ghPR; an absent commit decodes to nil rather than a struct with
+// an empty `oid`.
+type ghMergeCommit struct {
+	OID string `json:"oid"`
+}
+
+// ghStatusCheck is one entry in gh's `statusCheckRollup` array. The
+// JSON shape is heterogeneous because gh fuses commit statuses and
+// Checks API entries into a single array — for legacy commit statuses
+// only `context`, `state`, and `targetUrl` are populated; for Checks
+// API entries the richer `name`, `status`, `conclusion`, `detailsUrl`,
+// and `completedAt` apply. We capture both flavors and reconcile them
+// in toPRStatusCheck below so callers see a single, normalised shape.
+type ghStatusCheck struct {
+	Name        string    `json:"name"`
+	Context     string    `json:"context"`
+	Status      string    `json:"status"`
+	State       string    `json:"state"`
+	Conclusion  string    `json:"conclusion"`
+	DetailsURL  string    `json:"detailsUrl"`
+	TargetURL   string    `json:"targetUrl"`
+	CompletedAt time.Time `json:"completedAt"`
+}
+
 // ghPR is the JSON shape returned by `gh pr view/list --json`. Optional
 // timestamps (mergedAt, closedAt) are pointers because gh omits the
 // field entirely when the PR has not reached that state yet.
 type ghPR struct {
-	Number      int           `json:"number"`
-	State       string        `json:"state"`
-	Title       string        `json:"title"`
-	Body        string        `json:"body"`
-	HeadRefName string        `json:"headRefName"`
-	Author      ghPRAuthor    `json:"author"`
-	URL         string        `json:"url"`
-	IsDraft     bool          `json:"isDraft"`
-	MergedAt    *time.Time    `json:"mergedAt"`
-	ClosedAt    *time.Time    `json:"closedAt"`
-	UpdatedAt   time.Time     `json:"updatedAt"`
-	CreatedAt   time.Time     `json:"createdAt"`
-	Comments    []ghPRComment `json:"comments"`
-	Reviews     []ghPRReview  `json:"reviews"`
+	Number            int             `json:"number"`
+	State             string          `json:"state"`
+	Title             string          `json:"title"`
+	Body              string          `json:"body"`
+	HeadRefName       string          `json:"headRefName"`
+	Author            ghPRAuthor      `json:"author"`
+	URL               string          `json:"url"`
+	IsDraft           bool            `json:"isDraft"`
+	MergedAt          *time.Time      `json:"mergedAt"`
+	ClosedAt          *time.Time      `json:"closedAt"`
+	UpdatedAt         time.Time       `json:"updatedAt"`
+	CreatedAt         time.Time       `json:"createdAt"`
+	MergeCommit       *ghMergeCommit  `json:"mergeCommit"`
+	Comments          []ghPRComment   `json:"comments"`
+	Reviews           []ghPRReview    `json:"reviews"`
+	StatusCheckRollup []ghStatusCheck `json:"statusCheckRollup"`
+}
+
+// toPRStatusCheck normalises a ghStatusCheck (which may have come from
+// either the Checks API or the legacy commit-status API) into our
+// single PRStatusCheck shape. Precedence rules:
+//
+//   - Name: prefer `name` (Checks API); fall back to `context` (legacy).
+//     One of the two is always non-empty for valid entries.
+//   - Conclusion: prefer `conclusion` (Checks API); fall back to
+//     `state` (legacy). gh emits both as uppercase strings, so we
+//     uppercase defensively in case a future gh release changes case.
+//   - DetailsURL: prefer `detailsUrl` (Checks API); fall back to
+//     `targetUrl` (legacy commit-status convention).
+func (g ghStatusCheck) toPRStatusCheck() PRStatusCheck {
+	name := g.Name
+	if name == "" {
+		name = g.Context
+	}
+	conclusion := g.Conclusion
+	if conclusion == "" {
+		conclusion = g.State
+	}
+	detailsURL := g.DetailsURL
+	if detailsURL == "" {
+		detailsURL = g.TargetURL
+	}
+	return PRStatusCheck{
+		Name:        name,
+		Status:      strings.ToUpper(g.Status),
+		Conclusion:  PRCheckConclusion(strings.ToUpper(conclusion)),
+		DetailsURL:  detailsURL,
+		CompletedAt: g.CompletedAt,
+	}
 }
 
 // prStateFromGH maps gh's state string to our PRState. gh uses uppercase
@@ -268,6 +338,9 @@ func (g ghPR) toPR() PR {
 	if g.ClosedAt != nil {
 		pr.ClosedAt = *g.ClosedAt
 	}
+	if g.MergeCommit != nil {
+		pr.MergeCommitOID = g.MergeCommit.OID
+	}
 	pr.Comments = make([]PRComment, 0, len(g.Comments))
 	for _, c := range g.Comments {
 		pr.Comments = append(pr.Comments, PRComment{
@@ -286,6 +359,10 @@ func (g ghPR) toPR() PR {
 			Body:        r.Body,
 			SubmittedAt: r.SubmittedAt,
 		})
+	}
+	pr.StatusChecks = make([]PRStatusCheck, 0, len(g.StatusCheckRollup))
+	for _, c := range g.StatusCheckRollup {
+		pr.StatusChecks = append(pr.StatusChecks, c.toPRStatusCheck())
 	}
 	return pr
 }
