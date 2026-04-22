@@ -30,6 +30,21 @@ type NNTPPoster interface {
 // NNTPFetcher retrieves articles from the NNTP substrate.
 type NNTPFetcher interface {
 	Fetch(ctx context.Context, messageID string) (protocol.Article, error)
+
+	// FetchRecentKnowledge reads up to `limit` recent articles from the
+	// repo's compound-knowledge newsgroup (honeycomb.<repo>.knowledge)
+	// in reverse-chronological order (newest first).
+	//
+	// typeFilter optionally narrows results to a single knowledge type
+	// (protocol.KnowledgeTypePattern / Trap / ArchitecturalTruth). An
+	// empty typeFilter returns all types. Matching is case-insensitive;
+	// articles that predate the X-Honeycomb-Knowledge-Type header are
+	// classified by their Subject-line prefix (e.g. "Pattern: ...").
+	//
+	// Returns a nil slice and nil error when the newsgroup is absent or
+	// empty — the fetcher is advisory, not required, so pipelines should
+	// degrade gracefully when the knowledge base has not been seeded yet.
+	FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilter string) ([]protocol.Article, error)
 }
 
 // TicketContent holds the structured metadata for a ticket.

@@ -205,6 +205,15 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 	return msgID, nil
 }
 
+// FetchRecentKnowledge is the brokerPoster's knowledge-retrieval
+// scaffold. Phase 3 replaces the body with the real GROUP / XHDR /
+// ARTICLE walk; keeping the stub here lets Phase 2 restore buildability
+// across every consumer of broker.NNTPFetcher without committing a
+// half-wired implementation.
+func (p *brokerPoster) FetchRecentKnowledge(_ context.Context, _ string, _ int, _ string) ([]protocol.Article, error) {
+	return nil, nil
+}
+
 func (p *brokerPoster) Fetch(ctx context.Context, msgID string) (protocol.Article, error) {
 	deadline, ok := ctx.Deadline()
 	if !ok {

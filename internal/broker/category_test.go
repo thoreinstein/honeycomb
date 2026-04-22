@@ -58,6 +58,12 @@ func (f *fixedFetcher) Fetch(_ context.Context, _ string) (protocol.Article, err
 	return f.article, nil
 }
 
+// FetchRecentKnowledge satisfies NNTPFetcher for category-routing tests,
+// which never exercise the knowledge fetch path.
+func (f *fixedFetcher) FetchRecentKnowledge(_ context.Context, _ string, _ int, _ string) ([]protocol.Article, error) {
+	return nil, nil
+}
+
 // TestRun_GateFailure_WithCategory_RoutesCorrectly verifies that the broker
 // extracts X-Honeycomb-Gate-Categories from the gate result article and
 // passes them to the route evaluator, so structural failures retry the same
