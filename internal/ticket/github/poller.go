@@ -201,10 +201,16 @@ var errPollerMisconfigured = errors.New("poller: client and sink must be non-nil
 // Poll performs one polling pass over every active run. For each run:
 //
 //  1. List PRs on the run's branch (bounded by `gh pr list --limit 100`
-//     in the client).
+//     in the client). The list response carries `statusCheckRollup`
+//     alongside the PR metadata, so CI signals are already visible
+//     without a second round-trip to ViewPR.
 //  2. Short-circuit with no events if the PR's updatedAt matches the
-//     persisted LastObservedUpdAt — GitHub's updatedAt bumps on any
-//     review/comment/state change, so equality means "nothing new".
+//     persisted LastObservedUpdAt AND the set of terminally-completed
+//     status-check names is unchanged. Both guards are required:
+//     GitHub's updatedAt bumps on comment/review/state changes but
+//     does NOT move when a CI check reaches a terminal conclusion,
+//     so an updatedAt-only short-circuit would silently drop
+//     PREventStatusCheck for PRs whose own updatedAt is stable.
 //  3. Otherwise fetch the full PR snapshot via ViewPR and diff against
 //     the persisted state.
 //  4. Emit events via sink.EmitEvent (once each), then persist the
@@ -268,13 +274,22 @@ func (p *Poller) pollRun(ctx context.Context, run RunSnapshot) error {
 		}
 	}
 
-	// Short-circuit: if the PR's updatedAt exactly matches what we
-	// already saw, GitHub is reporting no new activity. This is the
-	// cheapest possible "nothing moved" path — one gh pr list
-	// invocation per run per tick.
+	// Short-circuit: skip the ViewPR fetch only when nothing the poller
+	// cares about has moved. That means BOTH the PR's updatedAt is
+	// unchanged AND the set of terminally-completed status-check names
+	// is unchanged. GitHub's updatedAt tracks comment / review / state
+	// transitions but does NOT bump for status-check conclusion
+	// transitions — gh happily reports a newly-green check on a PR
+	// whose updatedAt is stable. An updatedAt-only gate here would
+	// silently drop PREventStatusCheck, which the broker relies on to
+	// surface CI completion. ListPRs already requests
+	// `statusCheckRollup`, so the candidate PR carries the current
+	// check rollup and we can make this decision without a ViewPR
+	// round-trip.
 	if !run.LastObservedPR.IsZero() &&
 		run.LastObservedPR.PRNumber == candidate.Number &&
-		candidate.UpdatedAt.Equal(run.LastObservedPR.LastObservedUpdAt) {
+		candidate.UpdatedAt.Equal(run.LastObservedPR.LastObservedUpdAt) &&
+		sameStringSet(terminalCheckNames(candidate), run.LastObservedPR.CompletedCheckNames) {
 		return nil
 	}
 
@@ -462,4 +477,42 @@ func sortedNames(set map[string]struct{}) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// terminalCheckNames returns the set of check names on pr that currently
+// report a non-empty terminal Conclusion. A check with an empty Name or
+// an empty Conclusion (in-flight or unidentifiable) is excluded so a
+// re-run that flips a previously-completed check back to in-flight drops
+// out of the set — mirroring the dedup contract diffAndEmit persists.
+//
+// Used by pollRun to decide whether the updatedAt short-circuit is safe:
+// if the terminal-check set has changed relative to the persisted dedup
+// set, the poller must descend into ViewPR and diffAndEmit regardless of
+// updatedAt, because gh's PR updatedAt does not move for status-check
+// conclusion transitions.
+func terminalCheckNames(pr PR) map[string]struct{} {
+	out := make(map[string]struct{}, len(pr.StatusChecks))
+	for _, ck := range pr.StatusChecks {
+		if ck.Name == "" || ck.Conclusion == "" {
+			continue
+		}
+		out[ck.Name] = struct{}{}
+	}
+	return out
+}
+
+// sameStringSet reports whether a map-set equals a slice-set treated as
+// an unordered collection. Used by the pollRun short-circuit to compare
+// the candidate PR's current terminal-check names against the persisted
+// CompletedCheckNames slice without allocating a second map.
+func sameStringSet(set map[string]struct{}, slice []string) bool {
+	if len(set) != len(slice) {
+		return false
+	}
+	for _, s := range slice {
+		if _, ok := set[s]; !ok {
+			return false
+		}
+	}
+	return true
 }

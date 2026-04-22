@@ -648,6 +648,131 @@ func TestPoller_StatusCheck_ColdStartDoesNotEmit(t *testing.T) {
 		"cold-start should still mark historical checks as seen")
 }
 
+func TestPoller_StatusCheck_EmitsWhenUpdatedAtUnchanged(t *testing.T) {
+	// Regression guard: gh's PR updatedAt does NOT bump when a status
+	// check reaches a terminal conclusion on the head commit. If the
+	// poller short-circuits on updatedAt alone, a newly-green (or
+	// newly-red) check is silently dropped and PREventStatusCheck never
+	// fires. The short-circuit must also consider the terminal-check
+	// name set carried in ListPRs' statusCheckRollup.
+	pr := basePR()
+	// NOTE: UpdatedAt is left EQUAL to what the persisted state records.
+	// A newly-terminal "build" check appears on this poll that was not
+	// in the persisted CompletedCheckNames set.
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "build", Conclusion: PRCheckSuccess, DetailsURL: "https://ci/42"},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:          pr.Number,
+			LastState:         pr.State,
+			LastObservedUpdAt: pr.UpdatedAt, // intentionally equal — the bug case
+			// CompletedCheckNames empty: "build" has not been seen before.
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	var checkEvents []PollerEvent
+	for _, ev := range sink.events {
+		if ev.Type == PREventStatusCheck {
+			checkEvents = append(checkEvents, ev)
+		}
+	}
+	require.Len(t, checkEvents, 1,
+		"a newly-terminal check must emit even when the PR's updatedAt is unchanged")
+	assert.Equal(t, "build", checkEvents[0].CheckName)
+	assert.Equal(t, PRCheckSuccess, checkEvents[0].CheckConclusion)
+	assert.Equal(t, "https://ci/42", checkEvents[0].CheckDetailsURL)
+
+	assert.NotEmpty(t, client.viewCalls,
+		"status-check change should force ViewPR even when updatedAt matches")
+	saved := sink.saved["run-abc"]
+	assert.Equal(t, []string{"build"}, saved.CompletedCheckNames,
+		"the newly-emitted check must be persisted in the dedup set")
+}
+
+func TestPoller_StatusCheck_ShortCircuitsWhenRollupUnchanged(t *testing.T) {
+	// Complement of EmitsWhenUpdatedAtUnchanged: if both updatedAt AND
+	// the terminal-check set match the persisted snapshot, the poller
+	// must stay on the cheap path (no ViewPR, no events, no save).
+	// Guards against an over-eager fix that always fetches when any
+	// status check is present.
+	pr := basePR()
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "build", Conclusion: PRCheckSuccess},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	// Intentionally unset viewByNumber so a stray ViewPR fails loudly.
+	client.viewErr = errors.New("ViewPR must not be called when rollup is unchanged")
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:            pr.Number,
+			LastState:           pr.State,
+			LastObservedUpdAt:   pr.UpdatedAt,
+			CompletedCheckNames: []string{"build"},
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	assert.Empty(t, sink.events, "unchanged updatedAt + unchanged rollup => no events")
+	assert.Empty(t, sink.saved, "unchanged updatedAt + unchanged rollup => no state save")
+	assert.Empty(t, client.viewCalls, "short-circuit must still bypass ViewPR")
+}
+
+func TestPoller_StatusCheck_EmitsOnFlipBackToInFlight(t *testing.T) {
+	// When a previously-terminal check re-enters the in-flight state
+	// (empty Conclusion after a rerun), the terminal-check set shrinks
+	// relative to persisted state. The poller must detect this even
+	// when updatedAt is unchanged and update the dedup set so a fresh
+	// terminal conclusion on the next poll fires the event again.
+	pr := basePR()
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "build", Conclusion: ""}, // in-flight after rerun
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[pr.Number] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:  "run-abc",
+		Branch: "honeycomb/run-abc",
+		LastObservedPR: PRPersistedState{
+			PRNumber:            pr.Number,
+			LastState:           pr.State,
+			LastObservedUpdAt:   pr.UpdatedAt, // intentionally equal — the bug case
+			CompletedCheckNames: []string{"build"},
+		},
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	for _, ev := range sink.events {
+		assert.NotEqual(t, PREventStatusCheck, ev.Type,
+			"flip-back to in-flight should drop the name but not emit a new event")
+	}
+	saved := sink.saved["run-abc"]
+	assert.Empty(t, saved.CompletedCheckNames,
+		"a check that flipped back to in-flight must drop out of the dedup set")
+}
+
 func TestPoller_MultipleRuns_DeterministicSavedIDs(t *testing.T) {
 	// A tick over two runs should save both and the seen-id lists
 	// should be sorted and stable across repeated polls.
