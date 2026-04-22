@@ -140,11 +140,26 @@ type Broker struct {
 	gatePrompt      func(protocol.Stage, int) string     // resolves gate prompt path per (stage, gateIndex)
 	gateMode        func(protocol.Stage, int) string     // resolves gate mode per (stage, gateIndex)
 	gateCount       func(protocol.Stage) int             // number of gates configured per stage
+	stageKnowledge  func(protocol.Stage) StageKnowledge  // resolves prior-art injection settings per stage
 	observers       []*Observer                          // optional event observers for TUI
 	worktreeTTL     time.Duration                        // age threshold for automated worktree reaping (0 disables)
 	reapInterval    time.Duration                        // interval between reap cycles (0 uses defaultReapInterval)
 	reapInFlight    atomic.Bool                          // guards against overlapping reaper goroutines
 	dataDir         string                               // absolute path to honeycomb data dir; used to pin stage/gate GOCACHE/GOMODCACHE outside worktrees
+}
+
+// StageKnowledge is the broker-facing view of a stage's prior-art
+// injection configuration. The engine translates its richer
+// KnowledgeConfig into this flat shape so the broker package doesn't
+// depend on engine types. Enabled=false (the zero value) disables
+// injection entirely; Enabled=true with Limit <= 0 is also a no-op so
+// a misconfigured stage can't silently post with no prior art when the
+// author thought they'd enabled it. Types is a canonical slice of
+// protocol.KnowledgeType* tokens (or nil for "all types").
+type StageKnowledge struct {
+	Enabled bool
+	Types   []string
+	Limit   int
 }
 
 // defaultReapInterval is the default tick cadence of the automated worktree reaper.
@@ -332,6 +347,18 @@ func (b *Broker) WithGateEndpoint(fn func(protocol.Stage, int) string) *Broker {
 // a command, one gate runs; otherwise the stage auto-approves.
 func (b *Broker) WithGateCount(fn func(protocol.Stage) int) *Broker {
 	b.gateCount = fn
+	return b
+}
+
+// WithStageKnowledge sets the function that resolves prior-art injection
+// settings per stage. When unset (the default), postAssignment skips the
+// knowledge fetch step entirely — preserving the legacy behaviour for
+// callers that haven't wired this up yet. A configured fn may still
+// return StageKnowledge{Enabled: false} for stages that opt out, so this
+// setter toggles the "feature installed" bit, not "injection enabled
+// for every stage".
+func (b *Broker) WithStageKnowledge(fn func(protocol.Stage) StageKnowledge) *Broker {
+	b.stageKnowledge = fn
 	return b
 }
 
@@ -668,6 +695,95 @@ func (b *Broker) Run(ctx context.Context) error {
 	}
 }
 
+// priorArtFetchTimeout caps every knowledge-fetch attempt the broker
+// makes during assignment dispatch. The fetcher itself enforces a 30s
+// ceiling when no deadline is set; explicitly bounding it here keeps
+// the whole prior-art path advisory — even a wedged substrate only
+// costs one slow round-trip per stage, never blocks the dispatch
+// indefinitely.
+const priorArtFetchTimeout = 10 * time.Second
+
+// fetchPriorArt returns a formatted "# Prior art" Markdown block for
+// the stage, or "" when injection is disabled, no fetcher is wired, no
+// relevant articles exist, or the fetch fails. Errors are intentionally
+// non-fatal: the assignment still posts, just without prior art.
+// Warnings are logged so operators can diagnose a misbehaving
+// knowledge substrate.
+func (b *Broker) fetchPriorArt(ctx context.Context, t *task.Task) string {
+	// Feature not wired — preserve legacy behaviour.
+	if b.stageKnowledge == nil || b.fetcher == nil {
+		return ""
+	}
+	cfg := b.stageKnowledge(t.Stage)
+	// Enabled=false or a non-positive limit means "don't inject". A
+	// limit<=0 guard is intentional: if the author wrote
+	// `enabled = true` but forgot `limit`, silently fetching zero
+	// articles would still look like "injection happened" in logs.
+	// Returning "" makes the no-op explicit.
+	if !cfg.Enabled || cfg.Limit <= 0 {
+		return ""
+	}
+	if b.substrateConfig.Repo == "" {
+		return ""
+	}
+
+	// Independent timeout: if the caller's ctx is already short, we
+	// respect the earlier deadline; otherwise we cap at the
+	// prior-art default so one stage can't stall the pipeline on a
+	// wedged substrate.
+	fetchCtx, cancel := context.WithTimeout(ctx, priorArtFetchTimeout)
+	defer cancel()
+
+	arts, err := b.fetcher.FetchRecentKnowledge(fetchCtx, b.substrateConfig.Repo, cfg.Limit, cfg.Types)
+	if err != nil {
+		hclog.FromContext(ctx).WarnContext(ctx, "prior-art fetch failed; proceeding without injection",
+			hclog.KeyRunID, t.ID,
+			hclog.KeyStage, t.Stage,
+			hclog.KeyError, err)
+		return ""
+	}
+	if len(arts) == 0 {
+		return ""
+	}
+	return formatPriorArt(arts)
+}
+
+// formatPriorArt renders a slice of knowledge articles (newest-first)
+// into a compact Markdown block to prepend to the stage assignment
+// body. The format is deliberately self-describing — the agent sees
+// a top-level "# Prior art" heading and per-article metadata so it
+// can cite specific articles when the content influences its output.
+//
+// Each article is rendered as a second-level heading with its Subject
+// and Message-ID, followed by its body. The Message-ID is included so
+// agents can cite prior art verbatim; the heading makes the block
+// visually distinct from the ticket body that follows.
+func formatPriorArt(arts []protocol.Article) string {
+	var sb strings.Builder
+	sb.WriteString("# Prior art\n\n")
+	sb.WriteString("The following compound-knowledge articles were extracted from previous pipeline runs. Read them before acting on the ticket and cite them by Message-ID when they influence your decisions.\n\n")
+	for _, a := range arts {
+		subject := strings.TrimSpace(a.Subject)
+		if subject == "" {
+			subject = "(no subject)"
+		}
+		fmt.Fprintf(&sb, "## %s\n\n", subject)
+		if a.MessageID != "" {
+			fmt.Fprintf(&sb, "Message-ID: %s\n\n", a.MessageID)
+		}
+		if a.KnowledgeType != "" {
+			fmt.Fprintf(&sb, "Type: %s\n\n", a.KnowledgeType)
+		}
+		body := strings.TrimSpace(a.Body)
+		if body != "" {
+			sb.WriteString(body)
+			sb.WriteString("\n\n")
+		}
+	}
+	sb.WriteString("---\n\n")
+	return sb.String()
+}
+
 // postAssignment posts an assignment article to NNTP and returns the
 // assignment message-ID. Returns an error when no poster is configured.
 func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, error) {
@@ -720,6 +836,18 @@ func (b *Broker) postAssignment(ctx context.Context, t *task.Task) (string, erro
 	}
 
 	body := t.TicketBody // set during Submit, before task enters broker maps
+
+	// Prepend prior art if knowledge injection is enabled for this
+	// stage. The fetch is advisory: any error is logged as a warning
+	// and the assignment is posted unchanged. Rationale: a knowledge
+	// fetch failure is a soft degradation (the pipeline still works;
+	// the stage just doesn't see prior art), whereas failing the
+	// assignment post would stall the whole run. We *don't* swallow
+	// the error silently — the WARN log carries the error and stage
+	// name so operators can diagnose a wedged substrate.
+	if priorArt := b.fetchPriorArt(ctx, t); priorArt != "" {
+		body = priorArt + body
+	}
 
 	// Record what input this stage was first dispatched with, so backward
 	// routing can restore the original input instead of threading feedback.

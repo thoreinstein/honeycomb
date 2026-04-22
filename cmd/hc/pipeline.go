@@ -151,6 +151,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		WithGatePrompt(eng.GatePrompt(pc)).
 		WithGateMode(eng.GateMode(pc)).
 		WithGateCount(eng.GateCount(pc)).
+		WithStageKnowledge(eng.StageKnowledge(pc)).
 		WithWorktreeTTL(eng.WorktreeTTL(pc))
 
 	// Initialize coordinator if configured.

@@ -1207,6 +1207,197 @@ func TestPostAssignment_UsesTaskTicketBody(t *testing.T) {
 	assert.Contains(t, poster.posted, "Cached body.")
 }
 
+// priorArtFetcher is a test NNTPFetcher that returns a scripted slice
+// of articles from FetchRecentKnowledge regardless of filter, and
+// remembers the most recent call arguments so tests can assert on
+// what the broker asked for.
+type priorArtFetcher struct {
+	articles    []protocol.Article
+	err         error
+	lastFilters []string
+	lastLimit   int
+	called      bool
+}
+
+func (p *priorArtFetcher) Fetch(_ context.Context, _ string) (protocol.Article, error) {
+	return protocol.Article{}, fmt.Errorf("not used")
+}
+
+func (p *priorArtFetcher) FetchRecentKnowledge(_ context.Context, _ string, limit int, filters []string) ([]protocol.Article, error) {
+	p.called = true
+	p.lastLimit = limit
+	// Defensive copy so the test's assertion isn't aliased to a
+	// broker-owned slice that might be mutated later.
+	p.lastFilters = append([]string(nil), filters...)
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.articles, nil
+}
+
+func TestPostAssignment_PrependsPriorArt(t *testing.T) {
+	poster := &mockPoster{}
+	fetcher := &priorArtFetcher{
+		articles: []protocol.Article{
+			{
+				Subject:       "Pattern: always validate input",
+				MessageID:     "<pattern-1@honeycomb.local>",
+				KnowledgeType: protocol.KnowledgeTypePattern,
+				Body:          "Validate inputs at the boundary.",
+			},
+			{
+				Subject:       "Trap: silent errcheck",
+				MessageID:     "<trap-1@honeycomb.local>",
+				KnowledgeType: protocol.KnowledgeTypeTrap,
+				Body:          "Never suppress errcheck without a comment.",
+			},
+		},
+	}
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRepo("myrepo").
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(fetcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/path/to/prompt.md" }).
+		WithStageKnowledge(func(stage protocol.Stage) StageKnowledge {
+			return StageKnowledge{
+				Enabled: true,
+				Types:   []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeTrap},
+				Limit:   5,
+			}
+		})
+
+	tsk := task.NewTask("run-123", "ticket-42", protocol.StageImplement, defaultStages, nil)
+	tsk.TicketBody = "# Ticket title\n\nTicket body here.\n"
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.True(t, fetcher.called, "fetcher should be invoked when knowledge injection is enabled")
+	assert.Equal(t, 5, fetcher.lastLimit)
+	assert.Equal(t, []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeTrap}, fetcher.lastFilters)
+
+	// The assignment body must contain the Prior art block ABOVE the
+	// ticket body. Both markers appearing is necessary; ordering is
+	// the key invariant — agents expect the injected context first.
+	assert.Contains(t, poster.posted, "# Prior art")
+	assert.Contains(t, poster.posted, "Pattern: always validate input")
+	assert.Contains(t, poster.posted, "<pattern-1@honeycomb.local>")
+	assert.Contains(t, poster.posted, "Trap: silent errcheck")
+	assert.Contains(t, poster.posted, "Validate inputs at the boundary.")
+	assert.Contains(t, poster.posted, "# Ticket title")
+
+	// Prior art must come before the ticket body, not after.
+	priorIdx := strings.Index(poster.posted, "# Prior art")
+	ticketIdx := strings.Index(poster.posted, "# Ticket title")
+	require.NotEqual(t, -1, priorIdx)
+	require.NotEqual(t, -1, ticketIdx)
+	assert.Less(t, priorIdx, ticketIdx, "prior art must be prepended, not appended")
+}
+
+// TestPostAssignment_SkipsPriorArtWhenDisabled covers the explicit
+// opt-out path: a stage whose KnowledgeConfig is Enabled=false must
+// not cause the fetcher to run. This guard matters because a future
+// bug that forgets to check Enabled would still "work" in the sense
+// of posting assignments — only the latency and knowledge-group load
+// would grow silently.
+func TestPostAssignment_SkipsPriorArtWhenDisabled(t *testing.T) {
+	poster := &mockPoster{}
+	fetcher := &priorArtFetcher{
+		articles: []protocol.Article{
+			{Subject: "Pattern: x", MessageID: "<x@honeycomb.local>", Body: "body"},
+		},
+	}
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRepo("myrepo").
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(fetcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/p.md" }).
+		WithStageKnowledge(func(_ protocol.Stage) StageKnowledge {
+			return StageKnowledge{Enabled: false, Limit: 5}
+		})
+
+	tsk := task.NewTask("run-123", "t-1", protocol.StageRefine, defaultStages, nil)
+	tsk.TicketBody = "body"
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.False(t, fetcher.called, "disabled stage must not issue a knowledge fetch")
+	assert.NotContains(t, poster.posted, "# Prior art",
+		"disabled stage must not have a prior-art block in its assignment")
+}
+
+// TestPostAssignment_SkipsPriorArtWhenLimitZero is the companion guard
+// to the Enabled=false path: a misconfigured stage (enabled=true but
+// limit=0) must also short-circuit. Otherwise the broker would ask
+// the fetcher for zero articles — technically valid, but it logs like
+// "injection happened" and leaves the author with the false impression
+// the feature is wired. Treating limit<=0 as "disabled" makes the
+// configuration mistake fail-loud: the stage simply has no prior art.
+func TestPostAssignment_SkipsPriorArtWhenLimitZero(t *testing.T) {
+	poster := &mockPoster{}
+	fetcher := &priorArtFetcher{}
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRepo("myrepo").
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(fetcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/p.md" }).
+		WithStageKnowledge(func(_ protocol.Stage) StageKnowledge {
+			return StageKnowledge{Enabled: true, Limit: 0}
+		})
+
+	tsk := task.NewTask("run-123", "t-1", protocol.StageRefine, defaultStages, nil)
+	tsk.TicketBody = "body"
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.False(t, fetcher.called, "limit<=0 must short-circuit before the fetch")
+}
+
+// TestPostAssignment_PriorArtFetchErrorIsAdvisory pins that a broken
+// fetch does NOT fail the assignment post. Prior art is advisory:
+// stages should keep running even when the knowledge substrate is
+// wedged, because the alternative (blocking every dispatch on the
+// compound-knowledge group) would make the pipeline brittle.
+func TestPostAssignment_PriorArtFetchErrorIsAdvisory(t *testing.T) {
+	poster := &mockPoster{}
+	fetcher := &priorArtFetcher{
+		err: fmt.Errorf("substrate wedged"),
+	}
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRepo("myrepo").
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(fetcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/p.md" }).
+		WithStageKnowledge(func(_ protocol.Stage) StageKnowledge {
+			return StageKnowledge{Enabled: true, Limit: 5, Types: []string{protocol.KnowledgeTypePattern}}
+		})
+
+	tsk := task.NewTask("run-123", "t-1", protocol.StageRefine, defaultStages, nil)
+	tsk.TicketBody = "# Title\n\nbody\n"
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err, "fetch error must not fail the assignment post")
+
+	assert.True(t, fetcher.called)
+	assert.NotContains(t, poster.posted, "# Prior art",
+		"failed fetch must not produce a prior-art block")
+	assert.Contains(t, poster.posted, "# Title")
+}
+
 func TestSubmit_NoFetcher_FallbackBody(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()

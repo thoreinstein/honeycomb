@@ -652,6 +652,30 @@ func (e *Engine) GateEndpoint(pc *PipelineConfig) func(protocol.Stage, int) stri
 	}
 }
 
+// StageKnowledge returns a function that maps a stage to the
+// broker-facing StageKnowledge shape. Unknown stages return the zero
+// value (Enabled=false) so legacy stages without configuration remain
+// opted out.
+func (e *Engine) StageKnowledge(pc *PipelineConfig) func(protocol.Stage) broker.StageKnowledge {
+	return func(stage protocol.Stage) broker.StageKnowledge {
+		sc, ok := pc.Stages[stage]
+		if !ok {
+			return broker.StageKnowledge{}
+		}
+		// Defensive copy so a caller that mutates Types can't race
+		// the engine's internal state.
+		var types []string
+		if len(sc.Knowledge.Types) > 0 {
+			types = append([]string(nil), sc.Knowledge.Types...)
+		}
+		return broker.StageKnowledge{
+			Enabled: sc.Knowledge.Enabled,
+			Types:   types,
+			Limit:   sc.Knowledge.Limit,
+		}
+	}
+}
+
 // GateMode returns a function that maps a (stage, gateIndex) to the gate
 // mode. Returns empty string for ungated stages or an out-of-range index.
 func (e *Engine) GateMode(pc *PipelineConfig) func(protocol.Stage, int) string {
