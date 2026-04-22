@@ -178,3 +178,64 @@ func countDots(s string) int {
 	}
 	return n
 }
+
+// TestSetNarrow_DropsTicketIDFromCentre pins the LayoutNarrow rendering
+// behaviour: with SetNarrow(true), the centre section drops the ticket id
+// (which can be long and dominate the row) but keeps the stage progress
+// counter — the more time-sensitive piece in narrow layouts.
+func TestSetNarrow_DropsTicketIDFromCentre(t *testing.T) {
+	m := New().
+		SetWidth(80).
+		SetPipeline("ticket-with-very-long-id", "Refine", 1, 5).
+		SetNarrow(true)
+
+	got := visible(m)
+	assert.NotContains(t, got, "ticket-with-very-long-id",
+		"narrow mode must drop the ticket id from the centre section so it doesn't crowd the stage progress")
+	assert.Contains(t, got, "Refine (1/5)",
+		"narrow mode must keep the stage progress counter — that's the actionable piece")
+}
+
+// TestSetNarrow_DropsCoordinatorModelFromRight pins the right-section
+// abbreviation: the coordinator model name is suppressed in narrow mode
+// so the substrate health dots stay visible without forcing composeRow
+// into its drop-centre fallback.
+func TestSetNarrow_DropsCoordinatorModelFromRight(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "")
+	t.Setenv("LANG", "")
+
+	m := New().
+		SetWidth(80).
+		SetCoordinatorModel("gpt-4o-mini").
+		SetServices([]substrate.ServiceStatus{
+			{Name: "dolt", Healthy: true},
+			{Name: "nntp", Healthy: true},
+		}).
+		SetNarrow(true)
+
+	got := visible(m)
+	assert.NotContains(t, got, "gpt-4o-mini",
+		"narrow mode must drop the coordinator model name from the right section")
+	assert.Equal(t, 2, countDots(got),
+		"narrow mode must keep the substrate health dots — they're the time-sensitive piece on the right")
+}
+
+// TestSetNarrow_FalseRestoresFullRendering covers the toggle's symmetry —
+// flipping back to normal mode must restore both the ticket id in the
+// centre and the coordinator model on the right so a resize back to
+// LayoutFull doesn't leave the bar stuck in the abbreviated rendering.
+func TestSetNarrow_FalseRestoresFullRendering(t *testing.T) {
+	m := New().
+		SetWidth(120).
+		SetPipeline("ticket-42", "Refine", 1, 5).
+		SetCoordinatorModel("gpt-4o-mini").
+		SetNarrow(true).
+		SetNarrow(false)
+
+	got := visible(m)
+	assert.Contains(t, got, "ticket-42",
+		"flipping SetNarrow back to false must restore the ticket id in the centre section")
+	assert.Contains(t, got, "gpt-4o-mini",
+		"flipping SetNarrow back to false must restore the coordinator model on the right")
+}

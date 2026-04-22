@@ -42,6 +42,14 @@ type Model struct {
 	// Right section.
 	coordinatorModel string
 	services         []substrate.ServiceStatus
+
+	// narrow toggles abbreviated rendering for the LayoutNarrow tier.
+	// When true the centre section drops the ticket id (keeping just the
+	// stage progress) and the coordinator model is omitted from the right
+	// section so the row stays legible without truncation. Hints are
+	// abbreviated upstream by the root TUI so the bar itself stays a pure
+	// renderer of whatever hint strings it receives.
+	narrow bool
 }
 
 // New returns an empty status bar. The caller is expected to call SetWidth
@@ -90,6 +98,16 @@ func (m Model) SetServices(s []substrate.ServiceStatus) Model {
 	return m
 }
 
+// SetNarrow toggles narrow-mode rendering. When true the centre section
+// drops the ticket id (keeping just the stage progress) and the right
+// section drops the coordinator model name so the row stays legible
+// without forcing composeRow into its drop-centre fallback. Hints are
+// abbreviated upstream by the caller.
+func (m Model) SetNarrow(narrow bool) Model {
+	m.narrow = narrow
+	return m
+}
+
 // View renders the bar as a single row exactly m.width columns wide. Sections
 // are laid out left / centre / right; when the terminal is too narrow the
 // centre section is dropped first, then the right, leaving hints and health
@@ -120,12 +138,17 @@ func (m Model) renderHints() string {
 // renderPipeline returns the centre-section content. Shape depends on which
 // fields are populated: "ticket-42  Refine (1/5)" when running, just the
 // ticket id when no stage is active, and empty when nothing is running.
+//
+// Narrow mode drops the ticket id so a long id can't push the centre
+// section past the row width — the stage progress is the more time-
+// sensitive piece in narrow layouts, where the operator typically opens
+// /history if they need to recover the ticket id.
 func (m Model) renderPipeline() string {
 	if m.ticketID == "" && m.totalStages == 0 {
 		return ""
 	}
 	var b strings.Builder
-	if m.ticketID != "" {
+	if m.ticketID != "" && !m.narrow {
 		b.WriteString(m.ticketID)
 	}
 	if m.stageLabel != "" && m.totalStages > 0 {
@@ -154,9 +177,13 @@ func (m Model) renderPipeline() string {
 // renderRight returns the right-section content: coordinator model followed
 // by health dots. Each dot is styled individually (green/red) but shares the
 // bar background so the row reads as a single surface.
+//
+// Narrow mode drops the coordinator model name to keep the row short —
+// the substrate health dots stay because they're the most time-sensitive
+// piece on the right (a degraded dot is the operator's signal to act).
 func (m Model) renderRight() string {
 	var parts []string
-	if m.coordinatorModel != "" {
+	if m.coordinatorModel != "" && !m.narrow {
 		parts = append(parts, m.coordinatorModel)
 	}
 	if dots := m.renderHealthDots(); dots != "" {

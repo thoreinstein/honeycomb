@@ -2989,3 +2989,62 @@ func TestRecalcSizes_NarrowSinglePanel(t *testing.T) {
 	assert.Equal(t, FocusChat, m.focus,
 		"focus must snap back to chat when the pipeline column is suppressed")
 }
+
+// TestDeriveHints_AbbreviatesInNarrow pins the LayoutNarrow hint
+// abbreviation contract: at layoutMode == LayoutNarrow the hint list
+// uses glyph-style shorthand (⇥ for Tab, ^L for Ctrl+L, etc.) so the
+// status bar row doesn't get truncated by composeRow's drop-fallback.
+func TestDeriveHints_AbbreviatesInNarrow(t *testing.T) {
+	m := New()
+	m.layoutMode = LayoutNarrow
+
+	hints := m.deriveHints()
+	got := strings.Join(hints, " ")
+
+	assert.NotContains(t, got, "Ctrl+L",
+		"narrow hints must use ^L shorthand instead of Ctrl+L — the row can't fit the long form")
+	assert.Contains(t, got, "^L",
+		"narrow hints must surface Ctrl+L as ^L shorthand")
+	assert.Contains(t, got, "^C",
+		"narrow hints must surface Ctrl+C as ^C shorthand")
+	assert.NotContains(t, got, "Ctrl+C",
+		"narrow hints must drop the long Ctrl+C form")
+}
+
+// TestDeriveHints_FullFormInLayoutFull is the symmetric guard — the
+// long-form hints must remain in the wider tiers so the operator gets
+// the full keybinding spelt out when there's room. A regression that
+// always returned the abbreviated hints would degrade the experience
+// for every wide terminal.
+func TestDeriveHints_FullFormInLayoutFull(t *testing.T) {
+	m := New()
+	m.layoutMode = LayoutFull
+
+	hints := m.deriveHints()
+	got := strings.Join(hints, " ")
+
+	assert.Contains(t, got, "Ctrl+L: logs",
+		"LayoutFull hints must keep the long-form Ctrl+L: logs label")
+	assert.Contains(t, got, "Ctrl+C: quit",
+		"LayoutFull hints must keep the long-form Ctrl+C: quit label")
+}
+
+// TestDeriveHeaderBar_PushesNarrowFlag confirms the LayoutNarrow tier
+// drives the header bar's SetNarrow toggle so the centre mode label
+// drops via the tier-aware path rather than relying on width-based
+// fallback. We check the rendered output: narrow rendering hides
+// "Pipeline:" even though the row is wide enough to fit it (the
+// fallback would not).
+func TestDeriveHeaderBar_PushesNarrowFlag(t *testing.T) {
+	m := New().WithRepoInfo("honeycomb", "main")
+	m.layoutMode = LayoutNarrow
+	m.width = 79
+	m.height = 20
+	m.ready = true
+	m.pipeline = nil
+	m.focus = FocusPipeline // forces deriveMode to return "Pipeline"
+
+	view := ansi.Strip(m.deriveHeaderBar().View())
+	assert.NotContains(t, view, "Pipeline",
+		"deriveHeaderBar must push SetNarrow(true) when layoutMode == LayoutNarrow so the centre label drops even when the row could fit it")
+}

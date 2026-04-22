@@ -882,6 +882,11 @@ func (m *Model) recalcSizes() {
 	// (shouldn't happen here — overlay install paths blur chat — but we
 	// don't assume it) keeps its bright border.
 	dimmed := m.overlay != nil
+	// narrow is the LayoutNarrow tier — used by the pipeline sub-model to
+	// suppress the metadata header. Pushed via SetNarrow at every site
+	// that mutates m.pipeline so a future addition of a narrow render
+	// path can't get a stale flag.
+	narrow := m.layoutMode == LayoutNarrow
 
 	if !m.canSplit() {
 		// Pipeline hidden, missing, or terminal too narrow — chat owns the
@@ -891,7 +896,7 @@ func (m *Model) recalcSizes() {
 		// when the terminal is later widened.
 		m.focus = FocusChat
 		if m.pipeline != nil {
-			p := m.pipeline.SetFocus(false).SetDimmed(dimmed)
+			p := m.pipeline.SetFocus(false).SetDimmed(dimmed).SetNarrow(narrow)
 			m.pipeline = &p
 		}
 		m.events = m.events.SetFocus(false).SetDimmed(dimmed)
@@ -916,7 +921,7 @@ func (m *Model) recalcSizes() {
 			pipeH = 1
 		}
 		m.chat = m.chat.SetSize(m.width, chatH).SetFocus(m.focus == FocusChat).SetDimmed(dimmed)
-		p := m.pipeline.SetSize(m.width, pipeH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed)
+		p := m.pipeline.SetSize(m.width, pipeH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed).SetNarrow(narrow)
 		m.pipeline = &p
 		m.events = m.events.SetFocus(false).SetDimmed(dimmed)
 		return
@@ -934,7 +939,7 @@ func (m *Model) recalcSizes() {
 	// threshold on the back of the 1-row child floor.
 	if m.canSplitEvents(mainHeight) {
 		pipelineH, eventsH := m.eventsHeights(mainHeight)
-		p := m.pipeline.SetSize(pw, pipelineH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed)
+		p := m.pipeline.SetSize(pw, pipelineH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed).SetNarrow(narrow)
 		m.pipeline = &p
 		m.events = m.events.SetSize(pw, eventsH).SetFocus(m.focus == FocusEvents).SetDimmed(dimmed)
 	} else {
@@ -943,7 +948,7 @@ func (m *Model) recalcSizes() {
 		if m.focus == FocusEvents {
 			m.focus = FocusPipeline
 		}
-		p := m.pipeline.SetSize(pw, childH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed)
+		p := m.pipeline.SetSize(pw, childH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed).SetNarrow(narrow)
 		m.pipeline = &p
 		m.events = m.events.SetFocus(false).SetDimmed(dimmed)
 	}
@@ -2395,11 +2400,16 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 // (set once at startup) so it survives every render; the mode is derived
 // from focus/overlay state on every call so the bar always reflects the
 // current view without Update branches having to push it manually.
+//
+// SetNarrow is wired off the LayoutNarrow tier so the centre "Mode" label
+// drops automatically when the terminal can't justify the section's
+// pixels — branding + session take precedence at the tier boundary.
 func (m Model) deriveHeaderBar() headerbar.Model {
 	return m.headerbar.
 		SetWidth(m.width).
 		SetMode(m.deriveMode()).
-		SetSession(m.repoName, m.branchName)
+		SetSession(m.repoName, m.branchName).
+		SetNarrow(m.layoutMode == LayoutNarrow)
 }
 
 // deriveMode maps the current focus + overlay state to a human-readable
@@ -2461,7 +2471,8 @@ func (m Model) deriveStatusBar() statusbar.Model {
 	bar := m.statusbar.
 		SetWidth(m.width).
 		SetHints(m.deriveHints()).
-		SetCoordinatorModel(m.coordinatorModel)
+		SetCoordinatorModel(m.coordinatorModel).
+		SetNarrow(m.layoutMode == LayoutNarrow)
 
 	ticketID, stageLabel, stageIndex, total := m.derivePipelineProgress()
 	bar = bar.SetPipeline(ticketID, stageLabel, stageIndex, total)
@@ -2471,15 +2482,29 @@ func (m Model) deriveStatusBar() statusbar.Model {
 // deriveHints builds the keybinding-hint list for the current focus and
 // overlay state. Order matters — the hints render left-to-right and the user
 // should see the most contextually relevant shortcut first.
+//
+// In LayoutNarrow the hints are abbreviated to glyph-style shorthand
+// (e.g. "⇥ pipe" for "Tab: pipeline", "^L log" for "Ctrl+L: logs") so the
+// row stays legible without forcing the centre/right sections off the bar
+// via composeRow's drop-fallback. The labels stay decipherable because
+// the keybindings themselves don't change — only the surface text does.
 func (m Model) deriveHints() []string {
+	narrow := m.layoutMode == LayoutNarrow
+
 	// When an overlay is active, Esc is the only way back so it leads.
 	if m.overlay != nil {
+		if narrow {
+			return []string{"Esc close", "^C q"}
+		}
 		return []string{"Esc: close", "Ctrl+C: quit"}
 	}
 
 	// When awaiting action confirmation, surface the yes/no affordance so
 	// users don't lose track of what the coordinator proposed.
 	if m.pendingProposal != nil {
+		if narrow {
+			return []string{"yes ✓", "else ✗", "^C q"}
+		}
 		return []string{"yes: confirm", "anything else: cancel", "Ctrl+C: quit"}
 	}
 
@@ -2497,30 +2522,49 @@ func (m Model) deriveHints() []string {
 		eventsVisible := m.canSplitEvents(mainHeight)
 		switch m.focus {
 		case FocusChat:
-			hints = append(hints, "Tab: pipeline")
+			hints = append(hints, narrowOr(narrow, "⇥ pipe", "Tab: pipeline"))
 		case FocusPipeline:
 			if eventsVisible {
-				hints = append(hints, "Tab: events")
+				hints = append(hints, narrowOr(narrow, "⇥ ev", "Tab: events"))
 			} else {
-				hints = append(hints, "Tab: chat")
+				hints = append(hints, narrowOr(narrow, "⇥ chat", "Tab: chat"))
 			}
 			// a/r only fire through the pipeline sub-model's handler, so
 			// advertise the shortcut only when the pipeline panel is focused —
 			// otherwise the letters would look actionable while actually
 			// flowing into the chat textarea.
 			if m.pipeline != nil && m.pipeline.ManualGateActive() {
-				hints = append(hints, "a: approve", "r: reject")
+				hints = append(hints,
+					narrowOr(narrow, "a: approve", "a: approve"),
+					narrowOr(narrow, "r: reject", "r: reject"))
 			}
 		case FocusEvents:
-			hints = append(hints, "Tab: chat", "j/k: scroll")
+			hints = append(hints,
+				narrowOr(narrow, "⇥ chat", "Tab: chat"),
+				narrowOr(narrow, "j/k ↕", "j/k: scroll"))
 		}
 	}
-	hints = append(hints,
-		"Ctrl+L: logs",
-		"Ctrl+S: status",
-		"Ctrl+C: quit",
-	)
+	if narrow {
+		hints = append(hints, "^L log", "^S stat", "^C q")
+	} else {
+		hints = append(hints,
+			"Ctrl+L: logs",
+			"Ctrl+S: status",
+			"Ctrl+C: quit",
+		)
+	}
 	return hints
+}
+
+// narrowOr selects between a narrow-mode abbreviation and the full hint
+// text. Tiny helper so the per-hint branches in deriveHints read as a
+// straight ternary rather than burying the abbreviation/full split in a
+// nested if at every site.
+func narrowOr(narrow bool, narrowText, fullText string) string {
+	if narrow {
+		return narrowText
+	}
+	return fullText
 }
 
 // derivePipelineProgress extracts the centre-section fields from the active

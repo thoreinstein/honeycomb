@@ -42,6 +42,13 @@ type Model struct {
 	// Right section.
 	repo   string
 	branch string
+
+	// narrow forces the centre "Mode" section to drop even when the row
+	// would otherwise have room for it. The standard composeRow already
+	// drops the centre on widths it can't fit; narrow makes that decision
+	// width-independent for the LayoutNarrow tier where we want to
+	// prioritise branding + session over the mode label.
+	narrow bool
 }
 
 // New returns an empty header bar. The caller is expected to call SetWidth
@@ -75,6 +82,16 @@ func (m Model) SetSession(repo, branch string) Model {
 	return m
 }
 
+// SetNarrow toggles narrow-mode rendering. When true, the centre "Mode"
+// section is suppressed unconditionally so the LayoutNarrow tier favours
+// branding + session over the operational mode label. The right-side
+// session info still drops via the existing width-based fallback when
+// the row genuinely can't fit it.
+func (m Model) SetNarrow(narrow bool) Model {
+	m.narrow = narrow
+	return m
+}
+
 // View renders the bar as a single row exactly m.width columns wide. Sections
 // are laid out left / centre / right; when the terminal is too narrow the
 // mode section is dropped first, then the session info, leaving the branding
@@ -90,7 +107,13 @@ func (m Model) View() string {
 	// the row stays muted — composeRow applies the branding style to the
 	// literal label at render time.
 	brand := " " + brandLabel
+	// Narrow mode forces the centre section off regardless of width. We
+	// drop it before composeRow so the layout solver sees a two-section
+	// row rather than first trying (and failing) the three-section path.
 	center := m.mode
+	if m.narrow {
+		center = ""
+	}
 	right := m.renderSession()
 
 	return composeRow(brand, center, right, m.width)

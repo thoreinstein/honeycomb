@@ -1958,3 +1958,48 @@ func TestFindOrInsertStage_DerivesIterationFromHistory(t *testing.T) {
 	assert.Equal(t, 3, iter3.Iteration,
 		"third start of refine must land at Iteration=3 — one per prior non-pending entry")
 }
+
+// TestSetNarrow_HidesMetadataHeader pins the LayoutNarrow tier behaviour:
+// when SetNarrow(true) is called, the overview header drops the
+// "Pipeline: <ticket>" prefix so the limited inner width is dominated by
+// the stage list itself rather than metadata. The completion ratio stays
+// because it answers "are we done?" at a glance.
+func TestSetNarrow_HidesMetadataHeader(t *testing.T) {
+	style.Init()
+	m := testModel().SetSize(40, 20).SetNarrow(true)
+
+	view := stripANSI(m.View())
+
+	assert.NotContains(t, view, "Pipeline: ticket-1",
+		"narrow mode must drop the 'Pipeline: <ticket>' header so the limited inner width isn't dominated by metadata")
+	assert.NotContains(t, view, "ticket-1",
+		"narrow mode must hide the ticket id in the overview header")
+	assert.Contains(t, view, "stages done",
+		"narrow mode must keep the completion ratio — that's the actionable piece of header info")
+}
+
+// TestSetNarrow_FalseRestoresFullHeader covers the toggle's symmetry —
+// flipping back to normal mode must restore the "Pipeline: <ticket>"
+// prefix so a resize back to LayoutFull doesn't leave the overview stuck
+// in the narrow rendering.
+func TestSetNarrow_FalseRestoresFullHeader(t *testing.T) {
+	style.Init()
+	m := testModel().SetSize(80, 20).SetNarrow(true).SetNarrow(false)
+
+	view := stripANSI(m.View())
+	assert.Contains(t, view, "Pipeline: ticket-1",
+		"flipping SetNarrow back to false must restore the full overview header")
+}
+
+// TestNarrow_GetterReflectsSetter is the straightforward round-trip: the
+// SetNarrow setter and Narrow getter must agree so external callers (and
+// tests) can rely on the flag for assertions without reaching into the
+// rendered View.
+func TestNarrow_GetterReflectsSetter(t *testing.T) {
+	m := testModel()
+	assert.False(t, m.Narrow(), "default narrow flag must be false")
+	m = m.SetNarrow(true)
+	assert.True(t, m.Narrow(), "Narrow() must reflect SetNarrow(true)")
+	m = m.SetNarrow(false)
+	assert.False(t, m.Narrow(), "Narrow() must reflect SetNarrow(false)")
+}

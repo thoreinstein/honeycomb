@@ -166,8 +166,19 @@ func (m Model) renderOverview() string {
 		spinnerChar = brailleFrames[m.spinner]
 	}
 
+	// In narrow mode the header drops the ticket id so the limited
+	// inner width isn't dominated by metadata. The progress ratio stays
+	// because it's the most actionable single piece of header info — it
+	// answers "are we done?" at a glance. The "Pipeline:" prefix also
+	// drops because the panel border + stage list already self-identify.
+	var headerLine string
+	if m.narrow {
+		headerLine = " " + style.StagePendingStyle.Render(m.completionRatio())
+	} else {
+		headerLine = fmt.Sprintf(" Pipeline: %s  %s", m.ticketID, style.StagePendingStyle.Render(m.completionRatio()))
+	}
 	var lines []string
-	lines = append(lines, fmt.Sprintf(" Pipeline: %s  %s", m.ticketID, style.StagePendingStyle.Render(m.completionRatio())))
+	lines = append(lines, headerLine)
 	lines = append(lines, pipelineSeparator(innerWidth))
 
 	// Precompute iteration counts so the per-row label lookup is O(1).

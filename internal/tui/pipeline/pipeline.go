@@ -110,6 +110,12 @@ type Model struct {
 	renderer         *chat.Renderer // shared markdown renderer for detail content
 	focused          bool           // true when this panel has the outer keyboard focus
 	dimmed           bool           // true when an overlay is masking the workspace; trumps the "normal" (unfocused) border
+	// narrow flips the overview into a space-saving rendering: the
+	// "Pipeline: <ticket>  [N/M stages done]" header drops the ticket id
+	// and progress counter so a constrained terminal can still surface
+	// the stage list legibly. Toggled by the root TUI from the
+	// LayoutNarrow tier.
+	narrow bool
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -682,6 +688,21 @@ func (m Model) SetDimmed(dimmed bool) Model {
 // treatment. Exposed for tests that need to verify overlay transitions
 // without inspecting ANSI escape codes from View().
 func (m Model) Dimmed() bool { return m.dimmed }
+
+// SetNarrow toggles the narrow-mode overview rendering. When true, the
+// "Pipeline: <ticket>  [N/M stages done]" header collapses to just the
+// progress counter so a constrained terminal can prioritise the stage
+// list itself. Returns the updated model for call-site chaining
+// alongside SetFocus / SetSize / SetDimmed.
+func (m Model) SetNarrow(narrow bool) Model {
+	m.narrow = narrow
+	return m
+}
+
+// Narrow reports whether the panel is currently rendering with the
+// narrow header. Exposed for tests that need to verify the toggle without
+// inspecting ANSI escape codes from View().
+func (m Model) Narrow() bool { return m.narrow }
 
 // findOrInsertStage finds an existing pending stage for the given event or
 // inserts a new iteration if the stage has already run. Returns a pointer

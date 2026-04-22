@@ -181,3 +181,43 @@ func TestHeight_IsOne(t *testing.T) {
 func indexOf(haystack, needle string) int {
 	return strings.Index(haystack, needle)
 }
+
+// TestSetNarrow_DropsModeUnconditionally pins the LayoutNarrow rendering
+// behaviour: when SetNarrow(true) is called, the centre "Mode" label is
+// suppressed regardless of width, leaving only branding + session on the
+// row. The width-based fallback already drops mode on tight rows;
+// SetNarrow makes the same decision tier-driven so the narrow rendering
+// stays consistent across width shifts within the LayoutNarrow band.
+func TestSetNarrow_DropsModeUnconditionally(t *testing.T) {
+	m := New().
+		SetWidth(120).
+		SetMode("Pipeline: run-123").
+		SetSession("honeycomb", "main").
+		SetNarrow(true)
+
+	got := visible(m)
+
+	assert.NotContains(t, got, "Pipeline: run-123",
+		"narrow mode must drop the centre mode label even when the row is wide enough to fit it")
+	assert.Contains(t, got, "honeycomb",
+		"narrow mode must keep the branding")
+	assert.Contains(t, got, "main",
+		"narrow mode must keep the session info")
+}
+
+// TestSetNarrow_FalseRestoresModeRendering covers the toggle's symmetry —
+// flipping back to normal mode must restore the centre label so a resize
+// from LayoutNarrow back to LayoutFull doesn't leave the bar stuck in the
+// narrow rendering.
+func TestSetNarrow_FalseRestoresModeRendering(t *testing.T) {
+	m := New().
+		SetWidth(120).
+		SetMode("Pipeline: run-123").
+		SetSession("honeycomb", "main").
+		SetNarrow(true).
+		SetNarrow(false)
+
+	got := visible(m)
+	assert.Contains(t, got, "Pipeline: run-123",
+		"flipping SetNarrow back to false must restore the centre mode label")
+}
