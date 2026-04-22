@@ -511,39 +511,55 @@ type ghReviewComment struct {
 }
 
 // listReviewComments fetches inline review comments for a PR via the
-// GitHub REST API. `gh api --paginate` concatenates multi-page array
-// responses into a single valid JSON array, so one call handles PRs
-// with >30 review comments without our own pagination loop.
+// GitHub REST API. We use `gh api --paginate --slurp`: `--paginate`
+// alone emits each page as a separate JSON array concatenated back to
+// back (e.g. `[...][...]`), which is not valid JSON and silently
+// breaks on PRs with more than one page (>30 inline comments by
+// default). `--slurp` instead wraps every page in an outer array, so
+// the response shape is always `[[page1...], [page2...], ...]` and we
+// flatten it below.
 //
 // Returns an empty slice (not nil) when the PR has no inline review
 // comments so callers can iterate without a nil check.
 func (c *Client) listReviewComments(ctx context.Context, number int) ([]PRComment, error) {
 	path := fmt.Sprintf("repos/%s/pulls/%d/comments", c.repo, number)
-	out, err := c.runner(ctx, "gh", "api", path, "--paginate")
+	out, err := c.runner(ctx, "gh", "api", path, "--paginate", "--slurp")
 	if err != nil {
 		return nil, fmt.Errorf("list review comments pr %d: %w", number, err)
 	}
 	// Treat an empty response body as "no comments" rather than a
-	// parse error. gh normally emits `[]` for empty arrays but older
-	// shims and some mock setups return a bare newline.
+	// parse error. gh normally emits `[]` (or `[[]]` under --slurp) for
+	// empty arrays but older shims and some mock setups return a bare
+	// newline.
 	if len(bytes.TrimSpace(out)) == 0 {
 		return []PRComment{}, nil
 	}
-	var raw []ghReviewComment
-	if err := json.Unmarshal(out, &raw); err != nil {
+	// With --slurp the outer array holds one entry per page; each page
+	// is itself the JSON array the REST endpoint returns. Unmarshaling
+	// into [][]ghReviewComment handles single-page (`[[...]]`),
+	// multi-page (`[[...], [...]]`), and empty (`[]` or `[[]]`)
+	// responses uniformly, then we flatten into a flat comment slice.
+	var pages [][]ghReviewComment
+	if err := json.Unmarshal(out, &pages); err != nil {
 		return nil, fmt.Errorf("list review comments pr %d: parse: %w", number, err)
 	}
-	comments := make([]PRComment, 0, len(raw))
-	for _, r := range raw {
-		comments = append(comments, PRComment{
-			ID:        r.ID,
-			Author:    r.User.Login,
-			Body:      r.Body,
-			CreatedAt: r.CreatedAt,
-			Path:      r.Path,
-			Line:      r.Line,
-			InReplyTo: r.InReplyToID,
-		})
+	total := 0
+	for _, p := range pages {
+		total += len(p)
+	}
+	comments := make([]PRComment, 0, total)
+	for _, page := range pages {
+		for _, r := range page {
+			comments = append(comments, PRComment{
+				ID:        r.ID,
+				Author:    r.User.Login,
+				Body:      r.Body,
+				CreatedAt: r.CreatedAt,
+				Path:      r.Path,
+				Line:      r.Line,
+				InReplyTo: r.InReplyToID,
+			})
+		}
 	}
 	return comments, nil
 }

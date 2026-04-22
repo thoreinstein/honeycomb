@@ -13,9 +13,10 @@ import (
 
 // stubRunner returns a CommandRunner that returns the given output.
 // For `gh api repos/.../pulls/NUM/comments` (the inline review
-// comments call made from ViewPR) the stub returns an empty JSON
-// array so PR-view tests don't have to co-mock both calls; tests that
-// need inline review comments should use prViewRunner instead. Other
+// comments call made from ViewPR) the stub returns an empty
+// slurped-pagination response (`[]`, i.e. zero pages) so PR-view
+// tests don't have to co-mock both calls; tests that need inline
+// review comments should use prViewRunner instead. Other
 // `gh api ...` calls (e.g. rate_limit) pass through to the generic
 // output so unrelated tests aren't short-circuited.
 func stubRunner(output string) CommandRunner {
@@ -482,7 +483,7 @@ func TestViewPR_PassesCorrectArgs(t *testing.T) {
 	}, (*calls)[0])
 	assert.Equal(t, []string{
 		"gh", "api", "repos/theappiary/honeycomb/pulls/42/comments",
-		"--paginate",
+		"--paginate", "--slurp",
 	}, (*calls)[1])
 }
 
@@ -679,7 +680,10 @@ func TestViewPR_MergesInlineReviewComments(t *testing.T) {
 	// Two inline review comments: one top-level (no in_reply_to_id) and
 	// one reply. Replies are identified by a non-zero in_reply_to_id
 	// pointing at the parent comment's id.
-	reviewCommentsBody := `[
+	//
+	// `gh api --paginate --slurp` wraps each page in an outer array —
+	// one page here means `[[c1, c2]]`, not `[c1, c2]`.
+	reviewCommentsBody := `[[
 		{
 			"id": 500,
 			"user": {"login": "carol"},
@@ -697,7 +701,7 @@ func TestViewPR_MergesInlineReviewComments(t *testing.T) {
 			"in_reply_to_id": 500,
 			"created_at": "2026-04-22T09:25:00Z"
 		}
-	]`
+	]]`
 
 	c := NewClient("owner/repo", WithRunner(prViewRunner(prBody, reviewCommentsBody)))
 	pr, err := c.ViewPR(t.Context(), 42)
@@ -767,4 +771,69 @@ func TestViewPR_PropagatesReviewCommentsError(t *testing.T) {
 	_, err := c.ViewPR(t.Context(), 1)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gh api boom")
+}
+
+// TestViewPR_FlattensMultiPageReviewComments guards against the
+// pagination bug that `gh api --paginate` alone would introduce.
+// Without `--slurp`, multi-page responses come back as concatenated
+// JSON arrays (`[p1...][p2...]`) which is not valid JSON; with
+// `--slurp`, each page is wrapped in an outer array so the body is
+// `[[p1...], [p2...]]`. This test asserts both that the flag is
+// passed AND that the flattened output preserves page order.
+func TestViewPR_FlattensMultiPageReviewComments(t *testing.T) {
+	prBody := `{
+		"number":7,"state":"OPEN","title":"t","body":"","headRefName":"b",
+		"author":{"login":"a"},"url":"u","isDraft":false,
+		"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z",
+		"mergedAt":null,"closedAt":null,"comments":[],"reviews":[]
+	}`
+	// Three pages' worth of inline comments slurped into a single
+	// outer array. The pagination boundary is invisible once flattened
+	// — consumers should just see four PRComments in page order.
+	multiPageBody := `[
+		[
+			{"id": 1, "user": {"login": "u1"}, "body": "p1c1", "path": "a.go", "line": 1, "created_at": "2026-04-22T09:01:00Z"},
+			{"id": 2, "user": {"login": "u2"}, "body": "p1c2", "path": "a.go", "line": 2, "created_at": "2026-04-22T09:02:00Z"}
+		],
+		[
+			{"id": 3, "user": {"login": "u3"}, "body": "p2c1", "path": "b.go", "line": 1, "created_at": "2026-04-22T09:03:00Z"}
+		],
+		[
+			{"id": 4, "user": {"login": "u4"}, "body": "p3c1", "path": "c.go", "line": 1, "in_reply_to_id": 1, "created_at": "2026-04-22T09:04:00Z"}
+		]
+	]`
+
+	var reviewArgs []string
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if isReviewCommentsAPICall(args) {
+			reviewArgs = append([]string(nil), args...)
+			return []byte(multiPageBody), nil
+		}
+		return []byte(prBody), nil
+	}
+	c := NewClient("owner/repo", WithRunner(runner))
+	pr, err := c.ViewPR(t.Context(), 7)
+	require.NoError(t, err)
+
+	// Must pass --slurp so multi-page responses form a valid JSON
+	// array; without it, gh emits concatenated arrays that
+	// json.Unmarshal rejects. Also verify --paginate is still there.
+	assert.Contains(t, reviewArgs, "--paginate",
+		"gh api call must use --paginate to walk every page")
+	assert.Contains(t, reviewArgs, "--slurp",
+		"gh api call must use --slurp so multi-page output is a single valid JSON array")
+
+	require.Len(t, pr.Comments, 4, "all four inline comments across three pages should be merged")
+
+	// Order should match the page / item order in the slurped response.
+	assert.Equal(t, int64(1), pr.Comments[0].ID)
+	assert.Equal(t, int64(2), pr.Comments[1].ID)
+	assert.Equal(t, int64(3), pr.Comments[2].ID)
+	assert.Equal(t, int64(4), pr.Comments[3].ID)
+
+	// Spot-check a field from a later page to prove it wasn't
+	// silently dropped by the old single-array parser.
+	assert.Equal(t, "b.go", pr.Comments[2].Path)
+	assert.Equal(t, int64(1), pr.Comments[3].InReplyTo,
+		"reply metadata must survive flattening across pages")
 }
