@@ -28,7 +28,7 @@ import (
 // without wiring a real listener, and so the overlay package doesn't
 // have to import a concrete client type into its public surface.
 type DiagnosticNNTPClient interface {
-	Group(name string) error
+	Group(name string) (count, first, last int, err error)
 	ArticleByID(messageID string) (string, error)
 	XHDR(header, rangeSpec string) ([]nntp.XHDREntry, error)
 	Close() error
@@ -807,7 +807,7 @@ func enrichEntryFromNNTP(ctx context.Context, client DiagnosticNNTPClient, ticke
 	}
 
 	group := protocol.VerboseNewsgroup(art.Repo, entry.Stage.Stage)
-	if err := client.Group(group); err != nil {
+	if _, _, _, err := client.Group(group); err != nil {
 		// Leafnode returns 411 when the group is absent — older runs
 		// with verbose disabled simply have no group. Info-log so the
 		// operator can see the discovery attempt in the log overlay.

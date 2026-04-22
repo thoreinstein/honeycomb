@@ -59,16 +59,40 @@ func NewClient(conn net.Conn) (*Client, error) {
 	return c, nil
 }
 
-// Group selects a newsgroup. The server response must start with "211".
-func (c *Client) Group(name string) error {
+// Group selects a newsgroup and returns the article range metadata
+// advertised by the server. The server response must start with "211"
+// and follow the RFC 3977 form "211 <count> <first> <last> <name>".
+// Missing or malformed numeric fields are reported as an error rather
+// than silently zeroed so callers (e.g. the knowledge fetcher) can trust
+// the returned high-water mark when they walk backwards from `last`.
+func (c *Client) Group(name string) (count, first, last int, err error) {
 	resp, err := c.command("GROUP %s", name)
 	if err != nil {
-		return fmt.Errorf("nntp GROUP %s: %w", name, err)
+		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: %w", name, err)
 	}
 	if !strings.HasPrefix(resp, "211") {
-		return fmt.Errorf("nntp GROUP %s: unexpected response: %q", name, resp)
+		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: unexpected response: %q", name, resp)
 	}
-	return nil
+	// Fields: "211 <count> <first> <last> <name>". Servers are permitted
+	// to append trailing text; we only parse the first four tokens after
+	// the status code.
+	fields := strings.Fields(resp)
+	if len(fields) < 4 {
+		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: malformed response: %q", name, resp)
+	}
+	count, err = strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: parse count: %w", name, err)
+	}
+	first, err = strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: parse first: %w", name, err)
+	}
+	last, err = strconv.Atoi(fields[3])
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: parse last: %w", name, err)
+	}
+	return count, first, last, nil
 }
 
 // ArticleByID retrieves an article by Message-ID.

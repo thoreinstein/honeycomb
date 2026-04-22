@@ -97,8 +97,78 @@ func TestGroup(t *testing.T) {
 	c, err := NewClient(conn)
 	require.NoError(t, err)
 
-	err = c.Group("honeycomb.test.pipeline.refine")
+	count, first, last, err := c.Group("honeycomb.test.pipeline.refine")
 	assert.NoError(t, err)
+	assert.Equal(t, 1, count)
+	assert.Equal(t, 1, first)
+	assert.Equal(t, 1, last)
+
+	_ = c.Close()
+	<-errCh
+}
+
+// TestGroup_ParsesNonTrivialRange verifies that Group returns the
+// high-water mark advertised by the server. The knowledge fetcher walks
+// backwards from `last`, so a zeroed or mis-parsed value would silently
+// read nothing and make every fetch appear empty.
+func TestGroup_ParsesNonTrivialRange(t *testing.T) {
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		line, err := readLineFrom(rw)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(line, "GROUP ") {
+			return fmt.Errorf("expected GROUP command, got: %q", line)
+		}
+		if err := sendLine(rw, "211 42 7 100 "+strings.TrimPrefix(line, "GROUP ")); err != nil {
+			return err
+		}
+		_, _ = readLineFrom(rw)
+		return sendLine(rw, "205 bye")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	count, first, last, err := c.Group("honeycomb.test.knowledge")
+	require.NoError(t, err)
+	assert.Equal(t, 42, count)
+	assert.Equal(t, 7, first)
+	assert.Equal(t, 100, last)
+
+	_ = c.Close()
+	<-errCh
+}
+
+// TestGroup_MalformedResponse verifies Group surfaces a parse error
+// rather than silently returning zero values when the server's 211 line
+// is missing numeric fields. Downstream callers would otherwise walk a
+// zero-length range and read nothing.
+func TestGroup_MalformedResponse(t *testing.T) {
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		if _, err := readLineFrom(rw); err != nil {
+			return err
+		}
+		// Malformed: missing last/name fields.
+		if err := sendLine(rw, "211 1 1"); err != nil {
+			return err
+		}
+		_, _ = readLineFrom(rw)
+		return sendLine(rw, "205 bye")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	_, _, _, err = c.Group("honeycomb.test.knowledge")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "malformed")
 
 	_ = c.Close()
 	<-errCh

@@ -32,9 +32,9 @@ type stubNNTPClient struct {
 	calls       []string                    // accumulating call log for assertions
 }
 
-func (s *stubNNTPClient) Group(name string) error {
+func (s *stubNNTPClient) Group(name string) (int, int, int, error) {
 	s.calls = append(s.calls, "Group("+name+")")
-	return s.groupErr
+	return 0, 0, 0, s.groupErr
 }
 
 func (s *stubNNTPClient) ArticleByID(messageID string) (string, error) {

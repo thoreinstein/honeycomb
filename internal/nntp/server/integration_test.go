@@ -32,7 +32,8 @@ func TestIntegration_ClientRoundTrip(t *testing.T) {
 
 	require.NoError(t, c.Post(article))
 
-	require.NoError(t, c.Group(group))
+	_, _, _, err = c.Group(group)
+	require.NoError(t, err)
 
 	got, err := c.ArticleByID(msgID)
 	require.NoError(t, err)
@@ -70,7 +71,8 @@ func TestIntegration_CrossPostClientRoundTrip(t *testing.T) {
 	require.NoError(t, c.Post(article))
 
 	for _, g := range []string{groupA, groupB} {
-		require.NoError(t, c.Group(g))
+		_, _, _, err := c.Group(g)
+		require.NoErrorf(t, err, "Group(%s)", g)
 		got, err := c.ArticleByID(msgID)
 		require.NoErrorf(t, err, "ArticleByID in %s", g)
 		assert.Containsf(t, got, "cross body", "%s should carry the body", g)
@@ -222,7 +224,8 @@ func TestIntegration_CrossPostReindexAfterRestart(t *testing.T) {
 	t.Cleanup(func() { _ = c2.Close() })
 
 	for _, g := range []string{groupA, groupB} {
-		require.NoError(t, c2.Group(g))
+		_, _, _, err := c2.Group(g)
+		require.NoErrorf(t, err, "Group(%s)", g)
 		got, err := c2.ArticleByID(msgID)
 		require.NoErrorf(t, err, "ArticleByID in %s after restart", g)
 		assert.Containsf(t, got, "cross persist", "%s should carry the body", g)

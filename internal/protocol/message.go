@@ -57,6 +57,23 @@ const HeaderFeedback = "X-Honeycomb-Feedback"
 const HeaderEndpoint = "X-Honeycomb-Endpoint"
 const HeaderVerbose = "X-Honeycomb-Verbose"
 
+// HeaderKnowledgeType tags a compound-knowledge article with one of the
+// KnowledgeType* values. The compound stage emits this header so the
+// broker's knowledge fetcher can filter recent articles by type without
+// having to parse the body. Articles that predate the header still carry
+// the classification in their Subject (e.g. "Pattern: ..."); callers that
+// care about backward compatibility should fall back to the subject prefix.
+const HeaderKnowledgeType = "X-Honeycomb-Knowledge-Type"
+
+// Canonical values for HeaderKnowledgeType. Kept as strings (not a typed
+// alias) because the compound prompt emits them verbatim and downstream
+// filters compare case-insensitively.
+const (
+	KnowledgeTypePattern            = "Pattern"
+	KnowledgeTypeTrap               = "Trap"
+	KnowledgeTypeArchitecturalTruth = "ArchitecturalTruth"
+)
+
 // MessageIDDomain is the domain used for locally-generated NNTP Message-IDs.
 const MessageIDDomain = "honeycomb.local"
 
@@ -85,6 +102,12 @@ type Article struct {
 	Branch     string   // worktree branch for the run, when applicable
 	Feedback   string   // message-ID of feedback article (backward routing only)
 	Verbose    bool     // optionally persist full agent stdout/stderr as a separate article (assignment articles only)
+
+	// KnowledgeType classifies compound-knowledge articles as
+	// Pattern / Trap / ArchitecturalTruth so downstream filters (e.g. the
+	// broker's knowledge fetcher) can select articles by type without
+	// parsing the body. Optional and only emitted when non-empty.
+	KnowledgeType string
 
 	// Standard RFC 5322 threading headers. Optional; emitted only when set.
 	// Threading via these headers gives NNTP readers (and any downstream

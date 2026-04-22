@@ -98,6 +98,9 @@ func FormatArticle(a Article) (string, error) {
 	if a.Verbose {
 		writeHeader(&b, HeaderVerbose, "true")
 	}
+	if strings.TrimSpace(a.KnowledgeType) != "" {
+		writeHeader(&b, HeaderKnowledgeType, a.KnowledgeType)
+	}
 	writeHeader(&b, HeaderRepo, a.Repo)
 
 	// Blank line separates headers from body.
@@ -215,28 +218,29 @@ func ParseArticle(raw string) (Article, error) {
 	}
 
 	return Article{
-		From:       h("From"),
-		Newsgroups: h("Newsgroups"),
-		Subject:    h("Subject"),
-		MessageID:  h("Message-ID"),
-		Date:       h("Date"),
-		InReplyTo:  h("In-Reply-To"),
-		References: h("References"),
-		Stage:      validStages[h(HeaderStage)],
-		RunID:      h(HeaderRun),
-		TicketID:   h(HeaderTicket),
-		Status:     validStatuses[h(HeaderStatus)],
-		Parent:     h(HeaderParent),
-		Repo:       h(HeaderRepo),
-		Categories: categories,
-		Prompt:     h(HeaderPrompt),
-		ResultID:   h(HeaderResultID),
-		Runner:     h(HeaderRunner),
-		Model:      h(HeaderModel),
-		Endpoint:   h(HeaderEndpoint),
-		Branch:     h(HeaderBranch),
-		Feedback:   h(HeaderFeedback),
-		Verbose:    h(HeaderVerbose) == "true",
+		From:          h("From"),
+		Newsgroups:    h("Newsgroups"),
+		Subject:       h("Subject"),
+		MessageID:     h("Message-ID"),
+		Date:          h("Date"),
+		InReplyTo:     h("In-Reply-To"),
+		References:    h("References"),
+		Stage:         validStages[h(HeaderStage)],
+		RunID:         h(HeaderRun),
+		TicketID:      h(HeaderTicket),
+		Status:        validStatuses[h(HeaderStatus)],
+		Parent:        h(HeaderParent),
+		Repo:          h(HeaderRepo),
+		Categories:    categories,
+		Prompt:        h(HeaderPrompt),
+		ResultID:      h(HeaderResultID),
+		Runner:        h(HeaderRunner),
+		Model:         h(HeaderModel),
+		Endpoint:      h(HeaderEndpoint),
+		Branch:        h(HeaderBranch),
+		Feedback:      h(HeaderFeedback),
+		Verbose:       h(HeaderVerbose) == "true",
+		KnowledgeType: h(HeaderKnowledgeType),
 		// Reverse CRLF canonicalization so callers get clean LF markdown.
 		Body: strings.ReplaceAll(body, "\r\n", "\n"),
 	}, nil

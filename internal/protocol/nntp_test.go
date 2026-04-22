@@ -854,6 +854,66 @@ func TestParseArticle_CategoriesHeader_LowercasesTokens(t *testing.T) {
 	assert.Equal(t, []string{"verdict_inconsistent", "dimensions_missing", "superficial_review"}, parsed.Categories)
 }
 
+// TestFormatParseArticle_KnowledgeTypeHeader verifies that compound-
+// knowledge articles round-trip the X-Honeycomb-Knowledge-Type header.
+// The broker's knowledge fetcher filters on this header, so any drift
+// between format and parse (casing, trimming, or omission) would silently
+// break type-filtered reads.
+func TestFormatParseArticle_KnowledgeTypeHeader(t *testing.T) {
+	for _, kt := range []string{KnowledgeTypePattern, KnowledgeTypeTrap, KnowledgeTypeArchitecturalTruth} {
+		t.Run(kt, func(t *testing.T) {
+			a := Article{
+				From:          "compound@honeycomb.local",
+				Newsgroups:    "honeycomb.myapp.knowledge",
+				Subject:       kt + ": Example",
+				MessageID:     "<knowledge-" + kt + "@honeycomb.local>",
+				Date:          "Wed, 26 Mar 2026 14:30:00 -0500",
+				Stage:         StageCompound,
+				RunID:         "run-a1b2",
+				TicketID:      "hc-8vk",
+				Status:        StatusComplete,
+				Repo:          "myapp",
+				KnowledgeType: kt,
+				Body:          "knowledge body",
+			}
+			formatted, err := FormatArticle(a)
+			require.NoError(t, err)
+			assert.Contains(t, formatted, "X-Honeycomb-Knowledge-Type: "+kt+"\r\n")
+
+			parsed, err := ParseArticle(formatted)
+			require.NoError(t, err)
+			assert.Equal(t, kt, parsed.KnowledgeType)
+		})
+	}
+}
+
+// TestFormatArticle_KnowledgeTypeOmittedWhenEmpty pins the backward-compat
+// behaviour: articles with no KnowledgeType must not emit the header, so
+// existing stored knowledge articles continue to parse correctly and any
+// non-knowledge article round-trips unchanged.
+func TestFormatArticle_KnowledgeTypeOmittedWhenEmpty(t *testing.T) {
+	a := Article{
+		From:       "refine@honeycomb.local",
+		Newsgroups: "honeycomb.myapp.pipeline.refine",
+		Subject:    "[run-a1b2] hc-8vk — refine complete",
+		MessageID:  "<no-knowledge-type@honeycomb.local>",
+		Date:       "Wed, 26 Mar 2026 14:30:00 -0500",
+		Stage:      StageRefine,
+		RunID:      "run-a1b2",
+		TicketID:   "hc-8vk",
+		Status:     StatusComplete,
+		Repo:       "myapp",
+		Body:       "refine body",
+	}
+	formatted, err := FormatArticle(a)
+	require.NoError(t, err)
+	assert.NotContains(t, formatted, "X-Honeycomb-Knowledge-Type")
+
+	parsed, err := ParseArticle(formatted)
+	require.NoError(t, err)
+	assert.Empty(t, parsed.KnowledgeType)
+}
+
 func TestFormatArticle_SanitizesHeaders(t *testing.T) {
 
 	a := Article{
