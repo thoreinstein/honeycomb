@@ -20,9 +20,14 @@ import (
 
 // fakeGitClient records Push invocations for assertions.
 type fakeGitClient struct {
-	mu      sync.Mutex
-	calls   []fakeGitPushCall
-	pushErr error
+	mu sync.Mutex
+	// calls captures every invocation in order.
+	calls []fakeGitPushCall
+	// pushErr is returned when pushHook is nil. pushHook, when set,
+	// takes the per-call context and returns whatever error it wants —
+	// used by the timeout test to block until the deadline fires.
+	pushErr  error
+	pushHook func(ctx context.Context) error
 }
 
 type fakeGitPushCall struct {
@@ -33,9 +38,14 @@ type fakeGitPushCall struct {
 
 func (f *fakeGitClient) Push(ctx context.Context, branch, remote string, setUpstream bool) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeGitPushCall{Branch: branch, Remote: remote, SetUpstream: setUpstream})
-	return f.pushErr
+	hook := f.pushHook
+	err := f.pushErr
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx)
+	}
+	return err
 }
 
 // fakeGithubClient records ListPRs / CreatePR invocations and returns
@@ -378,8 +388,9 @@ func TestPRAutoOpener_PushFailureEmitsCreationFailed(t *testing.T) {
 	e := waitForEvent(t, events)
 	assert.Equal(t, EventPRCreationFailed, e.Type)
 	assert.Equal(t, "run-push-fail", e.TaskID)
-	assert.Contains(t, e.PRURL, "push")
-	assert.Contains(t, e.PRURL, "auth failed")
+	assert.Contains(t, e.PRFailureReason, "push")
+	assert.Contains(t, e.PRFailureReason, "auth failed")
+	assert.Empty(t, e.PRURL, "PRURL must stay empty on failures — reason belongs in PRFailureReason")
 
 	assert.Empty(t, gh.createCalls, "create must not run when push fails")
 }
@@ -396,8 +407,10 @@ func TestPRAutoOpener_CreateFailureEmitsCreationFailed(t *testing.T) {
 	e := waitForEvent(t, events)
 	assert.Equal(t, EventPRCreationFailed, e.Type)
 	assert.Equal(t, "run-create-fail", e.TaskID)
-	assert.Contains(t, e.PRURL, "create")
-	assert.Contains(t, e.PRURL, "already merged")
+	assert.Contains(t, e.PRFailureReason, "create")
+	assert.Contains(t, e.PRFailureReason, "already merged",
+		"underlying gh error must surface in the failure reason so operators can diagnose")
+	assert.Empty(t, e.PRURL, "PRURL must stay empty on failures")
 }
 
 func TestPRAutoOpener_ListPRsErrorFallsThroughToCreate(t *testing.T) {
@@ -653,4 +666,42 @@ func TestBuildPRContent_ReviewExcerptTruncatesOnRuneBoundary(t *testing.T) {
 		"PR body must be valid UTF-8 after review truncation")
 	assert.Contains(t, body, "## Review", "review section must still be present")
 	assert.Contains(t, body, "…", "truncated review must carry the ellipsis marker")
+}
+
+// TestPRAutoOpener_PushTimeoutFails pins the Copilot nit on
+// per-operation timeouts. The auto-opener's Run ctx has no deadline
+// (pipeline wiring uses context.WithoutCancel), so without the
+// per-call timeout a hung `git push` would block the event loop
+// indefinitely. With the timeout in place, a push that hangs past
+// the budget returns ctx.DeadlineExceeded and the opener emits
+// EventPRCreationFailed rather than blocking.
+//
+// The test patches prAutoPushTimeout to 50ms so the regression
+// manifests in well under test-timeout budget.
+func TestPRAutoOpener_PushTimeoutFails(t *testing.T) {
+	originalTimeout := prAutoPushTimeout
+	prAutoPushTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { prAutoPushTimeout = originalTimeout })
+
+	opener, observer, _, _, git, _, events := setup(t)
+	// Block until the per-call context times out, then return whatever
+	// ctx.Err() is (DeadlineExceeded). The opener wraps this into
+	// "push: <err>" in PRFailureReason.
+	git.pushHook = func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent("run-hang", "hc-hang")
+
+	e := waitForEvent(t, events)
+	assert.Equal(t, EventPRCreationFailed, e.Type,
+		"a hung push must surface as EventPRCreationFailed, not block the event loop")
+	assert.Contains(t, e.PRFailureReason, "push",
+		"failure reason must name the operation that timed out")
+	assert.Contains(t, e.PRFailureReason, "deadline exceeded",
+		"failure reason must include the underlying timeout error")
 }

@@ -632,9 +632,29 @@ func (c *Client) CreatePR(ctx context.Context, req CreatePRRequest) (CreatePRRes
 // parseCreatePROutput extracts the canonical PR URL and number from the
 // stdout of `gh pr create`. gh prints one URL per line (and sometimes a
 // preamble line before it), so we scan every line and keep the LAST
-// github.com/.../pull/<N> match — preamble and remote URLs (if any) are
-// discarded. Returns an error when no pull URL is found; the caller
-// wraps it so the operator sees the unparseable stdout in the log.
+// line that contains a `/pull/<N>` segment — preamble and remote URLs
+// (if any) are discarded. Returns an error when no pull URL is found;
+// the caller wraps it so the operator sees the unparseable stdout.
+//
+// Matching rules, documented to match the implementation (not the
+// other way round):
+//   - The host portion is not validated — any scheme/host that
+//     contains "/pull/<N>" is accepted. This is by design: GitHub
+//     Enterprise and mirror hosts produce the same path structure as
+//     github.com, and narrowing to a literal "github.com" substring
+//     would break on those.
+//   - Trailing path segments and fragments after "/pull/<N>" are
+//     tolerated ("/pull/42/files", "/pull/42#issuecomment-...") —
+//     IndexAny on "/?#" trims the first boundary so the integer
+//     parse sees just the number. In practice gh prints a bare URL
+//     with no trailing segments, but accepting the richer form costs
+//     nothing and future-proofs against gh output changes.
+//   - "/pull/<N>" at the end of the line with no trailing punctuation
+//     also parses cleanly (the empty tail hits strconv.Atoi).
+//   - Any line that doesn't yield a positive integer for <N> is
+//     skipped; the LAST valid match wins, so a preamble "Creating
+//     pull request for branch → https://.../pull/42" picks 42 and
+//     discards anything earlier on the same line.
 func parseCreatePROutput(out []byte) (string, int, error) {
 	var lastURL string
 	var lastNum int
@@ -643,15 +663,11 @@ func parseCreatePROutput(out []byte) (string, int, error) {
 		if candidate == "" {
 			continue
 		}
-		// Only lines that look like a PR URL are considered. An exact
-		// "/pull/<digits>" segment at the tail is the unambiguous form
-		// gh emits for the PR it just created.
 		idx := strings.LastIndex(candidate, "/pull/")
 		if idx < 0 {
 			continue
 		}
 		tail := candidate[idx+len("/pull/"):]
-		// Strip any trailing path/fragment (e.g. "42#issuecomment-...").
 		if cut := strings.IndexAny(tail, "/?#"); cut >= 0 {
 			tail = tail[:cut]
 		}

@@ -107,7 +107,14 @@ type BrokerEvent struct {
 	PRCheckName       string
 	PRCheckConclusion string
 	PRCheckDetailsURL string
-	Timestamp         time.Time
+	// PRFailureReason populates on EventPRCreationFailed with a
+	// short human-readable diagnostic (e.g. "push: auth failed",
+	// "create: gh exit 1: already merged"). Kept separate from
+	// PRURL so observers can treat PRURL as an actual URL on every
+	// event without sniffing for "http" prefixes to disambiguate
+	// failure reasons. Empty on every non-failure event.
+	PRFailureReason string
+	Timestamp       time.Time
 }
 
 // Observer receives BrokerEvent notifications via a buffered channel.

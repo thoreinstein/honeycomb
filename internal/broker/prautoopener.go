@@ -14,6 +14,30 @@ import (
 	"github.com/theappiary/honeycomb/internal/ticket/github"
 )
 
+// Per-operation timeouts for the external `gh` and `git` calls the
+// auto-opener issues. The opener runs on a context without a deadline
+// (pipeline wiring uses context.WithoutCancel so the goroutine outlives
+// setup), so without explicit ceilings a hung invocation would block
+// the event loop indefinitely and delay handling of subsequent
+// compound-completion events. The values favour "fail fast, emit
+// EventPRCreationFailed" over "wait for a wedged network call":
+//
+//   - ListPRs is a single `gh pr list` round-trip; 30s is already
+//     generous for the GitHub API.
+//   - Push includes network transfer — a fresh feature-branch push is
+//     a handful of objects, 60s clears any reasonable repo.
+//   - CreatePR is another single `gh pr create` round-trip; matches
+//     ListPRs.
+//
+// Exposed as vars (not consts) so tests can patch to very small
+// values without waiting real seconds for the timeout to fire. Not
+// part of the public API — intentionally lowercase.
+var (
+	prAutoListTimeout   = 30 * time.Second
+	prAutoPushTimeout   = 60 * time.Second
+	prAutoCreateTimeout = 30 * time.Second
+)
+
 // PRAutoOpenerGitClient is the narrow git contract PRAutoOpener needs
 // from worktree.Manager. Defined here (consumer-side) so tests can
 // inject a fake without depending on the real worktree package.
@@ -241,7 +265,13 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 	// prior compound run opened one, or a human did), don't open
 	// another. List returns both open and closed PRs — matching on
 	// the head branch alone is the correct filter.
-	existing, err := p.gh.ListPRs(ctx, branch)
+	//
+	// Each external call runs on its own bounded context so a wedged
+	// gh/git invocation can't stall the event loop. Failure paths
+	// emit EventPRCreationFailed so operators see the diagnostic.
+	listCtx, cancelList := context.WithTimeout(ctx, prAutoListTimeout)
+	existing, err := p.gh.ListPRs(listCtx, branch)
+	cancelList()
 	if err != nil {
 		// Log at WARN but continue: a transient ListPRs failure should
 		// not skip PR creation. The worst case is a duplicate PR,
@@ -269,19 +299,24 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 	title, body := buildPRContent(e.TicketID, p.ticketURLPrefix, branch, implBody, reviewBody)
 
 	// Push first. If push fails, the PR can't open regardless.
-	if err := p.git.Push(ctx, branch, p.remote, true); err != nil {
+	pushCtx, cancelPush := context.WithTimeout(ctx, prAutoPushTimeout)
+	pushErr := p.git.Push(pushCtx, branch, p.remote, true)
+	cancelPush()
+	if pushErr != nil {
 		logger.ErrorContext(ctx, "pr auto-opener: push failed",
-			"branch", branch, "remote", p.remote, hclog.KeyError, err)
-		p.emitFailure(ctx, e, branch, fmt.Sprintf("push: %v", err))
+			"branch", branch, "remote", p.remote, hclog.KeyError, pushErr)
+		p.emitFailure(ctx, e, branch, fmt.Sprintf("push: %v", pushErr))
 		return
 	}
 
-	result, err := p.gh.CreatePR(ctx, github.CreatePRRequest{
+	createCtx, cancelCreate := context.WithTimeout(ctx, prAutoCreateTimeout)
+	result, err := p.gh.CreatePR(createCtx, github.CreatePRRequest{
 		Title: title,
 		Body:  body,
 		Head:  branch,
 		Base:  p.base,
 	})
+	cancelCreate()
 	if err != nil {
 		logger.ErrorContext(ctx, "pr auto-opener: create pr failed",
 			"branch", branch, hclog.KeyError, err)
@@ -357,21 +392,19 @@ func (p *PRAutoOpener) emitSuccess(_ context.Context, e BrokerEvent, _ string, u
 }
 
 // emitFailure fires an EventPRCreationFailed carrying the branch (when
-// known) and a short reason in PRURL as a degenerate payload — there
-// is no dedicated reason field on BrokerEvent and stuffing the message
-// into an unused field is better than silently emitting a blank event.
-// Observers that care about reasons can read PRURL on
-// EventPRCreationFailed; every other event type leaves PRURL empty on
-// failures, so there's no collision.
+// known) and the diagnostic message in PRFailureReason. PRURL is left
+// empty so downstream observers can continue to treat it as an actual
+// URL across every event type without sniffing for "http" prefixes to
+// disambiguate failure reasons from real deep-links.
 func (p *PRAutoOpener) emitFailure(_ context.Context, e BrokerEvent, _ string, reason string) {
 	p.emit(BrokerEvent{
-		Type:      EventPRCreationFailed,
-		TaskID:    e.TaskID,
-		TicketID:  e.TicketID,
-		State:     e.State,
-		Stage:     e.Stage,
-		PRURL:     reason, // carries the failure reason; see doc-comment
-		Timestamp: time.Now(),
+		Type:            EventPRCreationFailed,
+		TaskID:          e.TaskID,
+		TicketID:        e.TicketID,
+		State:           e.State,
+		Stage:           e.Stage,
+		PRFailureReason: reason,
+		Timestamp:       time.Now(),
 	})
 }
 
