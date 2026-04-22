@@ -5,11 +5,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/ticket/github"
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
@@ -210,22 +210,16 @@ func TestBuildPRAutoOpener_NilWtMgr_Disabled(t *testing.T) {
 	assert.Empty(t, repo)
 }
 
-// TestPRAutoOpenerGuards_SatisfiedByConcreteTypes is a smoke test that
-// runs the compile-time interface satisfaction assertions at runtime
-// too. If a future refactor removes Push from *worktree.Manager or
-// CreatePR from *github.Client, the build already breaks — but having
-// a runtime test ensures the `var _ ...` guards aren't silently
-// deleted by an IDE or pre-commit hook.
+// TestPRAutoOpenerGuards_SatisfiedByConcreteTypes pins the interface
+// contracts the PRAutoOpener consumes. Each assignment is a runtime
+// interface-satisfaction check — a future refactor that removes Push
+// from *worktree.Manager or CreatePR from *github.Client would fail
+// to compile this test, reinforcing the `var _ ...` compile-time
+// guards in pipeline.go so a tooling edit that stripped those
+// wouldn't silently land.
 func TestPRAutoOpenerGuards_SatisfiedByConcreteTypes(t *testing.T) {
 	var _ broker.PRAutoOpenerGitClient = worktree.NewManager(t.TempDir())
-	// NotPanics wraps the assertion so a future ABI break on the github
-	// client surface fails this test instead of crashing the package.
-	require.NotPanics(t, func() {
-		// The compile-time var _ in pipeline.go guards *github.Client;
-		// here we just assert the interface type is constructable.
-		var client broker.PRAutoOpenerGithubClient
-		_ = client
-	})
+	var _ broker.PRAutoOpenerGithubClient = github.NewClient("owner/repo")
 }
 
 // nonNoopStore is a minimal non-Noop broker.RunStore so the

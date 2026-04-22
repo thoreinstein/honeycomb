@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
@@ -205,6 +206,12 @@ func (p *PRAutoOpener) shouldHandle(e BrokerEvent) bool {
 func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, e.TaskID, hclog.KeyTicketID, e.TicketID)
 
+	// Mark the run as in-flight up front so a concurrent re-emission of
+	// the same completion event (plausible with multiple observers or a
+	// burst of route-back retries that land compound twice) can't race
+	// us into a duplicate push/PR-create. `success` below leaves the
+	// entry in place; the deferred cleanup clears it on any failure so
+	// a future event can retry.
 	p.mu.Lock()
 	if p.opened[e.TaskID] {
 		p.mu.Unlock()
@@ -213,6 +220,16 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 	}
 	p.opened[e.TaskID] = true
 	p.mu.Unlock()
+
+	success := false
+	defer func() {
+		if success {
+			return
+		}
+		p.mu.Lock()
+		delete(p.opened, e.TaskID)
+		p.mu.Unlock()
+	}()
 
 	branch := branchForRun(e.TaskID)
 	if branch == "" {
@@ -240,6 +257,7 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 		logger.InfoContext(ctx, "pr auto-opener: pr already exists, re-emitting",
 			"pr_number", pr.Number, "pr_url", pr.URL)
 		p.emitSuccess(ctx, e, branch, pr.URL, pr.Number)
+		success = true
 		return
 	}
 
@@ -274,6 +292,7 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 	logger.InfoContext(ctx, "pr auto-opener: pr opened",
 		"pr_number", result.Number, "pr_url", result.URL)
 	p.emitSuccess(ctx, e, branch, result.URL, result.Number)
+	success = true
 }
 
 // fetchStageBody returns the most recent successful stage article's
@@ -408,9 +427,15 @@ func buildPRContent(ticketID, ticketURLPrefix, branch, implBody, reviewBody stri
 		// Cap the review excerpt so enormous review articles don't
 		// dump 50 KB of markdown into every PR body. 2 KB is enough
 		// for a summary + verdict and keeps the PR readable.
-		excerpt := trimmedReview
-		if len(excerpt) > 2048 {
-			excerpt = excerpt[:2048] + "\n…\n"
+		//
+		// Truncation runs on the rune boundary — slicing by byte index
+		// could cut mid-rune and produce invalid UTF-8 in the PR body
+		// when review markdown contains non-ASCII (e.g. the "…" glyph
+		// in prior Copilot reviews, code fences with Unicode comments,
+		// author names with diacritics).
+		excerpt := truncateUTF8(trimmedReview, 2048)
+		if excerpt != trimmedReview {
+			excerpt += "\n…\n"
 		}
 		sb.WriteString(excerpt)
 		sb.WriteString("\n\n")
@@ -430,8 +455,15 @@ func buildPRContent(ticketID, ticketURLPrefix, branch, implBody, reviewBody stri
 
 // deriveTitle builds a PR title from the ticket and implement body.
 // Preference order: first non-header, non-empty line of implBody, then
-// "honeycomb: <ticketID>". Trims to 72 chars to fit the commit-message
+// "honeycomb: <ticketID>". Trims to 72 runes to fit the commit-message
 // subject line convention GitHub renders.
+//
+// Truncation runs on the rune boundary — slicing by byte index could
+// cut mid-rune when the summary line contains non-ASCII (emoji from a
+// conventional-commit prefix, diacritics in a ticket title, the "→"
+// glyph some implement reports use). A malformed byte in a PR title
+// shows up as a replacement character in both `gh pr view` output and
+// GitHub's UI.
 func deriveTitle(ticketID, implBody string) string {
 	const maxLen = 72
 	if line := firstProseLine(implBody); line != "" {
@@ -440,8 +472,9 @@ func deriveTitle(ticketID, implBody string) string {
 			prefix = ticketID + ": "
 		}
 		title := prefix + line
-		if len(title) > maxLen {
-			title = title[:maxLen-1] + "…"
+		runes := []rune(title)
+		if len(runes) > maxLen {
+			title = string(runes[:maxLen-1]) + "…"
 		}
 		return title
 	}
@@ -449,6 +482,27 @@ func deriveTitle(ticketID, implBody string) string {
 		return "honeycomb: " + ticketID
 	}
 	return "honeycomb: auto-opened pipeline run"
+}
+
+// truncateUTF8 returns s clipped to at most maxBytes bytes, aligned to
+// the rune boundary just below that cap so the result stays valid
+// UTF-8. Short inputs round-trip unchanged; multi-byte runes that would
+// straddle the cap are dropped entirely rather than cut mid-sequence.
+// Used as a small helper so byte-budget call sites (the 2 KB review
+// excerpt in particular) don't have to repeat the rune-walk.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	// utf8.RuneStart on s[i] is true only at the first byte of a rune;
+	// walk backwards from the byte cap until we hit one, then slice
+	// there. In the worst case (a 4-byte rune straddling the cap) we
+	// drop at most 3 bytes of the input.
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
 }
 
 // firstProseLine returns the first non-empty, non-header, non-bullet

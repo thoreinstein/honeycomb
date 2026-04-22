@@ -227,10 +227,13 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	if opener, observer, openerDesc := buildPRAutoOpener(ctx, cfg, store, fetcher, wtMgr, b.Emit, repo); opener != nil {
 		b = b.WithObserver(observer)
 
-		// Derive a background context (not the setup ctx) so a caller-
-		// provided timeout on ctx doesn't cut the goroutine short; the
-		// Cleanup closure handles shutdown explicitly.
-		openerCtx, cancel := context.WithCancel(context.Background())
+		// Derive a context that keeps the setup ctx's values (most
+		// importantly the logger attached via hclog.NewContext) but
+		// ignores its cancellation — a caller-provided timeout on
+		// the setup ctx must not cut the goroutine short. The
+		// Cleanup closure handles shutdown explicitly via the
+		// cancel returned below.
+		openerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		prAutoCancel = cancel
 		prAutoDone = make(chan struct{})
 		go func() {

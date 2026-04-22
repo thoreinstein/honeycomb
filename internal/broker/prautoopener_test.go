@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -547,4 +548,109 @@ Other content.
 func TestFirstProseLine_SkipsHeadingsAndBullets(t *testing.T) {
 	md := "# Title\n\n## Subtitle\n\n- bullet\n* bullet 2\n| a | b |\n\nFirst real line.\nSecond.\n"
 	assert.Equal(t, "First real line.", firstProseLine(md))
+}
+
+// TestPRAutoOpener_RetriesAfterTransientFailure pins the Copilot nit
+// on dedup: the pre-fix code marked the runID as processed BEFORE
+// attempting push/create, so a transient failure (push auth blip, gh
+// rate-limit) would prevent any future retry within the process
+// lifetime. Fix: mark up front for concurrent-call protection, but
+// clear the entry on any failure path via deferred cleanup. A second
+// completion event for the same run then re-runs through the full
+// flow and can recover.
+func TestPRAutoOpener_RetriesAfterTransientFailure(t *testing.T) {
+	opener, observer, _, _, git, gh, events := setup(t)
+	git.pushErr = errors.New("transient auth failure")
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	// First completion: push fails, opener emits EventPRCreationFailed
+	// and clears the dedup entry so retries are possible.
+	observer.ch <- compoundEvent("run-retry", "hc-retry")
+	e := waitForEvent(t, events)
+	require.Equal(t, EventPRCreationFailed, e.Type, "first attempt must emit failure")
+	require.Len(t, git.calls, 1, "first attempt must call push once")
+
+	// Simulate the transient failure clearing.
+	git.pushErr = nil
+
+	// Second completion for the same run: must retry rather than
+	// short-circuit on the dedup entry. The pre-fix code left the
+	// run in opened[] after failure, so this second event would have
+	// been silently skipped.
+	observer.ch <- compoundEvent("run-retry", "hc-retry")
+	e = waitForEvent(t, events)
+	assert.Equal(t, EventPROpened, e.Type,
+		"retry after transient failure must produce EventPROpened, not be silently skipped")
+	assert.Equal(t, 2, len(git.calls),
+		"retry must call push a second time")
+	assert.Equal(t, 1, len(gh.createCalls),
+		"retry must call CreatePR (only fires on the successful attempt)")
+}
+
+// TestPRAutoOpener_SuccessBlocksDuplicate confirms the complement of the
+// retry case: once a run has successfully opened (or re-emitted for an
+// existing PR), the dedup entry stays in place so a re-emitted event
+// doesn't trigger another push/create round-trip. This is the
+// TestPRAutoOpener_SkipsDuplicateRunID contract, preserved under the
+// "clear on failure" refactor.
+func TestPRAutoOpener_SuccessBlocksDuplicate(t *testing.T) {
+	opener, observer, _, _, git, gh, events := setup(t)
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent("run-dup-success", "hc-1")
+	e := waitForEvent(t, events)
+	require.Equal(t, EventPROpened, e.Type)
+
+	// Second completion for a run that ALREADY succeeded must be
+	// silently skipped — the dedup entry is sticky on success.
+	observer.ch <- compoundEvent("run-dup-success", "hc-1")
+	select {
+	case ev := <-events:
+		t.Fatalf("expected no second event on successful-dup, got %v", ev.Type)
+	case <-time.After(250 * time.Millisecond):
+	}
+	assert.Len(t, git.calls, 1, "successful run must not push a second time on duplicate event")
+	assert.Len(t, gh.createCalls, 1, "successful run must not create a second time on duplicate event")
+}
+
+// TestDeriveTitle_TruncatesOnRuneBoundary pins the UTF-8 safety nit on
+// the title truncation: a byte-level slice at maxLen-1 could cut mid-
+// rune when the summary line contains multi-byte characters (emoji,
+// diacritics, conventional-commit prefixes with → arrows). The fix
+// slices on the rune boundary and preserves the "…" suffix.
+func TestDeriveTitle_TruncatesOnRuneBoundary(t *testing.T) {
+	// Prefix that guarantees the total exceeds the 72-rune budget
+	// AND that the boundary lands mid-rune under byte-slice math.
+	// "好" is 3 bytes, "é" is 2 bytes — mixing them makes any byte
+	// cut likely to fail utf8.Valid.
+	line := strings.Repeat("好é", 50) // 100 runes, 250 bytes
+	title := deriveTitle("hc-123", line)
+
+	require.True(t, utf8.ValidString(title),
+		"truncated title must be valid UTF-8; got %q", title)
+	assert.LessOrEqual(t, utf8.RuneCountInString(title), 72,
+		"title must stay within the 72-rune budget")
+	assert.True(t, strings.HasSuffix(title, "…"),
+		"truncated title must end with an ellipsis marker")
+}
+
+// TestBuildPRContent_ReviewExcerptTruncatesOnRuneBoundary pins the
+// same UTF-8 safety property for the review-body excerpt. A large
+// review with non-ASCII content must yield a PR body whose excerpt
+// section is valid UTF-8 regardless of where the 2 KB byte cap lands.
+func TestBuildPRContent_ReviewExcerptTruncatesOnRuneBoundary(t *testing.T) {
+	// ~3 KB of 3-byte runes forces the truncation to land mid-rune
+	// under the pre-fix byte slice. After the fix, truncateUTF8
+	// drops straddling runes entirely.
+	review := strings.Repeat("漢", 1000) // 1000 runes, 3000 bytes
+
+	_, body := buildPRContent("hc-1", "", "honeycomb/run-x", "Summary text\n", review)
+
+	require.True(t, utf8.ValidString(body),
+		"PR body must be valid UTF-8 after review truncation")
+	assert.Contains(t, body, "## Review", "review section must still be present")
+	assert.Contains(t, body, "…", "truncated review must carry the ellipsis marker")
 }
