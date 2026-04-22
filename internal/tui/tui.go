@@ -167,16 +167,72 @@ const (
 	FocusEvents
 )
 
+// LayoutMode classifies the terminal width into a tier of supported layouts.
+// The TUI renders different combinations of panels per mode so the experience
+// degrades gracefully on narrower screens rather than producing unreadable
+// output. Centralising the tier as an enum lets View(), recalcSizes(), and
+// the headerbar / statusbar / pipeline sub-models all branch on the same
+// piece of state instead of each re-deriving width thresholds.
+type LayoutMode int
+
+const (
+	// LayoutMinimal is reserved for terminals too narrow to render any
+	// meaningful UI. The TUI shows a centred "too narrow" hint until the
+	// operator widens the window.
+	LayoutMinimal LayoutMode = iota
+	// LayoutNarrow renders a single focused panel (chat by default). The
+	// pipeline can be toggled via the existing pipeVisible flag, but the
+	// two never sit on screen at once.
+	LayoutNarrow
+	// LayoutCompact renders chat and pipeline stacked vertically so both
+	// panels remain visible without crushing either to a single column.
+	LayoutCompact
+	// LayoutFull renders chat and pipeline side-by-side — the historical
+	// horizontal split.
+	LayoutFull
+)
+
+// Layout-mode width thresholds. Each mode applies when m.width >= the
+// corresponding value and below the next tier. The thresholds are picked to
+// match common terminal sizes: 100 cols is a comfortable code window, 80 is
+// the historical "standard" terminal, 60 is the floor for legible chat
+// without aggressive truncation.
+const (
+	minWidthFull    = 100
+	minWidthCompact = 80
+	minWidthNarrow  = 60
+)
+
+// calculateLayoutMode returns the active LayoutMode for the supplied width.
+// Centralised so the boundary semantics live in one place — a future tweak to
+// the thresholds picks up automatically in every call site.
+func calculateLayoutMode(width int) LayoutMode {
+	switch {
+	case width >= minWidthFull:
+		return LayoutFull
+	case width >= minWidthCompact:
+		return LayoutCompact
+	case width >= minWidthNarrow:
+		return LayoutNarrow
+	default:
+		return LayoutMinimal
+	}
+}
+
 // Model is the root TUI model. It owns the chat sub-model and an optional
 // pipeline viewer panel, managing terminal dimensions and keyboard focus.
 type Model struct {
-	chat              chat.Model
-	pipeline          *pipeline.Model // pipeline state, retained even when dismissed
-	events            events.Model    // append-only broker events log
-	pipeVisible       bool            // true if the pipeline panel is shown in View
-	focus             Focus
-	width             int
-	height            int
+	chat        chat.Model
+	pipeline    *pipeline.Model // pipeline state, retained even when dismissed
+	events      events.Model    // append-only broker events log
+	pipeVisible bool            // true if the pipeline panel is shown in View
+	focus       Focus
+	width       int
+	height      int
+	// layoutMode tracks the active LayoutMode tier. Recomputed by
+	// recalcSizes from the current width so View() can branch on a single
+	// piece of state instead of re-deriving width thresholds inline.
+	layoutMode        LayoutMode
 	ready             bool
 	overlay           any                          // nil, *overlay.LogsModel, or *overlay.StatusModel
 	ring              *log.RingHandler             // for log capture (may be nil in tests)
@@ -705,6 +761,12 @@ func eventsHeights(mainHeight int) (pipelineH, eventsH int) {
 // instance, assumes an inner height of at least 1 — but that sizing is
 // internal state only; it does not put rows on screen at degenerate heights.
 func (m *Model) recalcSizes() {
+	// Refresh the layout mode first so any downstream sizing or rendering
+	// branches see a tier consistent with the current width. Cheap (an enum
+	// lookup) and harmless to recompute on every call, so we do it
+	// unconditionally rather than guarding on width changes.
+	m.layoutMode = calculateLayoutMode(m.width)
+
 	mainHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
 	if mainHeight < 0 {
 		mainHeight = 0
@@ -2403,7 +2465,85 @@ func (m Model) derivePipelineProgress() (ticketID, stageLabel string, stageIndex
 // header is dropped first — the status bar carries the substrate health
 // the operator needs most, and pinning either bar beyond the terminal
 // height would cause the alt screen to scroll.
+// minimalNoticeText returns the body of the LayoutMinimal "too narrow" notice.
+// Two lines: a headline and a hint pointing at the threshold the operator
+// needs to clear (minWidthNarrow). Centralised so both the renderer and the
+// tests reference the same strings.
+func minimalNoticeText() (headline, hint string) {
+	return "Terminal too narrow", fmt.Sprintf("(need ≥ %d cols)", minWidthNarrow)
+}
+
+// viewMinimal renders the LayoutMinimal placeholder view: a centred "Terminal
+// too narrow" hint with no chat, pipeline, header, status bar, or overlays.
+// Each line is centred horizontally; the block is centred vertically. Lines
+// that don't fit the current width are truncated rather than wrapped so the
+// notice still reads as a single coherent message even on a 5-column window.
+//
+// Returns AltScreen=true so this state composes with the rest of the runtime
+// (Init/Update/View all share the alt buffer) — without it the terminal would
+// flip back to the primary buffer the moment the window shrinks below
+// minWidthNarrow, eating any scrollback the operator was about to inspect.
+func (m Model) viewMinimal() tea.View {
+	v := tea.NewView("")
+	v.AltScreen = true
+
+	if m.width <= 0 || m.height <= 0 {
+		return v
+	}
+
+	headline, hint := minimalNoticeText()
+
+	// Build one or two centred lines depending on whether the hint also
+	// fits horizontally. We always include the headline (truncated if
+	// necessary) so the user sees *some* explanation; the hint is a
+	// convenience that drops first when space is tight.
+	render := func(text string) string {
+		if ansi.StringWidth(text) > m.width {
+			return ansi.Truncate(text, m.width, "")
+		}
+		pad := (m.width - ansi.StringWidth(text)) / 2
+		return strings.Repeat(" ", pad) + text
+	}
+
+	notice := []string{render(headline)}
+	if m.height >= 2 {
+		notice = append(notice, render(hint))
+	}
+
+	// Pad above and below so the block sits in the vertical centre.
+	topPad := (m.height - len(notice)) / 2
+	if topPad < 0 {
+		topPad = 0
+	}
+	lines := make([]string, 0, m.height)
+	for i := 0; i < topPad; i++ {
+		lines = append(lines, "")
+	}
+	lines = append(lines, notice...)
+	for len(lines) < m.height {
+		lines = append(lines, "")
+	}
+	if len(lines) > m.height {
+		lines = lines[:m.height]
+	}
+
+	v = tea.NewView(strings.Join(lines, "\n"))
+	v.AltScreen = true
+	return v
+}
+
 func (m Model) View() tea.View {
+	// LayoutMinimal: the terminal is too narrow for the regular workspace
+	// to render anything meaningful. Skip the chat / pipeline / overlay /
+	// toast composition entirely and render a centred "too narrow" hint so
+	// the operator sees a single actionable message instead of a stack of
+	// crushed panels. The header / status bars are skipped too — at this
+	// width even one line of substrate dots would visually dominate the
+	// hint, undercutting the "resize me" cue.
+	if m.layoutMode == LayoutMinimal {
+		return m.viewMinimal()
+	}
+
 	headerH := m.headerbar.Height()
 	statusH := m.statusbar.Height()
 	showHeader := m.height >= headerH+statusH+1

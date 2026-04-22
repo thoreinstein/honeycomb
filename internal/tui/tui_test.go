@@ -2684,3 +2684,120 @@ func TestApproveWithRationaleCmd_MissingIDsFailFast(t *testing.T) {
 	require.Error(t, msg.(ToolResultMsg).Err)
 	assert.Contains(t, msg.(ToolResultMsg).Err.Error(), "stage result message-id")
 }
+
+// TestCalculateLayoutMode_Boundaries pins the LayoutMode tier transitions at
+// the boundary widths defined in the responsive-layout plan. The mapping is:
+//
+//	width <  60 → LayoutMinimal
+//	60 ≤  w < 80 → LayoutNarrow
+//	80 ≤  w < 100 → LayoutCompact
+//	w ≥ 100 → LayoutFull
+//
+// Tier semantics drive every downstream layout decision (vertical vs.
+// horizontal stack, narrow component pruning, "too narrow" overlay), so a
+// drift of even one column at a boundary cascades into the wrong panel
+// chrome being rendered. Asserting at the inclusive lower bound and the
+// exclusive upper bound (boundary - 1) of every tier prevents off-by-one
+// regressions in the threshold constants.
+func TestCalculateLayoutMode_Boundaries(t *testing.T) {
+	tests := []struct {
+		width int
+		want  LayoutMode
+	}{
+		{0, LayoutMinimal},
+		{minWidthNarrow - 1, LayoutMinimal},
+		{minWidthNarrow, LayoutNarrow},
+		{minWidthCompact - 1, LayoutNarrow},
+		{minWidthCompact, LayoutCompact},
+		{minWidthFull - 1, LayoutCompact},
+		{minWidthFull, LayoutFull},
+		{500, LayoutFull},
+	}
+	for _, tt := range tests {
+		t.Run("width="+strconv.Itoa(tt.width), func(t *testing.T) {
+			assert.Equal(t, tt.want, calculateLayoutMode(tt.width),
+				"calculateLayoutMode must return the expected tier — boundary semantics are wired into View() and recalcSizes() and a drift here cascades into the wrong panel chrome")
+		})
+	}
+}
+
+// TestRecalcSizes_StoresLayoutMode confirms that resizing the terminal
+// updates m.layoutMode. The View() short-circuit for LayoutMinimal — and
+// every other layout-mode-aware branch we add — depends on this field
+// being kept in sync; without it the TUI would keep rendering the original
+// layout after a resize that crossed a tier boundary.
+func TestRecalcSizes_StoresLayoutMode(t *testing.T) {
+	tests := []struct {
+		width int
+		want  LayoutMode
+	}{
+		{50, LayoutMinimal},
+		{70, LayoutNarrow},
+		{90, LayoutCompact},
+		{120, LayoutFull},
+	}
+	for _, tt := range tests {
+		t.Run("width="+strconv.Itoa(tt.width), func(t *testing.T) {
+			m := New()
+			next, _ := m.Update(tea.WindowSizeMsg{Width: tt.width, Height: 30})
+			m = asModel(t, next)
+			assert.Equal(t, tt.want, m.layoutMode,
+				"recalcSizes must refresh m.layoutMode from the updated width — downstream View branches depend on it")
+		})
+	}
+}
+
+// TestView_MinimalRendersTooNarrowNotice covers the visible side of the
+// LayoutMinimal short-circuit: at widths below minWidthNarrow View() must
+// render the "Terminal too narrow" notice and skip the regular workspace
+// (chat, pipeline, header, status). Without this branch the chat textarea
+// would render into a 1-column panel that's effectively unusable.
+func TestView_MinimalRendersTooNarrowNotice(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+	m = asModel(t, updated)
+	require.Equal(t, LayoutMinimal, m.layoutMode,
+		"precondition: width 40 must classify as LayoutMinimal")
+
+	view := ansi.Strip(m.View().Content)
+	headline, hint := minimalNoticeText()
+	assert.Contains(t, view, headline,
+		"LayoutMinimal must render the 'too narrow' headline so the operator sees a single actionable message")
+	assert.Contains(t, view, hint,
+		"LayoutMinimal must include the resize hint pointing at the minWidthNarrow threshold")
+	// The header bar's "honeycomb" branding must be absent — a dropped
+	// header is the visible signal that the regular layout is suppressed.
+	assert.NotContains(t, view, "honeycomb",
+		"LayoutMinimal must skip the header bar so the notice isn't visually competing with branding chrome")
+}
+
+// TestView_MinimalSpansExactTerminalHeight is the geometry counterpart of
+// the existing status-bar height test: the minimal notice still has to
+// occupy exactly m.height rows so the alt-screen buffer doesn't leave
+// junk from a previous frame and so a subsequent resize back into
+// LayoutNarrow renders cleanly without scrollback.
+func TestView_MinimalSpansExactTerminalHeight(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 30, Height: 12})
+	m = asModel(t, updated)
+
+	assert.Equal(t, 12, renderedLines(m),
+		"LayoutMinimal view must fill the configured terminal height to keep the alt buffer clean across resizes")
+}
+
+// TestView_MinimalToleratesTinyWidth covers the degenerate tail of the
+// width spectrum. At width < len(headline) the renderer must truncate
+// rather than wrap or panic, so the notice still occupies a single row
+// even on absurdly narrow windows.
+func TestView_MinimalToleratesTinyWidth(t *testing.T) {
+	m := New()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 5, Height: 4})
+	m = asModel(t, updated)
+
+	view := m.View().Content
+	lines := strings.Split(view, "\n")
+	for i, line := range lines {
+		assert.LessOrEqual(t, ansi.StringWidth(line), 5,
+			"LayoutMinimal line %d must not exceed configured width — overrun would push the alt buffer to scroll", i)
+	}
+}
