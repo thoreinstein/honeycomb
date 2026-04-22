@@ -313,6 +313,40 @@ func TestIsTerminalState(t *testing.T) {
 	assert.False(t, isTerminalState(task.StateQueued))
 }
 
+type fakeGithubRateLimit struct {
+	rl  github.RateLimit
+	err error
+}
+
+func (f *fakeGithubRateLimit) RateLimit(_ context.Context) (github.RateLimit, error) {
+	return f.rl, f.err
+}
+
+func TestPRRateLimitProbeAdapter_ProjectsFields(t *testing.T) {
+	resetAt := time.Date(2026, 4, 22, 12, 0, 0, 0, time.UTC)
+	a := NewPRRateLimitProbeAdapter(&fakeGithubRateLimit{
+		rl: github.RateLimit{
+			Resource:  "core",
+			Limit:     5000,
+			Remaining: 4321,
+			ResetAt:   resetAt,
+		},
+	})
+	got, err := a.RateLimit(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "core", got.Resource)
+	assert.Equal(t, 5000, got.Limit)
+	assert.Equal(t, 4321, got.Remaining)
+	assert.True(t, resetAt.Equal(got.ResetAt))
+}
+
+func TestPRRateLimitProbeAdapter_PropagatesError(t *testing.T) {
+	a := NewPRRateLimitProbeAdapter(&fakeGithubRateLimit{err: errors.New("forbidden")})
+	_, err := a.RateLimit(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "forbidden")
+}
+
 func TestPollerEventTypeToBroker_UnknownReturnsEmpty(t *testing.T) {
 	// Regression guard: an unknown poller event type should round-trip
 	// as empty string so observers can detect drift rather than

@@ -225,3 +225,48 @@ func isTerminalState(s task.State) bool {
 		return false
 	}
 }
+
+// githubRateLimiter is the narrow contract the broker needs from
+// github.RateLimitProbe. Mirrors the broker.PRRateLimitProbe interface
+// but keyed on github.RateLimit so the adapter below is a one-line
+// shim with no field translation logic. Defining the contract here
+// (consumer-side) means a future probe implementation in another
+// package satisfies it without circular imports.
+type githubRateLimiter interface {
+	RateLimit(ctx context.Context) (github.RateLimit, error)
+}
+
+// PRRateLimitProbeAdapter bridges a github.RateLimitProbe (which
+// returns github.RateLimit) to the broker's PRRateLimitProbe contract
+// (which returns broker.PRRateLimit). The mapping is a direct copy of
+// matching fields; we keep the two types separate so the broker
+// package never has to import the github package directly.
+type PRRateLimitProbeAdapter struct {
+	probe githubRateLimiter
+}
+
+// NewPRRateLimitProbeAdapter wraps a github.RateLimitProbe so it
+// satisfies broker.PRRateLimitProbe. Production callers pass
+// github.NewRateLimitProbe(); tests can pass a fake that satisfies
+// the same interface.
+func NewPRRateLimitProbeAdapter(probe githubRateLimiter) *PRRateLimitProbeAdapter {
+	return &PRRateLimitProbeAdapter{probe: probe}
+}
+
+// RateLimit delegates to the wrapped probe and translates the
+// github.RateLimit value into the broker's PRRateLimit shape.
+func (a *PRRateLimitProbeAdapter) RateLimit(ctx context.Context) (PRRateLimit, error) {
+	if a.probe == nil {
+		return PRRateLimit{}, errors.New("prratelimit adapter: probe is nil")
+	}
+	rl, err := a.probe.RateLimit(ctx)
+	if err != nil {
+		return PRRateLimit{}, err
+	}
+	return PRRateLimit{
+		Resource:  rl.Resource,
+		Limit:     rl.Limit,
+		Remaining: rl.Remaining,
+		ResetAt:   rl.ResetAt,
+	}, nil
+}
