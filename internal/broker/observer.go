@@ -71,6 +71,23 @@ type BrokerEvent struct {
 	PRURL       string
 	PRCommentID int64
 	PRReviewID  int64
+	// PRCommentPath, PRCommentLine, PRCommentInReplyTo populate on
+	// EventPRCommented when the underlying comment is an inline review
+	// comment anchored to a file diff. PRCommentPath is the file path;
+	// PRCommentLine is the 1-indexed head-sha line number; and
+	// PRCommentInReplyTo is the parent comment ID (zero for a top-
+	// level, thread-starting comment). All three are zero-valued for
+	// issue-style comments, so observers can filter on
+	// "PRCommentPath != ''" to route inline comments to a file-aware
+	// handler.
+	PRCommentPath      string
+	PRCommentLine      int
+	PRCommentInReplyTo int64
+	// PRReviewState carries the gh review state (APPROVED,
+	// CHANGES_REQUESTED, COMMENTED, DISMISSED) on EventPRReviewed so
+	// observers can gate routing on a review's verdict without
+	// re-fetching the PR. Empty on every non-review event.
+	PRReviewState string
 	// PRMergeCommitOID is populated on EventPRMerged with the SHA gh
 	// reported in the PR's `mergeCommit` field. Empty on every other
 	// event so observers can distinguish "no merge yet" from "merged

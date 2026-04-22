@@ -14,8 +14,8 @@ import (
 // future callers substitute a direct GitHub API client without
 // reshaping the poller.
 type PRClient interface {
-	ListPRs(ctx context.Context, branch string) ([]PR, error)
-	ViewPR(ctx context.Context, number int) (PR, error)
+	ListPRs(ctx context.Context, branch string) ([]PRSnapshot, error)
+	ViewPR(ctx context.Context, number int) (PRSnapshot, error)
 }
 
 // RunSnapshot is the per-run state the Poller needs for each tick:
@@ -150,7 +150,7 @@ type PollerEvent struct {
 	RunID    string
 	PRNumber int
 	State    PRState
-	PR       PR
+	PR       PRSnapshot
 	// CommentID / ReviewID populate the corresponding event types;
 	// zero for non-activity transitions.
 	CommentID      int64
@@ -310,7 +310,7 @@ func (p *Poller) pollRun(ctx context.Context, run RunSnapshot) error {
 // state, emits one event per detected transition / new activity, and
 // returns the updated PRPersistedState to persist. Must be called only
 // from pollRun so the emit-then-save ordering is preserved.
-func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PR) PRPersistedState {
+func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PRSnapshot) PRPersistedState {
 	now := p.now()
 	prior := run.LastObservedPR
 
@@ -522,7 +522,7 @@ func sortedNames(set map[string]struct{}) []string {
 // set, the poller must descend into ViewPR and diffAndEmit regardless of
 // updatedAt, because gh's PR updatedAt does not move for status-check
 // conclusion transitions.
-func terminalCheckNames(pr PR) map[string]struct{} {
+func terminalCheckNames(pr PRSnapshot) map[string]struct{} {
 	out := make(map[string]struct{}, len(pr.StatusChecks))
 	for _, ck := range pr.StatusChecks {
 		if ck.Name == "" || ck.Conclusion == "" {

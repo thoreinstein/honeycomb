@@ -349,11 +349,11 @@ func prStateFromGH(s string) PRState {
 	}
 }
 
-// toPR converts the gh JSON shape to our PR type. Pointer timestamps
-// become zero-valued time.Time when absent, matching Go's "no value" idiom
-// (callers can test with IsZero).
-func (g ghPR) toPR() PR {
-	pr := PR{
+// toPRSnapshot converts the gh JSON shape to our PRSnapshot type.
+// Pointer timestamps become zero-valued time.Time when absent,
+// matching Go's "no value" idiom (callers can test with IsZero).
+func (g ghPR) toPRSnapshot() PRSnapshot {
+	pr := PRSnapshot{
 		Number:      g.Number,
 		State:       prStateFromGH(g.State),
 		Title:       g.Title,
@@ -408,7 +408,7 @@ func (g ghPR) toPR() PR {
 // the lifecycle. Empty branch returns an error rather than listing
 // every PR on the repo; the poller always knows which branch it is
 // polling, and an unbounded list would hit the API rate limit fast.
-func (c *Client) ListPRs(ctx context.Context, branch string) ([]PR, error) {
+func (c *Client) ListPRs(ctx context.Context, branch string) ([]PRSnapshot, error) {
 	if strings.TrimSpace(branch) == "" {
 		return nil, fmt.Errorf("github list prs: branch is required")
 	}
@@ -429,9 +429,9 @@ func (c *Client) ListPRs(ctx context.Context, branch string) ([]PR, error) {
 		return nil, fmt.Errorf("github list prs for branch %s: parse prs: %w", branch, err)
 	}
 
-	prs := make([]PR, 0, len(raw))
+	prs := make([]PRSnapshot, 0, len(raw))
 	for _, r := range raw {
-		prs = append(prs, r.toPR())
+		prs = append(prs, r.toPRSnapshot())
 	}
 	return prs, nil
 }
@@ -440,9 +440,9 @@ func (c *Client) ListPRs(ctx context.Context, branch string) ([]PR, error) {
 // every comment and review the poller needs to diff. The returned
 // error wraps gh's stderr, so callers can match on "no pull requests
 // found" to detect a deleted PR.
-func (c *Client) ViewPR(ctx context.Context, number int) (PR, error) {
+func (c *Client) ViewPR(ctx context.Context, number int) (PRSnapshot, error) {
 	if number <= 0 {
-		return PR{}, fmt.Errorf("github view pr: number must be positive, got %d", number)
+		return PRSnapshot{}, fmt.Errorf("github view pr: number must be positive, got %d", number)
 	}
 
 	out, err := c.runner(ctx, "gh", "pr", "view", strconv.Itoa(number),
@@ -450,14 +450,14 @@ func (c *Client) ViewPR(ctx context.Context, number int) (PR, error) {
 		"--json", prFields,
 	)
 	if err != nil {
-		return PR{}, fmt.Errorf("github view pr %d: %w", number, err)
+		return PRSnapshot{}, fmt.Errorf("github view pr %d: %w", number, err)
 	}
 
 	var raw ghPR
 	if err := json.Unmarshal(out, &raw); err != nil {
-		return PR{}, fmt.Errorf("github view pr %d: parse pr: %w", number, err)
+		return PRSnapshot{}, fmt.Errorf("github view pr %d: parse pr: %w", number, err)
 	}
-	return raw.toPR(), nil
+	return raw.toPRSnapshot(), nil
 }
 
 // List returns issues matching the given status. For StatusInProgress,

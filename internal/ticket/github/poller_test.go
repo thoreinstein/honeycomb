@@ -15,8 +15,8 @@ import (
 // single test can script a full polling cycle (list → view) without
 // touching gh.
 type fakePRClient struct {
-	listByBranch map[string][]PR
-	viewByNumber map[int]PR
+	listByBranch map[string][]PRSnapshot
+	viewByNumber map[int]PRSnapshot
 	listErr      error
 	viewErr      error
 	// listCalls / viewCalls are appended to on every invocation so
@@ -28,12 +28,12 @@ type fakePRClient struct {
 
 func newFakePRClient() *fakePRClient {
 	return &fakePRClient{
-		listByBranch: make(map[string][]PR),
-		viewByNumber: make(map[int]PR),
+		listByBranch: make(map[string][]PRSnapshot),
+		viewByNumber: make(map[int]PRSnapshot),
 	}
 }
 
-func (f *fakePRClient) ListPRs(_ context.Context, branch string) ([]PR, error) {
+func (f *fakePRClient) ListPRs(_ context.Context, branch string) ([]PRSnapshot, error) {
 	f.listCalls = append(f.listCalls, branch)
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -41,10 +41,10 @@ func (f *fakePRClient) ListPRs(_ context.Context, branch string) ([]PR, error) {
 	return f.listByBranch[branch], nil
 }
 
-func (f *fakePRClient) ViewPR(_ context.Context, number int) (PR, error) {
+func (f *fakePRClient) ViewPR(_ context.Context, number int) (PRSnapshot, error) {
 	f.viewCalls = append(f.viewCalls, number)
 	if f.viewErr != nil {
-		return PR{}, f.viewErr
+		return PRSnapshot{}, f.viewErr
 	}
 	return f.viewByNumber[number], nil
 }
@@ -89,9 +89,9 @@ func (f *fakeStateSink) EmitEvent(_ context.Context, ev PollerEvent) {
 
 // basePR is the prototype used across tests; individual tests clone it
 // and override specific fields so the common shape stays DRY.
-func basePR() PR {
+func basePR() PRSnapshot {
 	updated := time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC)
-	return PR{
+	return PRSnapshot{
 		Number:      42,
 		State:       PRStateOpen,
 		Title:       "Add feature",
@@ -112,7 +112,7 @@ func TestPoller_ColdStart_EmitsOpenedOnly(t *testing.T) {
 	pr.Reviews = []PRReview{{ID: 100, Author: "y", State: PRReviewApproved, SubmittedAt: pr.UpdatedAt}}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[42] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -155,7 +155,7 @@ func TestPoller_NoPR_NoEvents(t *testing.T) {
 func TestPoller_ShortCircuit_UpdatedAtUnchanged(t *testing.T) {
 	pr := basePR()
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	// Intentionally misconfigure viewByNumber so if the poller falls
 	// through to ViewPR despite the short-circuit, the test fails.
 	client.viewErr = errors.New("ViewPR should not be called when updatedAt is unchanged")
@@ -188,7 +188,7 @@ func TestPoller_NewComments_EmitsPerID(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -227,7 +227,7 @@ func TestPoller_NewReviews_EmitsPerID(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -278,7 +278,7 @@ func TestPoller_StateTransitions(t *testing.T) {
 			pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
 
 			client := newFakePRClient()
-			client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+			client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 			client.viewByNumber[pr.Number] = pr
 
 			sink := newFakeStateSink(RunSnapshot{
@@ -316,7 +316,7 @@ func TestPoller_EmitsEventsBeforeSaveState(t *testing.T) {
 	pr.Comments = []PRComment{{ID: 7, Author: "a", Body: "new", CreatedAt: pr.UpdatedAt}}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	// Custom sink that records the order of calls so we can assert
@@ -371,12 +371,12 @@ func (o *orderedSink) EmitEvent(_ context.Context, ev PollerEvent) {
 func TestPoller_PerRunErrorsDoNotAbortLoop(t *testing.T) {
 	// Run A fails in ListPRs; Run B should still be processed.
 	client := &conditionalClient{
-		listByBranch: map[string][]PR{
+		listByBranch: map[string][]PRSnapshot{
 			"honeycomb/run-ok": {basePR()},
 		},
 		listErrBranch: "honeycomb/run-bad",
 		listErr:       errors.New("gh network blip"),
-		viewByNumber: map[int]PR{
+		viewByNumber: map[int]PRSnapshot{
 			42: basePR(),
 		},
 	}
@@ -400,19 +400,19 @@ func TestPoller_PerRunErrorsDoNotAbortLoop(t *testing.T) {
 // conditionalClient fails list calls only for a designated branch so
 // we can assert that the poller continues past transient errors.
 type conditionalClient struct {
-	listByBranch  map[string][]PR
+	listByBranch  map[string][]PRSnapshot
 	listErrBranch string
 	listErr       error
-	viewByNumber  map[int]PR
+	viewByNumber  map[int]PRSnapshot
 }
 
-func (c *conditionalClient) ListPRs(_ context.Context, branch string) ([]PR, error) {
+func (c *conditionalClient) ListPRs(_ context.Context, branch string) ([]PRSnapshot, error) {
 	if branch == c.listErrBranch {
 		return nil, c.listErr
 	}
 	return c.listByBranch[branch], nil
 }
-func (c *conditionalClient) ViewPR(_ context.Context, number int) (PR, error) {
+func (c *conditionalClient) ViewPR(_ context.Context, number int) (PRSnapshot, error) {
 	return c.viewByNumber[number], nil
 }
 
@@ -457,7 +457,7 @@ func TestPoller_EmptyBranch_Skipped(t *testing.T) {
 		RunSnapshot{RunID: "run-1", Branch: ""},
 		RunSnapshot{RunID: "run-2", Branch: "honeycomb/run-2"},
 	)
-	client.listByBranch["honeycomb/run-2"] = []PR{basePR()}
+	client.listByBranch["honeycomb/run-2"] = []PRSnapshot{basePR()}
 	client.viewByNumber[42] = basePR()
 
 	poller := NewPoller(client, sink)
@@ -477,7 +477,7 @@ func TestPoller_MergedTransition_CarriesMergeCommitOID(t *testing.T) {
 	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -518,7 +518,7 @@ func TestPoller_StatusCheck_EmitsOnFirstTerminalConclusion(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -561,7 +561,7 @@ func TestPoller_StatusCheck_DedupesAcrossPolls(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -596,7 +596,7 @@ func TestPoller_StatusCheck_RerunResetsAndReFires(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -628,7 +628,7 @@ func TestPoller_StatusCheck_ColdStartDoesNotEmit(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -664,7 +664,7 @@ func TestPoller_StatusCheck_EmitsWhenUpdatedAtUnchanged(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -712,7 +712,7 @@ func TestPoller_StatusCheck_ShortCircuitsWhenRollupUnchanged(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	// Intentionally unset viewByNumber so a stray ViewPR fails loudly.
 	client.viewErr = errors.New("ViewPR must not be called when rollup is unchanged")
 
@@ -761,7 +761,7 @@ func TestPoller_StatusCheck_LegacyPendingDoesNotDedupLaterTerminal(t *testing.T)
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{prPending}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{prPending}
 	client.viewByNumber[prPending.Number] = prPending
 
 	// Prior state deliberately reflects a cold baseline where the PR is
@@ -798,7 +798,7 @@ func TestPoller_StatusCheck_LegacyPendingDoesNotDedupLaterTerminal(t *testing.T)
 		{Name: "legacy/lint", Conclusion: PRCheckSuccess, DetailsURL: "https://legacy/lint"},
 	}
 	prSuccess.UpdatedAt = prPending.UpdatedAt.Add(time.Minute)
-	client.listByBranch["honeycomb/run-abc"] = []PR{prSuccess}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{prSuccess}
 	client.viewByNumber[prSuccess.Number] = prSuccess
 
 	sink.runs = []RunSnapshot{{
@@ -838,7 +838,7 @@ func TestPoller_StatusCheck_EmitsOnFlipBackToInFlight(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[pr.Number] = pr
 
 	sink := newFakeStateSink(RunSnapshot{
@@ -878,8 +878,8 @@ func TestPoller_MultipleRuns_DeterministicSavedIDs(t *testing.T) {
 	prB.Reviews = []PRReview{{ID: 300, State: PRReviewApproved}, {ID: 100, State: PRReviewCommented}}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-A"] = []PR{prA}
-	client.listByBranch["honeycomb/run-B"] = []PR{prB}
+	client.listByBranch["honeycomb/run-A"] = []PRSnapshot{prA}
+	client.listByBranch["honeycomb/run-B"] = []PRSnapshot{prB}
 	client.viewByNumber[10] = prA
 	client.viewByNumber[20] = prB
 
@@ -937,7 +937,7 @@ func TestPoller_RetargetsToDifferentPR(t *testing.T) {
 	}
 
 	client := newFakePRClient()
-	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
 	client.viewByNumber[99] = pr
 
 	sink := newFakeStateSink(RunSnapshot{

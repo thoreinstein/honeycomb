@@ -70,10 +70,13 @@ const (
 	PRCheckStale PRCheckConclusion = "STALE"
 )
 
-// PR captures the fields Honeycomb needs from a GitHub pull request.
-// Comments and reviews are the PR's review/discussion activity; the
-// poller diffs their IDs against persisted state to emit "new comment"
-// or "new review" events without re-emitting old ones.
+// PRSnapshot captures the fields Honeycomb needs from a GitHub pull
+// request at a single point in time. It is a value-type "picture" of
+// the PR the poller hands off to the broker; the broker's Translator
+// does all state-transition work by diffing a PRSnapshot against the
+// prior persisted state. Keeping the snapshot stateless (no methods
+// that mutate it, no poller-internal bookkeeping) is what lets the
+// Translator live in a separate package without circular imports.
 //
 // MergeCommitOID is the SHA of the commit GitHub created when the PR
 // was merged (squash, rebase, or merge-commit — gh reports the same
@@ -83,13 +86,20 @@ const (
 // commit the merge produced rather than re-deriving it from the
 // branch tip after a rebase.
 //
+// Comments is the unified activity stream for the PR: issue-style
+// comments (no file context) and inline review comments (anchored to
+// Path/Line on the diff) share the same slice so the Translator can
+// diff them with one pass. PRComment's Path/Line/InReplyTo fields are
+// populated only on inline comments; issue comments leave them
+// zero-valued.
+//
 // StatusChecks is the rolled-up commit status set: combined statuses
 // + check runs, exactly as gh's `statusCheckRollup` JSON field
-// reports them. The poller diffs `Conclusion` per check name to
+// reports them. The Translator diffs `Conclusion` per check name to
 // emit one pr_status_check event per terminal-conclusion transition
 // without re-emitting checks that were already terminal on the prior
 // observation.
-type PR struct {
+type PRSnapshot struct {
 	Number         int
 	State          PRState
 	Title          string
@@ -109,13 +119,27 @@ type PR struct {
 	StatusChecks   []PRStatusCheck
 }
 
-// PRComment is a single issue-style comment on a PR. (GitHub models
-// inline code review comments separately; those live under PRReview.)
+// PRComment is a single comment on a PR — either an issue-style
+// comment (no file context) or an inline review comment (anchored to
+// a file/line in the diff). The two live in one type so the
+// Translator can diff them through a single dedup path; callers that
+// need to distinguish them test whether Path is empty.
+//
+// Path / Line / InReplyTo are populated only on inline review
+// comments. Path is the file the comment targets; Line is the
+// 1-indexed line number on the head sha of the diff (gh uses GitHub's
+// `line` field, not the deprecated `position`). InReplyTo is the
+// parent comment's ID when this comment continues a thread — zero
+// means a top-level (thread-starting) comment. Issue comments leave
+// all three zero-valued.
 type PRComment struct {
 	ID        int64
 	Author    string
 	Body      string
 	CreatedAt time.Time
+	Path      string
+	Line      int
+	InReplyTo int64
 }
 
 // PRReview is a completed pull request review event. A single reviewer

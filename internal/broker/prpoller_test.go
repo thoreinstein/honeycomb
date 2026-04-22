@@ -201,7 +201,7 @@ func TestPRPollerSink_EmitEvent_MapsEveryEventType(t *testing.T) {
 				Type:     tt.pollerType,
 				RunID:    "run-1",
 				PRNumber: 42,
-				PR:       github.PR{URL: "https://example/pull/42"},
+				PR:       github.PRSnapshot{URL: "https://example/pull/42"},
 			})
 			assert.Equal(t, tt.brokerType, captured.Type)
 			assert.Equal(t, "run-1", captured.TaskID)
