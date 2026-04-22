@@ -186,6 +186,12 @@ func cmdDown(_ context.Context) error {
 
 type brokerPoster struct {
 	addr string
+	// dialKnowledge is an optional test hook used by FetchRecentKnowledge.
+	// When non-nil, it replaces the default nntp.DialContext so tests can
+	// back the client with net.Pipe rather than binding a real TCP socket
+	// — the review runner's sandbox forbids localhost binds, so pure
+	// unit tests must stay off the network entirely. Nil in production.
+	dialKnowledge func(ctx context.Context, addr string) (*nntp.Client, error)
 }
 
 func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
@@ -254,7 +260,8 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	}
 
 	// Honour ctx deadline if present; otherwise cap at 30s so a wedged
-	// substrate can't hang the caller indefinitely.
+	// substrate can't hang the caller indefinitely. The derived dialCtx
+	// is scoped to this call so we don't poison the caller's context.
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		deadline = time.Now().Add(30 * time.Second)
@@ -262,17 +269,19 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	if time.Until(deadline) <= 0 {
 		return nil, ctx.Err()
 	}
+	dialCtx, cancelDial := context.WithDeadline(ctx, deadline)
+	defer cancelDial()
 
-	conn, err := net.DialTimeout("tcp", p.addr, time.Until(deadline))
+	// Dial. Test hook wins if installed (tests use a net.Pipe-backed fake
+	// to stay hermetic); production uses nntp.DialContext so the derived
+	// context governs TCP setup as well as subsequent requests.
+	dial := p.dialKnowledge
+	if dial == nil {
+		dial = nntp.DialContext
+	}
+	nc, err := dial(dialCtx, p.addr)
 	if err != nil {
 		return nil, fmt.Errorf("fetch knowledge: nntp dial: %w", err)
-	}
-	conn.SetDeadline(deadline) //nolint:errcheck
-
-	nc, err := nntp.NewClient(conn)
-	if err != nil {
-		conn.Close() //nolint:errcheck
-		return nil, fmt.Errorf("fetch knowledge: %w", err)
 	}
 	defer nc.Close() //nolint:errcheck
 
@@ -354,19 +363,30 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 // knowledgeTypeMatches reports whether an article classified by
 // `headerValue` (from X-Honeycomb-Knowledge-Type) or `subject`
 // (Subject-line fallback) belongs to `filter`. Matching is
-// case-insensitive on both sides. The subject fallback recognises
-// the conventional prefix form "<Type>: <title>" emitted by the
-// compound prompt before the header existed.
+// case-insensitive on both sides.
+//
+// The header is authoritative when present. Articles emitted since the
+// X-Honeycomb-Knowledge-Type header was introduced classify themselves
+// and must NOT be reclassified by their subject line — otherwise an
+// article tagged "Trap" whose subject happened to start with "Pattern:"
+// (e.g. "Pattern: don't do this" as a cautionary name) would wrongly
+// match a "Pattern" filter. The subject prefix is consulted only when
+// the header is absent, to cover legacy articles that predate the
+// header. The subject fallback recognises the conventional prefix form
+// "<Type>: <title>" emitted by the compound prompt before the header
+// existed, plus "[<Type>] …" and "<Type> …" variants.
 func knowledgeTypeMatches(headerValue, subject, filter string) bool {
 	if filter == "" {
 		return true
 	}
-	target := strings.ToLower(filter)
-	if strings.EqualFold(headerValue, filter) {
-		return true
+	// Header authority path: when the modern header is set, trust it
+	// exclusively. An empty header is the opt-in to legacy classification.
+	if trimmed := strings.TrimSpace(headerValue); trimmed != "" {
+		return strings.EqualFold(trimmed, filter)
 	}
-	// Subject prefix: "Pattern: …" / "Trap: …" / "ArchitecturalTruth: …".
-	// Tolerate whitespace, bracket wrappers ("[Pattern] …"), and mixed case.
+	// Legacy fallback: pre-header articles carry classification only
+	// in the Subject prefix ("Pattern: …", "[Pattern] …", "Pattern …").
+	target := strings.ToLower(filter)
 	subj := strings.ToLower(strings.TrimSpace(subject))
 	subj = strings.TrimLeft(subj, "[")
 	if strings.HasPrefix(subj, target+":") ||

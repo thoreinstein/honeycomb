@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,58 +14,87 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-// fakeKnowledgeServer is a minimal scripted NNTP server backed by a
-// real TCP listener. brokerPoster.FetchRecentKnowledge dials TCP, so we
-// can't use net.Pipe — but we only need to replay a canned sequence of
-// responses, which lets the test stay self-contained without pulling in
-// the full embedded server.
+// fakeKnowledgeServer is a scripted NNTP server backed by net.Pipe pairs.
+// FetchRecentKnowledge goes through brokerPoster.dialKnowledge, which we
+// override here to return an *nntp.Client wired to an in-process goroutine
+// — no TCP socket, no listener, no localhost bind. The review runner's
+// sandbox forbids binding 127.0.0.1:0, so the previous real-TCP approach
+// failed there; this refactor keeps the tests untagged and hermetic.
 //
 // The server understands just the commands FetchRecentKnowledge issues:
-// GROUP, XHDR, ARTICLE, QUIT. It responds with the scripted payloads
-// for each; the lookup is keyed off the command token (GROUP/XHDR/
-// ARTICLE) and, for ARTICLE, off the numeric argument.
+// GROUP, XHDR, ARTICLE (by number), QUIT. Responses are looked up by
+// command token and, for ARTICLE, by numeric argument.
 type fakeKnowledgeServer struct {
-	t               *testing.T
-	ln              net.Listener
 	groupResponse   string            // e.g. "211 3 1 3 honeycomb.myapp.knowledge"
 	xhdrByHeader    map[string]string // header name -> full 221+body payload (incl. trailing ".")
 	articleByNumber map[int]string    // article number -> full 220+article payload (incl. trailing ".")
-	wg              sync.WaitGroup
+
+	mu       sync.Mutex
+	dialed   int // how many times dial() was invoked, for assertions if needed
+	wg       sync.WaitGroup
+	shutdown chan struct{}
 }
 
-func (s *fakeKnowledgeServer) addr() string { return s.ln.Addr().String() }
+func newFakeKnowledgeServer() *fakeKnowledgeServer {
+	return &fakeKnowledgeServer{
+		xhdrByHeader:    map[string]string{},
+		articleByNumber: map[int]string{},
+		shutdown:        make(chan struct{}),
+	}
+}
 
-func (s *fakeKnowledgeServer) close() {
-	_ = s.ln.Close()
+// dial is a drop-in for brokerPoster.dialKnowledge. Each call spawns a
+// fresh net.Pipe pair and a goroutine that serves the scripted responses
+// on the server side. The returned *nntp.Client is wired to the client
+// side and is the caller's responsibility to close (FetchRecentKnowledge
+// does so via defer).
+func (s *fakeKnowledgeServer) dial(_ context.Context, _ string) (*nntp.Client, error) {
+	s.mu.Lock()
+	s.dialed++
+	s.mu.Unlock()
+
+	serverConn, clientConn := net.Pipe()
+	s.wg.Go(func() {
+		s.serve(serverConn)
+	})
+	c, err := nntp.NewClient(clientConn)
+	if err != nil {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// stop tears down any in-flight serve goroutines. Safe to call multiple
+// times; wired into t.Cleanup so tests can't leak goroutines between cases.
+func (s *fakeKnowledgeServer) stop() {
+	select {
+	case <-s.shutdown:
+		// already closed
+	default:
+		close(s.shutdown)
+	}
 	s.wg.Wait()
 }
 
-// start launches the listener goroutine and returns when it's ready to
-// accept. Each accepted connection gets its own serve goroutine so
-// tests that dial multiple times (e.g. retry-style flows) are safe.
-func (s *fakeKnowledgeServer) start() {
-	s.wg.Go(func() {
-		for {
-			conn, err := s.ln.Accept()
-			if err != nil {
-				return
-			}
-			s.wg.Go(func() {
-				defer conn.Close() //nolint:errcheck
-				s.serve(conn)
-			})
-		}
-	})
-}
-
 func (s *fakeKnowledgeServer) serve(conn net.Conn) {
+	defer conn.Close() //nolint:errcheck
 	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
 	_, _ = fmt.Fprint(rw, "200 ready\r\n")
 	_ = rw.Flush()
 	for {
+		// Cheap cooperative shutdown: if the test has torn down the
+		// server we bail before blocking on the next read.
+		select {
+		case <-s.shutdown:
+			return
+		default:
+		}
 		line, err := rw.ReadString('\n')
 		if err != nil {
 			return
@@ -105,19 +135,12 @@ func (s *fakeKnowledgeServer) serve(conn net.Conn) {
 	}
 }
 
-// newFakeKnowledgeServer starts a fake on localhost:0.
-func newFakeKnowledgeServer(t *testing.T) *fakeKnowledgeServer {
+// newFakeKnowledgeServerForTest constructs a fake bound to t.Cleanup so
+// goroutines don't leak across test cases.
+func newFakeKnowledgeServerForTest(t *testing.T) *fakeKnowledgeServer {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	s := &fakeKnowledgeServer{
-		t:               t,
-		ln:              ln,
-		xhdrByHeader:    map[string]string{},
-		articleByNumber: map[int]string{},
-	}
-	s.start()
-	t.Cleanup(s.close)
+	s := newFakeKnowledgeServer()
+	t.Cleanup(s.stop)
 	return s
 }
 
@@ -147,22 +170,18 @@ func buildKnowledgeArticle(t *testing.T, num int, msgID, subject, knowledgeType,
 	return fmt.Sprintf("220 %d %s article\r\n%s\r\n.\r\n", num, msgID, raw)
 }
 
-// xhdrPayload formats an XHDR multi-line response.
+// xhdrPayload formats an XHDR multi-line response. Entries are emitted
+// in ascending article-number order — the fetcher doesn't require any
+// particular XHDR order, but deterministic test output is easier to
+// diff when a test fails.
 func xhdrPayload(entries map[int]string) string {
 	var b strings.Builder
 	b.WriteString("221 headers follow\r\n")
-	// Deterministic order keeps the test readable even though the
-	// fetcher doesn't care about XHDR ordering.
 	nums := make([]int, 0, len(entries))
 	for n := range entries {
 		nums = append(nums, n)
 	}
-	// tiny ascending sort (stdlib sort would pull more imports than we need here)
-	for i := 1; i < len(nums); i++ {
-		for j := i; j > 0 && nums[j-1] > nums[j]; j-- {
-			nums[j-1], nums[j] = nums[j], nums[j-1]
-		}
-	}
+	sort.Ints(nums)
 	for _, n := range nums {
 		fmt.Fprintf(&b, "%d %s\r\n", n, entries[n])
 	}
@@ -170,12 +189,18 @@ func xhdrPayload(entries map[int]string) string {
 	return b.String()
 }
 
+// newPoster returns a brokerPoster wired to the fake. addr is a sentinel
+// — dialKnowledge short-circuits before the address is used.
+func newPoster(s *fakeKnowledgeServer) *brokerPoster {
+	return &brokerPoster{addr: "fake://knowledge", dialKnowledge: s.dial}
+}
+
 // TestFetchRecentKnowledge_ReturnsReverseChronological pins the
 // ordering contract: the newest article (highest number in the group)
-// must appear first in the returned slice. Stage prompts will iterate
-// this slice front-to-back expecting "most recent first".
+// must appear first in the returned slice. Stage prompts iterate this
+// slice front-to-back expecting "most recent first".
 func TestFetchRecentKnowledge_ReturnsReverseChronological(t *testing.T) {
-	srv := newFakeKnowledgeServer(t)
+	srv := newFakeKnowledgeServerForTest(t)
 	srv.groupResponse = "211 3 1 3 honeycomb.myapp.knowledge"
 	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
 		1: "Pattern",
@@ -186,7 +211,7 @@ func TestFetchRecentKnowledge_ReturnsReverseChronological(t *testing.T) {
 	srv.articleByNumber[2] = buildKnowledgeArticle(t, 2, "<k2@honeycomb.local>", "Trap: Second", "Trap", "second body")
 	srv.articleByNumber[3] = buildKnowledgeArticle(t, 3, "<k3@honeycomb.local>", "Pattern: Third", "Pattern", "third body")
 
-	p := &brokerPoster{addr: srv.addr()}
+	p := newPoster(srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -203,7 +228,7 @@ func TestFetchRecentKnowledge_ReturnsReverseChronological(t *testing.T) {
 // available. Callers that want a short context window (e.g. "show
 // me the three most recent patterns") rely on this.
 func TestFetchRecentKnowledge_RespectsLimit(t *testing.T) {
-	srv := newFakeKnowledgeServer(t)
+	srv := newFakeKnowledgeServerForTest(t)
 	srv.groupResponse = "211 5 1 5 honeycomb.myapp.knowledge"
 	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
 		1: "Pattern", 2: "Pattern", 3: "Pattern", 4: "Pattern", 5: "Pattern",
@@ -218,7 +243,7 @@ func TestFetchRecentKnowledge_RespectsLimit(t *testing.T) {
 		)
 	}
 
-	p := &brokerPoster{addr: srv.addr()}
+	p := newPoster(srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -233,7 +258,7 @@ func TestFetchRecentKnowledge_RespectsLimit(t *testing.T) {
 // parameter selects only articles with the matching
 // X-Honeycomb-Knowledge-Type. Other types are skipped silently.
 func TestFetchRecentKnowledge_FilterByType(t *testing.T) {
-	srv := newFakeKnowledgeServer(t)
+	srv := newFakeKnowledgeServerForTest(t)
 	srv.groupResponse = "211 4 1 4 honeycomb.myapp.knowledge"
 	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
 		1: "Pattern",
@@ -249,7 +274,7 @@ func TestFetchRecentKnowledge_FilterByType(t *testing.T) {
 	srv.articleByNumber[3] = buildKnowledgeArticle(t, 3, "<k3@honeycomb.local>", "Pattern: Three", "Pattern", "b3")
 	srv.articleByNumber[4] = buildKnowledgeArticle(t, 4, "<k4@honeycomb.local>", "ArchitecturalTruth: Four", "ArchitecturalTruth", "b4")
 
-	p := &brokerPoster{addr: srv.addr()}
+	p := newPoster(srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -260,12 +285,52 @@ func TestFetchRecentKnowledge_FilterByType(t *testing.T) {
 	assert.Equal(t, "<k1@honeycomb.local>", got[1].MessageID)
 }
 
+// TestFetchRecentKnowledge_HeaderIsAuthoritative pins the rule that the
+// modern X-Honeycomb-Knowledge-Type header takes precedence over the
+// Subject prefix when both are present. An article tagged "Trap" whose
+// subject line starts with "Pattern:" (a defensible cross-reference
+// naming convention) must NOT match a "Pattern" filter — the header is
+// the producer's explicit self-classification and is authoritative.
+// Regression guard: the first implementation fell through to subject
+// matching when the header didn't match, producing false positives.
+func TestFetchRecentKnowledge_HeaderIsAuthoritative(t *testing.T) {
+	srv := newFakeKnowledgeServerForTest(t)
+	srv.groupResponse = "211 2 1 2 honeycomb.myapp.knowledge"
+	// Both articles advertise "Trap" in the header but one has a subject
+	// starting with "Pattern:". The Pattern filter must return zero hits.
+	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
+		1: "Trap",
+		2: "Trap",
+	})
+	srv.xhdrByHeader["Subject"] = xhdrPayload(map[int]string{
+		1: "Trap: straightforward",
+		2: "Pattern: cross-referenced from a trap", // misleading subject
+	})
+	srv.articleByNumber[1] = buildKnowledgeArticle(t, 1, "<k1@honeycomb.local>", "Trap: straightforward", "Trap", "b1")
+	srv.articleByNumber[2] = buildKnowledgeArticle(t, 2, "<k2@honeycomb.local>", "Pattern: cross-referenced from a trap", "Trap", "b2")
+
+	p := newPoster(srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "Pattern")
+	require.NoError(t, err)
+	assert.Empty(t, got, "header-authoritative filter must not match via subject when header disagrees")
+
+	// Sanity: both articles DO match a "Trap" filter because their header says so.
+	got, err = p.FetchRecentKnowledge(ctx, "myapp", 10, "Trap")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, "<k2@honeycomb.local>", got[0].MessageID)
+	assert.Equal(t, "<k1@honeycomb.local>", got[1].MessageID)
+}
+
 // TestFetchRecentKnowledge_LegacySubjectPrefix verifies backward
 // compatibility: articles that predate the X-Honeycomb-Knowledge-Type
 // header still need to be classified from their Subject line so a
 // freshly-written knowledge base can coexist with legacy entries.
 func TestFetchRecentKnowledge_LegacySubjectPrefix(t *testing.T) {
-	srv := newFakeKnowledgeServer(t)
+	srv := newFakeKnowledgeServerForTest(t)
 	srv.groupResponse = "211 3 1 3 honeycomb.myapp.knowledge"
 	// No header on articles 1 and 2 — simulate legacy entries.
 	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
@@ -280,7 +345,7 @@ func TestFetchRecentKnowledge_LegacySubjectPrefix(t *testing.T) {
 	srv.articleByNumber[2] = buildKnowledgeArticle(t, 2, "<k2@honeycomb.local>", "Trap: Legacy two", "", "legacy trap")
 	srv.articleByNumber[3] = buildKnowledgeArticle(t, 3, "<k3@honeycomb.local>", "Trap: Modern", "Trap", "modern trap")
 
-	p := &brokerPoster{addr: srv.addr()}
+	p := newPoster(srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -296,10 +361,10 @@ func TestFetchRecentKnowledge_LegacySubjectPrefix(t *testing.T) {
 // compound stage has never produced output must not make the pipeline
 // fail — downstream stages simply see "no prior knowledge".
 func TestFetchRecentKnowledge_EmptyGroup(t *testing.T) {
-	srv := newFakeKnowledgeServer(t)
+	srv := newFakeKnowledgeServerForTest(t)
 	srv.groupResponse = "211 0 1 0 honeycomb.myapp.knowledge"
 
-	p := &brokerPoster{addr: srv.addr()}
+	p := newPoster(srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -313,10 +378,10 @@ func TestFetchRecentKnowledge_EmptyGroup(t *testing.T) {
 // initialised repos that haven't run a compound stage yet should not
 // break calling stages.
 func TestFetchRecentKnowledge_MissingGroup(t *testing.T) {
-	srv := newFakeKnowledgeServer(t)
+	srv := newFakeKnowledgeServerForTest(t)
 	srv.groupResponse = "411 no such group"
 
-	p := &brokerPoster{addr: srv.addr()}
+	p := newPoster(srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -328,9 +393,10 @@ func TestFetchRecentKnowledge_MissingGroup(t *testing.T) {
 // TestFetchRecentKnowledge_RejectsInvalidRepo verifies command-injection
 // hardening: a repo name containing CRLF or control characters is
 // rejected before it reaches the wire. Otherwise a hostile repo could
-// smuggle a second NNTP command onto the connection.
+// smuggle a second NNTP command onto the connection. No dial is
+// attempted, so no fake server is required.
 func TestFetchRecentKnowledge_RejectsInvalidRepo(t *testing.T) {
-	p := &brokerPoster{addr: "127.0.0.1:1"} // never dialed
+	p := &brokerPoster{addr: "fake://unused"} // dialKnowledge nil — never called
 	ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
 	defer cancel()
 
@@ -339,10 +405,12 @@ func TestFetchRecentKnowledge_RejectsInvalidRepo(t *testing.T) {
 }
 
 // TestKnowledgeTypeMatches pins the classification fallback table:
-// header match, subject prefix (three shapes), case insensitivity, and
-// non-match on unrelated types. One subtle bit worth pinning: the
-// "[Pattern]" bracket form must match, since some legacy compound
-// prompts emit that style.
+// header authority, subject prefix (three shapes), case insensitivity,
+// and non-match on unrelated types. Two subtle bits worth pinning:
+//   - "[Pattern]" bracket form must match (legacy compound prompts
+//     sometimes emit that style).
+//   - When the header is present but disagrees with the filter, we must
+//     NOT fall back to subject. The header is authoritative.
 func TestKnowledgeTypeMatches(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -354,11 +422,14 @@ func TestKnowledgeTypeMatches(t *testing.T) {
 		{"empty filter matches any", "Pattern", "whatever", "", true},
 		{"header exact match", "Pattern", "", "Pattern", true},
 		{"header case-insensitive", "pattern", "", "Pattern", true},
+		{"header with whitespace trims", "  Pattern  ", "", "Pattern", true},
 		{"subject colon prefix", "", "Pattern: Title", "Pattern", true},
 		{"subject space prefix", "", "Pattern on mocking", "Pattern", true},
 		{"subject bracket form", "", "[Pattern] Title", "Pattern", true},
 		{"subject case-insensitive", "", "PATTERN: shouty", "Pattern", true},
-		{"header mismatch", "Trap", "", "Pattern", false},
+		{"header mismatch, empty subject", "Trap", "", "Pattern", false},
+		{"header mismatch, misleading subject", "Trap", "Pattern: misleading", "Pattern", false},
+		{"header mismatch, matching subject is ignored", "ArchitecturalTruth", "Pattern: foo", "Pattern", false},
 		{"subject mismatch", "", "ArchitecturalTruth: x", "Pattern", false},
 		{"no classification at all", "", "", "Pattern", false},
 	}
