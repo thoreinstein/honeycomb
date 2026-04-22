@@ -319,8 +319,21 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 
 	typeEntries, err := nc.XHDR(protocol.HeaderKnowledgeType, rangeSpec)
 	if err != nil {
-		// XHDR failure shouldn't blind the fetch on servers that lack
-		// the header entirely. Fall through to Subject-only classification.
+		// Two very different kinds of failure hide behind this err:
+		//   (a) the server doesn't know the header — XHDR succeeds but
+		//       returns nothing, or the server rejects the header. The
+		//       fetcher must degrade gracefully (fall through to
+		//       Subject-only classification) so a legacy substrate
+		//       still returns usable prior art.
+		//   (b) the server is wedged — it responded to GROUP and then
+		//       stalled. Here SetDeadline fires and XHDR returns an
+		//       i/o timeout / context error. Silently degrading would
+		//       make a hung substrate indistinguishable from (a) and
+		//       quietly return "no knowledge" to the caller.
+		// Split on isTimeout so (b) surfaces and (a) degrades.
+		if ctx.Err() != nil || time.Now().After(deadline) || isTimeout(err) {
+			return nil, fmt.Errorf("fetch knowledge: XHDR %s: %w", protocol.HeaderKnowledgeType, err)
+		}
 		typeEntries = nil
 	}
 	typeByNum := make(map[int]string, len(typeEntries))
@@ -337,7 +350,15 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	var subjectByNum map[int]string
 	if typeFilter != "" {
 		subjectEntries, err := nc.XHDR("Subject", rangeSpec)
-		if err == nil {
+		if err != nil {
+			// Same contract as the type XHDR above: a timeout means
+			// the substrate is wedged and must be surfaced. Other
+			// errors degrade to header-only classification, which is
+			// still useful because modern articles self-classify.
+			if ctx.Err() != nil || time.Now().After(deadline) || isTimeout(err) {
+				return nil, fmt.Errorf("fetch knowledge: XHDR Subject: %w", err)
+			}
+		} else {
 			subjectByNum = make(map[int]string, len(subjectEntries))
 			for _, e := range subjectEntries {
 				subjectByNum[e.ArticleNum] = strings.TrimSpace(e.Value)
@@ -364,8 +385,31 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 		}
 		raw, err := nc.ArticleByNumber(num)
 		if err != nil {
-			// A missing article in the middle of a range is fine
-			// (expiry, compaction) — keep scanning.
+			// Three possibilities collapse into one err here:
+			//   (a) the article is gone (expiry, compaction): fine,
+			//       keep scanning — this is the normal case in a
+			//       long-lived group with retention pruning.
+			//   (b) the request itself hit the deadline or context
+			//       was cancelled mid-flight: the substrate is
+			//       wedged. Surface it. Returning nil would make a
+			//       stalled ARTICLE read indistinguishable from a
+			//       missing article, and an empty result would look
+			//       exactly like a healthy empty group.
+			//   (c) transient non-timeout error: treat as (a) so a
+			//       single flaky article can't blind the whole scan.
+			// We don't keep issuing ArticleByNumber after a timeout:
+			// the conn deadline has fired, every subsequent read
+			// would immediately return the same error. Mirror the
+			// partial-result contract of the ctx.Err() check above —
+			// callers that got some results can use them; empty
+			// partial becomes a real error so the caller doesn't
+			// mistake a wedged substrate for a quiet one.
+			if ctx.Err() != nil || time.Now().After(deadline) || isTimeout(err) {
+				if len(out) == 0 {
+					return nil, fmt.Errorf("fetch knowledge: ARTICLE %d: %w", num, err)
+				}
+				return out, nil
+			}
 			continue
 		}
 		art, err := protocol.ParseArticle(raw)

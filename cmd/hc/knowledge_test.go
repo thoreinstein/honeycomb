@@ -33,6 +33,16 @@ type fakeKnowledgeServer struct {
 	xhdrByHeader    map[string]string // header name -> full 221+body payload (incl. trailing ".")
 	articleByNumber map[int]string    // article number -> full 220+article payload (incl. trailing ".")
 
+	// stallOn is a set of command tokens (the first whitespace-separated
+	// word of the client's request, e.g. "XHDR" or "ARTICLE") where the
+	// server should read the request but deliberately never write a
+	// response. Used by deadline-propagation tests to simulate a
+	// substrate that is healthy up through some point and then wedges
+	// mid-conversation. The goroutine parks on s.shutdown until the
+	// test's t.Cleanup fires, so no leaks even when the client has
+	// already returned from its (failed) read.
+	stallOn map[string]bool
+
 	mu       sync.Mutex
 	dialed   int // how many times dial() was invoked, for assertions if needed
 	wg       sync.WaitGroup
@@ -100,6 +110,19 @@ func (s *fakeKnowledgeServer) serve(conn net.Conn) {
 			return
 		}
 		cmd := strings.TrimRight(line, "\r\n")
+		// stallOn check runs before the command dispatch: the request
+		// has already been read off the wire, but we never write a
+		// reply. The goroutine parks on shutdown so it doesn't leak —
+		// when the test teardown closes s.shutdown the goroutine
+		// returns and conn.Close fires via defer. Meanwhile the
+		// client, which has SetDeadline on its end of the pipe, will
+		// see its next read error out with i/o timeout; that's the
+		// exact failure mode the deadline contract is protecting.
+		cmdTok, _, _ := strings.Cut(cmd, " ")
+		if s.stallOn[cmdTok] {
+			<-s.shutdown
+			return
+		}
 		switch {
 		case strings.HasPrefix(cmd, "GROUP "):
 			_, _ = fmt.Fprintf(rw, "%s\r\n", s.groupResponse)
@@ -489,6 +512,96 @@ func TestFetchRecentKnowledge_StallingServerRespectsDeadline(t *testing.T) {
 	// where reads are fully unbounded (which would wedge to context
 	// parent's 30s dead-man timer or run-timeout).
 	assert.Less(t, elapsed, time.Second, "fetcher must return promptly after deadline, not wait for a response")
+}
+
+// TestFetchRecentKnowledge_StallOnXHDRRespectsDeadline pins that a
+// substrate which answers GROUP but then wedges on XHDR must surface
+// a timeout error rather than silently degrading to "no articles". The
+// production code at the XHDR call site branches between (a) a server
+// that legitimately doesn't know the header — fall through to Subject
+// classification and keep serving the caller — and (b) a server that
+// stalled mid-conversation — surface the error. This test pins (b) so
+// a future regression that collapses both cases into "swallow and
+// continue" is caught by CI.
+//
+// Regression guard: the first deadline fix only bound the GROUP read;
+// XHDR errors were dropped unconditionally, so a server that replied
+// to GROUP but hung on XHDR would block until SetDeadline fired,
+// return an i/o timeout that the fetcher then quietly masked as
+// "header absent", and hand the caller (nil, nil) — indistinguishable
+// from a healthy empty group.
+func TestFetchRecentKnowledge_StallOnXHDRRespectsDeadline(t *testing.T) {
+	srv := newFakeKnowledgeServerForTest(t)
+	srv.groupResponse = "211 3 1 3 honeycomb.myapp.knowledge"
+	srv.stallOn = map[string]bool{"XHDR": true}
+
+	p := newPoster(srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "Pattern")
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "stalling XHDR must surface an error once the deadline fires")
+	assert.Empty(t, got, "stalling XHDR must not return a quiet empty result")
+	assert.Contains(t, err.Error(), "XHDR", "surfaced error must name the XHDR step so operators can locate the wedge")
+	// Same 5x headroom rationale as the GROUP-stall test: catches a
+	// regression where XHDR reads are fully unbounded (which would
+	// wedge well past this assertion even on a slow CI runner).
+	assert.Less(t, elapsed, time.Second, "fetcher must return promptly after deadline, not wait for an XHDR response")
+}
+
+// TestFetchRecentKnowledge_StallOnArticleRespectsDeadline pins the same
+// contract one layer deeper: GROUP and XHDR complete normally, then the
+// server stalls on the ARTICLE read. The walk loop must distinguish a
+// timed-out body fetch (substrate wedged — surface it) from a missing
+// article (expiry / compaction — keep scanning). An empty result set
+// after a stalled ARTICLE must not be silently returned as "no prior
+// knowledge"; it must come back as an error so the caller knows the
+// substrate itself is the reason they have nothing to work with.
+//
+// Regression guard: the first deadline fix left `if err != nil { continue }`
+// on the ArticleByNumber call site, so an i/o timeout during body read
+// was silently treated the same as 423 "no such article in group".
+// With no type filter set, the walk would then exhaust its scan window
+// and return (nil, nil) — the exact "quiet wedge" the review called
+// out.
+func TestFetchRecentKnowledge_StallOnArticleRespectsDeadline(t *testing.T) {
+	srv := newFakeKnowledgeServerForTest(t)
+	// count=1, first=3, last=3: the scan window collapses to a single
+	// article number. We choose this shape deliberately — with only one
+	// ARTICLE to try, a pre-fix that does `continue` on the timeout
+	// exits the walk loop immediately (the next iteration's `num >= lo`
+	// check short-circuits) and returns (out=nil, err=nil). That is the
+	// exact "partial or empty results with nil error after the deadline
+	// fires" pathology the review called out, so the require.Error
+	// assertion below pins it. Larger scan windows would let the walk's
+	// top-of-loop ctx.Err() check surface *some* error on the next
+	// iteration, which would pass require.Error while still letting the
+	// regression ship — we want this test to fail hard.
+	srv.groupResponse = "211 1 3 3 honeycomb.myapp.knowledge"
+	// The type XHDR must succeed: otherwise the walk would skip every
+	// article on a filter mismatch and we'd never reach ArticleByNumber.
+	// We populate it even with no typeFilter because the fetcher always
+	// issues the type XHDR — the filter only gates the Subject XHDR.
+	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
+		3: "Pattern",
+	})
+	srv.stallOn = map[string]bool{"ARTICLE": true}
+
+	p := newPoster(srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "")
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "stalling ARTICLE must surface an error once the deadline fires")
+	assert.Empty(t, got, "stalling ARTICLE with no collected bodies must not return a quiet empty result")
+	assert.Contains(t, err.Error(), "ARTICLE", "surfaced error must name the ARTICLE step so operators can locate the wedge")
+	assert.Less(t, elapsed, time.Second, "fetcher must return promptly after deadline, not wait for an ARTICLE response")
 }
 
 // TestFetchRecentKnowledge_CancelledContextReturnsError pins the
