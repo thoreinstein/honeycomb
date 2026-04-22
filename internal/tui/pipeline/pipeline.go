@@ -236,6 +236,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		var s *StageInfo
 		if msg.Event.Type == broker.EventStageStarted {
 			s = m.findOrInsertStage(msg.Event)
+			// findOrInsertStage returns nil when the event targets a stage
+			// that isn't in the pipeline config (malformed or out-of-config
+			// event). Previous behavior ignored unknown stages; preserve
+			// that by skipping the event rather than panicking on a nil
+			// dereference below.
+			if s == nil {
+				return m, StartListening(m.observer, m.done)
+			}
 		} else {
 			idx, ok := m.stageIdx[msg.Event.Stage]
 			if !ok {
@@ -636,8 +644,18 @@ func (m Model) Dimmed() bool { return m.dimmed }
 
 // findOrInsertStage finds an existing pending stage for the given event or
 // inserts a new iteration if the stage has already run. Returns a pointer
-// to the StageInfo entry to be updated by the caller.
+// to the StageInfo entry to be updated by the caller, or nil if the event
+// targets a stage that is not in the pipeline config (the caller must skip
+// the event in that case).
 func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
+	// Reject events for stages not present in the pipeline config before
+	// mutating any state. This matches the previous behavior of ignoring
+	// unknown stages via stageIdx lookup misses.
+	sc, ok := m.config.Stages[e.Stage]
+	if !ok {
+		return nil
+	}
+
 	// Find the first pending stage in the current list.
 	firstPendingIdx := -1
 	for i, s := range m.stages {
@@ -667,14 +685,7 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 	}
 	m.stages = m.stages[:n]
 
-	// 2. Find template info (description, HasGate) from the config.
-	sc, ok := m.config.Stages[e.Stage]
-	if !ok {
-		// Safety fallback: should not happen if event stage is valid.
-		return nil
-	}
-
-	// 3. Append the new iteration.
+	// 2. Append the new iteration.
 	si := StageInfo{
 		Name:        e.Stage,
 		Description: sc.Description,
@@ -685,7 +696,7 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 	}
 	m.stages = append(m.stages, si)
 
-	// 4. Restore the rest of the pipeline as pending placeholders.
+	// 3. Restore the rest of the pipeline as pending placeholders.
 	found := false
 	for _, name := range m.config.Order {
 		if found {
@@ -703,7 +714,7 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 		}
 	}
 
-	// 5. Rebuild index and rows.
+	// 4. Rebuild index and rows.
 	for i, s := range m.stages {
 		m.stageIdx[s.Name] = i
 	}

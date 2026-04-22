@@ -1409,3 +1409,46 @@ func TestUpdate_BrokerEventHandlesLoops(t *testing.T) {
 	assert.Equal(t, StatePending, m.stages[3].State)
 	assert.Equal(t, protocol.StageImplement, m.stages[4].Name)
 }
+
+// TestUpdate_BrokerEventIgnoresUnknownStage is a regression test for a nil
+// dereference panic that occurred when EventStageStarted arrived for a stage
+// not present in the pipeline config. The old Update path guarded unknown
+// stages via an m.stageIdx lookup miss; the iteration-aware rewrite must
+// preserve that safety for EventStageStarted events too — including leaving
+// the existing stage plan untouched when rejecting the event.
+func TestUpdate_BrokerEventIgnoresUnknownStage(t *testing.T) {
+	m := testModel() // refine, analyze, implement — all pending
+
+	// Snapshot the pre-event state for post-event comparison.
+	preStages := append([]StageInfo(nil), m.stages...)
+	preRows := append([]Row(nil), m.rows...)
+
+	// Out-of-config stage — must not panic and must not mutate state.
+	unknown := protocol.Stage("ghost-stage")
+	require.NotPanics(t, func() {
+		m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+			Type:      broker.EventStageStarted,
+			Stage:     unknown,
+			TicketID:  "ticket-1",
+			Timestamp: time.Now(),
+		}})
+	})
+
+	// Unknown stage must not be inserted, pending placeholders must remain,
+	// and stageIdx must not grow a ghost entry.
+	assert.Equal(t, preStages, m.stages, "stages must not change for unknown EventStageStarted")
+	assert.Equal(t, preRows, m.rows, "rows must not change for unknown EventStageStarted")
+	_, ok := m.stageIdx[unknown]
+	assert.False(t, ok, "stageIdx must not gain an entry for an unknown stage")
+
+	// Subsequent valid events must still progress normally — proves the
+	// reject path didn't leave the model in a corrupted state.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventStageStarted,
+		Stage:     protocol.StageRefine,
+		TicketID:  "ticket-1",
+		Timestamp: time.Now(),
+	}})
+	require.Len(t, m.stages, 3)
+	assert.Equal(t, StateRunning, m.stages[0].State)
+}
