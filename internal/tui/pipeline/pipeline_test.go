@@ -899,7 +899,7 @@ func TestArticleFetched_ErrorSetsErrorContent(t *testing.T) {
 	assert.Equal(t, "Error: timeout", m.gateContent)
 }
 
-func TestArrowToggle_ContentPersistence(t *testing.T) {
+func TestArrowKeys_ContentPersistence(t *testing.T) {
 	m := testModel()
 
 	// Set up detail with both panes populated.
