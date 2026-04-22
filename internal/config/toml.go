@@ -13,6 +13,7 @@ import (
 type tomlConfig struct {
 	Substrate   *tomlSubstrate   `toml:"substrate"`
 	Coordinator *tomlCoordinator `toml:"coordinator"`
+	GitHub      *tomlGitHub      `toml:"github"`
 }
 
 type tomlSubstrate struct {
@@ -28,6 +29,16 @@ type tomlCoordinator struct {
 	TimeoutSeconds   *int    `toml:"timeout_seconds"`
 	SystemPromptPath *string `toml:"system_prompt_path"`
 	ChatPromptPath   *string `toml:"chat_prompt_path"`
+}
+
+// tomlGitHub backs the [github] section of the cascade. PR polling is
+// the only consumer today, but the section is named after the upstream
+// service so future GH features (e.g. webhook secrets, App-mode tokens)
+// can extend it without renaming.
+type tomlGitHub struct {
+	PollIntervalSeconds *int `toml:"poll_interval_seconds"`
+	JitterSeconds       *int `toml:"jitter_seconds"`
+	RateLimitLogEvery   *int `toml:"rate_limit_log_every"`
 }
 
 // mergeFromTOML reads a TOML file and merges non-nil fields into cfg.
@@ -78,6 +89,19 @@ func mergeFromTOML(cfg *Config, path string) error {
 		}
 		if c.ChatPromptPath != nil {
 			cfg.Coordinator.ChatPromptPath = *c.ChatPromptPath
+		}
+	}
+
+	if tc.GitHub != nil {
+		g := tc.GitHub
+		if g.PollIntervalSeconds != nil {
+			cfg.GitHub.PollIntervalSeconds = *g.PollIntervalSeconds
+		}
+		if g.JitterSeconds != nil {
+			cfg.GitHub.JitterSeconds = *g.JitterSeconds
+		}
+		if g.RateLimitLogEvery != nil {
+			cfg.GitHub.RateLimitLogEvery = *g.RateLimitLogEvery
 		}
 	}
 

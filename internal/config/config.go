@@ -19,6 +19,27 @@ type CoordinatorConfig struct {
 	ChatPromptPath   string
 }
 
+// GitHubConfig holds settings for the local-first GitHub PR poller
+// (hc-4ni.1). PollIntervalSeconds is the broker's nominal tick cadence;
+// a hard floor is re-applied in the broker so a misconfigured value (0,
+// negative, or sub-floor) cannot fire gh 10× per second. Zero means
+// "use the broker's built-in default".
+type GitHubConfig struct {
+	// PollIntervalSeconds is the cadence between PR poll ticks. The
+	// broker clamps values below its floor (5s) and substitutes a
+	// 30s default when this is zero.
+	PollIntervalSeconds int
+	// JitterSeconds is the maximum per-tick random jitter added to the
+	// base interval. Helps desynchronize polls when multiple honeycomb
+	// instances share a GitHub token; zero disables jitter.
+	JitterSeconds int
+	// RateLimitLogEvery N means "log the observed X-RateLimit-Remaining
+	// once per N successful ticks." Zero disables the heartbeat but the
+	// broker still logs any hard rate-limit failures. Default is every
+	// tick (N=1) so operators see the trend from first boot.
+	RateLimitLogEvery int
+}
+
 // Config holds all settings for honeycomb services.
 type Config struct {
 	DataDir  string // Base directory for runtime data (~/.honeycomb)
@@ -33,6 +54,7 @@ type Config struct {
 	// display-worthy repo name without re-walking the filesystem.
 	RepoRoot    string
 	Coordinator CoordinatorConfig
+	GitHub      GitHubConfig
 }
 
 // EnsureDataDirs creates the runtime data directory tree.

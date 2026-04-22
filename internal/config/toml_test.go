@@ -203,6 +203,75 @@ chat_prompt_path = "/custom/chat.prompt"
 	assert.Equal(t, "/custom/chat.prompt", cfg.Coordinator.ChatPromptPath)
 }
 
+func TestMergeFromTOML_GitHub(t *testing.T) {
+	content := `
+[github]
+poll_interval_seconds = 45
+jitter_seconds = 7
+rate_limit_log_every = 10
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	cfg := &Config{}
+	require.NoError(t, mergeFromTOML(cfg, path))
+
+	assert.Equal(t, 45, cfg.GitHub.PollIntervalSeconds)
+	assert.Equal(t, 7, cfg.GitHub.JitterSeconds)
+	assert.Equal(t, 10, cfg.GitHub.RateLimitLogEvery)
+}
+
+func TestMergeFromTOML_GitHubPartial(t *testing.T) {
+	// A repo config that sets only one field must leave the others alone
+	// so a sparse override doesn't reset values seeded by the user-level
+	// config or Go defaults.
+	content := `
+[github]
+poll_interval_seconds = 60
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	cfg := &Config{GitHub: GitHubConfig{JitterSeconds: 3, RateLimitLogEvery: 5}}
+	require.NoError(t, mergeFromTOML(cfg, path))
+
+	assert.Equal(t, 60, cfg.GitHub.PollIntervalSeconds)
+	assert.Equal(t, 3, cfg.GitHub.JitterSeconds, "unset jitter should remain")
+	assert.Equal(t, 5, cfg.GitHub.RateLimitLogEvery, "unset log cadence should remain")
+}
+
+func TestResolve_GitHubFromUserAndRepoConfig(t *testing.T) {
+	// The repo config wins over the user config for the fields it
+	// specifies; the user config wins for the field the repo omits.
+	home := t.TempDir()
+	configDir := filepath.Join(home, ".config", "honeycomb")
+	require.NoError(t, os.MkdirAll(configDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(`
+[github]
+poll_interval_seconds = 90
+jitter_seconds = 4
+`), 0600))
+
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, ".honeycomb")
+	require.NoError(t, os.MkdirAll(repoDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "config.toml"), []byte(`
+[github]
+poll_interval_seconds = 15
+rate_limit_log_every = 2
+`), 0600))
+
+	cfg, err := Resolve(
+		WithHomeDir(home),
+		WithWorkDir(workDir),
+		WithEnvFunc(noEnv),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 15, cfg.GitHub.PollIntervalSeconds, "repo overrides user")
+	assert.Equal(t, 4, cfg.GitHub.JitterSeconds, "user value preserved when repo omits")
+	assert.Equal(t, 2, cfg.GitHub.RateLimitLogEvery)
+}
+
 func TestResolve_EnvOverridesEverything(t *testing.T) {
 	home := t.TempDir()
 	configDir := filepath.Join(home, ".config", "honeycomb")
