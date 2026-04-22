@@ -274,6 +274,14 @@ func (m Model) borderStyle() lipgloss.Style {
 
 // renderDetail renders the drill-in detail view for a single stage.
 func (m Model) renderDetail() string {
+	// Defensive bounds check: findOrInsertStage is responsible for repairing
+	// detailStageIndex whenever it rewrites m.stages, but if a render fires
+	// against an unexpectedly-stale index (e.g., a future mutation path that
+	// forgets to repair), fall back to the overview rather than panicking on
+	// a slice out-of-range dereference inside the render pipeline.
+	if m.detailStageIndex < 0 || m.detailStageIndex >= len(m.stages) {
+		return m.renderOverview()
+	}
 	si := m.stages[m.detailStageIndex]
 	name := string(si.Name)
 	if m.stageCount(si.Name) > 1 && si.Iteration > 0 {

@@ -1559,3 +1559,131 @@ func TestFinished_AfterRejectedGateRetryCompletes(t *testing.T) {
 		"Finished() must return true once no stage is running and no gate is waiting, "+
 			"even if a prior iteration is retained in StateGated with GateRejected")
 }
+
+// TestLoopBack_PreservesDetailOnSurvivingPendingStage regression-tests the
+// stale-index hazard flagged by the prior review. Before the fix, entering
+// detail on a pending gated row anchored m.detailStageIndex to a slice slot
+// that findOrInsertStage was free to prune or slide out from under — the
+// next render/fetch would index into the rewritten slice and surface the
+// wrong stage (or panic at the edge case). This test covers the common
+// loop-back shape where the viewed pending placeholder survives: the
+// rewrite restores (analyze, Iteration=0) at a new index, and the detail
+// view must follow it there instead of pointing at whatever stage slid
+// into the old slot.
+func TestLoopBack_PreservesDetailOnSurvivingPendingStage(t *testing.T) {
+	m := testModel() // refine(gate), analyze(gate), implement
+
+	// 1. Refine runs + completes so the pending head of the plan is
+	//    analyze — the row the user will drill into.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+
+	// 2. Enter detail on the analyze stage row (pending gated). The
+	//    enterDetail guard lets HasGate rows through even without content
+	//    so this is a real user-reachable configuration.
+	m.cursor = 2 // row index for analyze (stage row follows refine+gate pair)
+	require.Equal(t, RowStage, m.rows[m.cursor].Kind)
+	require.Equal(t, protocol.StageAnalyze, m.stages[m.rows[m.cursor].StageIndex].Name)
+	m, _ = m.Update(specialKey(tea.KeyEnter))
+	require.Equal(t, ViewDetail, m.mode, "pending gated row should be drillable")
+	require.Equal(t, protocol.StageAnalyze, m.stages[m.detailStageIndex].Name)
+
+	// 3. Loop-back: routing sends refine a fresh iteration. This drives
+	//    findOrInsertStage down the pruning path and rewrites m.stages.
+	//    The test must not panic here — the pre-fix render/fetch code
+	//    could index m.detailStageIndex into a stale slice.
+	require.NotPanics(t, func() {
+		m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+			Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+			TicketID: "ticket-1", RetryCount: 1, Timestamp: time.Now(),
+		}})
+	})
+
+	// 4. The detail view must still point at the analyze pending
+	//    placeholder — at its new index in the rewritten list, not at
+	//    whatever stage now sits in the old slot.
+	require.Equal(t, ViewDetail, m.mode, "detail must survive a loop-back that does not consume the viewed stage")
+	require.Less(t, m.detailStageIndex, len(m.stages),
+		"detailStageIndex must stay in bounds after findOrInsertStage rewrites m.stages")
+	si := m.stages[m.detailStageIndex]
+	assert.Equal(t, protocol.StageAnalyze, si.Name,
+		"detail must follow the conceptual analyze row after the rewrite, not slide onto a different stage")
+	assert.Equal(t, StatePending, si.State,
+		"the analyze placeholder is restored as pending in the new plan")
+
+	// 5. renderDetail must execute cleanly against the repaired index —
+	//    mirrors what the render loop does every frame.
+	m = m.SetSize(60, 20)
+	require.NotPanics(t, func() {
+		_ = m.View()
+	})
+}
+
+// TestLoopBack_ResetsDetailWhenViewedStageIsPruned covers the panic shape
+// called out by the reviewer: the viewed pending placeholder is consumed
+// by the loop-back target, and the rewritten m.stages can be shorter than
+// the old detailStageIndex. Without the repair step in findOrInsertStage,
+// the next render or ArticleFetchedMsg would dereference past the slice.
+// After the fix, detail mode must fall back to the overview cleanly.
+func TestLoopBack_ResetsDetailWhenViewedStageIsPruned(t *testing.T) {
+	m := testModel() // refine(gate), analyze(gate), implement — all pending
+
+	// Enter detail on the analyze pending-gated row. detailStageIndex = 1,
+	// cursor on row 2 (stage row for analyze).
+	m.cursor = 2
+	require.Equal(t, RowStage, m.rows[m.cursor].Kind)
+	require.Equal(t, protocol.StageAnalyze, m.stages[m.rows[m.cursor].StageIndex].Name)
+	m, _ = m.Update(specialKey(tea.KeyEnter))
+	require.Equal(t, ViewDetail, m.mode)
+	require.Equal(t, 1, m.detailStageIndex)
+
+	// A loop-back to the last stage in config.Order (implement) with all
+	// earlier stages still pending shrinks m.stages to a single entry —
+	// [implement(pending, it=2)]. The old detailStageIndex (1) would now
+	// sit one past the end, which is the panic vector flagged by the
+	// reviewer.
+	require.NotPanics(t, func() {
+		m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+			Type: broker.EventStageStarted, Stage: protocol.StageImplement,
+			TicketID: "ticket-1", RetryCount: 1, Timestamp: time.Now(),
+		}})
+	})
+
+	// Detail must have reset to overview because the viewed analyze
+	// placeholder has no counterpart in the rewritten list — implement
+	// is the only stage that remains (it's last in config.Order so
+	// no trailing pending placeholders get restored).
+	assert.Equal(t, ViewOverview, m.mode,
+		"detail must reset to overview when the viewed stage is pruned out of the rewritten plan")
+	assert.GreaterOrEqual(t, m.detailStageIndex, 0,
+		"detailStageIndex must not stay as an out-of-range value after reset")
+	assert.Less(t, m.detailStageIndex, len(m.stages),
+		"detailStageIndex must be in bounds even after reset so any stray render is safe")
+
+	// View() must not panic either — exercises the defensive bounds check
+	// in renderDetail and confirms the overview fallback is reachable.
+	m = m.SetSize(60, 20)
+	require.NotPanics(t, func() {
+		_ = m.View()
+	})
+
+	// A stale ArticleFetchedMsg that arrives after the reset must be
+	// ignored rather than indexing into the rewritten slice. This guards
+	// the matching defensive bounds check in the ArticleFetchedMsg branch
+	// — without it, a fetch in flight when the loop-back fires could
+	// arrive after mode flipped back to Overview but with a stale index.
+	require.NotPanics(t, func() {
+		m, _ = m.Update(ArticleFetchedMsg{
+			Stage:     protocol.StageAnalyze,
+			MessageID: "<stale-analyze@honeycomb.local>",
+			Article:   protocol.Article{Body: "late body"},
+			IsGate:    false,
+		})
+	})
+}

@@ -342,6 +342,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		if m.mode != ViewDetail {
 			return m, nil
 		}
+		// Defensive bounds check: findOrInsertStage is supposed to repair
+		// detailStageIndex whenever it mutates m.stages, but a stale fetch
+		// that arrives between mode flips (or a future mutation path that
+		// forgets to call the repair) must not be allowed to panic here.
+		if m.detailStageIndex < 0 || m.detailStageIndex >= len(m.stages) {
+			return m, nil
+		}
 		si := m.stages[m.detailStageIndex]
 		if msg.MessageID != si.MessageID && msg.MessageID != si.GateMessageID {
 			return m, nil
@@ -505,6 +512,13 @@ func (m Model) enterDetail(row Row, s StageInfo) (Model, tea.Cmd) {
 // switchDetailFocus toggles between stage and gate panes in the detail view.
 // Only applicable for gated stages.
 func (m Model) switchDetailFocus() (Model, tea.Cmd) {
+	// Defensive bounds check mirroring renderDetail — the tab key is
+	// gated on m.mode == ViewDetail and findOrInsertStage keeps the index
+	// repaired, but a stale handler firing in between should no-op rather
+	// than panic.
+	if m.detailStageIndex < 0 || m.detailStageIndex >= len(m.stages) {
+		return m, nil
+	}
 	si := m.stages[m.detailStageIndex]
 	if !si.HasGate {
 		return m, nil
@@ -696,6 +710,25 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 	}
 
 	// Otherwise, this is a loop-back or a retry of an already-started stage.
+	// Capture the detail view's anchor before mutating m.stages so we can
+	// re-pin (or invalidate) it against the rewritten list. The plain
+	// index-into-m.stages coupling breaks as soon as we prune pending
+	// placeholders below: the slice can shrink past detailStageIndex
+	// (panic on next render/fetch) or slide a different stage under it
+	// (silent content drift). Matching by (Name, Iteration) is stable
+	// because non-pending stages carry a nonzero Iteration assigned when
+	// they first ran, and pending placeholders deterministically carry
+	// Iteration=0 — the same pair that will be present on the matching
+	// placeholder in the rewritten list when the stage is restored.
+	var detailName protocol.Stage
+	var detailIteration int
+	var trackDetail bool
+	if m.mode == ViewDetail && m.detailStageIndex >= 0 && m.detailStageIndex < len(m.stages) {
+		detailName = m.stages[m.detailStageIndex].Name
+		detailIteration = m.stages[m.detailStageIndex].Iteration
+		trackDetail = true
+	}
+
 	// 1. Remove all pending placeholders to refresh the upcoming plan.
 	n := 0
 	for _, s := range m.stages {
@@ -740,6 +773,47 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 		m.stageIdx[s.Name] = i
 	}
 	m.rows = m.buildRows()
+
+	// 5. Re-pin or invalidate the detail view. If the same (Name, Iteration)
+	// pair survives the rewrite it keeps the user's drill-in anchored on
+	// the conceptual row they were looking at (e.g., a pending "analyze"
+	// placeholder that gets reinserted at a new index after a loop-back to
+	// refine). If the pair doesn't match any stage in the rewritten list
+	// — which happens when the viewed placeholder is consumed by the new
+	// iteration itself, or when pruning drops the plan below the old index
+	// — fall back to the overview so renderDetail and ArticleFetchedMsg
+	// don't index into a stale (possibly out-of-bounds) slot.
+	if trackDetail {
+		newIdx := -1
+		for i, s := range m.stages {
+			if s.Name == detailName && s.Iteration == detailIteration {
+				newIdx = i
+				break
+			}
+		}
+		if newIdx < 0 {
+			m.mode = ViewOverview
+			m.detailStageIndex = 0
+			m.stageContent = ""
+			m.gateContent = ""
+		} else {
+			m.detailStageIndex = newIdx
+		}
+	}
+
+	// 6. Clamp the overview cursor to the rewritten rows slice. The cursor
+	// indexes into m.rows, and a loop-back can shrink the row count (e.g.,
+	// a loop-back to an ungated terminal stage that removes several gated
+	// pending placeholders). An out-of-range cursor would silently land on
+	// no row during render and, worse, dereference past the slice on the
+	// next Enter keypress before the `m.cursor < len(m.rows)` guard there.
+	if m.cursor >= len(m.rows) {
+		if len(m.rows) == 0 {
+			m.cursor = 0
+		} else {
+			m.cursor = len(m.rows) - 1
+		}
+	}
 
 	return &m.stages[m.stageIdx[e.Stage]]
 }
