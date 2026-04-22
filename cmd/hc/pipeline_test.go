@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
@@ -89,4 +93,28 @@ func TestPipelineNewsgroups_NilVerboseFunc(t *testing.T) {
 		"honeycomb.repo.knowledge",
 	}
 	assert.Equal(t, want, got)
+}
+
+// TestBuildPRPoller_NoopStore_DisablesPoller covers the short-circuit
+// that protects against running the PR poller when no RunStore is
+// configured — without persistence the poller would re-announce every
+// historical comment on every cold start. Regression guard for the
+// hc-4ni.1 production-wiring review finding: the poller must NEVER be
+// wired when Dolt is unavailable, otherwise the fallback path produces
+// a noisy event stream instead of a silent skip.
+func TestBuildPRPoller_NoopStore_DisablesPoller(t *testing.T) {
+	poller, repo := buildPRPoller(context.Background(), &config.Config{}, &broker.NoopRunStore{}, func(broker.BrokerEvent) {})
+	assert.Nil(t, poller, "NoopRunStore must produce no poller")
+	assert.Empty(t, repo, "no repo should be reported when polling is disabled")
+}
+
+// TestBuildPRPoller_NilStore_DisablesPoller mirrors the NoopRunStore
+// guard for the explicit-nil case. The production code path never
+// passes nil today (config cascade always returns at minimum a noop
+// store), but a future refactor that drops the noop middleman must
+// still fail safely.
+func TestBuildPRPoller_NilStore_DisablesPoller(t *testing.T) {
+	poller, repo := buildPRPoller(context.Background(), &config.Config{}, nil, func(broker.BrokerEvent) {})
+	assert.Nil(t, poller)
+	assert.Empty(t, repo)
 }

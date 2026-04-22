@@ -23,6 +23,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/ticket/beads"
+	"github.com/theappiary/honeycomb/internal/ticket/github"
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
@@ -125,6 +126,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		procMgr = procMgr.WithOutput(logFile)
 	}
 	ticketFetcher := beads.NewClient(nil)
+
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
 		WithSuccessors(eng.Successors(pc)).
@@ -153,6 +155,27 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		WithGateCount(eng.GateCount(pc)).
 		WithStageKnowledge(eng.StageKnowledge(pc)).
 		WithWorktreeTTL(eng.WorktreeTTL(pc))
+
+	// Auto-wire the local-first GitHub PR poller (hc-4ni.1) when the
+	// working directory is a gh-accessible repo. Failures are logged
+	// and skipped silently — PR polling is advisory, and a deployment
+	// without gh on PATH should still boot the pipeline. The cascade-
+	// configured interval/jitter/log-every values flow from the same
+	// config struct the substrate settings come from, so an operator
+	// edits `.honeycomb/config.toml` to retune polling without
+	// touching code.
+	//
+	// The sink is constructed AFTER the broker so it can reference
+	// b.Emit — PR events then appear on observer channels alongside
+	// stage/gate events without a separate subscription path.
+	if prPoller, prPollerDesc := buildPRPoller(ctx, cfg, store, b.Emit); prPoller != nil {
+		b = b.WithPRPoller(prPoller).
+			WithPRPollInterval(time.Duration(cfg.GitHub.PollIntervalSeconds) * time.Second).
+			WithPRPollJitter(time.Duration(cfg.GitHub.JitterSeconds) * time.Second).
+			WithPRPollRateLimitLogEvery(cfg.GitHub.RateLimitLogEvery).
+			WithPRPollProbe(broker.NewPRRateLimitProbeAdapter(github.NewRateLimitProbe()))
+		hclog.FromContext(ctx).InfoContext(ctx, "pr poller enabled", "repo", prPollerDesc)
+	}
 
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {
@@ -204,6 +227,75 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		NNTPAddr: nntpAddr,
 		Cleanup:  cleanup,
 	}, nil
+}
+
+// buildPRPoller attempts to construct a broker.PRPoller for the
+// current repo. Returns (nil, "") when polling should be disabled —
+// for example if gh is missing, the checkout has no GitHub remote,
+// or the NoopRunStore is in effect (no persistence means no
+// idempotent cold-start anchor for the poller). The caller treats
+// both return values as advisory; successful wiring surfaces the
+// detected `owner/repo` slug in the second return so the startup
+// log can report which repo polling is tracking.
+//
+// The `emit` callback wires the poller's PR events into the broker's
+// observer fan-out. Passing b.Emit (the broker's public entry point)
+// means PR events appear on the same observer channels that stage
+// and gate events use, without a separate subscription path.
+//
+// Failures are logged at INFO (not WARN or ERROR) because PR polling
+// is optional — operators running Honeycomb against non-GitHub ticket
+// systems or offline environments legitimately do not want the
+// poller, and a WARN would create alert noise in those deployments.
+func buildPRPoller(ctx context.Context, cfg *config.Config, store broker.RunStore, emit func(broker.BrokerEvent)) (broker.PRPoller, string) {
+	logger := hclog.FromContext(ctx)
+
+	// Without a real RunStore the poller has nothing to persist into,
+	// and every cold-start would re-announce every historical PR
+	// comment. Skip silently when Dolt is unavailable.
+	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
+		logger.InfoContext(ctx, "pr poller disabled: no RunStore configured")
+		return nil, ""
+	}
+
+	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	repo, err := github.DetectRepo(detectCtx)
+	if err != nil {
+		logger.InfoContext(ctx, "pr poller disabled: repo not detected",
+			hclog.KeyError, err)
+		return nil, ""
+	}
+
+	client := github.NewClient(repo)
+	sink := broker.NewPRPollerSink(store, emit)
+	poller := github.NewPoller(client, pollerSinkAdapter{sink: sink})
+	_ = cfg // reserved: future per-stage / per-repo tuning
+	return poller, repo
+}
+
+// pollerSinkAdapter bridges broker.PRPollerSink (which exposes
+// typed methods) to the github.StateSink contract the poller consumes.
+// The sink's EmitEvent is forwarded verbatim — the broker populates
+// the emit callback at a separate stage through the observer
+// subsystem, so the poller sees the same callback the rest of the
+// broker uses. Keeping this adapter in cmd/hc/ (not in either
+// package) respects the "github doesn't import broker and vice
+// versa" contract.
+type pollerSinkAdapter struct {
+	sink *broker.PRPollerSink
+}
+
+func (a pollerSinkAdapter) ActiveRuns(ctx context.Context) ([]github.RunSnapshot, error) {
+	return a.sink.ActiveRuns(ctx)
+}
+
+func (a pollerSinkAdapter) SaveState(ctx context.Context, runID string, state github.PRPersistedState) error {
+	return a.sink.SaveState(ctx, runID, state)
+}
+
+func (a pollerSinkAdapter) EmitEvent(ctx context.Context, ev github.PollerEvent) {
+	a.sink.EmitEvent(ctx, ev)
 }
 
 // pipelineNewsgroups returns the full set of newsgroups the broker and agents

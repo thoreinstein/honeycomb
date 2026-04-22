@@ -37,6 +37,32 @@ func NewClient(repo string, opts ...Option) *Client {
 	return c
 }
 
+// DetectRepo asks gh to report the owner/name pair for the current
+// working directory's remote. Used by the broker setup to auto-wire
+// the PR poller without requiring operators to hand-roll a config
+// entry. Returns an error if gh isn't on PATH, the directory isn't a
+// git checkout with a github.com remote, or gh's auth token lacks
+// access to the repo.
+//
+// The runner defaults to the package's real gh invocation; tests
+// pass a stub via WithRunner and get a deterministic result without
+// a real gh binary.
+func DetectRepo(ctx context.Context, opts ...Option) (string, error) {
+	c := &Client{runner: defaultRunner}
+	for _, o := range opts {
+		o(c)
+	}
+	out, err := c.runner(ctx, "gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+	if err != nil {
+		return "", fmt.Errorf("github detect repo: %w", err)
+	}
+	repo := strings.TrimSpace(string(out))
+	if repo == "" {
+		return "", fmt.Errorf("github detect repo: gh returned empty nameWithOwner")
+	}
+	return repo, nil
+}
+
 func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()

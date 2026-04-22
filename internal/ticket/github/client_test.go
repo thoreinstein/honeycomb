@@ -435,6 +435,34 @@ func TestViewPR_PassesCorrectArgs(t *testing.T) {
 	}, (*calls)[0])
 }
 
+func TestDetectRepo_ParsesOwnerRepo(t *testing.T) {
+	runner, calls := captureRunner("theappiary/honeycomb\n")
+	got, err := DetectRepo(t.Context(), WithRunner(runner))
+	require.NoError(t, err)
+	assert.Equal(t, "theappiary/honeycomb", got, "trailing newline should be trimmed")
+	require.Len(t, *calls, 1)
+	assert.Equal(t, []string{
+		"gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner",
+	}, (*calls)[0])
+}
+
+func TestDetectRepo_EmptyResultRejected(t *testing.T) {
+	// An empty nameWithOwner means we're not in a github checkout or
+	// gh lost authentication; treat it as an error so the caller can
+	// fall back gracefully instead of wiring a blank repo string into
+	// the PR poller.
+	runner := stubRunner("")
+	_, err := DetectRepo(t.Context(), WithRunner(runner))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty")
+}
+
+func TestDetectRepo_GHError(t *testing.T) {
+	_, err := DetectRepo(t.Context(), WithRunner(errorRunner("no remote configured")))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no remote configured")
+}
+
 func TestPRFields_IncludesNewKeys(t *testing.T) {
 	// Regression guard: the broker requires the merge commit OID and
 	// status-check rollup on every PR fetch — if a refactor drops these

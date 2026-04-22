@@ -588,6 +588,17 @@ func (b *Broker) emit(e BrokerEvent) {
 	}
 }
 
+// Emit is the public entry point for PR-poller events (and any other
+// out-of-band event source the caller wants observers to see). It
+// forwards to the same non-blocking fan-out the internal event loop
+// uses, so PR events appear on observer channels alongside
+// stage/gate events without a separate subscription path. Exposed
+// specifically for the github poller integration (hc-4ni.1) — stage
+// and gate paths continue to use the unexported emit().
+func (b *Broker) Emit(e BrokerEvent) {
+	b.emit(e)
+}
+
 // Submit creates a new task for the given ticket and puts it in QUEUED state.
 // Returns the generated task ID.
 func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
