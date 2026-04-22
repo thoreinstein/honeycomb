@@ -1,0 +1,469 @@
+package broker
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/theappiary/honeycomb/internal/ticket/github"
+)
+
+// fixedClock returns a Translator whose timestamps are deterministic.
+// Every test uses the same "now" so event ordering and timestamp
+// fields can be compared byte-for-byte.
+func fixedClock(t *testing.T) (*Translator, time.Time) {
+	t.Helper()
+	now := time.Date(2026, 4, 22, 11, 0, 0, 0, time.UTC)
+	return NewTranslator().WithClock(func() time.Time { return now }), now
+}
+
+// basePRSnapshot is the prototype used across tests; individual tests
+// clone it and override specific fields so the common shape stays
+// DRY. Mirrors basePR() in the poller tests.
+func basePRSnapshot() github.PRSnapshot {
+	updated := time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC)
+	return github.PRSnapshot{
+		Number:      42,
+		State:       github.PRStateOpen,
+		Title:       "Add feature",
+		HeadRefName: "honeycomb/run-abc",
+		Author:      "alice",
+		URL:         "https://example/pull/42",
+		CreatedAt:   updated.Add(-time.Hour),
+		UpdatedAt:   updated,
+	}
+}
+
+func TestTranslator_ColdStart_EmitsOpenedOnly(t *testing.T) {
+	// On cold-start the translator must emit exactly one
+	// EventPROpened. Historical comments and reviews on the PR are
+	// captured as the baseline (so they don't fire later) without
+	// spamming per-item events on the first observation.
+	translator, now := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{{ID: 1, Author: "x"}}
+	snap.Reviews = []github.PRReview{{ID: 100, Author: "y", State: github.PRReviewApproved}}
+	snap.StatusChecks = []github.PRStatusCheck{{Name: "build", Conclusion: github.PRCheckSuccess}}
+
+	events, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
+
+	require.Len(t, events, 1)
+	assert.Equal(t, EventPROpened, events[0].Type)
+	assert.Equal(t, "run-abc", events[0].TaskID)
+	assert.Equal(t, 42, events[0].PRNumber)
+	assert.Equal(t, "https://example/pull/42", events[0].PRURL)
+	assert.True(t, now.Equal(events[0].Timestamp))
+
+	// Baseline must include every existing comment / review / check so
+	// future polls don't mistakenly re-emit them as fresh activity.
+	assert.Equal(t, []int64{1}, next.SeenCommentIDs)
+	assert.Equal(t, []int64{100}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
+	assert.Equal(t, github.PRStateOpen, next.LastState)
+}
+
+func TestTranslator_NoChanges_EmitsNothing(t *testing.T) {
+	// Same snapshot observed twice in a row → zero events, persisted
+	// state equals the prior state modulo ordering.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{{ID: 1}}
+
+	prior := github.PRPersistedState{
+		PRNumber:          snap.Number,
+		LastState:         snap.State,
+		LastObservedUpdAt: snap.UpdatedAt,
+		SeenCommentIDs:    []int64{1},
+	}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+	assert.Empty(t, events, "steady state should emit no events")
+}
+
+func TestTranslator_LifecycleTransitions(t *testing.T) {
+	// Table-driven coverage of every lifecycle arc the spec's Mapping
+	// table expects.
+	tests := []struct {
+		name        string
+		prior       github.PRState
+		current     github.PRState
+		wantType    BrokerEventType
+		wantNoEvent bool
+	}{
+		{name: "open→merged", prior: github.PRStateOpen, current: github.PRStateMerged, wantType: EventPRMerged},
+		{name: "open→closed", prior: github.PRStateOpen, current: github.PRStateClosed, wantType: EventPRClosed},
+		{name: "closed→open (reopen)", prior: github.PRStateClosed, current: github.PRStateOpen, wantType: EventPRReopened},
+		{name: "open→open (no arc)", prior: github.PRStateOpen, current: github.PRStateOpen, wantNoEvent: true},
+		{name: "merged→merged (no arc)", prior: github.PRStateMerged, current: github.PRStateMerged, wantNoEvent: true},
+		{name: "merged→open (impossible, no arc)", prior: github.PRStateMerged, current: github.PRStateOpen, wantNoEvent: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			translator, _ := fixedClock(t)
+			snap := basePRSnapshot()
+			snap.State = tt.current
+
+			prior := github.PRPersistedState{
+				PRNumber:          snap.Number,
+				LastState:         tt.prior,
+				LastObservedUpdAt: snap.UpdatedAt.Add(-time.Hour),
+			}
+
+			events, _ := translator.Translate("run-abc", prior, snap)
+			var types []BrokerEventType
+			for _, ev := range events {
+				types = append(types, ev.Type)
+			}
+			if tt.wantNoEvent {
+				assert.Empty(t, types, "arc %s should emit no event", tt.name)
+				return
+			}
+			assert.Contains(t, types, tt.wantType)
+		})
+	}
+}
+
+func TestTranslator_MergedCarriesMergeCommitOID(t *testing.T) {
+	// EventPRMerged must surface the merge commit SHA so downstream
+	// consumers (worktree reaper, compound stage) don't have to
+	// re-fetch the PR or derive the OID from the moving branch tip.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.State = github.PRStateMerged
+	snap.MergeCommitOID = "deadbeefcafe1234"
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: github.PRStateOpen,
+	}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+	var merged *BrokerEvent
+	for i := range events {
+		if events[i].Type == EventPRMerged {
+			merged = &events[i]
+		}
+	}
+	require.NotNil(t, merged, "open→merged must emit EventPRMerged")
+	assert.Equal(t, "deadbeefcafe1234", merged.PRMergeCommitOID)
+}
+
+func TestTranslator_NewComments_EmitsPerID(t *testing.T) {
+	// Comments not in prior.SeenCommentIDs must each fire an
+	// EventPRCommented; existing IDs must not re-emit.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{
+		{ID: 1, Author: "a"},
+		{ID: 2, Author: "b"}, // new
+		{ID: 3, Author: "c"}, // new
+	}
+	prior := github.PRPersistedState{
+		PRNumber:       snap.Number,
+		LastState:      snap.State,
+		SeenCommentIDs: []int64{1},
+	}
+
+	events, next := translator.Translate("run-abc", prior, snap)
+
+	var got []int64
+	for _, ev := range events {
+		if ev.Type == EventPRCommented {
+			got = append(got, ev.PRCommentID)
+		}
+	}
+	assert.ElementsMatch(t, []int64{2, 3}, got)
+	assert.Equal(t, []int64{1, 2, 3}, next.SeenCommentIDs)
+}
+
+func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
+	// Path / Line / InReplyTo from PRComment round-trip onto the
+	// EventPRCommented payload for inline review comments. Issue
+	// comments (empty Path) leave those fields zero.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{
+		{ID: 1, Author: "alice", Body: "top-level issue comment"},
+		{ID: 2, Author: "bob", Body: "inline nit", Path: "internal/foo.go", Line: 42},
+		{ID: 3, Author: "carol", Body: "reply", Path: "internal/foo.go", Line: 42, InReplyTo: 2},
+	}
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: snap.State,
+	}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+	byID := make(map[int64]BrokerEvent)
+	for _, ev := range events {
+		if ev.Type == EventPRCommented {
+			byID[ev.PRCommentID] = ev
+		}
+	}
+
+	// Issue comment: no inline metadata.
+	issue := byID[1]
+	assert.Empty(t, issue.PRCommentPath)
+	assert.Zero(t, issue.PRCommentLine)
+	assert.Zero(t, issue.PRCommentInReplyTo)
+
+	// Inline top-level comment: Path + Line, no parent.
+	inline := byID[2]
+	assert.Equal(t, "internal/foo.go", inline.PRCommentPath)
+	assert.Equal(t, 42, inline.PRCommentLine)
+	assert.Zero(t, inline.PRCommentInReplyTo)
+
+	// Reply: parent ID threaded through.
+	reply := byID[3]
+	assert.Equal(t, "internal/foo.go", reply.PRCommentPath)
+	assert.Equal(t, int64(2), reply.PRCommentInReplyTo)
+}
+
+func TestTranslator_NewReviews_EmitsPerID(t *testing.T) {
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Reviews = []github.PRReview{
+		{ID: 100, Author: "a", State: github.PRReviewCommented},
+		{ID: 101, Author: "b", State: github.PRReviewApproved}, // new
+	}
+	prior := github.PRPersistedState{
+		PRNumber:      snap.Number,
+		LastState:     snap.State,
+		SeenReviewIDs: []int64{100},
+	}
+
+	events, next := translator.Translate("run-abc", prior, snap)
+
+	var reviewEvents []BrokerEvent
+	for _, ev := range events {
+		if ev.Type == EventPRReviewed {
+			reviewEvents = append(reviewEvents, ev)
+		}
+	}
+	require.Len(t, reviewEvents, 1)
+	assert.Equal(t, int64(101), reviewEvents[0].PRReviewID)
+	assert.Equal(t, "APPROVED", reviewEvents[0].PRReviewState,
+		"review state string round-trips gh's uppercase label so observers can gate on APPROVED / CHANGES_REQUESTED")
+
+	assert.Equal(t, []int64{100, 101}, next.SeenReviewIDs)
+}
+
+func TestTranslator_StatusCheck_EmitsOnFirstTerminal(t *testing.T) {
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	completedAt := time.Date(2026, 4, 22, 10, 30, 0, 0, time.UTC)
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "build", Conclusion: github.PRCheckSuccess, DetailsURL: "https://ci/1", CompletedAt: completedAt},
+		{Name: "test", Conclusion: ""}, // still in flight — no emit
+	}
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: snap.State,
+	}
+
+	events, next := translator.Translate("run-abc", prior, snap)
+
+	var checks []BrokerEvent
+	for _, ev := range events {
+		if ev.Type == EventPRStatusCheck {
+			checks = append(checks, ev)
+		}
+	}
+	require.Len(t, checks, 1)
+	assert.Equal(t, "build", checks[0].PRCheckName)
+	assert.Equal(t, "SUCCESS", checks[0].PRCheckConclusion)
+	assert.Equal(t, "https://ci/1", checks[0].PRCheckDetailsURL)
+	assert.True(t, completedAt.Equal(checks[0].Timestamp),
+		"event timestamp should track CompletedAt when present (not translator 'now')")
+
+	assert.Equal(t, []string{"build"}, next.CompletedCheckNames,
+		"only terminal checks belong in the dedup set")
+}
+
+func TestTranslator_StatusCheck_DedupesAcrossPolls(t *testing.T) {
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "build", Conclusion: github.PRCheckSuccess},
+	}
+	prior := github.PRPersistedState{
+		PRNumber:            snap.Number,
+		LastState:           snap.State,
+		CompletedCheckNames: []string{"build"}, // already emitted
+	}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+	for _, ev := range events {
+		assert.NotEqual(t, EventPRStatusCheck, ev.Type,
+			"already-emitted terminal check must not re-emit")
+	}
+}
+
+func TestTranslator_StatusCheck_RerunResetsDedup(t *testing.T) {
+	// A check that flips back to in-flight (empty Conclusion after a
+	// rerun) must drop out of the persisted set so the next terminal
+	// conclusion fires the event again. No event on the flip-back
+	// itself; the flip-back is just a state update.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "build", Conclusion: ""}, // back to in-flight
+	}
+	prior := github.PRPersistedState{
+		PRNumber:            snap.Number,
+		LastState:           snap.State,
+		CompletedCheckNames: []string{"build"},
+	}
+
+	events, next := translator.Translate("run-abc", prior, snap)
+
+	for _, ev := range events {
+		assert.NotEqual(t, EventPRStatusCheck, ev.Type,
+			"flip-back to in-flight must not emit a status-check event")
+	}
+	assert.Empty(t, next.CompletedCheckNames,
+		"a re-running check drops out of the dedup set so a future terminal conclusion fires again")
+}
+
+func TestTranslator_StatusCheck_CompletedAtZeroFallsBackToNow(t *testing.T) {
+	// Legacy commit statuses don't carry CompletedAt; the event
+	// timestamp falls back to the translator's clock.
+	translator, now := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "legacy/lint", Conclusion: github.PRCheckFailure, DetailsURL: "https://legacy"},
+	}
+	prior := github.PRPersistedState{PRNumber: snap.Number, LastState: snap.State}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+
+	var ev *BrokerEvent
+	for i := range events {
+		if events[i].Type == EventPRStatusCheck {
+			ev = &events[i]
+		}
+	}
+	require.NotNil(t, ev)
+	assert.True(t, now.Equal(ev.Timestamp),
+		"zero CompletedAt must fall back to the clock for stable event ordering")
+}
+
+func TestTranslator_BaselineReset_SuppressesActivityEvents(t *testing.T) {
+	// Cold-start with comments / reviews / checks already present:
+	// only EventPROpened fires; per-item events are suppressed so
+	// observers aren't flooded with historical activity on restart.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{{ID: 1}, {ID: 2}}
+	snap.Reviews = []github.PRReview{{ID: 100, State: github.PRReviewApproved}}
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "build", Conclusion: github.PRCheckSuccess},
+	}
+
+	events, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
+	require.Len(t, events, 1)
+	assert.Equal(t, EventPROpened, events[0].Type)
+
+	// But the baseline still captures everything so future polls dedup.
+	assert.Equal(t, []int64{1, 2}, next.SeenCommentIDs)
+	assert.Equal(t, []int64{100}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
+}
+
+func TestTranslator_RetargetsToDifferentPR(t *testing.T) {
+	// A run's branch now maps to a different PR number than prior.
+	// The translator must treat the new PR as a baseline reset:
+	//
+	//   - emit exactly one EventPROpened for the new PR
+	//   - not emit comment / review / status-check events for the new
+	//     PR's existing activity
+	//   - replace the dedup sets with the new PR's IDs (prior's IDs
+	//     must NOT bleed through and cause later real activity on the
+	//     new PR to be mis-deduped)
+	translator, _ := fixedClock(t)
+	prior := github.PRPersistedState{
+		PRNumber:            42,
+		LastState:           github.PRStateClosed,
+		SeenCommentIDs:      []int64{1, 2, 3},
+		SeenReviewIDs:       []int64{100},
+		CompletedCheckNames: []string{"build"},
+	}
+
+	snap := basePRSnapshot()
+	snap.Number = 99 // different PR
+	snap.Comments = []github.PRComment{
+		// Shared IDs with the old PR would silently dedup if we
+		// failed to reset; keeping one here pins the contract.
+		{ID: 1, Author: "a"},
+		{ID: 5, Author: "b"},
+	}
+	snap.Reviews = []github.PRReview{{ID: 100, State: github.PRReviewApproved}}
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "build", Conclusion: github.PRCheckSuccess},
+	}
+
+	events, next := translator.Translate("run-abc", prior, snap)
+
+	require.Len(t, events, 1, "retarget must emit exactly one EventPROpened")
+	assert.Equal(t, EventPROpened, events[0].Type)
+	assert.Equal(t, 99, events[0].PRNumber, "opened event must carry the NEW PR number")
+
+	assert.Equal(t, 99, next.PRNumber)
+	assert.Equal(t, []int64{1, 5}, next.SeenCommentIDs,
+		"dedup set must reflect the new PR, not the old one")
+	assert.Equal(t, []int64{100}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
+}
+
+func TestTranslator_StableOrdering(t *testing.T) {
+	// Regression guard: the same (prior, snapshot) input produces the
+	// same next.SeenCommentIDs / SeenReviewIDs / CompletedCheckNames
+	// byte-for-byte across runs. Map iteration is randomised in Go,
+	// so the translator must sort its output.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{
+		{ID: 3}, {ID: 1}, {ID: 2},
+	}
+	snap.Reviews = []github.PRReview{
+		{ID: 300, State: github.PRReviewApproved},
+		{ID: 100, State: github.PRReviewCommented},
+	}
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "zeta", Conclusion: github.PRCheckSuccess},
+		{Name: "alpha", Conclusion: github.PRCheckSuccess},
+	}
+
+	_, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
+	assert.Equal(t, []int64{1, 2, 3}, next.SeenCommentIDs)
+	assert.Equal(t, []int64{100, 300}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"alpha", "zeta"}, next.CompletedCheckNames)
+}
+
+func TestTranslator_ZeroValueDefaultsToTimeNow(t *testing.T) {
+	// A Translator{} literal (no NewTranslator) should still work —
+	// Translate falls back to time.Now() if the clock is nil. Locks
+	// the "no configuration required" ergonomics so callers can
+	// instantiate directly without shaking a chain of builders.
+	snap := basePRSnapshot()
+	translator := &Translator{}
+	events, _ := translator.Translate("run-abc", github.PRPersistedState{}, snap)
+	require.Len(t, events, 1)
+	assert.False(t, events[0].Timestamp.IsZero(),
+		"zero-value Translator should stamp events with the real clock")
+}
+
+func TestTranslator_EmptySnapshotComments_NoPanic(t *testing.T) {
+	// Empty slices must not panic; the translator should produce the
+	// correct baseline state with no activity events.
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+
+	events, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
+	require.Len(t, events, 1)
+	assert.Equal(t, EventPROpened, events[0].Type)
+	assert.Empty(t, next.SeenCommentIDs)
+	assert.Empty(t, next.SeenReviewIDs)
+	assert.Empty(t, next.CompletedCheckNames)
+}

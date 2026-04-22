@@ -1,0 +1,277 @@
+package broker
+
+import (
+	"slices"
+	"time"
+
+	"github.com/theappiary/honeycomb/internal/ticket/github"
+)
+
+// Translator converts a PR snapshot + prior persisted state into a
+// slice of BrokerEvents plus the new persisted state to write back.
+// It is pure: no network calls, no channel sends, no mutation of its
+// inputs. Keeping it stateless means the broker can test every
+// transition with a single constructed pair (prior, snapshot) without
+// standing up a poller or a runstore.
+//
+// The Translator replaces the per-poll diffAndEmit that used to live
+// on github.Poller. Moving the diff out of the github package breaks
+// the "poller knows about events" coupling — the github package now
+// only deals in snapshots, and the broker owns the event vocabulary
+// for the whole pipeline.
+type Translator struct {
+	// now is the timestamp source; defaults to time.Now. Tests inject
+	// a fixed clock so Timestamp on emitted events is deterministic.
+	now func() time.Time
+}
+
+// NewTranslator constructs a Translator with the system clock.
+func NewTranslator() *Translator {
+	return &Translator{now: time.Now}
+}
+
+// WithClock overrides the timestamp source. Returns t so the override
+// can be chained after construction.
+func (t *Translator) WithClock(now func() time.Time) *Translator {
+	t.now = now
+	return t
+}
+
+// Translate diffs snapshot against prior and returns:
+//
+//   - events: the BrokerEvents to emit, in observation order (lifecycle,
+//     then new comments, then new reviews, then newly-terminal status
+//     checks). An empty slice means "nothing changed".
+//   - next:   the PRPersistedState to save after events are emitted.
+//
+// Callers must emit the events before persisting `next` so a crash
+// between the two re-emits rather than silently dropping — the
+// PRPollerSink enforces this order.
+//
+// Baseline reset: on cold-start (prior.IsZero) or when the run's
+// branch now tracks a different PR number than prior.PRNumber, only a
+// single EventPROpened is emitted and every comment / review /
+// terminal-check is captured as the dedup baseline. This suppresses
+// the "flood of historical activity" that would otherwise fire every
+// time the broker restarts or a branch retargets a new PR.
+func (t *Translator) Translate(runID string, prior github.PRPersistedState, snapshot github.PRSnapshot) ([]BrokerEvent, github.PRPersistedState) {
+	now := t.clock()
+	baselineReset := prior.IsZero() || (prior.PRNumber != 0 && prior.PRNumber != snapshot.Number)
+
+	events := make([]BrokerEvent, 0, 4)
+
+	// Lifecycle: emit EventPROpened on baseline reset, otherwise emit
+	// the transition arc that matches (prior.State, snapshot.State).
+	if lifecycle, ok := translateLifecycle(baselineReset, prior, snapshot, runID, now); ok {
+		events = append(events, lifecycle)
+	}
+
+	// Comments: diff IDs against the prior seen set.
+	seenComments := dedupSet(baselineReset, prior.SeenCommentIDs)
+	for _, c := range snapshot.Comments {
+		if _, ok := seenComments[c.ID]; ok {
+			continue
+		}
+		if !baselineReset {
+			events = append(events, commentEvent(runID, snapshot, c, now))
+		}
+		seenComments[c.ID] = struct{}{}
+	}
+
+	// Reviews: diff IDs against the prior seen set.
+	seenReviews := dedupSet(baselineReset, prior.SeenReviewIDs)
+	for _, r := range snapshot.Reviews {
+		if _, ok := seenReviews[r.ID]; ok {
+			continue
+		}
+		if !baselineReset {
+			events = append(events, reviewEvent(runID, snapshot, r, now))
+		}
+		seenReviews[r.ID] = struct{}{}
+	}
+
+	// Status checks: emit one event per check name that newly
+	// reaches a non-empty terminal Conclusion. Checks still in flight
+	// (empty Conclusion) drop out of the current set so a re-run that
+	// flips a previously-terminal check back to in-flight re-arms the
+	// dedup for the next terminal conclusion.
+	priorCompleted := nameDedupSet(prior.CompletedCheckNames)
+	currentCompleted := make(map[string]struct{}, len(snapshot.StatusChecks))
+	for _, ck := range snapshot.StatusChecks {
+		if ck.Name == "" || ck.Conclusion == "" {
+			continue
+		}
+		currentCompleted[ck.Name] = struct{}{}
+		if _, alreadyEmitted := priorCompleted[ck.Name]; alreadyEmitted {
+			continue
+		}
+		if baselineReset {
+			continue
+		}
+		events = append(events, statusCheckEvent(runID, snapshot, ck, now))
+	}
+
+	next := github.PRPersistedState{
+		PRNumber:            snapshot.Number,
+		LastState:           snapshot.State,
+		LastObservedUpdAt:   snapshot.UpdatedAt,
+		SeenCommentIDs:      sortedInt64Keys(seenComments),
+		SeenReviewIDs:       sortedInt64Keys(seenReviews),
+		CompletedCheckNames: sortedStringKeys(currentCompleted),
+	}
+	return events, next
+}
+
+// clock returns the configured timestamp source, defaulting to
+// time.Now when the zero-value Translator is used directly (e.g.
+// broker.Translator{}.Translate(...)).
+func (t *Translator) clock() time.Time {
+	if t.now == nil {
+		return time.Now()
+	}
+	return t.now()
+}
+
+// translateLifecycle computes the single lifecycle event (if any) for
+// a given (prior, snapshot) pair. Returns (zero, false) when no arc
+// applies — same state, or an impossible transition like MERGED→OPEN.
+func translateLifecycle(baselineReset bool, prior github.PRPersistedState, snapshot github.PRSnapshot, runID string, now time.Time) (BrokerEvent, bool) {
+	base := BrokerEvent{
+		TaskID:    runID,
+		PRNumber:  snapshot.Number,
+		PRURL:     snapshot.URL,
+		Timestamp: now,
+	}
+	switch {
+	case baselineReset:
+		base.Type = EventPROpened
+		return base, true
+	case prior.LastState == snapshot.State:
+		return BrokerEvent{}, false
+	}
+
+	switch snapshot.State {
+	case github.PRStateMerged:
+		base.Type = EventPRMerged
+		base.PRMergeCommitOID = snapshot.MergeCommitOID
+		return base, true
+	case github.PRStateClosed:
+		base.Type = EventPRClosed
+		return base, true
+	case github.PRStateOpen:
+		if prior.LastState == github.PRStateClosed {
+			base.Type = EventPRReopened
+			return base, true
+		}
+	}
+	return BrokerEvent{}, false
+}
+
+// commentEvent builds the EventPRCommented payload for a new comment.
+// The inline-review metadata (Path / Line / InReplyTo) is populated
+// only when the comment has a non-empty Path — issue comments leave
+// those three fields zero-valued so observers can filter inline
+// threads on `PRCommentPath != ""`.
+func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, now time.Time) BrokerEvent {
+	ev := BrokerEvent{
+		Type:        EventPRCommented,
+		TaskID:      runID,
+		PRNumber:    snapshot.Number,
+		PRURL:       snapshot.URL,
+		PRCommentID: c.ID,
+		Timestamp:   now,
+	}
+	if c.Path != "" {
+		ev.PRCommentPath = c.Path
+		ev.PRCommentLine = c.Line
+		ev.PRCommentInReplyTo = c.InReplyTo
+	}
+	return ev
+}
+
+// reviewEvent builds the EventPRReviewed payload for a new review.
+// PRReviewState round-trips gh's APPROVED / CHANGES_REQUESTED /
+// COMMENTED / DISMISSED string so observers can gate routing on the
+// review verdict without a second lookup.
+func reviewEvent(runID string, snapshot github.PRSnapshot, r github.PRReview, now time.Time) BrokerEvent {
+	return BrokerEvent{
+		Type:          EventPRReviewed,
+		TaskID:        runID,
+		PRNumber:      snapshot.Number,
+		PRURL:         snapshot.URL,
+		PRReviewID:    r.ID,
+		PRReviewState: string(r.State),
+		Timestamp:     now,
+	}
+}
+
+// statusCheckEvent builds the EventPRStatusCheck payload. CompletedAt
+// from gh's Checks API is preferred for the event timestamp so the
+// event reflects when the check actually finished, not when the
+// poller happened to observe it; legacy commit statuses have no
+// CompletedAt, and those fall back to the translator's clock.
+func statusCheckEvent(runID string, snapshot github.PRSnapshot, ck github.PRStatusCheck, now time.Time) BrokerEvent {
+	ts := ck.CompletedAt
+	if ts.IsZero() {
+		ts = now
+	}
+	return BrokerEvent{
+		Type:              EventPRStatusCheck,
+		TaskID:            runID,
+		PRNumber:          snapshot.Number,
+		PRURL:             snapshot.URL,
+		PRCheckName:       ck.Name,
+		PRCheckConclusion: string(ck.Conclusion),
+		PRCheckDetailsURL: ck.DetailsURL,
+		Timestamp:         ts,
+	}
+}
+
+// dedupSet builds the int64 membership set the comment / review diff
+// iterates against. On a baseline reset it returns an empty set so
+// the new PR's IDs don't inherit the old PR's dedup namespace — a
+// retarget from PR #42 to PR #99 must not leak #42's seen-IDs into
+// #99's future polls.
+func dedupSet(baselineReset bool, prior []int64) map[int64]struct{} {
+	if baselineReset {
+		return make(map[int64]struct{}, len(prior))
+	}
+	out := make(map[int64]struct{}, len(prior))
+	for _, id := range prior {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+// nameDedupSet builds the string membership set the status-check diff
+// keys on. Mirrors dedupSet but for check names.
+func nameDedupSet(prior []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(prior))
+	for _, n := range prior {
+		out[n] = struct{}{}
+	}
+	return out
+}
+
+// sortedInt64Keys returns the map's keys as a sorted int64 slice.
+// Stable ordering makes the persisted JSON diffable across polls and
+// the test assertions compare byte-for-byte.
+func sortedInt64Keys(set map[int64]struct{}) []int64 {
+	ids := make([]int64, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// sortedStringKeys is the string analogue of sortedInt64Keys for the
+// status-check dedup set.
+func sortedStringKeys(set map[string]struct{}) []string {
+	names := make([]string, 0, len(set))
+	for n := range set {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return names
+}
