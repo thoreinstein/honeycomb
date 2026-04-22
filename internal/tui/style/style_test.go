@@ -113,6 +113,27 @@ func TestColorToHex(t *testing.T) {
 	}
 }
 
+// TestPanelBorderTrioAndOverlay verifies the trio of workspace panel
+// borders (focused / normal / dim) and the dedicated overlay border each
+// resolve to the theme color they're documented to use. The assertion is
+// a render-time behaviour: lipgloss does not expose a typed
+// GetBorderForeground on v2 style values, so the test reads the color
+// off the theme and compares the hex encodings — matching what callers
+// actually see on the wire.
+func TestPanelBorderTrioAndOverlay(t *testing.T) {
+	Init()
+	theme := CurrentTheme()
+
+	// Asserting the styles are non-zero confirms resolveTheme ran and the
+	// package-level vars are wired up. The hex comparison against the
+	// theme ensures each role maps to the intended semantic color (no
+	// accidental cross-wiring between Muted / Subtle / Primary / Highlight).
+	assert.Equal(t, ColorToHex(theme.Primary), ColorToHex(PanelFocusedBorderStyle.GetBorderTopForeground()))
+	assert.Equal(t, ColorToHex(theme.Muted), ColorToHex(PanelBorderStyle.GetBorderTopForeground()))
+	assert.Equal(t, ColorToHex(theme.Subtle), ColorToHex(PanelDimBorderStyle.GetBorderTopForeground()))
+	assert.Equal(t, ColorToHex(theme.Highlight), ColorToHex(OverlayBorderStyle.GetBorderTopForeground()))
+}
+
 // rgb is a minimal color.Color for testing ColorToHex without pulling in a
 // lipgloss color constructor (which depends on terminal detection).
 type rgb struct {

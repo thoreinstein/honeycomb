@@ -108,13 +108,26 @@ func resolveTheme() {
 	LogWarnStyle = lipgloss.NewStyle().Foreground(currentTheme.Warning)
 	LogErrorStyle = lipgloss.NewStyle().Foreground(currentTheme.Danger)
 
-	// Panel borders.
+	// Panel borders. The trio covers the three workspace states an unfocused
+	// panel can be in: focused (bright Primary anchor for the active input
+	// target), normal (Muted — visible secondary border for unfocused
+	// panels), and dim (Subtle — subordinate border used while an overlay is
+	// masking the workspace, so the operator's eye is drawn to the overlay
+	// and the background reads as inactive chrome). Overlays themselves use
+	// OverlayBorderStyle, anchored on Highlight (purple), to brand the modal
+	// and distinguish it from the trio applied to the workspace beneath.
 	PanelBorderStyle = lipgloss.NewStyle().
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(currentTheme.Muted)
 	PanelFocusedBorderStyle = lipgloss.NewStyle().
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(currentTheme.Primary)
+	PanelDimBorderStyle = lipgloss.NewStyle().
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Subtle)
+	OverlayBorderStyle = lipgloss.NewStyle().
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(currentTheme.Highlight)
 
 	// Status bar. The secondary background paints the whole row so the bar
 	// visually separates from the workspace without a border; the muted
@@ -244,9 +257,13 @@ var (
 	// Pipeline layout.
 	PipelineSeparatorStyle lipgloss.Style
 
-	// Panel borders.
+	// Panel borders — the trio (focused / normal / dim) plus the dedicated
+	// overlay treatment. See the assignments in resolveTheme for the role
+	// each style plays in the focus + overlay state machine.
 	PanelBorderStyle        lipgloss.Style
 	PanelFocusedBorderStyle lipgloss.Style
+	PanelDimBorderStyle     lipgloss.Style
+	OverlayBorderStyle      lipgloss.Style
 
 	// Status bar.
 	StatusBarStyle          lipgloss.Style
