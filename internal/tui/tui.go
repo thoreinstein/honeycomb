@@ -232,7 +232,13 @@ type Model struct {
 	// layoutMode tracks the active LayoutMode tier. Recomputed by
 	// recalcSizes from the current width so View() can branch on a single
 	// piece of state instead of re-deriving width thresholds inline.
-	layoutMode        LayoutMode
+	layoutMode LayoutMode
+	// splitRatio is the chat fraction of the chat/pipeline split, used by
+	// both splitWidths (horizontal Full) and verticalSplitHeights (Compact).
+	// Operator-adjustable via the [/] keys. Default is defaultSplitRatio
+	// (0.4); the value is clamped to [minSplitRatio, maxSplitRatio] in
+	// effectiveSplitRatio so neither panel can be shrunk past unusable.
+	splitRatio        float64
 	ready             bool
 	overlay           any                          // nil, *overlay.LogsModel, or *overlay.StatusModel
 	ring              *log.RingHandler             // for log capture (may be nil in tests)
@@ -284,6 +290,7 @@ func New() Model {
 		statusbar:         statusbar.New(),
 		headerbar:         headerbar.New(),
 		toasts:            toast.New(),
+		splitRatio:        defaultSplitRatio,
 	}
 }
 
@@ -311,6 +318,7 @@ func NewWithDeps(ring *log.RingHandler, mgr *substrate.Manager, setupFn Pipeline
 		coordinatorModel:  coordinatorModel,
 		toasts:            toast.New(),
 		runStore:          runStore,
+		splitRatio:        defaultSplitRatio,
 	}
 }
 
@@ -368,28 +376,54 @@ func (m Model) Init() tea.Cmd {
 // chat + pipeline layout can render both panels legibly. Each panel needs at
 // least border overhead (2) plus a column of content (1), so 6 columns total
 // is the absolute floor. We pick a slightly larger value so narrow panels
-// don't render with one-column content areas.
+// don't render with one-column content areas. The layout-mode tier check in
+// canSplit() supersedes this floor in normal operation, but splitWidths still
+// honours it so callers that bypass canSplit (tests, future code) can't drive
+// the renderer into a degenerate one-column panel.
 const minSplitWidth = 10
 
+// Default + bounds for the user-adjustable chat/pipeline split ratio. The
+// default of 0.4 matches the historical 40/60 hardcoded split. The minimum
+// is picked so the chat textarea and pipeline overview both have room to
+// render readably — at minWidthFull (100 cols) a ratio of 0.2 still gives
+// chat 20 cols of content, which is the floor recommended in the layout
+// plan's risk list. The maximum is the symmetric upper bound.
+const (
+	defaultSplitRatio = 0.4
+	minSplitRatio     = 0.2
+	maxSplitRatio     = 0.8
+	splitRatioStep    = 0.05
+)
+
 // canSplit reports whether the current terminal is wide enough to render the
-// chat and pipeline panels side by side. When false, callers fall back to a
-// chat-only layout even if m.pipeVisible is true.
+// chat and pipeline panels together. The check is satisfied in LayoutFull
+// (horizontal split) and LayoutCompact (vertical stack) — both lay out the
+// two panels at once. LayoutNarrow shows a single panel and LayoutMinimal
+// short-circuits View() entirely, so canSplit is false in both cases and
+// callers fall back to the single-panel layout.
+//
+// The layout-mode floor here supersedes the historical minSplitWidth check —
+// minSplitWidth still serves as a low-level safety floor inside splitWidths,
+// but canSplit is the authoritative "show pipeline alongside chat" predicate.
 func (m Model) canSplit() bool {
-	return m.pipeVisible && m.pipeline != nil && m.width >= minSplitWidth
+	return m.pipeVisible && m.pipeline != nil && m.layoutMode >= LayoutCompact
 }
 
 // splitWidths returns the chat and pipeline panel widths when the pipeline is
-// visible. Both panels render their own borders — the seam between them is
-// formed by two adjacent border columns rather than a dedicated separator, so
-// the widths sum to the full terminal width.
+// visible side-by-side. Both panels render their own borders — the seam
+// between them is formed by two adjacent border columns rather than a
+// dedicated separator, so the widths sum to the full terminal width.
 //
-// Returns (0, 0) when the terminal is too narrow for a legible side-by-side
-// layout; callers fall back to a single-panel layout in that case.
+// The chat width is m.splitRatio of the total (default 0.4 = 40%), letting
+// the operator widen or shrink chat with the [/] keys. Returns (0, 0) when
+// the terminal is too narrow for a legible side-by-side layout; callers fall
+// back to a single-panel layout in that case.
 func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 	if m.width < minSplitWidth {
 		return 0, 0
 	}
-	chatWidth = m.width * 40 / 100
+	ratio := m.effectiveSplitRatio()
+	chatWidth = int(float64(m.width) * ratio)
 	if chatWidth < 1 {
 		chatWidth = 1
 	}
@@ -397,6 +431,57 @@ func (m Model) splitWidths() (chatWidth, pipeWidth int) {
 	if pipeWidth < 1 {
 		pipeWidth = 1
 		chatWidth = m.width - pipeWidth
+	}
+	return
+}
+
+// effectiveSplitRatio returns m.splitRatio clamped into the supported range,
+// falling back to defaultSplitRatio when the field is unset (the zero value
+// is 0.0, which would put chat at zero columns). Centralised so splitWidths
+// and verticalSplitHeights both observe the same clamp without duplicating
+// the bounds checks at every call site.
+func (m Model) effectiveSplitRatio() float64 {
+	if m.splitRatio <= 0 {
+		return defaultSplitRatio
+	}
+	return clampSplitRatio(m.splitRatio)
+}
+
+// clampSplitRatio bounds r into [minSplitRatio, maxSplitRatio]. Used by both
+// effectiveSplitRatio (read path) and the [/] key handler (write path) so a
+// value persisted by an operator adjustment can never escape the legibility
+// floor / ceiling, even if a future code path stores the raw step result
+// directly.
+func clampSplitRatio(r float64) float64 {
+	if r < minSplitRatio {
+		return minSplitRatio
+	}
+	if r > maxSplitRatio {
+		return maxSplitRatio
+	}
+	return r
+}
+
+// verticalSplitHeights returns the chat and pipeline panel heights for the
+// LayoutCompact vertical stack. Chat occupies the top portion sized to
+// effectiveSplitRatio of the workspace; the pipeline takes the remainder so
+// the two heights always sum to mainHeight. Both panels carry their own
+// borders, so the seam is the two adjacent border rows.
+func (m Model) verticalSplitHeights(mainHeight int) (chatHeight, pipeHeight int) {
+	if mainHeight < 2 {
+		// At fewer than 2 rows the vertical stack can't render both panels;
+		// caller should fall back to a single-panel layout.
+		return mainHeight, 0
+	}
+	ratio := m.effectiveSplitRatio()
+	chatHeight = int(float64(mainHeight) * ratio)
+	if chatHeight < 1 {
+		chatHeight = 1
+	}
+	pipeHeight = mainHeight - chatHeight
+	if pipeHeight < 1 {
+		pipeHeight = 1
+		chatHeight = mainHeight - pipeHeight
 	}
 	return
 }
@@ -721,19 +806,25 @@ func (m Model) canSplitEvents(mainHeight int) bool {
 }
 
 // eventsHeights returns the pipeline and events panel heights when the
-// pipeline column is split vertically. The events panel is capped at the
-// upper half so tall pipelines with many stages still have room to breathe;
-// the pipeline takes the remainder so its header + stage list never clip.
+// pipeline column is split vertically. The events panel is sized to
+// effectiveSplitRatio of the column so the same operator-adjustable ratio
+// drives both axes — adjusting [/] tightens or loosens the smaller panel
+// in both the horizontal (chat:pipeline) and vertical (events:pipeline)
+// dimensions.
 //
 // The two heights always sum to mainHeight — the shared border columns form
 // the seam between them exactly like the chat/pipeline horizontal split.
-func eventsHeights(mainHeight int) (pipelineH, eventsH int) {
-	eventsH = mainHeight / 2
-	// Keep the events panel between 5 rows (legible min: 2 border + 2 header
-	// + 1 content row) and half the column so pipeline details aren't
-	// squeezed on taller terminals.
+func (m Model) eventsHeights(mainHeight int) (pipelineH, eventsH int) {
+	ratio := m.effectiveSplitRatio()
+	eventsH = int(float64(mainHeight) * ratio)
+	// Keep the events panel above the legibility floor (2 border + 2 header
+	// + 1 content row) so a tight ratio doesn't crush its rendering. The
+	// upper bound (half the column) keeps tall pipelines breathing room.
 	if eventsH < 5 {
 		eventsH = 5
+	}
+	if eventsH > mainHeight/2 {
+		eventsH = mainHeight / 2
 	}
 	pipelineH = mainHeight - eventsH
 	if pipelineH < 1 {
@@ -807,6 +898,30 @@ func (m *Model) recalcSizes() {
 		m.chat = m.chat.SetSize(m.width, childH).SetFocus(true).SetDimmed(dimmed)
 		return
 	}
+
+	if m.layoutMode == LayoutCompact {
+		// LayoutCompact: chat sits on top, pipeline below, both at full
+		// width. The events panel is dropped — at 80–99 cols a third
+		// vertically-stacked panel would crush every section's content.
+		// Focus snaps off events for the same reason canSplitEvents=false
+		// branches it: Tab must not stop on an off-screen panel.
+		if m.focus == FocusEvents {
+			m.focus = FocusPipeline
+		}
+		chatH, pipeH := m.verticalSplitHeights(mainHeight)
+		if chatH < 1 {
+			chatH = 1
+		}
+		if pipeH < 1 {
+			pipeH = 1
+		}
+		m.chat = m.chat.SetSize(m.width, chatH).SetFocus(m.focus == FocusChat).SetDimmed(dimmed)
+		p := m.pipeline.SetSize(m.width, pipeH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed)
+		m.pipeline = &p
+		m.events = m.events.SetFocus(false).SetDimmed(dimmed)
+		return
+	}
+
 	cw, pw := m.splitWidths()
 	m.chat = m.chat.SetSize(cw, childH).SetFocus(m.focus == FocusChat).SetDimmed(dimmed)
 
@@ -818,7 +933,7 @@ func (m *Model) recalcSizes() {
 	// that genuinely has zero workspace rows doesn't falsely pass the split
 	// threshold on the back of the 1-row child floor.
 	if m.canSplitEvents(mainHeight) {
-		pipelineH, eventsH := eventsHeights(mainHeight)
+		pipelineH, eventsH := m.eventsHeights(mainHeight)
 		p := m.pipeline.SetSize(pw, pipelineH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed)
 		m.pipeline = &p
 		m.events = m.events.SetSize(pw, eventsH).SetFocus(m.focus == FocusEvents).SetDimmed(dimmed)
@@ -1881,6 +1996,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				eventsVisible := m.canSplitEvents(mainHeight)
 				return m.cycleFocus(eventsVisible)
 			}
+		case "[", "]":
+			// Operator-adjustable split ratio. Only fires when chat is NOT
+			// focused, so plain `[`/`]` typed into the chat textarea pass
+			// through to chat unaltered. canSplit must also be true: there
+			// is no split to adjust in single-panel layouts.
+			if m.focus != FocusChat && m.canSplit() {
+				if msg.String() == "[" {
+					m.splitRatio = clampSplitRatio(m.effectiveSplitRatio() - splitRatioStep)
+				} else {
+					m.splitRatio = clampSplitRatio(m.effectiveSplitRatio() + splitRatioStep)
+				}
+				m.recalcSizes()
+				return m, nil
+			}
 		}
 
 		// Route to focused model. Guard on canSplit() rather than pipeVisible
@@ -2557,10 +2686,19 @@ func (m Model) View() tea.View {
 
 	content := "loading..."
 	if m.ready {
-		if m.canSplit() {
-			// Pipeline column may split vertically into pipeline + events log
-			// when the workspace has room. Each child renders its own rounded
-			// border so the adjacent border rows/columns form the visual seam.
+		switch {
+		case m.canSplit() && m.layoutMode == LayoutCompact:
+			// LayoutCompact: chat on top, pipeline below. Both panels carry
+			// their own borders so the seam is the two adjacent border rows
+			// — symmetric with the horizontal split's seam columns. The
+			// events panel is omitted at this width tier; recalcSizes
+			// already blurred it.
+			content = lipgloss.JoinVertical(lipgloss.Left, m.chat.View(), m.pipeline.View())
+		case m.canSplit():
+			// LayoutFull (or any future tier where canSplit is true with a
+			// horizontal layout). The pipeline column may further split
+			// vertically into pipeline + events log when the workspace has
+			// room.
 			var rightCol string
 			if m.canSplitEvents(workspaceHeight) {
 				rightCol = lipgloss.JoinVertical(lipgloss.Left, m.pipeline.View(), m.events.View())
@@ -2568,7 +2706,7 @@ func (m Model) View() tea.View {
 				rightCol = m.pipeline.View()
 			}
 			content = lipgloss.JoinHorizontal(lipgloss.Top, m.chat.View(), rightCol)
-		} else {
+		default:
 			content = m.chat.View()
 		}
 	}

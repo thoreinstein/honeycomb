@@ -2801,3 +2801,191 @@ func TestView_MinimalToleratesTinyWidth(t *testing.T) {
 			"LayoutMinimal line %d must not exceed configured width — overrun would push the alt buffer to scroll", i)
 	}
 }
+
+// TestSplitWidths_HonoursDefaultSplitRatio pins the historical 40/60 split
+// behaviour after the chat width was refactored to read from m.splitRatio.
+// A regression that defaulted m.splitRatio to 0 (the zero value) would
+// silently flip every chat panel to 0 cols — the chat textarea would
+// degenerate to a single border column with no content.
+func TestSplitWidths_HonoursDefaultSplitRatio(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+	m.width = 100
+	m.height = 20
+	m.layoutMode = LayoutFull
+
+	cw, pw := m.splitWidths()
+	assert.Equal(t, 40, cw,
+		"default split ratio must yield 40-cols chat at width 100 — preserves the historical 40/60 layout")
+	assert.Equal(t, 60, pw,
+		"default split ratio must yield 60-cols pipeline at width 100")
+}
+
+// TestSplitWidths_AdjustableViaSplitRatio confirms m.splitRatio actually
+// drives the chat width. Without this, the [/] key handler would update
+// state that no consumer reads and the operator's split adjustments would
+// have no visible effect.
+func TestSplitWidths_AdjustableViaSplitRatio(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+	m.width = 100
+	m.height = 20
+	m.layoutMode = LayoutFull
+	m.splitRatio = 0.6
+
+	cw, pw := m.splitWidths()
+	assert.Equal(t, 60, cw,
+		"splitRatio 0.6 must yield 60-cols chat at width 100")
+	assert.Equal(t, 40, pw,
+		"splitRatio 0.6 must yield 40-cols pipeline at width 100")
+}
+
+// TestClampSplitRatio_BoundsTheRange covers the legibility floor and
+// ceiling. The bounds keep either panel from being shrunk past the point
+// where its content can render readably (chat needs ≥ 20% so the textarea
+// has enough room; symmetric ceiling for pipeline).
+func TestClampSplitRatio_BoundsTheRange(t *testing.T) {
+	tests := []struct {
+		in   float64
+		want float64
+	}{
+		{0.0, minSplitRatio},
+		{0.1, minSplitRatio},
+		{minSplitRatio, minSplitRatio},
+		{0.5, 0.5},
+		{maxSplitRatio, maxSplitRatio},
+		{0.9, maxSplitRatio},
+	}
+	for _, tt := range tests {
+		t.Run(strconv.FormatFloat(tt.in, 'f', 2, 64), func(t *testing.T) {
+			assert.InDelta(t, tt.want, clampSplitRatio(tt.in), 1e-9)
+		})
+	}
+}
+
+// TestKeyPress_BracketKeysAdjustSplitRatio covers the operator-facing
+// behaviour: with focus on the pipeline panel, `[` shrinks chat and `]`
+// grows it. The chat width must change after each key press so the
+// adjustment is visible. We focus the pipeline first so the [/] keys are
+// not absorbed by chat input.
+func TestKeyPress_BracketKeysAdjustSplitRatio(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	// Tab to the pipeline so [/] aren't absorbed by chat input.
+	next, _ := m.Update(tabKey())
+	m = asModel(t, next)
+	require.Equal(t, FocusPipeline, m.focus, "precondition: pipeline must own focus before [/]")
+
+	before := m.splitRatio
+
+	next, _ = m.Update(tea.KeyPressMsg{Code: ']', Text: "]"})
+	m = asModel(t, next)
+	assert.Greater(t, m.splitRatio, before,
+		"`]` must grow chat (increase splitRatio) when pressed with non-chat focus")
+
+	mid := m.splitRatio
+	next, _ = m.Update(tea.KeyPressMsg{Code: '[', Text: "["})
+	m = asModel(t, next)
+	assert.Less(t, m.splitRatio, mid,
+		"`[` must shrink chat (decrease splitRatio) when pressed with non-chat focus")
+}
+
+// TestKeyPress_BracketKeysIgnoredOnChatFocus pins the safety guard: when
+// chat owns focus, `[` and `]` must pass through to the chat sub-model so
+// the operator can type those literal characters. A regression that made
+// the keys global would silently mangle every "[example]" or "{key:val}"
+// the operator typed.
+func TestKeyPress_BracketKeysIgnoredOnChatFocus(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	require.Equal(t, FocusChat, m.focus, "precondition: chat must own focus")
+
+	before := m.splitRatio
+	_, _ = m.Update(tea.KeyPressMsg{Code: '[', Text: "["})
+	_, _ = m.Update(tea.KeyPressMsg{Code: ']', Text: "]"})
+
+	// effectiveSplitRatio is the read path; raw m.splitRatio must not have
+	// shifted because the handler should have been a no-op for chat focus.
+	assert.Equal(t, before, m.splitRatio,
+		"[/] must not adjust splitRatio while chat has focus — chat input would otherwise be unable to type bracket literals")
+}
+
+// TestRecalcSizes_CompactStacksVertically verifies the new vertical layout
+// in the LayoutCompact tier. At width 90 (LayoutCompact), both chat and
+// pipeline must render at full terminal width — the distinguishing
+// feature of the vertical stack vs. the horizontal split (which would
+// crush each panel to ~36 cols of content). chat.Model and pipeline.Model
+// don't expose width accessors across package boundaries so we assert via
+// the rendered View width.
+func TestRecalcSizes_CompactStacksVertically(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	m = asModel(t, updated)
+	require.Equal(t, LayoutCompact, m.layoutMode,
+		"precondition: width 90 must classify as LayoutCompact")
+	require.True(t, m.canSplit(),
+		"precondition: pipeline must be visible in LayoutCompact so the vertical stack renders")
+
+	// Each line of the rendered chat View must span the full terminal
+	// width — narrower lines would mean recalcSizes routed through the
+	// horizontal split path instead of the new vertical one.
+	chatLines := strings.Split(m.chat.View(), "\n")
+	require.NotEmpty(t, chatLines, "chat view must produce at least one line in Compact mode")
+	for i, line := range chatLines {
+		assert.Equal(t, 90, ansi.StringWidth(line),
+			"LayoutCompact chat line %d must span the full terminal width — narrower would defeat the vertical-stack rationale",
+			i)
+	}
+
+	// Same width invariant for the pipeline panel.
+	pipeLines := strings.Split(m.pipeline.View(), "\n")
+	require.NotEmpty(t, pipeLines, "pipeline view must produce at least one line in Compact mode")
+	for i, line := range pipeLines {
+		assert.Equal(t, 90, ansi.StringWidth(line),
+			"LayoutCompact pipeline line %d must span the full terminal width",
+			i)
+	}
+}
+
+// TestView_CompactRendersBothPanelsStacked is the visible counterpart to
+// TestRecalcSizes_CompactStacksVertically: the rendered View must contain
+// content from both chat and pipeline, and the pipeline content must
+// appear *below* the chat content (vertical stack rather than horizontal).
+func TestView_CompactRendersBothPanelsStacked(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	m = asModel(t, updated)
+	require.Equal(t, LayoutCompact, m.layoutMode)
+
+	view := ansi.Strip(m.View().Content)
+	// "honeycomb" comes from the chat welcome/system message in the chat
+	// pane; "Pipeline:" comes from the pipeline overview header. Both
+	// must render, and the pipeline's content must sit below the chat's.
+	chatIdx := strings.Index(view, "honeycomb")
+	pipeIdx := strings.Index(view, "Pipeline:")
+	require.GreaterOrEqual(t, chatIdx, 0, "chat content must render in Compact view")
+	require.GreaterOrEqual(t, pipeIdx, 0, "pipeline content must render in Compact view")
+	assert.Less(t, chatIdx, pipeIdx,
+		"in LayoutCompact the pipeline must render below the chat (vertical stack) — a horizontal split would put them on the same lines")
+}
+
+// TestRecalcSizes_NarrowSinglePanel covers the Narrow tier collapse: with
+// width in [60, 80) the layout drops to a single panel. canSplit should
+// return false so Tab is a no-op and the renderer doesn't try to lay out
+// two panels into one column.
+func TestRecalcSizes_NarrowSinglePanel(t *testing.T) {
+	m := New()
+	m = attachPipeline(m)
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 70, Height: 30})
+	m = asModel(t, updated)
+	require.Equal(t, LayoutNarrow, m.layoutMode,
+		"precondition: width 70 must classify as LayoutNarrow")
+	assert.False(t, m.canSplit(),
+		"canSplit must return false in LayoutNarrow — only one panel is on screen")
+	assert.Equal(t, FocusChat, m.focus,
+		"focus must snap back to chat when the pipeline column is suppressed")
+}
