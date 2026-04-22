@@ -43,6 +43,13 @@ const (
 	// terminal Conclusion (gh `statusCheckRollup`). A re-run resets
 	// the dedup so a fresh terminal conclusion fires the event again.
 	EventPRStatusCheck BrokerEventType = "pr_status_check"
+	// EventPRCreationFailed fires when PRAutoOpener attempted to open
+	// a PR after a successful compound stage but the push or gh call
+	// failed (e.g. missing auth, offline, gh not on PATH). Observers
+	// surface it as a toast/log so the operator can open the PR
+	// manually; the run is NOT marked failed since the code shipped
+	// successfully.
+	EventPRCreationFailed BrokerEventType = "pr_creation_failed"
 )
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.

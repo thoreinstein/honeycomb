@@ -1,0 +1,550 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/ticket/github"
+)
+
+// PRAutoOpenerGitClient is the narrow git contract PRAutoOpener needs
+// from worktree.Manager. Defined here (consumer-side) so tests can
+// inject a fake without depending on the real worktree package.
+type PRAutoOpenerGitClient interface {
+	Push(ctx context.Context, branch, remote string, setUpstream bool) error
+}
+
+// PRAutoOpenerGithubClient is the narrow GitHub contract PRAutoOpener
+// needs. Consumer-side interface — only the two methods the opener
+// actually invokes (ListPRs for idempotency, CreatePR for the open).
+// Real implementation: *github.Client.
+type PRAutoOpenerGithubClient interface {
+	ListPRs(ctx context.Context, branch string) ([]github.PRSnapshot, error)
+	CreatePR(ctx context.Context, req github.CreatePRRequest) (github.CreatePRResult, error)
+}
+
+// PRAutoOpener opens a GitHub pull request automatically when the
+// compound stage completes successfully. It subscribes to broker
+// events via an Observer, filters for EventStageCompleted + StageCompound
+// + ExitCode == 0, pushes the task's branch, then calls `gh pr create`
+// and emits EventPROpened (or EventPRCreationFailed on error).
+//
+// Idempotency: before creating, the opener calls ListPRs to check
+// whether a PR for the branch already exists. A re-run of the compound
+// stage therefore does not open duplicates.
+//
+// Failure mode: a push or gh failure does NOT mark the run failed —
+// the code shipped successfully. The operator sees
+// EventPRCreationFailed in logs/TUI and can open the PR manually.
+type PRAutoOpener struct {
+	observer *Observer
+	store    RunStore
+	fetcher  NNTPFetcher
+	git      PRAutoOpenerGitClient
+	gh       PRAutoOpenerGithubClient
+	emit     func(BrokerEvent)
+
+	// repo is the short repo slug (e.g. "honeycomb") used to locate
+	// compound knowledge articles in the right newsgroup. Not used for
+	// the gh invocation (that one takes `owner/repo` via the gh
+	// client's own config).
+	repo string
+	// remote is the git remote to push to. Defaults to "origin".
+	remote string
+	// base is the target branch for the PR. Empty means "let gh pick
+	// the repo's default branch", which is the usual case.
+	base string
+	// ticketURLPrefix is prepended to TicketID when constructing the
+	// PR body's "Closes <url>" line. Empty disables the Closes line.
+	ticketURLPrefix string
+
+	// opened tracks which (runID) pairs the opener has already
+	// processed this lifetime, guarding against duplicate attempts
+	// when the compound stage re-emits a completion event for the
+	// same run (e.g. if the pipeline ever retries it without clearing
+	// state). The persistent idempotency check is still ListPRs —
+	// this map is a fast-path to avoid redundant ListPRs round-trips.
+	mu     sync.Mutex
+	opened map[string]bool
+}
+
+// PRAutoOpenerOption configures a PRAutoOpener.
+type PRAutoOpenerOption func(*PRAutoOpener)
+
+// WithPRAutoOpenerRemote overrides the remote name (default: "origin").
+func WithPRAutoOpenerRemote(remote string) PRAutoOpenerOption {
+	return func(p *PRAutoOpener) {
+		if strings.TrimSpace(remote) != "" {
+			p.remote = remote
+		}
+	}
+}
+
+// WithPRAutoOpenerBase sets the target branch for opened PRs. Empty
+// (the default) lets gh fall back to the repo's default branch.
+func WithPRAutoOpenerBase(base string) PRAutoOpenerOption {
+	return func(p *PRAutoOpener) { p.base = base }
+}
+
+// WithPRAutoOpenerTicketURLPrefix sets a URL prefix so the PR body can
+// carry a "Closes <prefix><ticketID>" line. For GitHub Issues-style
+// tickets, pass e.g. "https://github.com/owner/repo/issues/".
+func WithPRAutoOpenerTicketURLPrefix(prefix string) PRAutoOpenerOption {
+	return func(p *PRAutoOpener) { p.ticketURLPrefix = prefix }
+}
+
+// NewPRAutoOpener wires the auto-opener to a broker's observer channel.
+// The caller retains ownership of observer/store/fetcher/git/gh/emit —
+// the opener only reads from and writes through them.
+//
+// All five dependencies are required. A nil observer would make Run a
+// no-op; a nil store or fetcher would force every PR body to be empty;
+// a nil git/gh client would crash on first compound completion. Better
+// to reject the misconfiguration at construction time than to silently
+// swallow it at runtime.
+func NewPRAutoOpener(
+	observer *Observer,
+	store RunStore,
+	fetcher NNTPFetcher,
+	git PRAutoOpenerGitClient,
+	gh PRAutoOpenerGithubClient,
+	emit func(BrokerEvent),
+	repo string,
+	opts ...PRAutoOpenerOption,
+) (*PRAutoOpener, error) {
+	switch {
+	case observer == nil:
+		return nil, errors.New("prautoopener: observer is required")
+	case store == nil:
+		return nil, errors.New("prautoopener: store is required")
+	case fetcher == nil:
+		return nil, errors.New("prautoopener: fetcher is required")
+	case git == nil:
+		return nil, errors.New("prautoopener: git client is required")
+	case gh == nil:
+		return nil, errors.New("prautoopener: github client is required")
+	case emit == nil:
+		return nil, errors.New("prautoopener: emit callback is required")
+	case strings.TrimSpace(repo) == "":
+		return nil, errors.New("prautoopener: repo is required")
+	}
+
+	p := &PRAutoOpener{
+		observer: observer,
+		store:    store,
+		fetcher:  fetcher,
+		git:      git,
+		gh:       gh,
+		emit:     emit,
+		repo:     repo,
+		remote:   "origin",
+		opened:   make(map[string]bool),
+	}
+	for _, o := range opts {
+		o(p)
+	}
+	return p, nil
+}
+
+// Run consumes observer events until ctx is cancelled or the observer
+// channel closes. Every compound-completion event is processed
+// synchronously in this goroutine — PR creation is cheap compared to
+// broker fan-out, and serialising the work avoids racing two
+// completions from the same run against each other.
+//
+// Returns ctx.Err() on cancellation and nil on channel close.
+func (p *PRAutoOpener) Run(ctx context.Context) error {
+	logger := hclog.FromContext(ctx)
+	logger.InfoContext(ctx, "pr auto-opener starting", "repo", p.repo, "remote", p.remote)
+	defer logger.InfoContext(ctx, "pr auto-opener stopped")
+
+	events := p.observer.Events()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case e, ok := <-events:
+			if !ok {
+				return nil
+			}
+			if !p.shouldHandle(e) {
+				continue
+			}
+			p.handleCompound(ctx, e)
+		}
+	}
+}
+
+// shouldHandle reports whether the event is a clean compound-stage
+// completion that warrants opening a PR.
+func (p *PRAutoOpener) shouldHandle(e BrokerEvent) bool {
+	if e.Type != EventStageCompleted {
+		return false
+	}
+	if e.Stage != protocol.StageCompound {
+		return false
+	}
+	if e.ExitCode != 0 {
+		return false
+	}
+	if strings.TrimSpace(e.TaskID) == "" {
+		return false
+	}
+	return true
+}
+
+// handleCompound runs the push + PR-create sequence for a single run.
+// Emits EventPROpened on success or EventPRCreationFailed on any
+// failure path. Never returns — errors are already surfaced as events.
+func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, e.TaskID, hclog.KeyTicketID, e.TicketID)
+
+	p.mu.Lock()
+	if p.opened[e.TaskID] {
+		p.mu.Unlock()
+		logger.DebugContext(ctx, "pr auto-opener: skipping already-processed run")
+		return
+	}
+	p.opened[e.TaskID] = true
+	p.mu.Unlock()
+
+	branch := branchForRun(e.TaskID)
+	if branch == "" {
+		p.emitFailure(ctx, e, "", "empty run id")
+		return
+	}
+
+	// Idempotency: if a PR for this branch already exists (e.g. a
+	// prior compound run opened one, or a human did), don't open
+	// another. List returns both open and closed PRs — matching on
+	// the head branch alone is the correct filter.
+	existing, err := p.gh.ListPRs(ctx, branch)
+	if err != nil {
+		// Log at WARN but continue: a transient ListPRs failure should
+		// not skip PR creation. The worst case is a duplicate PR,
+		// which gh rejects server-side ("a pull request already exists
+		// for X") and we'll surface as an EventPRCreationFailed.
+		logger.WarnContext(ctx, "pr auto-opener: list prs failed, proceeding anyway",
+			hclog.KeyError, err)
+	} else if len(existing) > 0 {
+		// Re-emit the already-open PR so observers see a consistent
+		// EventPROpened envelope regardless of whether this run or a
+		// prior one opened the PR. Pick the newest by CreatedAt.
+		pr := pickLatestPR(existing)
+		logger.InfoContext(ctx, "pr auto-opener: pr already exists, re-emitting",
+			"pr_number", pr.Number, "pr_url", pr.URL)
+		p.emitSuccess(ctx, e, branch, pr.URL, pr.Number)
+		return
+	}
+
+	// Fetch stage articles for title/body derivation. Failures fall
+	// through to a minimal body — the PR still opens.
+	implBody := p.fetchStageBody(ctx, e.TaskID, protocol.StageImplement)
+	reviewBody := p.fetchStageBody(ctx, e.TaskID, protocol.StageReview)
+
+	title, body := buildPRContent(e.TicketID, p.ticketURLPrefix, branch, implBody, reviewBody)
+
+	// Push first. If push fails, the PR can't open regardless.
+	if err := p.git.Push(ctx, branch, p.remote, true); err != nil {
+		logger.ErrorContext(ctx, "pr auto-opener: push failed",
+			"branch", branch, "remote", p.remote, hclog.KeyError, err)
+		p.emitFailure(ctx, e, branch, fmt.Sprintf("push: %v", err))
+		return
+	}
+
+	result, err := p.gh.CreatePR(ctx, github.CreatePRRequest{
+		Title: title,
+		Body:  body,
+		Head:  branch,
+		Base:  p.base,
+	})
+	if err != nil {
+		logger.ErrorContext(ctx, "pr auto-opener: create pr failed",
+			"branch", branch, hclog.KeyError, err)
+		p.emitFailure(ctx, e, branch, fmt.Sprintf("create: %v", err))
+		return
+	}
+
+	logger.InfoContext(ctx, "pr auto-opener: pr opened",
+		"pr_number", result.Number, "pr_url", result.URL)
+	p.emitSuccess(ctx, e, branch, result.URL, result.Number)
+}
+
+// fetchStageBody returns the most recent successful stage article's
+// body for the given run+stage, or "" on any failure (store miss,
+// NNTP miss, empty history). Logged at DEBUG — a missing article is
+// expected on runs that rerouted past the stage, and at WARN it
+// would create alert noise.
+func (p *PRAutoOpener) fetchStageBody(ctx context.Context, runID string, stage protocol.Stage) string {
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, runID, "stage", string(stage))
+
+	records, err := p.store.StageHistory(ctx, runID)
+	if err != nil {
+		logger.DebugContext(ctx, "pr auto-opener: stage history unavailable", hclog.KeyError, err)
+		return ""
+	}
+
+	// StageHistory returns most-recent-first; find the first successful
+	// dispatch of the requested stage.
+	var msgID string
+	for _, rec := range records {
+		if rec.Stage != stage {
+			continue
+		}
+		if rec.ExitCode != 0 {
+			continue
+		}
+		if strings.TrimSpace(rec.ResultMessageID) == "" {
+			continue
+		}
+		msgID = rec.ResultMessageID
+		break
+	}
+	if msgID == "" {
+		logger.DebugContext(ctx, "pr auto-opener: no successful stage article found")
+		return ""
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	art, err := p.fetcher.Fetch(fetchCtx, msgID)
+	if err != nil {
+		logger.DebugContext(ctx, "pr auto-opener: fetch stage article failed",
+			"message_id", msgID, hclog.KeyError, err)
+		return ""
+	}
+	return art.Body
+}
+
+// emitSuccess fires an EventPROpened with the PR coordinates set so
+// downstream observers can deep-link without a round-trip.
+func (p *PRAutoOpener) emitSuccess(_ context.Context, e BrokerEvent, _ string, url string, number int) {
+	p.emit(BrokerEvent{
+		Type:      EventPROpened,
+		TaskID:    e.TaskID,
+		TicketID:  e.TicketID,
+		State:     e.State,
+		Stage:     e.Stage,
+		PRNumber:  number,
+		PRURL:     url,
+		Timestamp: time.Now(),
+	})
+}
+
+// emitFailure fires an EventPRCreationFailed carrying the branch (when
+// known) and a short reason in PRURL as a degenerate payload — there
+// is no dedicated reason field on BrokerEvent and stuffing the message
+// into an unused field is better than silently emitting a blank event.
+// Observers that care about reasons can read PRURL on
+// EventPRCreationFailed; every other event type leaves PRURL empty on
+// failures, so there's no collision.
+func (p *PRAutoOpener) emitFailure(_ context.Context, e BrokerEvent, _ string, reason string) {
+	p.emit(BrokerEvent{
+		Type:      EventPRCreationFailed,
+		TaskID:    e.TaskID,
+		TicketID:  e.TicketID,
+		State:     e.State,
+		Stage:     e.Stage,
+		PRURL:     reason, // carries the failure reason; see doc-comment
+		Timestamp: time.Now(),
+	})
+}
+
+// pickLatestPR returns the PR with the most recent CreatedAt from the
+// non-empty slice. When CreatedAt ties, the highest PR number wins —
+// GitHub monotonically allocates numbers so this is the "newer" PR.
+func pickLatestPR(prs []github.PRSnapshot) github.PRSnapshot {
+	best := prs[0]
+	for _, pr := range prs[1:] {
+		switch {
+		case pr.CreatedAt.After(best.CreatedAt):
+			best = pr
+		case pr.CreatedAt.Equal(best.CreatedAt) && pr.Number > best.Number:
+			best = pr
+		}
+	}
+	return best
+}
+
+// buildPRContent derives a PR title and body from the ticket ID, an
+// optional ticket URL prefix, and the markdown bodies of the run's
+// implement/review articles. Missing bodies degrade gracefully to a
+// short default — the PR still opens with enough context to be useful.
+//
+// Title format: "<ticketID>: <first non-empty non-header line of implBody>",
+// truncated at 72 chars. When the implement body is empty we fall back
+// to "honeycomb: <ticketID>" so the title still mentions the ticket.
+//
+// Body format:
+//
+//	## Summary
+//	<summary from implement>
+//	## Review
+//	<review body excerpt>
+//	Closes <ticketURLPrefix><ticketID>
+func buildPRContent(ticketID, ticketURLPrefix, branch, implBody, reviewBody string) (string, string) {
+	title := deriveTitle(ticketID, implBody)
+
+	var sb strings.Builder
+	sb.WriteString("## Summary\n\n")
+	summary := extractSection(implBody, "Summary")
+	if summary == "" {
+		summary = firstParagraph(implBody)
+	}
+	if summary == "" {
+		summary = fmt.Sprintf("Honeycomb pipeline run for branch `%s`.", branch)
+	}
+	sb.WriteString(summary)
+	sb.WriteString("\n\n")
+
+	if trimmedReview := strings.TrimSpace(reviewBody); trimmedReview != "" {
+		sb.WriteString("## Review\n\n")
+		// Cap the review excerpt so enormous review articles don't
+		// dump 50 KB of markdown into every PR body. 2 KB is enough
+		// for a summary + verdict and keeps the PR readable.
+		excerpt := trimmedReview
+		if len(excerpt) > 2048 {
+			excerpt = excerpt[:2048] + "\n…\n"
+		}
+		sb.WriteString(excerpt)
+		sb.WriteString("\n\n")
+	}
+
+	if strings.TrimSpace(ticketID) != "" {
+		if strings.TrimSpace(ticketURLPrefix) != "" {
+			fmt.Fprintf(&sb, "Closes %s%s\n", ticketURLPrefix, ticketID)
+		} else {
+			fmt.Fprintf(&sb, "Ticket: %s\n", ticketID)
+		}
+	}
+
+	sb.WriteString("\n🤖 Generated by Honeycomb\n")
+	return title, sb.String()
+}
+
+// deriveTitle builds a PR title from the ticket and implement body.
+// Preference order: first non-header, non-empty line of implBody, then
+// "honeycomb: <ticketID>". Trims to 72 chars to fit the commit-message
+// subject line convention GitHub renders.
+func deriveTitle(ticketID, implBody string) string {
+	const maxLen = 72
+	if line := firstProseLine(implBody); line != "" {
+		prefix := ""
+		if strings.TrimSpace(ticketID) != "" {
+			prefix = ticketID + ": "
+		}
+		title := prefix + line
+		if len(title) > maxLen {
+			title = title[:maxLen-1] + "…"
+		}
+		return title
+	}
+	if strings.TrimSpace(ticketID) != "" {
+		return "honeycomb: " + ticketID
+	}
+	return "honeycomb: auto-opened pipeline run"
+}
+
+// firstProseLine returns the first non-empty, non-header, non-bullet
+// line of markdown. Used to draft a one-line PR title from the
+// implement article.
+func firstProseLine(md string) string {
+	for line := range strings.SplitSeq(md, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		return trimmed
+	}
+	return ""
+}
+
+// firstParagraph returns the first non-empty paragraph of markdown,
+// skipping leading headers. Used as a fallback for the PR body's
+// Summary section when no ### Summary heading is present.
+func firstParagraph(md string) string {
+	var out []string
+	started := false
+	for line := range strings.SplitSeq(md, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !started {
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			started = true
+		} else if trimmed == "" {
+			break
+		}
+		out = append(out, trimmed)
+	}
+	return strings.Join(out, " ")
+}
+
+// extractSection returns the body of a markdown section whose heading
+// matches `name` (case-insensitively, ignoring the leading `#`s).
+// Returns "" when no matching heading is found. The section ends at
+// the next heading of equal or higher level, or end of input.
+//
+// Used to pull a "Summary" or "Decisions" section out of a stage
+// article for the PR body, matching the conventions in
+// prompts/implement.md.
+func extractSection(md, name string) string {
+	lines := strings.Split(md, "\n")
+	target := strings.ToLower(strings.TrimSpace(name))
+	startIdx := -1
+	startLevel := 0
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if !strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		level := 0
+		for level < len(trimmed) && trimmed[level] == '#' {
+			level++
+		}
+		heading := strings.ToLower(strings.TrimSpace(trimmed[level:]))
+		// Drop trailing punctuation from headings like "## Summary:".
+		heading = strings.TrimRight(heading, ":")
+		if heading == target {
+			startIdx = i + 1
+			startLevel = level
+			break
+		}
+	}
+	if startIdx < 0 {
+		return ""
+	}
+	var out []string
+	for _, line := range lines[startIdx:] {
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, "#") {
+			level := 0
+			for level < len(trimmed) && trimmed[level] == '#' {
+				level++
+			}
+			if level <= startLevel {
+				break
+			}
+		}
+		out = append(out, line)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
