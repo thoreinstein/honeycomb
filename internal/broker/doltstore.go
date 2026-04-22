@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,17 +27,20 @@ func NewDoltStore(db *sql.DB) *DoltStore {
 // CurrentStageResultID and CurrentGateResultID are persisted as nullable
 // strings — empty Go strings round-trip as SQL NULL so callers can
 // observe "no slot allocated" without a separate sentinel value.
+// A zero-valued PRState is persisted as SQL NULL so a cold-start
+// reader can distinguish "never polled" from "polled, nothing found".
 func (s *DoltStore) Upsert(ctx context.Context, r RunRecord) error {
 	query := `INSERT INTO pipeline_runs (
 	run_id, ticket_id, state, stage, gate_index, retry_count,
-	current_stage_result_id, current_gate_result_id,
+	current_stage_result_id, current_gate_result_id, pr_state,
 	created_at, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	gate_index = VALUES(gate_index), retry_count = VALUES(retry_count),
 	current_stage_result_id = VALUES(current_stage_result_id),
 	current_gate_result_id = VALUES(current_gate_result_id),
+	pr_state = VALUES(pr_state),
 	updated_at = VALUES(updated_at)`
 
 	createdAt := r.CreatedAt
@@ -48,10 +52,16 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 		createdAt = updatedAt
 	}
 
-	_, err := s.db.ExecContext(ctx, query,
+	prStateJSON, err := marshalPRState(r.PRState)
+	if err != nil {
+		return fmt.Errorf("doltstore upsert: encode pr_state: %w", err)
+	}
+
+	_, err = s.db.ExecContext(ctx, query,
 		r.RunID, r.TicketID, string(r.State), string(r.Stage),
 		r.GateIndex, r.RetryCount,
 		nullString(r.CurrentStageResultID), nullString(r.CurrentGateResultID),
+		prStateJSON,
 		createdAt, updatedAt,
 	)
 	if err != nil {
@@ -63,7 +73,7 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 // runRecordColumns is the SELECT list used by every read query so the
 // scan order stays in lockstep with scanRunRecord.
 const runRecordColumns = `run_id, ticket_id, state, stage, gate_index, retry_count,
-	current_stage_result_id, current_gate_result_id, created_at, updated_at`
+	current_stage_result_id, current_gate_result_id, pr_state, created_at, updated_at`
 
 // Active returns all runs not in a terminal state (completed, failed, or cancelled),
 // ordered by most recently updated first.
@@ -310,10 +320,10 @@ ORDER BY recorded_at ASC`
 func scanRunRecord(row *sql.Row) (RunRecord, error) {
 	var r RunRecord
 	var state, stage string
-	var stageResultID, gateResultID sql.NullString
+	var stageResultID, gateResultID, prStateRaw sql.NullString
 	if err := row.Scan(&r.RunID, &r.TicketID, &state, &stage,
 		&r.GateIndex, &r.RetryCount,
-		&stageResultID, &gateResultID,
+		&stageResultID, &gateResultID, &prStateRaw,
 		&r.CreatedAt, &r.UpdatedAt); err != nil {
 		return RunRecord{}, err
 	}
@@ -325,6 +335,11 @@ func scanRunRecord(row *sql.Row) (RunRecord, error) {
 	if gateResultID.Valid {
 		r.CurrentGateResultID = gateResultID.String
 	}
+	prState, err := unmarshalPRState(prStateRaw)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	r.PRState = prState
 	return r, nil
 }
 
@@ -335,10 +350,10 @@ func scanRunRecords(rows *sql.Rows) ([]RunRecord, error) {
 	for rows.Next() {
 		var r RunRecord
 		var state, stage string
-		var stageResultID, gateResultID sql.NullString
+		var stageResultID, gateResultID, prStateRaw sql.NullString
 		if err := rows.Scan(&r.RunID, &r.TicketID, &state, &stage,
 			&r.GateIndex, &r.RetryCount,
-			&stageResultID, &gateResultID,
+			&stageResultID, &gateResultID, &prStateRaw,
 			&r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
@@ -350,6 +365,11 @@ func scanRunRecords(rows *sql.Rows) ([]RunRecord, error) {
 		if gateResultID.Valid {
 			r.CurrentGateResultID = gateResultID.String
 		}
+		prState, err := unmarshalPRState(prStateRaw)
+		if err != nil {
+			return nil, err
+		}
+		r.PRState = prState
 		records = append(records, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -367,4 +387,37 @@ func nullString(s string) sql.NullString {
 		return sql.NullString{}
 	}
 	return sql.NullString{String: s, Valid: true}
+}
+
+// marshalPRState encodes a PRState into its SQL representation. A
+// zero-valued state round-trips as SQL NULL (via sql.NullString{})
+// so cold-start reads see "never polled" rather than an empty JSON
+// object. Any populated state encodes to JSON.
+func marshalPRState(p PRState) (any, error) {
+	if p.IsZero() {
+		// Return untyped nil so the driver binds SQL NULL. Using a typed
+		// sql.NullString{} would do the same, but the untyped form avoids
+		// the JSON driver quirking on nil-string vs empty-string.
+		return nil, nil
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+// unmarshalPRState decodes the pr_state column into a PRState value.
+// A SQL NULL (Valid=false) produces a zero-valued PRState with no
+// error — that's the expected state for rows written before the
+// poller first ran.
+func unmarshalPRState(raw sql.NullString) (PRState, error) {
+	if !raw.Valid || raw.String == "" {
+		return PRState{}, nil
+	}
+	var p PRState
+	if err := json.Unmarshal([]byte(raw.String), &p); err != nil {
+		return PRState{}, fmt.Errorf("decode pr_state: %w", err)
+	}
+	return p, nil
 }

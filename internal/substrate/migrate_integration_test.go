@@ -30,13 +30,16 @@ func TestIntegration_Migrate_Fresh(t *testing.T) {
 	assert.Contains(t, versions, 1)
 	assert.Contains(t, versions, 2)
 	assert.Contains(t, versions, 3)
+	assert.Contains(t, versions, 4)
 
 	// pipeline_runs should carry every RunRecord column including the 0003
-	// additions (current_stage_result_id + current_gate_result_id).
+	// additions (current_stage_result_id + current_gate_result_id) and the
+	// 0004 pr_state column.
 	for _, col := range []string{
 		"run_id", "ticket_id", "state", "stage",
 		"gate_index", "retry_count",
 		"current_stage_result_id", "current_gate_result_id",
+		"pr_state",
 		"created_at", "updated_at",
 	} {
 		assert.True(t, columnPresent(t, ctx, db, "pipeline_runs", col),
@@ -75,7 +78,7 @@ func TestIntegration_Migrate_Idempotent(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM schema_migrations`,
 	).Scan(&count))
-	assert.Equal(t, 3, count, "schema_migrations should contain exactly the three embedded versions")
+	assert.Equal(t, 4, count, "schema_migrations should contain exactly the four embedded versions")
 }
 
 // TestIntegration_Migrate_DriftRepair simulates a legacy deployment:
@@ -114,6 +117,7 @@ func TestIntegration_Migrate_DriftRepair(t *testing.T) {
 	assert.Contains(t, versions, 1, "bootstrap should have seeded version 1")
 	assert.Contains(t, versions, 2, "0002 should have been applied over the legacy schema")
 	assert.Contains(t, versions, 3, "0003 should have been applied over the legacy schema")
+	assert.Contains(t, versions, 4, "0004 should have been applied over the legacy schema")
 }
 
 // TestIntegration_Migrate_DriftRepair_AlreadyCurrent simulates a
@@ -144,6 +148,7 @@ func TestIntegration_Migrate_DriftRepair_AlreadyCurrent(t *testing.T) {
 	assert.Contains(t, versions, 1)
 	assert.Contains(t, versions, 2)
 	assert.Contains(t, versions, 3)
+	assert.Contains(t, versions, 4)
 }
 
 // TestIntegration_Migrate_InterruptedUpgrade simulates a crash between
@@ -393,6 +398,145 @@ func TestIntegration_Migrate_InterruptedUpgrade_0003_FirstAlterOnly(t *testing.T
 
 	versions := appliedVersionSet(t, ctx, db)
 	assert.Contains(t, versions, 3, "0003 must be recorded after a successful replay")
+}
+
+// TestIntegration_Migrate_InterruptedUpgrade_0004_Complete simulates a
+// crash after the 0004 ALTER TABLE committed but before recordApplied
+// fired. pipeline_runs carries the pr_state column and schema_migrations
+// stops at version 3. ApplyMigrations must recognize 0004 as already
+// applied (via detectBootstrapVersion) and backfill schema_migrations
+// rather than replaying the ALTER — a replay would hit a duplicate-column
+// error. Without the detector extension added in this migration, the
+// backfill path would silently treat this deployment as "still at 3"
+// and re-run 0004, which would fail on the existing column.
+func TestIntegration_Migrate_InterruptedUpgrade_0004_Complete(t *testing.T) {
+	db := dolttest.DoltDBBare(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// The schema a successful 0004 leaves behind: everything from 0003
+	// plus the new nullable pr_state column.
+	_, err := db.ExecContext(ctx, `CREATE TABLE pipeline_runs (
+		run_id                  VARCHAR(36) PRIMARY KEY,
+		ticket_id               VARCHAR(255) NOT NULL,
+		state                   VARCHAR(20) NOT NULL,
+		stage                   VARCHAR(50) NOT NULL,
+		gate_index              INT NOT NULL DEFAULT 0,
+		retry_count             INT NOT NULL DEFAULT 0,
+		current_stage_result_id VARCHAR(255) NULL,
+		current_gate_result_id  VARCHAR(255) NULL,
+		pr_state                JSON NULL,
+		created_at              TIMESTAMP NOT NULL,
+		updated_at              TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE pipeline_stages (
+		run_id            VARCHAR(36)  NOT NULL,
+		stage             VARCHAR(50)  NOT NULL,
+		gate_index        INT          NOT NULL DEFAULT 0,
+		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
+		exit_code         INT          NOT NULL DEFAULT -1,
+		started_at        DATETIME(6)  NOT NULL,
+		ended_at          DATETIME(6)  NULL,
+		PRIMARY KEY (run_id, stage, started_at)
+	)`)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE gate_verdicts (
+		run_id            VARCHAR(36)  NOT NULL,
+		stage             VARCHAR(50)  NOT NULL,
+		gate_index        INT          NOT NULL DEFAULT 0,
+		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
+		result            VARCHAR(16)  NOT NULL DEFAULT '',
+		rationale         TEXT         NOT NULL,
+		recorded_at       DATETIME(6)  NOT NULL,
+		PRIMARY KEY (run_id, stage, gate_index, recorded_at)
+	)`)
+	require.NoError(t, err)
+
+	// schema_migrations stops at 3 — exactly the state after an
+	// interrupted 0004.
+	seedSchemaMigrations(t, ctx, db,
+		migrationRow{1, "0001_initial"},
+		migrationRow{2, "0002_add_gate_index"},
+		migrationRow{3, "0003_runstore_extensions"},
+	)
+
+	// The crux: must not return a duplicate-column error on 0004 replay.
+	require.NoError(t, substrate.ApplyMigrations(ctx, db))
+
+	versions := appliedVersionSet(t, ctx, db)
+	assert.Contains(t, versions, 4, "0004 should be backfilled, not re-applied")
+}
+
+// TestIntegration_Migrate_InterruptedUpgrade_0004_Partial simulates a
+// crash where 0003 is fully applied but 0004 was never run. This is
+// the forward-upgrade path: a v0.3 deployment being upgraded to v0.4
+// for the first time. ApplyMigrations must detect that pr_state is
+// missing and run 0004 to add it, without disturbing the already-applied
+// 0003 artifacts.
+func TestIntegration_Migrate_InterruptedUpgrade_0004_Partial(t *testing.T) {
+	db := dolttest.DoltDBBare(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Pre-0004 schema: post-0003 with pr_state missing.
+	_, err := db.ExecContext(ctx, `CREATE TABLE pipeline_runs (
+		run_id                  VARCHAR(36) PRIMARY KEY,
+		ticket_id               VARCHAR(255) NOT NULL,
+		state                   VARCHAR(20) NOT NULL,
+		stage                   VARCHAR(50) NOT NULL,
+		gate_index              INT NOT NULL DEFAULT 0,
+		retry_count             INT NOT NULL DEFAULT 0,
+		current_stage_result_id VARCHAR(255) NULL,
+		current_gate_result_id  VARCHAR(255) NULL,
+		created_at              TIMESTAMP NOT NULL,
+		updated_at              TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE pipeline_stages (
+		run_id            VARCHAR(36)  NOT NULL,
+		stage             VARCHAR(50)  NOT NULL,
+		gate_index        INT          NOT NULL DEFAULT 0,
+		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
+		exit_code         INT          NOT NULL DEFAULT -1,
+		started_at        DATETIME(6)  NOT NULL,
+		ended_at          DATETIME(6)  NULL,
+		PRIMARY KEY (run_id, stage, started_at)
+	)`)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE gate_verdicts (
+		run_id            VARCHAR(36)  NOT NULL,
+		stage             VARCHAR(50)  NOT NULL,
+		gate_index        INT          NOT NULL DEFAULT 0,
+		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
+		result            VARCHAR(16)  NOT NULL DEFAULT '',
+		rationale         TEXT         NOT NULL,
+		recorded_at       DATETIME(6)  NOT NULL,
+		PRIMARY KEY (run_id, stage, gate_index, recorded_at)
+	)`)
+	require.NoError(t, err)
+
+	require.False(t, columnPresent(t, ctx, db, "pipeline_runs", "pr_state"),
+		"sanity: pr_state must not exist before 0004 runs")
+
+	seedSchemaMigrations(t, ctx, db,
+		migrationRow{1, "0001_initial"},
+		migrationRow{2, "0002_add_gate_index"},
+		migrationRow{3, "0003_runstore_extensions"},
+	)
+
+	require.NoError(t, substrate.ApplyMigrations(ctx, db))
+
+	assert.True(t, columnPresent(t, ctx, db, "pipeline_runs", "pr_state"),
+		"pr_state must be added by 0004")
+	versions := appliedVersionSet(t, ctx, db)
+	assert.Contains(t, versions, 4, "0004 must be recorded")
 }
 
 // migrationRow is a tiny helper struct used by seedSchemaMigrations to

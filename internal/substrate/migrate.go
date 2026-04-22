@@ -313,7 +313,8 @@ func recordApplied(ctx context.Context, db *sql.DB, version int, name string) er
 //	    present (at minimum, one of its columns or tables is missing).
 //	3 — every 0003 artifact is present: both new columns on
 //	    pipeline_runs AND both sibling tables (pipeline_stages,
-//	    gate_verdicts).
+//	    gate_verdicts), but the 0004 pr_state column is missing.
+//	4 — 0004's pr_state column is also present.
 //
 // The check is conservative: if any part of a migration's effect is
 // missing, we report the previous version. That way ApplyMigrations
@@ -361,10 +362,19 @@ func detectBootstrapVersion(ctx context.Context, db *sql.DB) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("check gate_verdicts: %w", err)
 	}
-	if hasStageResultID && hasGateResultID && hasStagesTable && hasVerdictsTable {
-		return 3, nil
+	if !hasStageResultID || !hasGateResultID || !hasStagesTable || !hasVerdictsTable {
+		return 2, nil
 	}
-	return 2, nil
+	// 0004 adds a single nullable pr_state column on pipeline_runs.
+	// Its presence is the sole artifact check.
+	hasPRState, err := columnExists(ctx, db, "pipeline_runs", "pr_state")
+	if err != nil {
+		return 0, fmt.Errorf("check pr_state column: %w", err)
+	}
+	if hasPRState {
+		return 4, nil
+	}
+	return 3, nil
 }
 
 // tableExists reports whether a table is present in the current database.

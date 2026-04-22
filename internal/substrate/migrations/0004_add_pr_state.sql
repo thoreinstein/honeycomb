@@ -1,0 +1,30 @@
+-- 0004_add_pr_state.sql
+-- Adds a single nullable `pr_state` column to pipeline_runs so the
+-- local-first GitHub Poller (hc-4ni.1) can persist the last-observed
+-- PR snapshot per run. The column stores a JSON blob (PRState) that
+-- the poller diffs against each polling tick to detect state
+-- transitions (OPEN -> MERGED, new comments, new reviews) without
+-- re-emitting events for activity it has already reported.
+--
+-- Why JSON: the snapshot is a structured bag of timestamps and ID
+-- sets (seen comment IDs, seen review IDs, last observed updatedAt);
+-- encoding it as JSON keeps the schema from growing a column per
+-- field the poller needs while still letting operators inspect the
+-- value directly via the dolt SQL shell. TEXT would work too but
+-- forfeits the type check.
+--
+-- Nullability: existing rows keep NULL until the poller first writes
+-- a snapshot for them. A NULL read is the anchor for "cold start"
+-- — the poller treats the first observed PR snapshot as the baseline
+-- and emits no transition events, matching the idempotency contract
+-- in hc-4ni.1's plan.
+--
+-- Idempotency: Dolt 1.84 does not support `ADD COLUMN IF NOT EXISTS`,
+-- so a partial-crash replay of this migration will hit
+-- "Column already exists" on the ALTER. applyMigration tolerates
+-- that narrow error shape for ADD COLUMN statements — see the
+-- isAlreadyAppliedDDL doc-comment in internal/substrate/migrate.go.
+-- detectBootstrapVersion is extended alongside this migration to
+-- recognize a fully-applied 0004 via the pr_state column's presence.
+
+ALTER TABLE pipeline_runs ADD COLUMN pr_state JSON NULL;

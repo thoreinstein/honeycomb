@@ -586,3 +586,69 @@ func TestDoltStore_GateVerdict_SameSecondRetry(t *testing.T) {
 	assert.Equal(t, "<gv-2@honeycomb.local>", got.ResultMessageID)
 	assert.Equal(t, "override", got.Rationale)
 }
+
+// TestDoltStore_PRState_RoundTrip exercises the JSON-backed pr_state
+// column end-to-end: a zero-valued state upserts as SQL NULL and reads
+// back as zero, a populated state round-trips through JSON encode /
+// decode, and overwriting a populated snapshot with an empty one
+// clears the column back to NULL. This guards against regressions in
+// marshalPRState / unmarshalPRState and in the 0004 schema.
+func TestDoltStore_PRState_RoundTrip(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	t.Run("zero PRState round-trips as zero", func(t *testing.T) {
+		require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+			RunID: "run-pr-zero", TicketID: "ticket-1",
+			State: task.StateRunning, Stage: protocol.StageImplement,
+			CreatedAt: now, UpdatedAt: now,
+		}))
+		got, err := store.Get(ctx, "run-pr-zero")
+		require.NoError(t, err)
+		assert.True(t, got.PRState.IsZero(), "unset pr_state should round-trip as zero PRState")
+	})
+
+	t.Run("populated PRState round-trips through JSON", func(t *testing.T) {
+		observed := time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC)
+		require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+			RunID: "run-pr-full", TicketID: "ticket-2",
+			State: task.StateRunning, Stage: protocol.StageImplement,
+			PRState: broker.PRState{
+				PRNumber:          42,
+				LastState:         "open",
+				LastObservedUpdAt: observed,
+				SeenCommentIDs:    []int64{1, 2, 3},
+				SeenReviewIDs:     []int64{100, 200},
+			},
+			CreatedAt: now, UpdatedAt: now,
+		}))
+		got, err := store.Get(ctx, "run-pr-full")
+		require.NoError(t, err)
+		assert.Equal(t, 42, got.PRState.PRNumber)
+		assert.Equal(t, "open", got.PRState.LastState)
+		assert.True(t, got.PRState.LastObservedUpdAt.Equal(observed))
+		assert.Equal(t, []int64{1, 2, 3}, got.PRState.SeenCommentIDs)
+		assert.Equal(t, []int64{100, 200}, got.PRState.SeenReviewIDs)
+	})
+
+	t.Run("clearing PRState back to zero persists as NULL", func(t *testing.T) {
+		require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+			RunID: "run-pr-clear", TicketID: "ticket-3",
+			State: task.StateRunning, Stage: protocol.StageImplement,
+			PRState:   broker.PRState{PRNumber: 7},
+			CreatedAt: now, UpdatedAt: now,
+		}))
+		require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+			RunID: "run-pr-clear", TicketID: "ticket-3",
+			State: task.StateRunning, Stage: protocol.StageImplement,
+			CreatedAt: now, UpdatedAt: now.Add(time.Second),
+		}))
+		got, err := store.Get(ctx, "run-pr-clear")
+		require.NoError(t, err)
+		assert.True(t, got.PRState.IsZero(), "upsert with zero PRState must clear the column")
+	})
+}

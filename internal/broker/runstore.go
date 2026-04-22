@@ -17,6 +17,40 @@ var ErrRunNotFound = errors.New("run not found")
 // verdict has been recorded for the given (RunID, Stage, GateIndex).
 var ErrVerdictNotFound = errors.New("verdict not found")
 
+// PRState is the persisted snapshot of the last-observed GitHub PR
+// state for a run. The GitHub Poller writes it after every successful
+// poll and reads it back to decide which events to emit on the next
+// tick — a merged PR stays merged, but a new comment ID not in
+// SeenCommentIDs is a new PR_COMMENTED event to emit once.
+//
+// Empty (zero-valued) PRState means "no PR observed yet"; the first
+// observed PR becomes the baseline and no transition events are
+// emitted on that initial observation. This is the idempotency anchor
+// for cold-starts — a broker that restarts mid-run picks up from the
+// last persisted snapshot rather than re-announcing every historical
+// comment.
+//
+// PRNumber is zero until a PR is discovered for the run's branch.
+// SeenCommentIDs / SeenReviewIDs are the set of IDs the poller has
+// already emitted events for; a sorted slice (not a map) so the JSON
+// encoding is stable and diffable by operators.
+type PRState struct {
+	PRNumber          int       `json:"pr_number,omitempty"`
+	LastState         string    `json:"last_state,omitempty"`
+	LastObservedUpdAt time.Time `json:"last_observed_updated_at,omitzero"`
+	SeenCommentIDs    []int64   `json:"seen_comment_ids,omitempty"`
+	SeenReviewIDs     []int64   `json:"seen_review_ids,omitempty"`
+}
+
+// IsZero reports whether this PRState has never been populated (i.e.,
+// no PR has been observed for the run yet). Centralising the check
+// here avoids each caller having to reason about which field is the
+// discriminator — currently it's PRNumber, but that could change.
+func (p PRState) IsZero() bool {
+	return p.PRNumber == 0 && p.LastState == "" && p.LastObservedUpdAt.IsZero() &&
+		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0
+}
+
 // RunRecord is a snapshot of a pipeline run's current state.
 type RunRecord struct {
 	RunID    string
@@ -42,8 +76,13 @@ type RunRecord struct {
 	// "current". Persisted alongside CurrentStageResultID for the same
 	// resumability reason.
 	CurrentGateResultID string
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	// PRState is the last observed PR snapshot for this run; see PRState
+	// doc-comment. Zero-valued until the poller records a PR for the
+	// run's branch. Persisted as JSON in the pipeline_runs.pr_state
+	// column.
+	PRState   PRState
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // RunFilter narrows a List query. Zero-valued fields are ignored, so the
