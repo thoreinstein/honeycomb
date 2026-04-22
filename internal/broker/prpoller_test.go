@@ -22,6 +22,10 @@ type memRunStore struct {
 	records map[string]RunRecord
 	getErr  error
 	upErr   error
+	// gets / upserts count invocations so tests can assert on the
+	// single-Get-single-Upsert contract of Notify.
+	gets    int
+	upserts int
 }
 
 func newMemStore(records ...RunRecord) *memRunStore {
@@ -33,6 +37,7 @@ func newMemStore(records ...RunRecord) *memRunStore {
 }
 
 func (m *memRunStore) Upsert(_ context.Context, r RunRecord) error {
+	m.upserts++
 	if m.upErr != nil {
 		return m.upErr
 	}
@@ -51,6 +56,7 @@ func (m *memRunStore) Active(_ context.Context) ([]RunRecord, error) {
 }
 
 func (m *memRunStore) Get(_ context.Context, id string) (RunRecord, error) {
+	m.gets++
 	if m.getErr != nil {
 		return RunRecord{}, m.getErr
 	}
@@ -75,6 +81,12 @@ func (m *memRunStore) GateVerdict(context.Context, string, protocol.Stage, int) 
 }
 func (m *memRunStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
 	return nil, nil
+}
+
+// fixedTranslator returns a Translator with a deterministic clock so
+// event timestamps are comparable across test runs.
+func fixedTranslator(at time.Time) *Translator {
+	return NewTranslator().WithClock(func() time.Time { return at })
 }
 
 func TestPRPollerSink_ActiveRuns_SkipsTerminal(t *testing.T) {
@@ -118,10 +130,54 @@ func TestPRPollerSink_ActiveRuns_ProjectsPRState(t *testing.T) {
 	assert.Equal(t, []int64{100}, got.SeenReviewIDs)
 }
 
-func TestPRPollerSink_SaveState_PreservesOtherFields(t *testing.T) {
-	// Setting PRState on an existing record must NOT wipe stage, ticket,
-	// or the current-slot message IDs. This is the regression the sink's
-	// Get-then-Upsert dance prevents.
+func TestPRPollerSink_Notify_EmitsEventsAndPersistsState(t *testing.T) {
+	// The happy path: Notify translates (prior, snapshot) via the
+	// translator, emits events with run-enriched metadata, then
+	// upserts the new PRPersistedState onto the RunRecord.
+	store := newMemStore(RunRecord{
+		RunID: "run-1", TicketID: "ticket-42",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+	})
+
+	var emitted []BrokerEvent
+	sink := NewPRPollerSink(store, func(e BrokerEvent) { emitted = append(emitted, e) }).
+		WithTranslator(fixedTranslator(time.Date(2026, 4, 22, 11, 0, 0, 0, time.UTC)))
+
+	snap := github.PRSnapshot{
+		Number:    42,
+		State:     github.PRStateOpen,
+		URL:       "https://example/pull/42",
+		UpdatedAt: time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC),
+	}
+
+	run := github.RunSnapshot{
+		RunID:          "run-1",
+		Branch:         "honeycomb/run-1",
+		LastObservedPR: github.PRPersistedState{}, // cold-start
+	}
+
+	require.NoError(t, sink.Notify(t.Context(), run, snap))
+
+	// Cold-start emits exactly one EventPROpened.
+	require.Len(t, emitted, 1)
+	assert.Equal(t, EventPROpened, emitted[0].Type)
+	assert.Equal(t, "run-1", emitted[0].TaskID)
+	assert.Equal(t, "ticket-42", emitted[0].TicketID,
+		"TicketID should be enriched from the RunRecord")
+	assert.Equal(t, protocol.StageImplement, emitted[0].Stage)
+	assert.Equal(t, 42, emitted[0].PRNumber)
+	assert.Equal(t, "https://example/pull/42", emitted[0].PRURL)
+
+	// State was persisted: PRNumber/LastState propagated onto the record.
+	got := store.records["run-1"]
+	assert.Equal(t, 42, got.PRState.PRNumber)
+	assert.Equal(t, "open", got.PRState.LastState)
+}
+
+func TestPRPollerSink_Notify_PreservesOtherFields(t *testing.T) {
+	// Setting PRState on an existing record must NOT wipe stage,
+	// ticket, or the current-slot message IDs. The sink's Get-then-
+	// Upsert dance prevents this regression.
 	store := newMemStore(RunRecord{
 		RunID:                "run-1",
 		TicketID:             "ticket-42",
@@ -134,12 +190,20 @@ func TestPRPollerSink_SaveState_PreservesOtherFields(t *testing.T) {
 	})
 
 	sink := NewPRPollerSink(store, func(BrokerEvent) {})
-	newState := github.PRPersistedState{
-		PRNumber:          99,
-		LastState:         github.PRStateMerged,
-		LastObservedUpdAt: time.Now(),
+	snap := github.PRSnapshot{
+		Number:    99,
+		State:     github.PRStateMerged,
+		URL:       "u",
+		UpdatedAt: time.Now(),
 	}
-	require.NoError(t, sink.SaveState(t.Context(), "run-1", newState))
+	prior := github.PRPersistedState{
+		PRNumber:  99,
+		LastState: github.PRStateOpen,
+	}
+	require.NoError(t, sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1", LastObservedPR: prior},
+		snap,
+	))
 
 	got := store.records["run-1"]
 	// PRState updated
@@ -154,149 +218,223 @@ func TestPRPollerSink_SaveState_PreservesOtherFields(t *testing.T) {
 	assert.Equal(t, "<gate-1@local>", got.CurrentGateResultID)
 }
 
-func TestPRPollerSink_SaveState_SwallowsRunNotFound(t *testing.T) {
-	// A run pruned between ActiveRuns and SaveState should not fail the
+func TestPRPollerSink_Notify_SwallowsRunNotFound(t *testing.T) {
+	// A run pruned between ActiveRuns and Notify should not fail the
 	// tick — the poller's joined error would surface it at WARN for a
 	// perfectly expected race.
 	store := newMemStore()
-	sink := NewPRPollerSink(store, func(BrokerEvent) {})
-	err := sink.SaveState(t.Context(), "run-missing", github.PRPersistedState{PRNumber: 1})
+	var emitted []BrokerEvent
+	sink := NewPRPollerSink(store, func(e BrokerEvent) { emitted = append(emitted, e) })
+	err := sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-missing", Branch: "honeycomb/run-missing"},
+		github.PRSnapshot{Number: 1},
+	)
 	assert.NoError(t, err)
+	assert.Empty(t, emitted, "pruned run must not emit events")
 }
 
-func TestPRPollerSink_SaveState_PropagatesOtherGetErrors(t *testing.T) {
+func TestPRPollerSink_Notify_PropagatesOtherGetErrors(t *testing.T) {
 	store := newMemStore()
 	store.getErr = errors.New("dolt down")
 	sink := NewPRPollerSink(store, func(BrokerEvent) {})
-	err := sink.SaveState(t.Context(), "run-1", github.PRPersistedState{PRNumber: 1})
+	err := sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1"},
+		github.PRSnapshot{Number: 1},
+	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "dolt down")
 }
 
-func TestPRPollerSink_EmitEvent_MapsEveryEventType(t *testing.T) {
-	store := newMemStore(RunRecord{
-		RunID: "run-1", TicketID: "t1",
-		State: task.StateRunning, Stage: protocol.StageImplement,
-	})
+func TestPRPollerSink_Notify_PropagatesUpsertErrors(t *testing.T) {
+	// A persistence failure after events were emitted must surface
+	// as an error so the caller can log WARN. The emit happened
+	// already, so the next tick will re-emit on the prior state —
+	// the caller's responsibility is to be idempotent downstream.
+	store := newMemStore(RunRecord{RunID: "run-1", State: task.StateRunning})
+	store.upErr = errors.New("write conflict")
+	sink := NewPRPollerSink(store, func(BrokerEvent) {})
 
-	tests := []struct {
-		name       string
-		pollerType github.PollerEventType
-		brokerType BrokerEventType
-	}{
-		{"opened", github.PREventOpened, EventPROpened},
-		{"merged", github.PREventMerged, EventPRMerged},
-		{"closed", github.PREventClosed, EventPRClosed},
-		{"reopened", github.PREventReopened, EventPRReopened},
-		{"commented", github.PREventComment, EventPRCommented},
-		{"reviewed", github.PREventReview, EventPRReviewed},
-		{"status_check", github.PREventStatusCheck, EventPRStatusCheck},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var captured BrokerEvent
-			sink := NewPRPollerSink(store, func(e BrokerEvent) { captured = e })
-			sink.EmitEvent(t.Context(), github.PollerEvent{
-				Type:     tt.pollerType,
-				RunID:    "run-1",
-				PRNumber: 42,
-				PR:       github.PRSnapshot{URL: "https://example/pull/42"},
-			})
-			assert.Equal(t, tt.brokerType, captured.Type)
-			assert.Equal(t, "run-1", captured.TaskID)
-			assert.Equal(t, "t1", captured.TicketID, "TicketID should be enriched from RunStore")
-			assert.Equal(t, protocol.StageImplement, captured.Stage)
-			assert.Equal(t, 42, captured.PRNumber)
-			assert.Equal(t, "https://example/pull/42", captured.PRURL)
-		})
-	}
+	err := sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1"},
+		github.PRSnapshot{Number: 1, State: github.PRStateOpen, UpdatedAt: time.Now()},
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "write conflict")
 }
 
-func TestPRPollerSink_EmitEvent_CommentAndReviewIDs(t *testing.T) {
-	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1"})
-	var events []BrokerEvent
-	sink := NewPRPollerSink(store, func(e BrokerEvent) { events = append(events, e) })
+func TestPRPollerSink_Notify_EmitBeforeSave(t *testing.T) {
+	// Regression guard: events MUST be emitted before the new
+	// snapshot is persisted so a crash between the two re-emits
+	// rather than silently drops. We sequence by tracking upsert
+	// count — emit reads zero upserts (not yet saved) while upsert
+	// sees >= 1 emit.
+	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1", State: task.StateRunning})
 
-	sink.EmitEvent(t.Context(), github.PollerEvent{
-		Type:      github.PREventComment,
-		RunID:     "run-1",
-		PRNumber:  1,
-		CommentID: 99,
-	})
-	sink.EmitEvent(t.Context(), github.PollerEvent{
-		Type:     github.PREventReview,
-		RunID:    "run-1",
-		PRNumber: 1,
-		ReviewID: 200,
+	var emitUpsertsAtEmit int
+	sink := NewPRPollerSink(store, func(BrokerEvent) {
+		emitUpsertsAtEmit = store.upserts
 	})
 
-	require.Len(t, events, 2)
-	assert.Equal(t, int64(99), events[0].PRCommentID)
-	assert.Zero(t, events[0].PRReviewID, "non-review event should not set PRReviewID")
-	assert.Equal(t, int64(200), events[1].PRReviewID)
-	assert.Zero(t, events[1].PRCommentID)
+	// A non-baseline-reset snapshot produces a real lifecycle event.
+	snap := github.PRSnapshot{
+		Number:    42,
+		State:     github.PRStateMerged,
+		URL:       "u",
+		UpdatedAt: time.Now(),
+	}
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: github.PRStateOpen,
+	}
+	require.NoError(t, sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1", LastObservedPR: prior},
+		snap,
+	))
+
+	assert.Equal(t, 0, emitUpsertsAtEmit,
+		"emit must run BEFORE the state-persistence upsert")
+	assert.Equal(t, 1, store.upserts, "state must still be upserted exactly once")
 }
 
-func TestPRPollerSink_EmitEvent_MergeCommitOIDPropagated(t *testing.T) {
-	// Regression guard for the hc-4ni.1 review finding: pr_merged events
-	// must carry the merge commit OID through to the broker observer.
-	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1"})
+func TestPRPollerSink_Notify_MergeCommitOIDPropagated(t *testing.T) {
+	// pr_merged events must carry the merge commit OID through to
+	// the broker observer so downstream consumers (worktree reaper,
+	// compound stage) can pin to the exact landed commit.
+	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1", State: task.StateRunning})
 	var captured BrokerEvent
-	sink := NewPRPollerSink(store, func(e BrokerEvent) { captured = e })
-
-	sink.EmitEvent(t.Context(), github.PollerEvent{
-		Type:           github.PREventMerged,
-		RunID:          "run-1",
-		PRNumber:       42,
-		MergeCommitOID: "abcdef0123456789",
+	sink := NewPRPollerSink(store, func(e BrokerEvent) {
+		if e.Type == EventPRMerged {
+			captured = e
+		}
 	})
+
+	snap := github.PRSnapshot{
+		Number:         42,
+		State:          github.PRStateMerged,
+		URL:            "u",
+		UpdatedAt:      time.Now(),
+		MergeCommitOID: "abcdef0123456789",
+	}
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: github.PRStateOpen,
+	}
+	require.NoError(t, sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1", LastObservedPR: prior},
+		snap,
+	))
 
 	assert.Equal(t, EventPRMerged, captured.Type)
-	assert.Equal(t, "abcdef0123456789", captured.PRMergeCommitOID,
-		"merge events must surface the merge commit OID on the broker event")
+	assert.Equal(t, "abcdef0123456789", captured.PRMergeCommitOID)
 }
 
-func TestPRPollerSink_EmitEvent_StatusCheckFieldsPropagated(t *testing.T) {
-	// pr_status_check events should round-trip the check name,
-	// conclusion, and details URL so observers can render them
-	// without re-fetching gh.
-	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1"})
+func TestPRPollerSink_Notify_StatusCheckFieldsPropagated(t *testing.T) {
+	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1", State: task.StateRunning})
 	var captured BrokerEvent
-	sink := NewPRPollerSink(store, func(e BrokerEvent) { captured = e })
-
-	sink.EmitEvent(t.Context(), github.PollerEvent{
-		Type:            github.PREventStatusCheck,
-		RunID:           "run-1",
-		PRNumber:        42,
-		CheckName:       "build",
-		CheckConclusion: github.PRCheckSuccess,
-		CheckDetailsURL: "https://ci/build/1",
+	sink := NewPRPollerSink(store, func(e BrokerEvent) {
+		if e.Type == EventPRStatusCheck {
+			captured = e
+		}
 	})
+
+	snap := github.PRSnapshot{
+		Number:    42,
+		State:     github.PRStateOpen,
+		URL:       "u",
+		UpdatedAt: time.Now(),
+		StatusChecks: []github.PRStatusCheck{
+			{Name: "build", Conclusion: github.PRCheckSuccess, DetailsURL: "https://ci/build/1"},
+		},
+	}
+	// Non-empty prior with NO completed checks yet → "build" is new
+	// → EventPRStatusCheck must fire.
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: snap.State,
+	}
+
+	require.NoError(t, sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1", LastObservedPR: prior},
+		snap,
+	))
 
 	assert.Equal(t, EventPRStatusCheck, captured.Type)
 	assert.Equal(t, "build", captured.PRCheckName)
-	assert.Equal(t, "SUCCESS", captured.PRCheckConclusion,
-		"check conclusion should round-trip as the gh-emitted uppercase string")
+	assert.Equal(t, "SUCCESS", captured.PRCheckConclusion)
 	assert.Equal(t, "https://ci/build/1", captured.PRCheckDetailsURL)
 }
 
-func TestPRPollerSink_EmitEvent_MissingRunStillEmits(t *testing.T) {
-	// A PR event for a run that no longer exists in the store should
-	// still emit (the broker may have already pruned the run). We want
-	// the observer to see the event; enrichment is best-effort.
-	store := newMemStore()
+func TestPRPollerSink_Notify_InlineCommentMetadataPropagated(t *testing.T) {
+	// Inline review comments have Path/Line/InReplyTo; the event
+	// must round-trip them so observers can route file-anchored
+	// comments differently from issue-style ones.
+	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1", State: task.StateRunning})
 	var captured BrokerEvent
-	sink := NewPRPollerSink(store, func(e BrokerEvent) { captured = e })
-
-	sink.EmitEvent(t.Context(), github.PollerEvent{
-		Type:     github.PREventMerged,
-		RunID:    "run-gone",
-		PRNumber: 7,
+	sink := NewPRPollerSink(store, func(e BrokerEvent) {
+		if e.Type == EventPRCommented && e.PRCommentID == 500 {
+			captured = e
+		}
 	})
-	assert.Equal(t, EventPRMerged, captured.Type)
-	assert.Equal(t, "run-gone", captured.TaskID)
-	assert.Empty(t, captured.TicketID)
+
+	snap := github.PRSnapshot{
+		Number:    42,
+		State:     github.PRStateOpen,
+		URL:       "u",
+		UpdatedAt: time.Now(),
+		Comments: []github.PRComment{
+			{ID: 500, Path: "internal/foo.go", Line: 42, InReplyTo: 100},
+		},
+	}
+	// Prior seen-set is empty — comment ID 500 is new.
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: snap.State,
+	}
+
+	require.NoError(t, sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1", LastObservedPR: prior},
+		snap,
+	))
+
+	assert.Equal(t, int64(500), captured.PRCommentID)
+	assert.Equal(t, "internal/foo.go", captured.PRCommentPath)
+	assert.Equal(t, 42, captured.PRCommentLine)
+	assert.Equal(t, int64(100), captured.PRCommentInReplyTo)
+}
+
+func TestPRPollerSink_Notify_ReviewStatePropagated(t *testing.T) {
+	// pr_reviewed events must carry the gh review state so observers
+	// can gate on APPROVED / CHANGES_REQUESTED without another lookup.
+	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1", State: task.StateRunning})
+	var captured BrokerEvent
+	sink := NewPRPollerSink(store, func(e BrokerEvent) {
+		if e.Type == EventPRReviewed {
+			captured = e
+		}
+	})
+
+	snap := github.PRSnapshot{
+		Number:    42,
+		State:     github.PRStateOpen,
+		URL:       "u",
+		UpdatedAt: time.Now(),
+		Reviews: []github.PRReview{
+			{ID: 200, State: github.PRReviewChangesRequested, Author: "alice"},
+		},
+	}
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: snap.State,
+	}
+
+	require.NoError(t, sink.Notify(t.Context(),
+		github.RunSnapshot{RunID: "run-1", Branch: "honeycomb/run-1", LastObservedPR: prior},
+		snap,
+	))
+
+	assert.Equal(t, EventPRReviewed, captured.Type)
+	assert.Equal(t, int64(200), captured.PRReviewID)
+	assert.Equal(t, "CHANGES_REQUESTED", captured.PRReviewState)
 }
 
 func TestBranchForRun(t *testing.T) {
@@ -345,12 +483,4 @@ func TestPRRateLimitProbeAdapter_PropagatesError(t *testing.T) {
 	_, err := a.RateLimit(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "forbidden")
-}
-
-func TestPollerEventTypeToBroker_UnknownReturnsEmpty(t *testing.T) {
-	// Regression guard: an unknown poller event type should round-trip
-	// as empty string so observers can detect drift rather than
-	// silently mapping to a plausible-looking default.
-	got := pollerEventTypeToBroker(github.PollerEventType("pr_mystery"))
-	assert.Empty(t, string(got))
 }

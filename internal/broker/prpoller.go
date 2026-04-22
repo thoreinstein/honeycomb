@@ -38,9 +38,16 @@ func branchForRun(runID string) string {
 // non-blocking channel send. ActiveRuns filters the RunStore's
 // Active() list down to runs that have a worktree branch (the poller
 // has nothing to query otherwise).
+//
+// Notify is where state-transition logic lives: when the poller
+// hands us a fresh PRSnapshot, Notify runs the Translator to produce
+// the event stream and next persisted state, emits the events first
+// (so a crash before SaveState re-emits rather than silently drops),
+// then persists the new state.
 type PRPollerSink struct {
 	store      RunStore
 	emit       func(BrokerEvent)
+	translator *Translator
 	onlyActive bool // when true, skip runs in terminal task states
 }
 
@@ -51,8 +58,19 @@ func NewPRPollerSink(store RunStore, emit func(BrokerEvent)) *PRPollerSink {
 	return &PRPollerSink{
 		store:      store,
 		emit:       emit,
+		translator: NewTranslator(),
 		onlyActive: true,
 	}
+}
+
+// WithTranslator overrides the translator used by Notify. Tests
+// inject a clock-controlled Translator so event timestamps are
+// deterministic; production callers stick with the default.
+func (s *PRPollerSink) WithTranslator(tr *Translator) *PRPollerSink {
+	if tr != nil {
+		s.translator = tr
+	}
+	return s
 }
 
 // ActiveRuns returns a RunSnapshot for every run the poller should
@@ -83,105 +101,65 @@ func (s *PRPollerSink) ActiveRuns(ctx context.Context) ([]github.RunSnapshot, er
 	return snaps, nil
 }
 
-// SaveState persists the poller's new observation for a run. We read
-// the full RunRecord first so the update is a true snapshot — setting
-// only PRState on an otherwise zero-valued RunRecord would nuke the
-// task's state, stage, and message-ID slots.
+// Notify diffs a fresh PR snapshot against the run's prior persisted
+// state, emits any resulting events, then persists the new state.
 //
-// A ErrRunNotFound result means the run has been pruned between
-// ActiveRuns and SaveState (e.g. user cancelled via Ctrl-C mid-poll).
-// We return nil rather than erroring because the poller's Poll loop
-// would join the error and log WARN; a pruned run is an expected
-// terminal outcome, not an anomaly.
-func (s *PRPollerSink) SaveState(ctx context.Context, runID string, state github.PRPersistedState) error {
+// Emit-before-save is load-bearing for the idempotency guarantee: if
+// the process crashes between emit and save, the poller sees the
+// prior state on the next tick and re-emits. The inverse order would
+// silently drop events.
+//
+// A ErrRunNotFound result from the store's Get means the run was
+// pruned between ActiveRuns and Notify (e.g. user cancelled mid-
+// poll). We return nil rather than erroring because the poller's
+// Poll loop would join the error and log WARN; a pruned run is an
+// expected terminal outcome, not an anomaly.
+func (s *PRPollerSink) Notify(ctx context.Context, run github.RunSnapshot, snapshot github.PRSnapshot) error {
 	if s.store == nil {
 		return errors.New("prpoller sink: store is nil")
 	}
-	record, err := s.store.Get(ctx, runID)
+	if s.translator == nil {
+		s.translator = NewTranslator()
+	}
+
+	// Enrich events with the run's TicketID / State / Stage so
+	// observers see the same shape for PR events as for stage events.
+	// Look the record up once before diffing so a single Get covers
+	// both enrichment and the later Upsert in this Notify call.
+	record, err := s.store.Get(ctx, run.RunID)
 	if err != nil {
 		if errors.Is(err, ErrRunNotFound) {
 			return nil
 		}
-		return fmt.Errorf("prpoller sink: get run %s: %w", runID, err)
+		return fmt.Errorf("prpoller sink: get run %s: %w", run.RunID, err)
 	}
-	record.PRState = fromPollerState(state)
+
+	events, next := s.translator.Translate(run.RunID, run.LastObservedPR, snapshot)
+
+	// Emit first so a crash between emit and save re-emits on the
+	// next tick rather than silently dropping.
+	if s.emit != nil {
+		for _, ev := range events {
+			ev.TicketID = record.TicketID
+			ev.State = record.State
+			ev.Stage = record.Stage
+			s.emit(ev)
+		}
+	} else if len(events) > 0 {
+		// emit == nil is a misconfiguration (NewPRPollerSink requires
+		// one); log so the drop is visible in ops, even though Notify
+		// continues to persist state (better to dedup on the next
+		// tick than to re-emit history).
+		hclog.FromContext(ctx).WarnContext(ctx, "prpoller sink: emit callback is nil; dropping events",
+			hclog.KeyRunID, run.RunID, "events", len(events))
+	}
+
+	record.PRState = fromPollerState(next)
 	record.UpdatedAt = time.Now()
 	if err := s.store.Upsert(ctx, record); err != nil {
-		return fmt.Errorf("prpoller sink: upsert run %s: %w", runID, err)
+		return fmt.Errorf("prpoller sink: upsert run %s: %w", run.RunID, err)
 	}
 	return nil
-}
-
-// EmitEvent translates a poller event into the broker's BrokerEvent
-// shape and forwards it to the observer channel. Looks up the run's
-// TicketID / Stage from the RunStore so observers see the same shape
-// they see for stage events; failures to look up are logged but do
-// not block the emit — the PR event itself is still useful.
-func (s *PRPollerSink) EmitEvent(ctx context.Context, ev github.PollerEvent) {
-	if s.emit == nil {
-		return
-	}
-	out := BrokerEvent{
-		Type:      pollerEventTypeToBroker(ev.Type),
-		TaskID:    ev.RunID,
-		PRNumber:  ev.PRNumber,
-		PRURL:     ev.PR.URL,
-		Timestamp: ev.Timestamp,
-	}
-	if ev.CommentID != 0 {
-		out.PRCommentID = ev.CommentID
-	}
-	if ev.ReviewID != 0 {
-		out.PRReviewID = ev.ReviewID
-	}
-	if ev.MergeCommitOID != "" {
-		out.PRMergeCommitOID = ev.MergeCommitOID
-	}
-	if ev.CheckName != "" {
-		out.PRCheckName = ev.CheckName
-		out.PRCheckConclusion = string(ev.CheckConclusion)
-		out.PRCheckDetailsURL = ev.CheckDetailsURL
-	}
-	// Enrich with task metadata when available. This keeps PR events
-	// shaped like stage events so TUI observers can render them through
-	// the same pipeline.
-	if s.store != nil {
-		if record, err := s.store.Get(ctx, ev.RunID); err == nil {
-			out.TicketID = record.TicketID
-			out.State = record.State
-			out.Stage = record.Stage
-		} else if !errors.Is(err, ErrRunNotFound) {
-			hclog.FromContext(ctx).WarnContext(ctx, "prpoller sink: failed to enrich pr event",
-				hclog.KeyRunID, ev.RunID, hclog.KeyError, err)
-		}
-	}
-	s.emit(out)
-}
-
-// pollerEventTypeToBroker maps github.PollerEventType values onto the
-// corresponding broker.BrokerEventType constants. An unknown value
-// round-trips as an empty string so downstream observers can detect
-// the drift rather than silently converting to a plausible-looking
-// event type.
-func pollerEventTypeToBroker(t github.PollerEventType) BrokerEventType {
-	switch t {
-	case github.PREventOpened:
-		return EventPROpened
-	case github.PREventMerged:
-		return EventPRMerged
-	case github.PREventClosed:
-		return EventPRClosed
-	case github.PREventReopened:
-		return EventPRReopened
-	case github.PREventComment:
-		return EventPRCommented
-	case github.PREventReview:
-		return EventPRReviewed
-	case github.PREventStatusCheck:
-		return EventPRStatusCheck
-	default:
-		return ""
-	}
 }
 
 // toPollerState projects broker.PRState onto the poller's smaller

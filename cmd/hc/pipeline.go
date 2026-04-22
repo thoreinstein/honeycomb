@@ -268,34 +268,15 @@ func buildPRPoller(ctx context.Context, cfg *config.Config, store broker.RunStor
 	}
 
 	client := github.NewClient(repo)
+	// broker.PRPollerSink directly satisfies github.StateSink (its
+	// ActiveRuns and Notify methods have the exact signatures the
+	// interface requires). No bridge adapter is needed here since the
+	// refactor collapsed the old EmitEvent/SaveState pair into a
+	// single Notify call on the sink.
 	sink := broker.NewPRPollerSink(store, emit)
-	poller := github.NewPoller(client, pollerSinkAdapter{sink: sink})
+	poller := github.NewPoller(client, sink)
 	_ = cfg // reserved: future per-stage / per-repo tuning
 	return poller, repo
-}
-
-// pollerSinkAdapter bridges broker.PRPollerSink (which exposes
-// typed methods) to the github.StateSink contract the poller consumes.
-// The sink's EmitEvent is forwarded verbatim — the broker populates
-// the emit callback at a separate stage through the observer
-// subsystem, so the poller sees the same callback the rest of the
-// broker uses. Keeping this adapter in cmd/hc/ (not in either
-// package) respects the "github doesn't import broker and vice
-// versa" contract.
-type pollerSinkAdapter struct {
-	sink *broker.PRPollerSink
-}
-
-func (a pollerSinkAdapter) ActiveRuns(ctx context.Context) ([]github.RunSnapshot, error) {
-	return a.sink.ActiveRuns(ctx)
-}
-
-func (a pollerSinkAdapter) SaveState(ctx context.Context, runID string, state github.PRPersistedState) error {
-	return a.sink.SaveState(ctx, runID, state)
-}
-
-func (a pollerSinkAdapter) EmitEvent(ctx context.Context, ev github.PollerEvent) {
-	a.sink.EmitEvent(ctx, ev)
 }
 
 // pipelineNewsgroups returns the full set of newsgroups the broker and agents
