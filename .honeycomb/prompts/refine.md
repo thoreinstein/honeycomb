@@ -9,6 +9,8 @@ You will receive one of:
 - A free-form idea or feature request
 - A bug report
 
+Your input may be prefixed with a `# Prior art` section that enumerates compound-knowledge articles (Patterns and ArchitecturalTruths) extracted from previous pipeline runs. Read the prior art BEFORE forming the spec: it encodes architectural invariants and historically-observed patterns the team has already agreed on. When a prior-art article constrains or shapes the spec, cite it by its Message-ID in the relevant Requirements or Constraints item so the downstream Analyze stage can trace the provenance.
+
 ## Output
 
 Produce a structured specification with these sections:

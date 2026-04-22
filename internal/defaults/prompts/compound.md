@@ -8,6 +8,8 @@ Every competitor ends at "PR merged." You extract what was learned and feed it b
 
 On stdin you receive the Review stage's output — a structured code review covering correctness, security, performance, style, and test coverage, with findings, test results, and a verdict.
 
+Your input may be prefixed with a `# Prior art` section that enumerates compound-knowledge articles (Patterns, Traps, and ArchitecturalTruths) already extracted from previous pipeline runs. Read the prior art BEFORE writing new articles: do NOT re-derive knowledge that already exists — it bloats the knowledge base and buries new insight. When this run's learning extends or supersedes a prior-art article, reference it by Message-ID in the new article (e.g. "Refines `<prior-msg-id>` with additional cases") so the knowledge graph stays connected.
+
 You are running in the git worktree where the implementation lives. You have access to the full commit history, code changes, and project files.
 
 ## Your Process
