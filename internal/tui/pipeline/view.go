@@ -164,7 +164,7 @@ func (m Model) renderOverview() string {
 			}
 
 			if ri == m.cursor {
-				line = style.StageSelectedStyle.Render(line)
+				line = padSelectionLine(line, innerWidth)
 			}
 
 			lines = append(lines, line)
@@ -176,7 +176,7 @@ func (m Model) renderOverview() string {
 			}
 			gateText := fmt.Sprintf("%s  ├─ gate: %s %s", cursor, si.GateState, gateIcon(si.GateState, si.GateMode))
 			if ri == m.cursor {
-				gateText = style.StageSelectedStyle.Render(gateText)
+				gateText = padSelectionLine(gateText, innerWidth)
 			}
 			lines = append(lines, gateText)
 		}
@@ -216,6 +216,28 @@ func (m Model) renderOverview() string {
 		Render(body)
 
 	return panel
+}
+
+// padSelectionLine extends the supplied row to the panel's inner width
+// and renders it with StageSelectedStyle so the highlight bar spans the
+// full row instead of terminating at the end of the text — no more
+// ragged right edge on the cursor line. lipgloss.Width is used (not
+// len) so ANSI escape codes embedded in the inner styles (dot leader,
+// right-side status glyph, etc.) aren't counted against the visible
+// width budget, avoiding the over-padding trap called out in the
+// plan's risk list.
+//
+// When the row already exceeds innerWidth (over-wide status + elapsed
+// on a very narrow panel) the function falls through without adding
+// padding — StageSelectedStyle is still applied so the selection
+// remains visually distinct even when the bar can't quite reach the
+// right margin.
+func padSelectionLine(line string, innerWidth int) string {
+	pad := innerWidth - lipgloss.Width(line)
+	if pad > 0 {
+		line += strings.Repeat(" ", pad)
+	}
+	return style.StageSelectedStyle.Render(line)
 }
 
 // borderStyle returns the correct border for the panel's current focus /

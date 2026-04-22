@@ -2,16 +2,19 @@ package pipeline
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/engine"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/tui/style"
 )
 
 // stripANSI removes ANSI escape codes from a string for test assertions.
@@ -1132,6 +1135,77 @@ func TestBorderStyle_FocusTrumpsDim(t *testing.T) {
 		normal.GetBorderTopForeground(),
 		"dimmed and normal borders must differ",
 	)
+}
+
+// TestPadSelectionLine_FillsInnerWidth verifies the pad-and-style helper
+// extends the supplied row to exactly the inner width so the highlight
+// bar spans the full row rather than terminating mid-line. The assertion
+// uses lipgloss.Width so the embedded ANSI escape codes (from the dot
+// leader / status glyph styles and the outer StageSelectedStyle) aren't
+// counted against the visible budget — the plan called out ANSI-aware
+// measurement as a risk area for this exact helper.
+func TestPadSelectionLine_FillsInnerWidth(t *testing.T) {
+	style.Init()
+
+	// Plain payload narrower than the panel: the helper must pad to
+	// reach innerWidth and wrap with the selection style.
+	const innerWidth = 40
+	out := padSelectionLine("> refine", innerWidth)
+	assert.Equal(t, innerWidth, lipgloss.Width(out),
+		"padded selection line must fill the full inner width")
+
+	// Styled payload: even with inner ANSI escape codes the visible
+	// width must still be exactly innerWidth. A dot-leader style
+	// (StagePendingStyle) is injected to stand in for the real row
+	// layout's embedded colors.
+	stylish := "  " + style.StagePendingStyle.Render("⦿") + " analyze"
+	out = padSelectionLine(stylish, innerWidth)
+	assert.Equal(t, innerWidth, lipgloss.Width(out),
+		"padded selection line with ANSI escapes must still fill inner width")
+
+	// Over-wide payload: the helper must not trim content. Visible
+	// width falls out to whatever the payload already occupies so the
+	// selection stays readable on pathologically narrow panels instead
+	// of collapsing to a single styled character.
+	over := "> a very long stage name that blows past the budget"
+	out = padSelectionLine(over, 10)
+	assert.Equal(t, lipgloss.Width(over), lipgloss.Width(out),
+		"helper must not truncate payloads wider than innerWidth")
+}
+
+// TestRenderOverview_SelectedRowSpansInnerWidth anchors the integration
+// contract: when the operator's cursor sits on a row, the rendered line
+// in the overview must visibly span the full inner width of the panel
+// (innerWidth = m.width - 2 border columns). The test strips ANSI,
+// drops the rounded-border corners/verticals with strings.Trim, and
+// then measures the inner content to guard against the padding loop
+// being removed or misrouted.
+func TestRenderOverview_SelectedRowSpansInnerWidth(t *testing.T) {
+	style.Init()
+
+	m := testModel().SetSize(60, 20)
+	m.cursor = 0 // first row is the refine stage
+
+	view := m.View()
+	const innerWidth = 60 - 2
+	const borderRunes = "╭╮╰╯│"
+
+	var cursorLine string
+	for _, ln := range strings.Split(view, "\n") {
+		stripped := strings.Trim(ansi.Strip(ln), borderRunes)
+		if strings.Contains(stripped, "> ") {
+			cursorLine = stripped
+			break
+		}
+	}
+	require.NotEmpty(t, cursorLine, "overview must contain a cursor line for row 0")
+
+	// The inner content width matches innerWidth exactly when the pad
+	// helper fills the row edge-to-edge. If the padding loop is
+	// removed, the line width collapses to the prefix + name + right
+	// side and this assertion fires.
+	assert.Equal(t, innerWidth, lipgloss.Width(cursorLine),
+		"selected row must span the full inner width (highlight bar contract)")
 }
 
 func TestFormatDuration(t *testing.T) {

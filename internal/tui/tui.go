@@ -722,6 +722,14 @@ func (m *Model) recalcSizes() {
 		childH = 1
 	}
 
+	// Dim the workspace whenever an overlay is masking it so the three
+	// panels render with the subordinate border treatment and the
+	// operator's eye is drawn to the overlay. The sub-models enforce
+	// focus-trumps-dim internally, so a panel that's still "focused"
+	// (shouldn't happen here — overlay install paths blur chat — but we
+	// don't assume it) keeps its bright border.
+	dimmed := m.overlay != nil
+
 	if !m.canSplit() {
 		// Pipeline hidden, missing, or terminal too narrow — chat owns the
 		// full width. Force focus back to chat so keystrokes don't continue
@@ -730,15 +738,15 @@ func (m *Model) recalcSizes() {
 		// when the terminal is later widened.
 		m.focus = FocusChat
 		if m.pipeline != nil {
-			p := m.pipeline.SetFocus(false)
+			p := m.pipeline.SetFocus(false).SetDimmed(dimmed)
 			m.pipeline = &p
 		}
-		m.events = m.events.SetFocus(false)
-		m.chat = m.chat.SetSize(m.width, childH).SetFocus(true)
+		m.events = m.events.SetFocus(false).SetDimmed(dimmed)
+		m.chat = m.chat.SetSize(m.width, childH).SetFocus(true).SetDimmed(dimmed)
 		return
 	}
 	cw, pw := m.splitWidths()
-	m.chat = m.chat.SetSize(cw, childH).SetFocus(m.focus == FocusChat)
+	m.chat = m.chat.SetSize(cw, childH).SetFocus(m.focus == FocusChat).SetDimmed(dimmed)
 
 	// Split the pipeline column vertically when the terminal has room for
 	// both the pipeline overview and the events log. Below minEventsSplitHeight
@@ -749,18 +757,18 @@ func (m *Model) recalcSizes() {
 	// threshold on the back of the 1-row child floor.
 	if m.canSplitEvents(mainHeight) {
 		pipelineH, eventsH := eventsHeights(mainHeight)
-		p := m.pipeline.SetSize(pw, pipelineH).SetFocus(m.focus == FocusPipeline)
+		p := m.pipeline.SetSize(pw, pipelineH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed)
 		m.pipeline = &p
-		m.events = m.events.SetSize(pw, eventsH).SetFocus(m.focus == FocusEvents)
+		m.events = m.events.SetSize(pw, eventsH).SetFocus(m.focus == FocusEvents).SetDimmed(dimmed)
 	} else {
 		// Events panel doesn't fit — snap focus off it so Tab doesn't drop
 		// into an invisible panel, and let the pipeline own the full column.
 		if m.focus == FocusEvents {
 			m.focus = FocusPipeline
 		}
-		p := m.pipeline.SetSize(pw, childH).SetFocus(m.focus == FocusPipeline)
+		p := m.pipeline.SetSize(pw, childH).SetFocus(m.focus == FocusPipeline).SetDimmed(dimmed)
 		m.pipeline = &p
-		m.events = m.events.SetFocus(false)
+		m.events = m.events.SetFocus(false).SetDimmed(dimmed)
 	}
 }
 
@@ -823,6 +831,12 @@ func (m Model) openDiagnosticOverlay(runID string) (tea.Model, tea.Cmd) {
 	w, h := m.overlayDimensions()
 	dm := overlay.NewDiagnostic(runID, w, h)
 	m.overlay = &dm
+	// recalcSizes propagates the new overlay presence into the workspace
+	// panels so their borders drop to the dim treatment while the modal
+	// is masking the view. Sizes themselves don't change, but the dim
+	// flag only flows through the sync helper — without this call the
+	// panels would stay on the normal border even with the overlay open.
+	m.recalcSizes()
 	slog.Info("diagnostic overlay opened",
 		"run_id", runID,
 		"overlay_w", w,
@@ -869,6 +883,7 @@ func (m Model) openHistoryOverlay() (tea.Model, tea.Cmd) {
 	w, h := m.overlayDimensions()
 	hm := overlay.NewHistory(w, h)
 	m.overlay = &hm
+	m.recalcSizes()
 	slog.Info("history overlay opened",
 		"overlay_w", w,
 		"overlay_h", h,
@@ -954,6 +969,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			"had_overlay", m.overlay != nil,
 		)
 		m.overlay = nil
+		// Lift the dim treatment off the workspace panels now that the
+		// overlay is gone — recalcSizes re-reads m.overlay and pushes
+		// dimmed=false through the SetDimmed sync.
+		m.recalcSizes()
 		return m, nil
 
 	// Logs tick: forward to overlay if active.
@@ -999,6 +1018,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case overlay.RunSelectedMsg:
 		if m.runStore == nil {
 			m.overlay = nil
+			m.recalcSizes()
 			return m, nil
 		}
 		return m.openDiagnosticOverlay(msg.RunID)
@@ -1049,10 +1069,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			hadOverlay := m.overlay != nil
 			m.width = msg.Width
 			m.height = msg.Height
-			m.recalcSizes()
 			// Dismiss overlay on a real resize — its panel was sized for
 			// the old dimensions so the user reopens at the new size.
+			// Clear the overlay BEFORE recalcSizes so the dim flag is
+			// lifted off the workspace panels in the same pass;
+			// otherwise the panels would stay dimmed after a resize
+			// that killed the overlay.
 			m.overlay = nil
+			m.recalcSizes()
 			slog.Info("window resized",
 				"width", m.width,
 				"height", m.height,
@@ -1713,6 +1737,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				w, h := m.overlayDimensions()
 				lm := overlay.NewLogs(m.ring, w, h)
 				m.overlay = &lm
+				m.recalcSizes()
 				slog.Info("Ctrl+L overlay assigned",
 					"overlay_w", w,
 					"overlay_h", h,
@@ -1734,6 +1759,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			w, h := m.overlayDimensions()
 			sm := overlay.NewStatus(w, h)
 			m.overlay = &sm
+			m.recalcSizes()
 			return m, overlay.FetchStatusCmd(m.subMgr)
 		}
 
