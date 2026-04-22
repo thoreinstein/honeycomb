@@ -1811,6 +1811,23 @@ func TestCompletionRatio_ExcludesStagesWithActiveIteration(t *testing.T) {
 	ratio = m.completionRatio()
 	assert.Contains(t, ratio, "[0/3 stages done]",
 		"a gate-waiting iteration keeps its stage out of the done count")
+
+	// Third case: a rejected gate is terminal for its iteration. When
+	// retries are exhausted the pipeline stops with the stage in
+	// StateGated+GateRejected; Finished() returns true but the header
+	// would under-count progress unless this shape is recognised as
+	// done. Without this branch, an exhausted-retry run that stopped
+	// on refine would read "[0/3 stages done]" even as the pipeline
+	// was no longer making progress.
+	m.stages = []StageInfo{
+		{Name: protocol.StageRefine, State: StateGated, Iteration: 1, GateState: GateRejected},
+		{Name: protocol.StageAnalyze, State: StatePending, GateState: GateWaiting},
+		{Name: protocol.StageImplement, State: StatePending, GateState: GateWaiting},
+	}
+	ratio = m.completionRatio()
+	assert.Contains(t, ratio, "[1/3 stages done]",
+		"a rejected-gate terminal iteration must count as done so the header "+
+			"agrees with Finished() when retries are exhausted")
 }
 
 // TestFindOrInsertStage_DerivesIterationFromHistory pins the nit Copilot

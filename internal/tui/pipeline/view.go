@@ -91,6 +91,13 @@ func formatDuration(d time.Duration) string {
 // with a completed iteration 1 but a running iteration 2 is NOT done;
 // the header would otherwise over-count the moment a retry lands
 // against a stage that already completed once.
+//
+// The terminal-iteration predicate is symmetric with Finished(): the
+// explicit end states (Completed / Failed / Aborted) all count, and a
+// resolved gate (Approved or Rejected) also counts — a rejected gate
+// with retries exhausted is terminal for its iteration, and without
+// this the header would under-count progress even as Finished()
+// returns true.
 func (m Model) completionRatio() string {
 	active := make(map[protocol.Stage]bool)
 	for _, s := range m.stages {
@@ -107,8 +114,17 @@ func (m Model) completionRatio() string {
 		if active[s.Name] {
 			continue
 		}
-		if s.State == StateCompleted || s.State == StateFailed || s.State == StateAborted {
+		switch s.State {
+		case StateCompleted, StateFailed, StateAborted:
 			done[s.Name] = true
+		case StateGated:
+			// A resolved gate (Approved or Rejected) is terminal for
+			// its iteration. Only GateWaiting would have landed in
+			// active[] above, so reaching this branch means the gate
+			// has resolved.
+			if s.GateState != GateWaiting {
+				done[s.Name] = true
+			}
 		}
 	}
 	return fmt.Sprintf("[%d/%d stages done]", len(done), len(m.config.Order))
