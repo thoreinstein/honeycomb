@@ -109,8 +109,8 @@ func (m *MockNNTPFetcher) Fetch(ctx context.Context, msgID string) (protocol.Art
 	return args.Get(0).(protocol.Article), args.Error(1)
 }
 
-func (m *MockNNTPFetcher) FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilter string) ([]protocol.Article, error) {
-	args := m.Called(ctx, repo, limit, typeFilter)
+func (m *MockNNTPFetcher) FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilters []string) ([]protocol.Article, error) {
+	args := m.Called(ctx, repo, limit, typeFilters)
 	// Nil-safe: callers that don't set up expectations for this method
 	// (all existing tools tests) still get a sane zero-value result.
 	if v := args.Get(0); v != nil {

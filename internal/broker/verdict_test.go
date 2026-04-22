@@ -31,7 +31,7 @@ func (m *mockFetcher) Fetch(ctx context.Context, messageID string) (protocol.Art
 // FetchRecentKnowledge satisfies NNTPFetcher for verdict-routing tests,
 // which never exercise the knowledge fetch path. Returning an empty
 // slice is enough — no test depends on the value, only on the type.
-func (m *mockFetcher) FetchRecentKnowledge(_ context.Context, _ string, _ int, _ string) ([]protocol.Article, error) {
+func (m *mockFetcher) FetchRecentKnowledge(_ context.Context, _ string, _ int, _ []string) ([]protocol.Article, error) {
 	return nil, nil
 }
 

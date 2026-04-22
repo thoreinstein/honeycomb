@@ -222,17 +222,19 @@ const knowledgeScanWindow = 200
 
 // FetchRecentKnowledge reads up to `limit` recent articles from the
 // repo's compound-knowledge newsgroup in reverse-chronological order,
-// optionally filtered to a single knowledge type.
+// optionally filtered to a union of knowledge types.
 //
 // Wire flow:
 //  1. GROUP honeycomb.<repo>.knowledge → high-water mark `last`.
 //  2. XHDR X-Honeycomb-Knowledge-Type <lo>-<last> → recent type tags.
-//  3. If typeFilter is set, also XHDR Subject <lo>-<last> to cover
-//     legacy articles that pre-date the type header and classify by
-//     Subject prefix ("Pattern: …", "Trap: …", "ArchitecturalTruth: …").
+//  3. If typeFilters is non-empty, also XHDR Subject <lo>-<last> to
+//     cover legacy articles that pre-date the type header and classify
+//     by Subject prefix ("Pattern: …", "Trap: …", "ArchitecturalTruth: …").
 //  4. Walk the merged result newest→oldest, fetching full bodies with
 //     ArticleByNumber until we accumulate `limit` matches or exhaust
-//     the scan window.
+//     the scan window. An article matches when its classification
+//     equals ANY entry in typeFilters (empty typeFilters matches every
+//     article).
 //
 // A 411 from GROUP (group absent) or an empty group returns (nil, nil)
 // rather than an error — the fetcher is advisory. Parse failures on
@@ -242,7 +244,13 @@ const knowledgeScanWindow = 200
 // callers should treat an empty result as "no usable prior art"
 // regardless of whether the cause was an empty group or unparseable
 // bodies.
-func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilter string) ([]protocol.Article, error) {
+//
+// The limit is applied across all requested types rather than per-type:
+// if the caller asks for the 5 most recent articles across Pattern and
+// Trap, they get 5 articles, not 5 of each. This matches how callers
+// use the prior-art block in practice (bounded context, one union
+// slice) and avoids an unbounded fan-out when many types are requested.
+func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilters []string) ([]protocol.Article, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -250,13 +258,13 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	// Normalise inputs. repo goes on the wire via the GROUP command, so
 	// validateRepoName rejects any name whose bytes could smuggle a
 	// second NNTP command onto the connection (CRLF, control chars,
-	// non-group-name bytes). typeFilter stays off the wire — it's only
-	// used for local classification — but a CRLF-bearing filter is
-	// almost certainly a bug on the caller's side, and rejecting it
+	// non-group-name bytes). typeFilters stay off the wire — they're
+	// only used for local classification — but a CRLF-bearing filter
+	// is almost certainly a bug on the caller's side, and rejecting it
 	// here beats propagating a malformed value through classification.
-	// The filter is additionally constrained to the canonical
-	// KnowledgeType* values below so a typo like "Patern" surfaces as
-	// an explicit error rather than silently matching nothing.
+	// Each filter is additionally constrained to the canonical
+	// KnowledgeType* values so a typo like "Patern" surfaces as an
+	// explicit error rather than silently matching nothing.
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return nil, fmt.Errorf("fetch knowledge: empty repo")
@@ -264,22 +272,9 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	if err := validateRepoName(repo); err != nil {
 		return nil, fmt.Errorf("fetch knowledge: %w", err)
 	}
-	typeFilter = strings.TrimSpace(typeFilter)
-	if strings.ContainsAny(typeFilter, "\r\n") {
-		return nil, fmt.Errorf("fetch knowledge: type filter contains control characters")
-	}
-	if typeFilter != "" {
-		canonical, ok := canonicalKnowledgeType(typeFilter)
-		if !ok {
-			return nil, fmt.Errorf(
-				"fetch knowledge: unknown type filter %q (expected %s, %s, or %s)",
-				typeFilter,
-				protocol.KnowledgeTypePattern,
-				protocol.KnowledgeTypeTrap,
-				protocol.KnowledgeTypeArchitecturalTruth,
-			)
-		}
-		typeFilter = canonical
+	canonicalFilters, err := canonicaliseTypeFilters(typeFilters)
+	if err != nil {
+		return nil, fmt.Errorf("fetch knowledge: %w", err)
 	}
 
 	// Honour ctx deadline if present; otherwise cap at 30s so a wedged
@@ -371,7 +366,7 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	// need it — a filter-free fetch just wants the newest N bodies and
 	// doesn't care about classification.
 	var subjectByNum map[int]string
-	if typeFilter != "" {
+	if len(canonicalFilters) > 0 {
 		subjectEntries, err := nc.XHDR("Subject", rangeSpec)
 		if err != nil {
 			// Same contract as the type XHDR above: a timeout means
@@ -390,7 +385,7 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	}
 
 	// Walk newest→oldest. Skip articles whose classification doesn't
-	// match the filter; fetch bodies for ones that do until we have
+	// match any filter; fetch bodies for ones that do until we have
 	// `limit` matches.
 	out := make([]protocol.Article, 0, limit)
 	for num := last; num >= lo && len(out) < limit; num-- {
@@ -403,7 +398,7 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 			}
 			return out, nil
 		}
-		if typeFilter != "" && !knowledgeTypeMatches(typeByNum[num], subjectByNum[num], typeFilter) {
+		if !knowledgeTypeMatchesAny(typeByNum[num], subjectByNum[num], canonicalFilters) {
 			continue
 		}
 		raw, err := nc.ArticleByNumber(num)
@@ -469,6 +464,70 @@ func isTimeout(err error) bool {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
+	}
+	return false
+}
+
+// canonicaliseTypeFilters validates and canonicalises a slice of
+// type-filter strings. Each entry is trimmed, checked for CRLF (those
+// would indicate caller corruption — the filter value stays off the
+// wire, but a CRLF in it is almost certainly a bug), and mapped to the
+// exact protocol.KnowledgeType* constant spelling. Duplicates (after
+// canonicalisation) are de-duplicated so the walk loop doesn't
+// re-compare the same filter twice.
+//
+// An empty slice (or nil) round-trips as a nil slice: no filter, match
+// all. An entry that doesn't canonicalise returns an explicit
+// "unknown type filter" error so a typo surfaces instead of silently
+// dropping the entry and returning a subset of what the caller asked
+// for. A whitespace-only entry is treated the same as a typo.
+func canonicaliseTypeFilters(filters []string) ([]string, error) {
+	if len(filters) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(filters))
+	out := make([]string, 0, len(filters))
+	for _, f := range filters {
+		trimmed := strings.TrimSpace(f)
+		if strings.ContainsAny(trimmed, "\r\n") {
+			return nil, fmt.Errorf("type filter contains control characters: %q", f)
+		}
+		if trimmed == "" {
+			return nil, fmt.Errorf("type filter is empty")
+		}
+		canonical, ok := canonicalKnowledgeType(trimmed)
+		if !ok {
+			return nil, fmt.Errorf(
+				"unknown type filter %q (expected %s, %s, or %s)",
+				f,
+				protocol.KnowledgeTypePattern,
+				protocol.KnowledgeTypeTrap,
+				protocol.KnowledgeTypeArchitecturalTruth,
+			)
+		}
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+	return out, nil
+}
+
+// knowledgeTypeMatchesAny reports whether an article matches any of the
+// filters. An empty filter slice matches every article (the caller
+// didn't ask for a specific classification). A non-empty slice matches
+// when the article's classification (header-first, subject fallback)
+// equals ANY listed filter — i.e. the filters are a union, not an
+// intersection.
+func knowledgeTypeMatchesAny(headerValue, subject string, filters []string) bool {
+	if len(filters) == 0 {
+		return true
+	}
+	for _, f := range filters {
+		if knowledgeTypeMatches(headerValue, subject, f) {
+			return true
+		}
 	}
 	return false
 }

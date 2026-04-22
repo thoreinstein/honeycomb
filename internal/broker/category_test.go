@@ -60,7 +60,7 @@ func (f *fixedFetcher) Fetch(_ context.Context, _ string) (protocol.Article, err
 
 // FetchRecentKnowledge satisfies NNTPFetcher for category-routing tests,
 // which never exercise the knowledge fetch path.
-func (f *fixedFetcher) FetchRecentKnowledge(_ context.Context, _ string, _ int, _ string) ([]protocol.Article, error) {
+func (f *fixedFetcher) FetchRecentKnowledge(_ context.Context, _ string, _ int, _ []string) ([]protocol.Article, error) {
 	return nil, nil
 }
 

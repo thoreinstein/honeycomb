@@ -238,7 +238,7 @@ func TestFetchRecentKnowledge_ReturnsReverseChronological(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, nil)
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 	assert.Equal(t, "<k3@honeycomb.local>", got[0].MessageID)
@@ -270,7 +270,7 @@ func TestFetchRecentKnowledge_RespectsLimit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 2, "")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 2, nil)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, "<k5@honeycomb.local>", got[0].MessageID)
@@ -301,7 +301,7 @@ func TestFetchRecentKnowledge_FilterByType(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "Pattern")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, []string{"Pattern"})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, "<k3@honeycomb.local>", got[0].MessageID)
@@ -336,12 +336,12 @@ func TestFetchRecentKnowledge_HeaderIsAuthoritative(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "Pattern")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, []string{"Pattern"})
 	require.NoError(t, err)
 	assert.Empty(t, got, "header-authoritative filter must not match via subject when header disagrees")
 
 	// Sanity: both articles DO match a "Trap" filter because their header says so.
-	got, err = p.FetchRecentKnowledge(ctx, "myapp", 10, "Trap")
+	got, err = p.FetchRecentKnowledge(ctx, "myapp", 10, []string{"Trap"})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, "<k2@honeycomb.local>", got[0].MessageID)
@@ -372,7 +372,7 @@ func TestFetchRecentKnowledge_LegacySubjectPrefix(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "Trap")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, []string{"Trap"})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, "<k3@honeycomb.local>", got[0].MessageID) // modern
@@ -391,7 +391,7 @@ func TestFetchRecentKnowledge_EmptyGroup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, nil)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
@@ -408,7 +408,7 @@ func TestFetchRecentKnowledge_MissingGroup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, nil)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
@@ -502,7 +502,7 @@ func TestFetchRecentKnowledge_StallingServerRespectsDeadline(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, nil)
 	elapsed := time.Since(start)
 
 	require.Error(t, err, "stalling server must surface an error once the deadline fires")
@@ -540,7 +540,7 @@ func TestFetchRecentKnowledge_StallOnXHDRRespectsDeadline(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "Pattern")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, []string{"Pattern"})
 	elapsed := time.Since(start)
 
 	require.Error(t, err, "stalling XHDR must surface an error once the deadline fires")
@@ -595,7 +595,7 @@ func TestFetchRecentKnowledge_StallOnArticleRespectsDeadline(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "")
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, nil)
 	elapsed := time.Since(start)
 
 	require.Error(t, err, "stalling ARTICLE must surface an error once the deadline fires")
@@ -618,7 +618,7 @@ func TestFetchRecentKnowledge_CancelledContextReturnsError(t *testing.T) {
 	ctx2, cancel2 := context.WithDeadline(ctx, time.Now().Add(-1*time.Second))
 	defer cancel2()
 
-	got, err := p.FetchRecentKnowledge(ctx2, "myapp", 10, "")
+	got, err := p.FetchRecentKnowledge(ctx2, "myapp", 10, nil)
 	require.Error(t, err)
 	assert.Empty(t, got)
 	assert.Contains(t, err.Error(), "fetch knowledge", "error must be wrapped with operation context")
@@ -634,7 +634,7 @@ func TestFetchRecentKnowledge_RejectsInvalidRepo(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
 	defer cancel()
 
-	_, err := p.FetchRecentKnowledge(ctx, "bad\r\nGROUP evil", 1, "")
+	_, err := p.FetchRecentKnowledge(ctx, "bad\r\nGROUP evil", 1, nil)
 	require.Error(t, err)
 }
 
@@ -649,10 +649,112 @@ func TestFetchRecentKnowledge_RejectsUnknownTypeFilter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
 	defer cancel()
 
-	_, err := p.FetchRecentKnowledge(ctx, "honeycomb", 1, "Patern")
+	_, err := p.FetchRecentKnowledge(ctx, "honeycomb", 1, []string{"Patern"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "unknown type filter",
 		"the error message must name the failure mode so a caller can diagnose a typo")
+}
+
+// TestFetchRecentKnowledge_UnionFilter verifies that a multi-type
+// filter returns the union of matching articles, ordered newest-first
+// across all requested types, and caps at the supplied limit. This is
+// the shape the broker uses to inject prior art for stages that want
+// more than one category (e.g. review prepends Pattern + Trap +
+// ArchitecturalTruth).
+func TestFetchRecentKnowledge_UnionFilter(t *testing.T) {
+	srv := newFakeKnowledgeServerForTest(t)
+	srv.groupResponse = "211 5 1 5 honeycomb.myapp.knowledge"
+	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
+		1: "Pattern",
+		2: "Trap",
+		3: "ArchitecturalTruth",
+		4: "Pattern",
+		5: "Trap",
+	})
+	srv.xhdrByHeader["Subject"] = xhdrPayload(map[int]string{
+		1: "Pattern: A", 2: "Trap: B", 3: "ArchitecturalTruth: C",
+		4: "Pattern: D", 5: "Trap: E",
+	})
+	for i := 1; i <= 5; i++ {
+		srv.articleByNumber[i] = buildKnowledgeArticle(t,
+			i,
+			fmt.Sprintf("<k%d@honeycomb.local>", i),
+			fmt.Sprintf("%s: Article %d", srv.xhdrByHeader[protocol.HeaderKnowledgeType], i),
+			"", // body classification overridden by header map above
+			fmt.Sprintf("body %d", i),
+		)
+	}
+	// Rebuild the article bodies so they match the header map — the
+	// shared loop above is a convenience; tests compare message-IDs,
+	// not body content, so re-using them with the correct per-number
+	// types keeps the assertions focused.
+	srv.articleByNumber[1] = buildKnowledgeArticle(t, 1, "<k1@honeycomb.local>", "Pattern: A", "Pattern", "b1")
+	srv.articleByNumber[2] = buildKnowledgeArticle(t, 2, "<k2@honeycomb.local>", "Trap: B", "Trap", "b2")
+	srv.articleByNumber[3] = buildKnowledgeArticle(t, 3, "<k3@honeycomb.local>", "ArchitecturalTruth: C", "ArchitecturalTruth", "b3")
+	srv.articleByNumber[4] = buildKnowledgeArticle(t, 4, "<k4@honeycomb.local>", "Pattern: D", "Pattern", "b4")
+	srv.articleByNumber[5] = buildKnowledgeArticle(t, 5, "<k5@honeycomb.local>", "Trap: E", "Trap", "b5")
+
+	p := newPoster(srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Pattern + Trap union — excludes ArchitecturalTruth (article 3).
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, []string{"Pattern", "Trap"})
+	require.NoError(t, err)
+	require.Len(t, got, 4, "union filter must return every matching article (newest-first)")
+	assert.Equal(t, "<k5@honeycomb.local>", got[0].MessageID)
+	assert.Equal(t, "<k4@honeycomb.local>", got[1].MessageID)
+	assert.Equal(t, "<k2@honeycomb.local>", got[2].MessageID)
+	assert.Equal(t, "<k1@honeycomb.local>", got[3].MessageID)
+
+	// Limit caps the union — the 2 most recent across BOTH types
+	// must win, which in this fixture is k5 (Trap) and k4 (Pattern).
+	got, err = p.FetchRecentKnowledge(ctx, "myapp", 2, []string{"Pattern", "Trap"})
+	require.NoError(t, err)
+	require.Len(t, got, 2, "limit must cap the union, not each type individually")
+	assert.Equal(t, "<k5@honeycomb.local>", got[0].MessageID)
+	assert.Equal(t, "<k4@honeycomb.local>", got[1].MessageID)
+}
+
+// TestFetchRecentKnowledge_UnionFilterDeduplicates pins that a caller
+// who passes the same filter twice (whether by copy-paste or by code
+// that builds the list programmatically) still gets sensible behaviour:
+// no repeated work in the matcher, results are the same union set.
+func TestFetchRecentKnowledge_UnionFilterDeduplicates(t *testing.T) {
+	srv := newFakeKnowledgeServerForTest(t)
+	srv.groupResponse = "211 2 1 2 honeycomb.myapp.knowledge"
+	srv.xhdrByHeader[protocol.HeaderKnowledgeType] = xhdrPayload(map[int]string{
+		1: "Pattern", 2: "Trap",
+	})
+	srv.xhdrByHeader["Subject"] = xhdrPayload(map[int]string{
+		1: "Pattern: A", 2: "Trap: B",
+	})
+	srv.articleByNumber[1] = buildKnowledgeArticle(t, 1, "<k1@honeycomb.local>", "Pattern: A", "Pattern", "b1")
+	srv.articleByNumber[2] = buildKnowledgeArticle(t, 2, "<k2@honeycomb.local>", "Trap: B", "Trap", "b2")
+
+	p := newPoster(srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, []string{"Pattern", "pattern", "PATTERN"})
+	require.NoError(t, err)
+	require.Len(t, got, 1, "deduplicated filter must match exactly the Pattern article")
+	assert.Equal(t, "<k1@honeycomb.local>", got[0].MessageID)
+}
+
+// TestFetchRecentKnowledge_RejectsEmptyStringInFilter pins that a
+// whitespace-only filter is rejected as a typo rather than silently
+// matching all types. Callers that want "match everything" must pass
+// nil/empty slice — an entry like " " or "" reaches this validation
+// because it almost always indicates a caller bug.
+func TestFetchRecentKnowledge_RejectsEmptyStringInFilter(t *testing.T) {
+	p := &brokerPoster{addr: "fake://unused"}
+	ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
+	defer cancel()
+
+	_, err := p.FetchRecentKnowledge(ctx, "honeycomb", 1, []string{"Pattern", "  "})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "empty")
 }
 
 // TestCanonicalKnowledgeType locks the case-insensitive match against
