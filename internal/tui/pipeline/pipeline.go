@@ -768,7 +768,30 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 		}
 	}
 
-	// 4. Rebuild index and rows.
+	// 4. Rebuild index and rows. The map is reset before the rebuild so
+	// pruned stage names don't leave stale keys pointing at the wrong (or
+	// out-of-range) slot. Two failure modes motivate this — both reachable
+	// because the non-start branch in Update looks up stageIdx and then
+	// dereferences m.stages[idx] without re-validating the index:
+	//
+	//   (1) Wrong-stage mutation. A loop-back that rewrites the list can
+	//       end up with the target stage (and any restored placeholders)
+	//       at the same index that a different, now-pruned stage occupied
+	//       under the old layout. A stale EventStageCompleted for the
+	//       pruned stage would then mutate the wrong stage — e.g., mark
+	//       a fresh pending placeholder as Completed — and the UI would
+	//       show invented progress for work that never ran.
+	//
+	//   (2) Out-of-range dereference. When pruning shrinks m.stages
+	//       below the stale index, m.stages[idx] panics outright. With
+	//       testModel()'s [refine, analyze, implement] config, a
+	//       loop-back to implement while refine and analyze are both
+	//       still pending drops the slice to a single entry, so the
+	//       init-time stageIdx[analyze]=1 now addresses past the end.
+	//
+	// Allocating a fresh map is cheaper here than delete-ing each old
+	// key; we're rewriting every entry anyway and the map stays tiny.
+	m.stageIdx = make(map[protocol.Stage]int, len(m.stages))
 	for i, s := range m.stages {
 		m.stageIdx[s.Name] = i
 	}

@@ -1687,3 +1687,90 @@ func TestLoopBack_ResetsDetailWhenViewedStageIsPruned(t *testing.T) {
 		})
 	})
 }
+
+// TestLoopBack_ClearsStaleStageIdxForPrunedStages covers the reviewer-flagged
+// correctness failure in findOrInsertStage: rebuilding m.stageIdx by writing
+// the current stages on top of the init-time map left stale keys for any
+// stage that the prune dropped. A later non-start broker event would take
+// m.stageIdx[stage] without validating it, then dereference m.stages[idx]
+// unchecked at the top of the BrokerEventMsg branch. Two shapes:
+//
+//  1. Out-of-range panic — the stale index sits past the shrunken slice.
+//     testModel() with [refine, analyze, implement] all pending, then a
+//     loop-back to implement, shrinks m.stages to a single entry. Init-time
+//     stageIdx[analyze]=1 now addresses past the end; an EventStageCompleted
+//     for analyze panics on m.stages[1].
+//
+//  2. Wrong-stage mutation — the stale index sits in-range but points at a
+//     different stage. Init-time stageIdx[refine]=0 survives the rebuild
+//     (implement gets its own entry at 0, overwriting refine's slot in the
+//     rewritten map only if we actually rebuild from scratch). An
+//     EventStageCompleted for refine would otherwise mark implement as
+//     completed, painting invented progress in the UI.
+//
+// Both must now be silently dropped because the rebuilt map no longer
+// contains keys for pruned stage names.
+func TestLoopBack_ClearsStaleStageIdxForPrunedStages(t *testing.T) {
+	m := testModel() // refine, analyze, implement — all pending
+
+	// Loop-back to implement while refine and analyze are both still
+	// pending. findOrInsertStage prunes both pending placeholders,
+	// inserts implement as the only surviving entry, and — because
+	// implement is last in config.Order — restores no trailing pending
+	// placeholders. After the rewrite, m.stages == [implement(it=2)]
+	// and the rebuilt stageIdx must only contain {implement: 0}.
+	now := time.Now()
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageImplement,
+		TicketID: "ticket-1", RetryCount: 1, Timestamp: now,
+	}})
+
+	require.Len(t, m.stages, 1, "prune should leave implement as the only stage")
+	require.Equal(t, protocol.StageImplement, m.stages[0].Name)
+
+	// The rebuilt index must not retain init-time entries for the
+	// stages that were pruned out of m.stages. Without the reset, the
+	// keys for refine (0) and analyze (1) leak through from New().
+	_, hasRefine := m.stageIdx[protocol.StageRefine]
+	assert.False(t, hasRefine, "stageIdx must not retain pruned refine key")
+	_, hasAnalyze := m.stageIdx[protocol.StageAnalyze]
+	assert.False(t, hasAnalyze, "stageIdx must not retain pruned analyze key")
+
+	// Snapshot the implement stage so we can assert the non-start events
+	// below don't mutate it by way of a stale-index lookup landing at
+	// its slot. Timestamp fields are the cleanest witness — implement
+	// is still Pending (the test drove Started but didn't complete it)
+	// and has a zero FinishedAt, so any wrong-stage write would show up
+	// as a nonzero FinishedAt on the wrong record.
+	implementBefore := m.stages[0]
+
+	// (1) Out-of-range panic shape. analyze's init-time index is 1,
+	// which is past the end of the 1-entry slice. Without the fix, the
+	// lookup succeeds with idx=1 and m.stages[1] panics outright.
+	completedAnalyze := BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageAnalyze,
+		TicketID: "ticket-1", Timestamp: now.Add(time.Second),
+		MessageID: "<stale-analyze-complete@honeycomb.local>",
+	}}
+	require.NotPanics(t, func() {
+		m, _ = m.Update(completedAnalyze)
+	}, "stale stageIdx[analyze] must not panic on m.stages dereference")
+
+	// (2) Wrong-stage mutation shape. refine's init-time index is 0,
+	// which is in-range but now addresses implement. Without the fix,
+	// the lookup succeeds with idx=0 and implement gets marked Completed
+	// with refine's timestamp and MessageID.
+	completedRefine := BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: now.Add(2 * time.Second),
+		MessageID: "<stale-refine-complete@honeycomb.local>",
+	}}
+	require.NotPanics(t, func() {
+		m, _ = m.Update(completedRefine)
+	}, "stale stageIdx[refine] must not panic on m.stages dereference")
+
+	// Both events must have been silently dropped: implement stays
+	// exactly as it was before the stale events fired.
+	assert.Equal(t, implementBefore, m.stages[0],
+		"pruned-stage events must not mutate the surviving stage via a stale stageIdx entry")
+}
