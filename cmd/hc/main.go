@@ -267,7 +267,7 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 		deadline = time.Now().Add(30 * time.Second)
 	}
 	if time.Until(deadline) <= 0 {
-		return nil, ctx.Err()
+		return nil, fmt.Errorf("fetch knowledge: context deadline already elapsed: %w", ctx.Err())
 	}
 	dialCtx, cancelDial := context.WithDeadline(ctx, deadline)
 	defer cancelDial()
@@ -285,12 +285,29 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	}
 	defer nc.Close() //nolint:errcheck
 
+	// Bind subsequent reads (GROUP, XHDR, ARTICLE) to the same deadline
+	// used for dial. Without this, a server that accepts the TCP
+	// handshake but then stalls on the first command would leave the
+	// caller waiting indefinitely — dialCtx only governs the dial
+	// itself, not the reads that follow. SetDeadline is best-effort on
+	// the net.Pipe-backed connections the tests use (pipes honour
+	// deadlines since Go 1.10) and on real TCP it maps to SO_*_TIMEO.
+	if err := nc.SetDeadline(deadline); err != nil {
+		return nil, fmt.Errorf("fetch knowledge: set deadline: %w", err)
+	}
+
 	group := protocol.KnowledgeNewsgroup(repo)
 	count, first, last, err := nc.Group(group)
 	if err != nil {
-		// Group absent (411) or any other selection error is non-fatal
-		// for an advisory fetch — the caller sees "no prior knowledge"
-		// rather than a broken pipeline.
+		// Protocol-level errors (411 no such group, etc.) are
+		// advisory — the caller just sees "no prior knowledge". But
+		// a read deadline firing or context cancellation means the
+		// substrate is wedged, and silently returning "no articles"
+		// would hide that from the caller. Propagate whenever we
+		// can't trust that the group is genuinely empty.
+		if ctx.Err() != nil || time.Now().After(deadline) || isTimeout(err) {
+			return nil, fmt.Errorf("fetch knowledge: GROUP %s: %w", group, err)
+		}
 		return nil, nil
 	}
 	if count == 0 || last < first {
@@ -338,7 +355,7 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 			// result beats forcing the caller to retry from scratch
 			// when their context is already on the way out.
 			if len(out) == 0 {
-				return nil, err
+				return nil, fmt.Errorf("fetch knowledge: context cancelled during walk: %w", err)
 			}
 			return out, nil
 		}
@@ -358,6 +375,35 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 		out = append(out, art)
 	}
 	return out, nil
+}
+
+// isTimeout reports whether err represents a deadline / cancellation
+// / net-timeout failure — the kind we must propagate rather than treat
+// as advisory "no articles". It matches:
+//   - context.DeadlineExceeded / context.Canceled (caller-driven)
+//   - os.ErrDeadlineExceeded (conn.SetDeadline fire, bubbled up by
+//     net.Pipe and real TCP sockets alike)
+//   - anything wrapping a net.Error whose Timeout() is true (real
+//     TCP sockets report timeouts through this interface; the
+//     Timeout() assertion is the canonical cross-platform check)
+//
+// Kept separate from the call sites so the intent is obvious at the
+// check point — callers just read `isTimeout(err)` and know what
+// they're asking about.
+func isTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
 }
 
 // knowledgeTypeMatches reports whether an article classified by

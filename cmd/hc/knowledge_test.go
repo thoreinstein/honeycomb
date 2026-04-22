@@ -390,6 +390,127 @@ func TestFetchRecentKnowledge_MissingGroup(t *testing.T) {
 	assert.Empty(t, got)
 }
 
+// stallingDial returns a brokerPoster.dialKnowledge-compatible hook
+// whose server-side goroutine sends the NNTP greeting, then stops
+// responding entirely. Reads on the server side are drained (to unblock
+// the client's bufio.Writer flush on slow kernels) but no response is
+// ever written back, so the client's first command after the greeting —
+// GROUP — will never see a reply. The returned stop function tears
+// down the goroutine so tests can't leak it across cases.
+//
+// This exists to cover the context/deadline-propagation bug described
+// in review: without nc.SetDeadline(deadline), the read for GROUP's
+// 211 response would hang forever on a wedged substrate even though
+// the call's context deadline has passed. With SetDeadline wired up,
+// the net.Pipe conn (which honours deadlines since Go 1.10) returns
+// an i/o timeout and FetchRecentKnowledge surfaces a real error.
+func stallingDial(t *testing.T) func(ctx context.Context, addr string) (*nntp.Client, error) {
+	t.Helper()
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+	return func(_ context.Context, _ string) (*nntp.Client, error) {
+		serverConn, clientConn := net.Pipe()
+		wg.Go(func() {
+			defer serverConn.Close() //nolint:errcheck
+			rw := bufio.NewReadWriter(bufio.NewReader(serverConn), bufio.NewWriter(serverConn))
+			_, _ = fmt.Fprint(rw, "200 ready\r\n")
+			_ = rw.Flush()
+			// Drain until the test tears us down, but NEVER reply.
+			// The drain goroutine unblocks the client's writer on
+			// systems where net.Pipe's internal buffer is small;
+			// without it, the client's Flush could wedge waiting
+			// for the server to read, masking the bug this test
+			// is trying to expose (i.e. the fetcher should fail on
+			// the _read_ of the response, not the _write_ of the
+			// request). The drain runs in its own goroutine so
+			// the stop signal can kick us out even if the client
+			// never writes another byte.
+			drainDone := make(chan struct{})
+			go func() {
+				defer close(drainDone)
+				buf := make([]byte, 512)
+				for {
+					if _, err := serverConn.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+			select {
+			case <-stop:
+			case <-drainDone:
+			}
+		})
+		c, err := nntp.NewClient(clientConn)
+		if err != nil {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			return nil, err
+		}
+		return c, nil
+	}
+}
+
+// TestFetchRecentKnowledge_StallingServerRespectsDeadline pins the
+// context/deadline contract: a server that accepts the dial and sends
+// the greeting but then fails to respond to GROUP must not hang the
+// fetcher indefinitely. The context carries a short deadline; the
+// fetcher must bind that deadline to the underlying connection
+// (nc.SetDeadline) so the read returns an i/o timeout instead of
+// blocking forever.
+//
+// Regression guard: the first implementation only applied the deadline
+// to the TCP dial via context.WithDeadline; subsequent reads (Group,
+// XHDR, ArticleByNumber) were unbounded and a wedged substrate would
+// hang the caller despite the function's stated timeout behavior.
+func TestFetchRecentKnowledge_StallingServerRespectsDeadline(t *testing.T) {
+	p := &brokerPoster{
+		addr:          "fake://stall",
+		dialKnowledge: stallingDial(t),
+	}
+	// 200ms is long enough to exclude CI scheduler jitter (each
+	// net.Pipe read is instant once the deadline fires) but short
+	// enough that a regression — reads unbounded by the context —
+	// would wedge the test well past its own timeout.
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got, err := p.FetchRecentKnowledge(ctx, "myapp", 10, "")
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "stalling server must surface an error once the deadline fires")
+	assert.Empty(t, got)
+	// Give generous headroom (5x the deadline) over the 200ms window
+	// to absorb scheduler jitter while still catching a regression
+	// where reads are fully unbounded (which would wedge to context
+	// parent's 30s dead-man timer or run-timeout).
+	assert.Less(t, elapsed, time.Second, "fetcher must return promptly after deadline, not wait for a response")
+}
+
+// TestFetchRecentKnowledge_CancelledContextReturnsError pins the
+// cancellation contract: a caller that cancels its context before
+// calling FetchRecentKnowledge receives a wrapped error immediately,
+// without attempting to dial. The error is wrapped with operation
+// context per the project style rule (no bare ctx.Err returns).
+func TestFetchRecentKnowledge_CancelledContextReturnsError(t *testing.T) {
+	p := &brokerPoster{addr: "fake://unused"} // dialKnowledge nil — never called
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // pre-cancel so Deadline() reports no deadline but Err() reports cancelled
+
+	// Use an already-elapsed deadline to trigger the pre-dial check.
+	ctx2, cancel2 := context.WithDeadline(ctx, time.Now().Add(-1*time.Second))
+	defer cancel2()
+
+	got, err := p.FetchRecentKnowledge(ctx2, "myapp", 10, "")
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.Contains(t, err.Error(), "fetch knowledge", "error must be wrapped with operation context")
+}
+
 // TestFetchRecentKnowledge_RejectsInvalidRepo verifies command-injection
 // hardening: a repo name containing CRLF or control characters is
 // rejected before it reaches the wire. Otherwise a hostile repo could

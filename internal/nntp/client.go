@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Client is a minimal NNTP client for reading and posting articles.
@@ -254,6 +255,21 @@ func (c *Client) Post(article string) error {
 		return fmt.Errorf("nntp POST: unexpected confirmation: %q", confirm)
 	}
 	return nil
+}
+
+// SetDeadline applies an absolute deadline to both reads and writes on
+// the underlying connection. A zero time clears any previously set
+// deadline. Callers that derive the deadline from a context.Context
+// should pass ctx.Deadline()'s value so subsequent NNTP reads (GROUP,
+// XHDR, ARTICLE, POST) are bounded by the same clock as the dial — a
+// wedged server that accepts the TCP handshake but then stalls will
+// surface as a read error rather than an indefinite hang.
+//
+// The method exists specifically because *Client wraps the net.Conn
+// behind a bufio.Reader/Writer, so callers can't reach the conn
+// themselves without breaking encapsulation.
+func (c *Client) SetDeadline(t time.Time) error {
+	return c.conn.SetDeadline(t)
 }
 
 // Close sends QUIT and closes the connection.
