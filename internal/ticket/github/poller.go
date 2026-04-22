@@ -314,10 +314,23 @@ func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PR) PRPers
 	now := p.now()
 	prior := run.LastObservedPR
 
-	// Lifecycle transitions. Cold-start emits PREventOpened once; subsequent
-	// transitions emit the corresponding arc.
+	// A baseline reset fires either on cold-start (prior.IsZero) or when a
+	// run's branch now tracks a different PR number than the one we
+	// persisted earlier. The re-target case can happen when a human
+	// force-pushes the branch against a new PR, or when `gh pr list` maps
+	// the branch to a different matching PR after the original one was
+	// closed. Without this check, the new PR's seen-IDs / completed-checks
+	// would be diffed against the OLD PR's persisted sets — historical
+	// activity on the new PR would leak out as fresh comment/review/
+	// status-check events, and the expected PREventOpened for the new PR
+	// would be skipped.
+	baselineReset := prior.IsZero() || (prior.PRNumber != 0 && prior.PRNumber != pr.Number)
+
+	// Lifecycle transitions. Baseline reset emits PREventOpened once for
+	// the newly tracked PR; subsequent transitions against the same PR
+	// emit the corresponding arc.
 	switch {
-	case prior.IsZero():
+	case baselineReset:
 		p.sink.EmitEvent(ctx, PollerEvent{
 			Type: PREventOpened, RunID: run.RunID, PRNumber: pr.Number,
 			State: pr.State, PR: pr, Timestamp: now,
@@ -353,16 +366,30 @@ func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PR) PRPers
 	// Emit one event per new comment ID (in PR order) and collect the
 	// full seen-set for persistence. sort.Sort the merged IDs so the
 	// persisted slice is stable and diff-friendly.
-	seenComments := idSet(prior.SeenCommentIDs)
+	//
+	// On a baseline reset (cold-start or PR re-target), the seen-set
+	// starts empty rather than inheriting from prior. Inheriting would
+	// leak the previous PR's IDs into the new PR's persisted state;
+	// e.g., a re-target from PR #42 to PR #99 would keep #42's
+	// comment IDs in the set even though #99 has no such comments, so
+	// a later poll would see stale entries as "seen" and potentially
+	// mis-dedup a real future comment.
+	var seenComments map[int64]struct{}
+	if baselineReset {
+		seenComments = make(map[int64]struct{}, len(pr.Comments))
+	} else {
+		seenComments = idSet(prior.SeenCommentIDs)
+	}
 	for _, c := range pr.Comments {
 		if _, ok := seenComments[c.ID]; ok {
 			continue
 		}
-		// Suppress "new comment" events on cold-start: the first
-		// observation inherits all existing comments as the baseline,
-		// so treating them as fresh would spam the observer with every
-		// historical review-thread post on restart.
-		if !prior.IsZero() {
+		// Suppress "new comment" events on a baseline reset (cold-start
+		// or PR re-target): the first observation inherits all existing
+		// comments as the baseline, so treating them as fresh would spam
+		// the observer with every historical review-thread post on
+		// restart or whenever a branch re-targets to a different PR.
+		if !baselineReset {
 			p.sink.EmitEvent(ctx, PollerEvent{
 				Type: PREventComment, RunID: run.RunID, PRNumber: pr.Number,
 				State: pr.State, PR: pr, CommentID: c.ID, Timestamp: now,
@@ -371,12 +398,17 @@ func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PR) PRPers
 		seenComments[c.ID] = struct{}{}
 	}
 
-	seenReviews := idSet(prior.SeenReviewIDs)
+	var seenReviews map[int64]struct{}
+	if baselineReset {
+		seenReviews = make(map[int64]struct{}, len(pr.Reviews))
+	} else {
+		seenReviews = idSet(prior.SeenReviewIDs)
+	}
 	for _, r := range pr.Reviews {
 		if _, ok := seenReviews[r.ID]; ok {
 			continue
 		}
-		if !prior.IsZero() {
+		if !baselineReset {
 			p.sink.EmitEvent(ctx, PollerEvent{
 				Type: PREventReview, RunID: run.RunID, PRNumber: pr.Number,
 				State: pr.State, PR: pr, ReviewID: r.ID, Timestamp: now,
@@ -404,9 +436,9 @@ func (p *Poller) diffAndEmit(ctx context.Context, run RunSnapshot, pr PR) PRPers
 		if _, alreadyEmitted := priorCompleted[ck.Name]; alreadyEmitted {
 			continue
 		}
-		if prior.IsZero() {
-			// Cold-start: capture the baseline without spamming an
-			// event for every historical CI run.
+		if baselineReset {
+			// Cold-start or PR re-target: capture the baseline without
+			// spamming an event for every historical CI run.
 			continue
 		}
 		ts := ck.CompletedAt

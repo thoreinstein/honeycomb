@@ -894,3 +894,77 @@ func TestPoller_MultipleRuns_DeterministicSavedIDs(t *testing.T) {
 	assert.Equal(t, []int64{1, 2, 3}, sink.saved["run-A"].SeenCommentIDs)
 	assert.Equal(t, []int64{100, 300}, sink.saved["run-B"].SeenReviewIDs)
 }
+
+// TestPoller_RetargetsToDifferentPR pins the Copilot nit on the
+// baseline-reset predicate. If a run's branch previously tracked PR X
+// and now points at PR Y (force-push to a new PR, or gh pr list
+// picking a different matching PR after the original closed), the
+// poller must treat the new PR as a cold-start for this run: emit
+// PREventOpened for Y, mark current comments/reviews/checks as the
+// baseline without per-item events. Without the PRNumber!=PRNumber
+// branch in baselineReset, the new PR's activity would be diffed
+// against X's SeenCommentIDs / SeenReviewIDs / CompletedCheckNames —
+// historical activity on Y would leak out as fresh events, and the
+// expected PREventOpened for Y would be skipped because prior is
+// non-zero.
+func TestPoller_RetargetsToDifferentPR(t *testing.T) {
+	// Prior state: saw PR #42 with some history.
+	priorUpdated := time.Date(2026, 4, 22, 9, 0, 0, 0, time.UTC)
+	prior := PRPersistedState{
+		PRNumber:            42,
+		LastState:           PRStateClosed,
+		LastObservedUpdAt:   priorUpdated,
+		SeenCommentIDs:      []int64{1, 2, 3},
+		SeenReviewIDs:       []int64{100, 101},
+		CompletedCheckNames: []string{"ci"},
+	}
+
+	// Current observation: branch now maps to a different PR #99, with
+	// its own historical comments / reviews / status checks (shared IDs
+	// with the previous PR to prove dedup-by-prior-set would leak).
+	pr := basePR()
+	pr.Number = 99
+	pr.UpdatedAt = priorUpdated.Add(time.Hour)
+	pr.Comments = []PRComment{
+		{ID: 1, Author: "a", CreatedAt: pr.UpdatedAt},
+		{ID: 2, Author: "b", CreatedAt: pr.UpdatedAt},
+	}
+	pr.Reviews = []PRReview{
+		{ID: 100, Author: "c", State: PRReviewApproved, SubmittedAt: pr.UpdatedAt},
+	}
+	pr.StatusChecks = []PRStatusCheck{
+		{Name: "ci", Conclusion: "SUCCESS", CompletedAt: pr.UpdatedAt},
+	}
+
+	client := newFakePRClient()
+	client.listByBranch["honeycomb/run-abc"] = []PR{pr}
+	client.viewByNumber[99] = pr
+
+	sink := newFakeStateSink(RunSnapshot{
+		RunID:          "run-abc",
+		Branch:         "honeycomb/run-abc",
+		LastObservedPR: prior,
+	})
+
+	poller := NewPoller(client, sink)
+	require.NoError(t, poller.Poll(t.Context()))
+
+	// Exactly one event must fire: PREventOpened for the new PR.
+	// Per-item events for comments / reviews / status checks must be
+	// suppressed on a baseline reset, identical to the cold-start
+	// contract — otherwise retargeting would flood observers with
+	// historical activity on the new PR.
+	require.Len(t, sink.events, 1,
+		"re-targeting to a different PR must emit exactly one PREventOpened baseline event")
+	assert.Equal(t, PREventOpened, sink.events[0].Type)
+	assert.Equal(t, 99, sink.events[0].PRNumber,
+		"PREventOpened must carry the NEW PR number, not the previously tracked one")
+
+	// Persisted state must reflect the new PR's full observation.
+	saved := sink.saved["run-abc"]
+	assert.Equal(t, 99, saved.PRNumber)
+	assert.Equal(t, []int64{1, 2}, saved.SeenCommentIDs,
+		"seen comments must be the new PR's set, not inherited from the old one")
+	assert.Equal(t, []int64{100}, saved.SeenReviewIDs)
+	assert.Equal(t, []string{"ci"}, saved.CompletedCheckNames)
+}

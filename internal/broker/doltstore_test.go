@@ -635,7 +635,18 @@ func TestDoltStore_PRState_RoundTrip(t *testing.T) {
 		assert.Equal(t, []int64{100, 200}, got.PRState.SeenReviewIDs)
 	})
 
-	t.Run("clearing PRState back to zero persists as NULL", func(t *testing.T) {
+	t.Run("upsert with zero PRState preserves the existing column", func(t *testing.T) {
+		// Contract changed from the pre-fix behaviour: a zero-valued
+		// PRState on a subsequent Upsert now preserves the persisted
+		// column (via COALESCE in the ON DUPLICATE KEY UPDATE clause),
+		// rather than clearing it. Rationale: every non-poller write
+		// path in the broker (stage transitions, gate decisions, …)
+		// calls Upsert with a zero RunRecord.PRState, so clear-on-zero
+		// semantics would let any incidental write nuke the poller's
+		// dedup/baseline snapshot and force re-emission of historical
+		// PR events on the next tick. See
+		// TestDoltStore_UpsertPreservesPRStateOnZeroIncoming for the
+		// full poller-vs-stage-transition scenario.
 		require.NoError(t, store.Upsert(ctx, broker.RunRecord{
 			RunID: "run-pr-clear", TicketID: "ticket-3",
 			State: task.StateRunning, Stage: protocol.StageImplement,
@@ -649,6 +660,74 @@ func TestDoltStore_PRState_RoundTrip(t *testing.T) {
 		}))
 		got, err := store.Get(ctx, "run-pr-clear")
 		require.NoError(t, err)
-		assert.True(t, got.PRState.IsZero(), "upsert with zero PRState must clear the column")
+		assert.Equal(t, 7, got.PRState.PRNumber,
+			"pr_state must survive a subsequent Upsert that carries zero PRState — the stored snapshot is the poller's, not the current caller's")
 	})
+}
+
+// TestDoltStore_UpsertPreservesPRStateOnZeroIncoming pins the Copilot
+// nit on pr_state clobbering: the broker's stage/gate write paths all
+// go through Upsert with a zero-valued RunRecord.PRState, which
+// marshals to SQL NULL. The pre-fix query wrote `pr_state =
+// VALUES(pr_state)` unconditionally, so any non-poller Upsert
+// (running → gated → completed transitions, gate decisions, …) would
+// nuke the poller's persisted PRState snapshot — forcing the poller
+// to re-emit historical PR events on the next tick. The fix uses
+// COALESCE(VALUES(pr_state), pr_state) so a NULL incoming value
+// preserves whatever the poller persisted. This test writes a full
+// PRState via the poller-shape Upsert, then simulates a stage
+// transition Upsert that doesn't carry PRState, and verifies the
+// PRState round-trips unchanged.
+func TestDoltStore_UpsertPreservesPRStateOnZeroIncoming(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// Seed: the poller's SaveState path does Get-then-Upsert, so both
+	// the task fields and the PRState are carried. Simulate that here.
+	prSnapshot := broker.PRState{
+		PRNumber:            42,
+		LastState:           "OPEN",
+		LastObservedUpdAt:   now,
+		SeenCommentIDs:      []int64{1, 2, 3},
+		SeenReviewIDs:       []int64{100},
+		CompletedCheckNames: []string{"ci"},
+	}
+	err := store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-preserve", TicketID: "ticket-1",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		PRState:   prSnapshot,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	require.NoError(t, err)
+
+	// Now a non-poller write path — e.g., the stage transition from
+	// running → gated — calls Upsert with a zero PRState. Before the
+	// fix, this would write SQL NULL into pr_state via VALUES(...),
+	// erasing the poller's snapshot. With the COALESCE fix, the
+	// existing column stays put.
+	err = store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-preserve", TicketID: "ticket-1",
+		State: task.StateGated, Stage: protocol.StageImplement,
+		GateIndex: 1,
+		// PRState intentionally left zero — the shape every non-poller
+		// caller produces.
+		CreatedAt: now, UpdatedAt: now.Add(time.Second),
+	})
+	require.NoError(t, err)
+
+	// Read back and verify the PRState survived.
+	got, err := store.Get(ctx, "run-preserve")
+	require.NoError(t, err)
+	assert.Equal(t, task.StateGated, got.State, "stage transition must land")
+	assert.Equal(t, 1, got.GateIndex, "gate index must land")
+	assert.Equal(t, 42, got.PRState.PRNumber,
+		"pr_state must survive a non-poller Upsert that carries a zero PRState")
+	assert.Equal(t, []int64{1, 2, 3}, got.PRState.SeenCommentIDs,
+		"poller's comment dedup set must not be clobbered by stage transitions")
+	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
+		"poller's check dedup set must not be clobbered by stage transitions")
 }

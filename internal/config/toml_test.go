@@ -296,3 +296,26 @@ nntp_port = 8888
 	require.NoError(t, err)
 	assert.Equal(t, 5555, cfg.NNTPPort, "env overrides TOML")
 }
+
+// TestResolve_GitHubRateLimitLogEveryDefault pins the Copilot nit on
+// the config default: the GitHubConfig doc promises N=1 (heartbeat
+// every tick) as the default, but nothing in Resolve set the field,
+// so the zero value flowed through and disabled the heartbeat
+// entirely. SetupPipelineWithDeps passed the zero through to
+// WithPRPollRateLimitLogEvery, which treats 0 as "never log" — the
+// operator-facing behavior matched neither the doc nor the intent.
+// Fix explicitly sets 1 in the Go-defaults layer.
+func TestResolve_GitHubRateLimitLogEveryDefault(t *testing.T) {
+	// Greenfield Resolve (no TOML overrides, no env).
+	home := t.TempDir()
+	workDir := t.TempDir() // no .honeycomb/config.toml
+
+	cfg, err := Resolve(
+		WithHomeDir(home),
+		WithWorkDir(workDir),
+		WithEnvFunc(func(string) string { return "" }),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 1, cfg.GitHub.RateLimitLogEvery,
+		"RateLimitLogEvery must default to 1 (every tick) as the doc advertises — a zero value would disable the heartbeat entirely")
+}

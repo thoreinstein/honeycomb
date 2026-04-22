@@ -151,6 +151,12 @@ func Resolve(opts ...Option) (*Config, error) {
 		User:     u.Username,
 	}
 	cfg.Coordinator.TimeoutSeconds = 30
+	// Rate-limit heartbeat defaults to every tick so operators see the
+	// `gh` quota trend from first boot — matches the GitHubConfig
+	// docstring's N=1 default. Set explicitly in the Go-defaults layer
+	// so the TOML and env-var layers can override to 0 (disabled) or
+	// any other cadence without re-deriving the default.
+	cfg.GitHub.RateLimitLogEvery = 1
 
 	// Layer 2: User config (~/.config/honeycomb/config.toml).
 	userConfigPath := filepath.Join(home, ".config", "honeycomb", "config.toml")

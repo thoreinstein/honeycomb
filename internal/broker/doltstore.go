@@ -27,8 +27,19 @@ func NewDoltStore(db *sql.DB) *DoltStore {
 // CurrentStageResultID and CurrentGateResultID are persisted as nullable
 // strings — empty Go strings round-trip as SQL NULL so callers can
 // observe "no slot allocated" without a separate sentinel value.
-// A zero-valued PRState is persisted as SQL NULL so a cold-start
+//
+// A zero-valued PRState marshals to SQL NULL on INSERT so a cold-start
 // reader can distinguish "never polled" from "polled, nothing found".
+// On UPDATE (the ON DUPLICATE KEY path), pr_state is preserved via
+// COALESCE when the incoming value is NULL: Upsert is called from
+// every broker write path (stage transitions, gate decisions, …), and
+// most of those carry a zero PRState through the RunRecord. Without
+// the COALESCE, every non-poller Upsert would clobber the poller's
+// dedup/baseline snapshot, forcing the poller to re-emit historical
+// comment/review/check events on the next tick. The PRPollerSink is
+// the sole caller that intends a non-zero PRState, and its SaveState
+// path explicitly reads-modifies-writes so the other fields round-trip
+// untouched.
 func (s *DoltStore) Upsert(ctx context.Context, r RunRecord) error {
 	query := `INSERT INTO pipeline_runs (
 	run_id, ticket_id, state, stage, gate_index, retry_count,
@@ -40,7 +51,7 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	gate_index = VALUES(gate_index), retry_count = VALUES(retry_count),
 	current_stage_result_id = VALUES(current_stage_result_id),
 	current_gate_result_id = VALUES(current_gate_result_id),
-	pr_state = VALUES(pr_state),
+	pr_state = COALESCE(VALUES(pr_state), pr_state),
 	updated_at = VALUES(updated_at)`
 
 	createdAt := r.CreatedAt
