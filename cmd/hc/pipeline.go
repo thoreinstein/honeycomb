@@ -32,7 +32,7 @@ type PipelineSetup struct {
 	Broker   *broker.Broker
 	Config   *engine.PipelineConfig
 	NNTPAddr string
-	Cleanup  func() // closes Dolt DB connection
+	Cleanup  func() // closes Dolt DB connection and stops background goroutines
 }
 
 // SetupPipeline resolves the pipeline config, connects to Dolt, creates the
@@ -217,8 +217,36 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 			"model", cfg.Coordinator.Model)
 	}
 
+	// Wire the PR auto-opener when the prerequisites are met (real
+	// RunStore + detectable GitHub repo). Observer attaches to the
+	// broker via WithObserver so compound-success events flow to the
+	// opener alongside any TUI observer; the opener's goroutine runs
+	// until the setup's Cleanup func cancels it.
+	var prAutoCancel context.CancelFunc
+	var prAutoDone chan struct{}
+	if opener, observer, openerDesc := buildPRAutoOpener(ctx, cfg, store, fetcher, wtMgr, b.Emit, repo); opener != nil {
+		b = b.WithObserver(observer)
+
+		// Derive a background context (not the setup ctx) so a caller-
+		// provided timeout on ctx doesn't cut the goroutine short; the
+		// Cleanup closure handles shutdown explicitly.
+		openerCtx, cancel := context.WithCancel(context.Background())
+		prAutoCancel = cancel
+		prAutoDone = make(chan struct{})
+		go func() {
+			defer close(prAutoDone)
+			_ = opener.Run(openerCtx)
+		}()
+		hclog.FromContext(ctx).InfoContext(ctx, "pr auto-opener enabled", "repo", openerDesc)
+	}
+
 	cleanup := func() {
-		// Nothing to clean up in this variant; store/fetcher owned by caller.
+		// Stop the auto-opener goroutine cleanly so its log "stopped"
+		// line fires in order and no stray events remain in flight.
+		if prAutoCancel != nil {
+			prAutoCancel()
+			<-prAutoDone
+		}
 	}
 
 	return &PipelineSetup{
@@ -228,6 +256,77 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		Cleanup:  cleanup,
 	}, nil
 }
+
+// buildPRAutoOpener assembles a broker.PRAutoOpener + companion Observer
+// when the conditions for auto-opening a PR are met. Returns
+// (nil, nil, "") when the feature should be disabled — specifically:
+//   - The RunStore is a NoopRunStore (no persistence → no StageHistory
+//     → no article bodies → a useless PR body).
+//   - github.DetectRepo fails (not a gh-accessible checkout, gh missing).
+//
+// The third return is a human-readable repo descriptor for the startup
+// log; callers should not use it for anything else.
+//
+// Dependencies are injected so tests can swap the worktree manager and
+// NNTP fetcher without a real substrate. The repoName is the short
+// newsgroup-repo slug (not owner/repo) — the opener uses it for
+// knowledge-fetch calls; the gh binding uses the owner/repo form
+// internally via the github.Client we construct here.
+func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, emit func(broker.BrokerEvent), repoName string) (*broker.PRAutoOpener, *broker.Observer, string) {
+	logger := hclog.FromContext(ctx)
+
+	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
+		logger.InfoContext(ctx, "pr auto-opener disabled: no RunStore configured")
+		return nil, nil, ""
+	}
+	if fetcher == nil {
+		logger.InfoContext(ctx, "pr auto-opener disabled: no NNTPFetcher configured")
+		return nil, nil, ""
+	}
+	if wtMgr == nil {
+		logger.InfoContext(ctx, "pr auto-opener disabled: no worktree manager configured")
+		return nil, nil, ""
+	}
+
+	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ghRepo, err := github.DetectRepo(detectCtx)
+	if err != nil {
+		logger.InfoContext(ctx, "pr auto-opener disabled: repo not detected",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	observer := broker.NewObserver(64)
+	ghClient := github.NewClient(ghRepo)
+	opener, err := broker.NewPRAutoOpener(
+		observer,
+		store,
+		fetcher,
+		wtMgr,
+		ghClient,
+		emit,
+		repoName,
+	)
+	if err != nil {
+		logger.InfoContext(ctx, "pr auto-opener disabled: construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+	_ = cfg // reserved: future per-repo base/ticket-prefix wiring
+	return opener, observer, ghRepo
+}
+
+// prAutoOpenerGuard is a compile-time assertion that *worktree.Manager
+// satisfies the narrow Push contract broker.PRAutoOpener depends on.
+// If the worktree API ever diverges, the build breaks here instead of
+// at pipeline startup.
+var _ broker.PRAutoOpenerGitClient = (*worktree.Manager)(nil)
+
+// prAutoOpenerGuardGH mirrors the guard above for the gh side: the
+// production github.Client must expose ListPRs and CreatePR with the
+// exact shape broker.PRAutoOpenerGithubClient declares.
+var _ broker.PRAutoOpenerGithubClient = (*github.Client)(nil)
 
 // buildPRPoller attempts to construct a broker.PRPoller for the
 // current repo. Returns (nil, "") when polling should be disabled —
