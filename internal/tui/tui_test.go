@@ -3235,6 +3235,16 @@ func TestLayoutCompact_ShortHeightFallsBackToChatOnly(t *testing.T) {
 	lines := renderedLines(m)
 	assert.LessOrEqual(t, lines, 3,
 		"LayoutCompact with workspaceHeight < 2 must fall back so the view doesn't overflow; got %d lines for height=3", lines)
+
+	// The pipeline must be blurred — recalcSizes must reach the
+	// chat-only fallback path rather than sizing/focusing the
+	// pipeline panel. Without the fix, verticalSplitHeights returned
+	// (mainHeight, 0) and the pre-forcing logic left the pipeline
+	// focused and sized.
+	assert.False(t, m.pipeline.Focused(),
+		"LayoutCompact with workspaceHeight < 2 must leave pipeline blurred so the chat-only render path is reachable")
+	assert.True(t, m.chat.Focused(),
+		"chat must take focus when Compact falls back to single-panel")
 }
 
 // TestMinimalNoticeText_ASCIIFallback verifies the Copilot-flagged UTF-8

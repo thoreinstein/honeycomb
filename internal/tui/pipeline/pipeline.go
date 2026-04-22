@@ -758,9 +758,21 @@ func (m Model) RecommendedWidth() int {
 			} else if si.State != StatePending {
 				right = status
 			}
-			// 2 (cursor) + icon + 1 (space) + name + 1 (space) + 1 (min
-			// dots) + 1 (space) + right.
-			rowW := 2 + lipgloss.Width(icon) + 1 + lipgloss.Width(name) + 1 + 1 + 1 + lipgloss.Width(right)
+			// Mirror renderOverview's exact row structure so the
+			// recommendation is the smallest non-truncating width:
+			//   prefix = "  " + icon + " "      (always)
+			//   name                              (always)
+			// and only when right is non-empty:
+			//   " " + dots(>=1) + " " + right
+			// An earlier version unconditionally added the dot-leader
+			// columns even when renderOverview omits them (pending
+			// stage with no status/elapsed), which over-recommended
+			// and made the Alt+r auto-size shrink chat more than it
+			// needed to.
+			rowW := 2 + lipgloss.Width(icon) + 1 + lipgloss.Width(name)
+			if right != "" {
+				rowW += 1 + 1 + 1 + lipgloss.Width(right)
+			}
 			if rowW > maxRow {
 				maxRow = rowW
 			}

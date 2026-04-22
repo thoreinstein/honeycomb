@@ -2054,3 +2054,42 @@ func TestRecommendedWidth_GrowsWithLongerTicketID(t *testing.T) {
 	assert.Greater(t, long.RecommendedWidth(), short.RecommendedWidth(),
 		"a longer ticket id must produce a larger recommended width — the header line is the dominant row in idle pipelines")
 }
+
+// TestRecommendedWidth_PendingRowDoesNotReserveDots pins the Copilot
+// nit on stage-row width. renderOverview omits the dot leader entirely
+// when `right == ""` (pending stage with no status glyph or elapsed
+// time), so RecommendedWidth must not reserve " · " columns for it
+// either. The pre-fix formula unconditionally added 3 columns (leading
+// space + min dot + trailing space) for every stage row, over-
+// recommending by exactly 3 on an all-pending pipeline.
+//
+// Constructed so the longest row is guaranteed to be a pending stage
+// ("stage-with-a-deliberately-long-name") rather than the header or a
+// gate row; the extra-long name outstrips the header + completion
+// ratio, making the stage-row contribution the dominant term. Assert
+// the recommendation equals exactly the mirrored row structure plus
+// border columns — drift by +3 would flag the regression.
+func TestRecommendedWidth_PendingRowDoesNotReserveDots(t *testing.T) {
+	style.Init()
+	longName := protocol.Stage("stage-with-a-deliberately-long-name")
+	cfg := engine.PipelineConfig{
+		Name: "one-long-stage",
+		Stages: map[protocol.Stage]engine.StageConfig{
+			longName: {Description: "solo"},
+		},
+		Order: []protocol.Stage{longName},
+		Entry: longName,
+	}
+	obs := broker.NewObserver(8)
+	m := New(cfg, "r", "t", "localhost:119", obs)
+
+	// All stages start pending with right == "" — match renderOverview's
+	// branch exactly: "  " (cursor) + icon + " " + name. No dots.
+	icon := stageIcon(StatePending, "⏱")
+	expectedInner := 2 + lipgloss.Width(icon) + 1 + lipgloss.Width(string(longName))
+	// + 2 border columns.
+	expected := expectedInner + 2
+
+	assert.Equal(t, expected, m.RecommendedWidth(),
+		"RecommendedWidth must mirror renderOverview's pending-row layout exactly (no dot-leader reservation when right is empty)")
+}

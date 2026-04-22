@@ -2056,7 +2056,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// a single pipeline panel still no-ops on Tab so focus
 			// never slips into an unreachable pane.
 			if m.canSplit() {
-				mainHeight := m.height - m.statusbar.Height()
+				// Workspace height matches what View and recalcSizes use —
+				// terminal height minus BOTH the headerbar and statusbar
+				// rows. An earlier version subtracted only the statusbar,
+				// which made canSplitEvents think events was visible one
+				// row sooner than it actually was (or vice versa) and
+				// could cycle focus into an off-screen events pane.
+				mainHeight := m.height - m.headerbar.Height() - m.statusbar.Height()
 				if mainHeight < 1 {
 					mainHeight = 1
 				}
@@ -2858,11 +2864,18 @@ func (m Model) View() tea.View {
 			// forcing it would overflow. Fall through to the chat-only
 			// default branch below.
 			content = lipgloss.JoinVertical(lipgloss.Left, m.chat.View(), m.pipeline.View())
-		case m.canSplit():
-			// LayoutFull (or any future tier where canSplit is true with a
-			// horizontal layout). The pipeline column may further split
-			// vertically into pipeline + events log when the workspace has
-			// room.
+		case m.canSplit() && m.layoutMode == LayoutFull:
+			// LayoutFull horizontal split. The pipeline column may further
+			// split vertically into pipeline + events log when the
+			// workspace has room.
+			//
+			// The explicit LayoutFull gate matters because canSplit() is
+			// also true at LayoutCompact. Without this, LayoutCompact
+			// with workspaceHeight < 2 — where recalcSizes falls back to
+			// chat-only — would still match canSplit() here and render a
+			// horizontal split that includes the (blurred, zero-height)
+			// pipeline. Gating on LayoutFull directly keeps View and
+			// recalcSizes agreeing on which tier routes where.
 			var rightCol string
 			if m.canSplitEvents(workspaceHeight) {
 				rightCol = lipgloss.JoinVertical(lipgloss.Left, m.pipeline.View(), m.events.View())
