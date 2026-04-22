@@ -42,8 +42,8 @@ func branchForRun(runID string) string {
 // Notify is where state-transition logic lives: when the poller
 // hands us a fresh PRSnapshot, Notify runs the Translator to produce
 // the event stream and next persisted state, emits the events first
-// (so a crash before SaveState re-emits rather than silently drops),
-// then persists the new state.
+// (so a crash before persisting the new state re-emits rather than
+// silently drops), then Upserts the new state via the RunStore.
 type PRPollerSink struct {
 	store      RunStore
 	emit       func(BrokerEvent)

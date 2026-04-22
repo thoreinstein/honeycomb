@@ -232,9 +232,15 @@ func statusCheckEvent(runID string, snapshot github.PRSnapshot, ck github.PRStat
 // the new PR's IDs don't inherit the old PR's dedup namespace — a
 // retarget from PR #42 to PR #99 must not leak #42's seen-IDs into
 // #99's future polls.
+//
+// The baseline-reset branch allocates zero capacity rather than
+// len(prior): on a retarget the prior set can be much larger than the
+// new PR's activity (an old, heavily-commented PR handing off to a
+// fresh one), and sizing against it would waste the allocation. The
+// caller's loop will grow the map to fit the new PR's IDs.
 func dedupSet(baselineReset bool, prior []int64) map[int64]struct{} {
 	if baselineReset {
-		return make(map[int64]struct{}, len(prior))
+		return make(map[int64]struct{})
 	}
 	out := make(map[int64]struct{}, len(prior))
 	for _, id := range prior {
