@@ -94,6 +94,7 @@ type Model struct {
 	height        int
 	vpWidth       int     // viewport inner width, used by frameMessage to pre-wrap content
 	focused       bool    // true when this panel has the outer keyboard focus
+	dimmed        bool    // true when an overlay is masking the workspace; trumps the "normal" (unfocused) border
 	focusCmd      tea.Cmd // stored from Focus() in New(), returned by Init()
 	spinnerActive bool    // true while a spinner tick chain is in flight
 }
@@ -652,6 +653,23 @@ func (m *Model) applyPanelFocusStyles(focused bool) {
 // Exposed for tests and for the root TUI to reconcile focus transitions.
 func (m Model) Focused() bool { return m.focused }
 
+// SetDimmed toggles the panel's dim state so the next View() picks the
+// subordinate border treatment when an overlay is masking the workspace.
+// The dim flag only affects rendering when the panel is unfocused —
+// focused panels always render with PanelFocusedBorderStyle so the
+// operator's active input target stays anchored even if an overlay is
+// open on top of the workspace. Returns the updated model to match the
+// functional-state idiom used by SetFocus / SetSize.
+func (m Model) SetDimmed(dimmed bool) Model {
+	m.dimmed = dimmed
+	return m
+}
+
+// Dimmed reports whether the panel's border is currently set to render
+// with the dim treatment. Exposed for tests that need to verify overlay
+// transitions without inspecting ANSI escape codes from View().
+func (m Model) Dimmed() bool { return m.dimmed }
+
 // View renders the full chat UI inside a bordered panel. The layout stacks
 // the viewport, a separator, and the textarea. The previous slash-command
 // hint footer was removed to recover vertical real estate — the root TUI's
@@ -669,9 +687,16 @@ func (m Model) View() string {
 		m.textarea.View(),
 	}, "\n")
 
+	// Trio precedence: focus > dim > normal. A focused panel always wins
+	// (the operator's active input target should never read as dimmed),
+	// and the dim treatment only applies while the workspace is masked
+	// by an overlay.
 	border := style.PanelBorderStyle
-	if m.focused {
+	switch {
+	case m.focused:
 		border = style.PanelFocusedBorderStyle
+	case m.dimmed:
+		border = style.PanelDimBorderStyle
 	}
 
 	panelWidth := m.width

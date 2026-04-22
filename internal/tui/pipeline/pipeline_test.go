@@ -1079,6 +1079,61 @@ func TestSetFocus_TogglesFocusedState(t *testing.T) {
 	assert.False(t, m.Focused(), "SetFocus(false) should clear focused flag")
 }
 
+// TestSetDimmed_TracksState verifies the dim flag flips on SetDimmed and
+// that the Dimmed() getter reflects the change. Kept thin because the
+// flag is a pure rendering cue with no side effects on stage state.
+func TestSetDimmed_TracksState(t *testing.T) {
+	m := testModel()
+	assert.False(t, m.Dimmed(), "new pipeline model defaults to not dimmed")
+
+	m = m.SetDimmed(true)
+	assert.True(t, m.Dimmed())
+
+	m = m.SetDimmed(false)
+	assert.False(t, m.Dimmed())
+}
+
+// TestBorderStyle_FocusTrumpsDim guards the workspace trio precedence
+// inside the pipeline's borderStyle helper: focused panels never read as
+// dimmed chrome, dim only applies while unfocused, and the fallback is
+// the muted border. We inspect the returned lipgloss.Style's top-border
+// foreground since the package-level style vars are distinct instances.
+func TestBorderStyle_FocusTrumpsDim(t *testing.T) {
+	m := testModel()
+
+	focused := m.SetFocus(true).SetDimmed(false).borderStyle()
+	focusedAndDimmed := m.SetFocus(true).SetDimmed(true).borderStyle()
+	dimmed := m.SetFocus(false).SetDimmed(true).borderStyle()
+	normal := m.SetFocus(false).SetDimmed(false).borderStyle()
+
+	// Focus trumps dim — both focused cases produce the same top-border
+	// foreground color so the active input target stays anchored even
+	// when an overlay would otherwise push it into dim territory.
+	assert.Equal(t,
+		focused.GetBorderTopForeground(),
+		focusedAndDimmed.GetBorderTopForeground(),
+		"focus must trump dim so the active input never reads as inactive chrome",
+	)
+
+	// The three trio states must use three distinct border colors; if
+	// any two match then the visual contract has collapsed.
+	assert.NotEqual(t,
+		focused.GetBorderTopForeground(),
+		dimmed.GetBorderTopForeground(),
+		"focused and dimmed borders must differ",
+	)
+	assert.NotEqual(t,
+		focused.GetBorderTopForeground(),
+		normal.GetBorderTopForeground(),
+		"focused and normal borders must differ",
+	)
+	assert.NotEqual(t,
+		dimmed.GetBorderTopForeground(),
+		normal.GetBorderTopForeground(),
+		"dimmed and normal borders must differ",
+	)
+}
+
 func TestFormatDuration(t *testing.T) {
 	tests := []struct {
 		d    time.Duration

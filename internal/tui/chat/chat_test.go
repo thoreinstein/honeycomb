@@ -1251,3 +1251,64 @@ func TestDetectCodeLanguage_MultipleBlocks(t *testing.T) {
 		}
 	}
 }
+
+// TestSetDimmed_TracksState verifies the dim flag flips on SetDimmed and
+// that the Dimmed() getter reflects the change. The flag is a pure
+// rendering cue — no side effects on viewport, messages, or textarea
+// state — so the assertion set is intentionally thin.
+func TestSetDimmed_TracksState(t *testing.T) {
+	m := New()
+	assert.False(t, m.Dimmed(), "new chat model defaults to not dimmed")
+
+	m = m.SetDimmed(true)
+	assert.True(t, m.Dimmed(), "SetDimmed(true) toggles the dim flag on")
+
+	m = m.SetDimmed(false)
+	assert.False(t, m.Dimmed(), "SetDimmed(false) toggles the dim flag off")
+}
+
+// TestView_BorderTrio verifies the focus/dim/normal precedence: focus
+// always wins, dim applies only when unfocused, and the default
+// (unfocused + not dimmed) falls through to the muted border. Rather
+// than grep for ANSI escapes we compare View outputs across states —
+// distinct borders must produce distinct renders when the child body is
+// identical.
+func TestView_BorderTrio(t *testing.T) {
+	style.Init()
+
+	base := New().SetSize(40, 10)
+
+	// Focused + not dimmed: the active input target.
+	focused := base
+	focused.focused = true
+	focused = focused.SetDimmed(false)
+
+	// Unfocused + dimmed: workspace is masked by an overlay.
+	dimmed := base
+	dimmed.focused = false
+	dimmed = dimmed.SetDimmed(true)
+
+	// Unfocused + not dimmed: the default resting state when another
+	// workspace panel owns focus and no overlay is present.
+	normal := base
+	normal.focused = false
+	normal = normal.SetDimmed(false)
+
+	focusedView := focused.View()
+	dimmedView := dimmed.View()
+	normalView := normal.View()
+
+	// All three states must render distinct output — if any two match
+	// then the border trio has collapsed and the visual contract is broken.
+	assert.NotEqual(t, focusedView, dimmedView, "focused and dimmed must render different borders")
+	assert.NotEqual(t, focusedView, normalView, "focused and normal must render different borders")
+	assert.NotEqual(t, dimmedView, normalView, "dimmed and normal must render different borders")
+
+	// Focus trumps dim: a focused+dimmed panel must render identically
+	// to focused+not-dimmed (the dim flag is ignored when focused).
+	focusedAndDimmed := base
+	focusedAndDimmed.focused = true
+	focusedAndDimmed = focusedAndDimmed.SetDimmed(true)
+	assert.Equal(t, focusedView, focusedAndDimmed.View(),
+		"focus must trump dim so the active input never reads as inactive chrome")
+}

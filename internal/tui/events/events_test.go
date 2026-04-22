@@ -134,6 +134,50 @@ func TestView_FocusedBorderDiffersFromBlurred(t *testing.T) {
 		"focused render must differ from blurred so users can see where input lands")
 }
 
+// TestSetDimmed_TracksState verifies the dim flag flips on SetDimmed and
+// that the Dimmed() getter reflects the change. Kept thin because the
+// flag is a pure rendering cue with no side effects on the event list
+// or viewport.
+func TestSetDimmed_TracksState(t *testing.T) {
+	style.Init()
+	m := New()
+	assert.False(t, m.Dimmed(), "new events model defaults to not dimmed")
+
+	m = m.SetDimmed(true)
+	assert.True(t, m.Dimmed())
+
+	m = m.SetDimmed(false)
+	assert.False(t, m.Dimmed())
+}
+
+// TestView_BorderTrio exercises the focus/dim/normal precedence on the
+// events panel: focus always wins, dim applies only when unfocused,
+// default unfocused+not-dimmed falls through to the muted border. Three
+// distinct Views confirm the trio hasn't collapsed.
+func TestView_BorderTrio(t *testing.T) {
+	style.Init()
+	base := New().SetSize(40, 10)
+
+	focused := base.SetFocus(true).SetDimmed(false)
+	dimmed := base.SetFocus(false).SetDimmed(true)
+	normal := base.SetFocus(false).SetDimmed(false)
+
+	focusedView := focused.View()
+	dimmedView := dimmed.View()
+	normalView := normal.View()
+
+	assert.NotEqual(t, focusedView, dimmedView, "focused and dimmed must render different borders")
+	assert.NotEqual(t, focusedView, normalView, "focused and normal must render different borders")
+	assert.NotEqual(t, dimmedView, normalView, "dimmed and normal must render different borders")
+
+	// Focus trumps dim: a focused+dimmed panel should look identical to
+	// focused+not-dimmed so the active input target stays anchored even
+	// with an overlay masking the workspace.
+	focusedAndDimmed := base.SetFocus(true).SetDimmed(true)
+	assert.Equal(t, focusedView, focusedAndDimmed.View(),
+		"focus must trump dim so the active input never reads as inactive chrome")
+}
+
 func TestAddEvent_TimestampPresent(t *testing.T) {
 	style.Init()
 	m := New().SetSize(60, 20)

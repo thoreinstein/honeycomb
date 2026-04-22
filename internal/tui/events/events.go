@@ -36,6 +36,7 @@ type Model struct {
 	width    int
 	height   int
 	focused  bool
+	dimmed   bool // true when an overlay is masking the workspace; trumps the "normal" (unfocused) border
 }
 
 // New creates an empty Events Log model. The viewport starts with SoftWrap
@@ -79,6 +80,22 @@ func (m Model) SetFocus(focused bool) Model {
 
 // Focused reports whether the panel currently owns the outer keyboard focus.
 func (m Model) Focused() bool { return m.focused }
+
+// SetDimmed toggles the panel's dim state so the next View() picks the
+// subordinate border treatment when an overlay is masking the workspace.
+// The dim flag only affects rendering while the panel is unfocused —
+// focused panels always render PanelFocusedBorderStyle. Mirrors the
+// pattern on chat.Model and pipeline.Model so overlay transitions
+// propagate symmetrically across every workspace panel.
+func (m Model) SetDimmed(dimmed bool) Model {
+	m.dimmed = dimmed
+	return m
+}
+
+// Dimmed reports whether the panel is currently rendering with the dim
+// treatment. Exposed for tests that need to verify overlay transitions
+// without inspecting ANSI escape codes from View().
+func (m Model) Dimmed() bool { return m.dimmed }
 
 // AddEvent appends a formatted event line to the log and auto-scrolls to
 // the bottom so the newest event is always visible. The line is stamped
@@ -179,9 +196,16 @@ func (m Model) View() string {
 		m.viewport.View(),
 	}, "\n")
 
+	// Trio precedence: focus > dim > normal. A focused panel always wins
+	// so the operator's active input target stays anchored even while an
+	// overlay is open on top of the workspace. Dim is only picked while
+	// unfocused and the workspace is masked.
 	border := style.PanelBorderStyle
-	if m.focused {
+	switch {
+	case m.focused:
 		border = style.PanelFocusedBorderStyle
+	case m.dimmed:
+		border = style.PanelDimBorderStyle
 	}
 
 	panelWidth := m.width

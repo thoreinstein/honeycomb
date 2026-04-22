@@ -108,6 +108,7 @@ type Model struct {
 	spinnerActive bool           // true when a spinner tick loop is in-flight
 	renderer      *chat.Renderer // shared markdown renderer for detail content
 	focused       bool           // true when this panel has the outer keyboard focus
+	dimmed        bool           // true when an overlay is masking the workspace; trumps the "normal" (unfocused) border
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -609,3 +610,19 @@ func (m Model) SetFocus(focused bool) Model {
 // Focused reports whether the panel currently owns the outer keyboard focus.
 // Exposed for tests and for the root TUI to reconcile focus transitions.
 func (m Model) Focused() bool { return m.focused }
+
+// SetDimmed toggles the panel's dim state so the next View() picks the
+// subordinate border treatment when an overlay is masking the workspace.
+// Mirrors the pattern on chat.Model and events.Model. The dim flag only
+// affects rendering while the panel is unfocused — focused panels always
+// render PanelFocusedBorderStyle. Returns the updated model for
+// call-site chaining alongside SetFocus / SetSize.
+func (m Model) SetDimmed(dimmed bool) Model {
+	m.dimmed = dimmed
+	return m
+}
+
+// Dimmed reports whether the panel is currently rendering with the dim
+// treatment. Exposed for tests that need to verify overlay transitions
+// without inspecting ANSI escape codes from View().
+func (m Model) Dimmed() bool { return m.dimmed }

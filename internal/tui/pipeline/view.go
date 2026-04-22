@@ -218,12 +218,18 @@ func (m Model) renderOverview() string {
 	return panel
 }
 
-// borderStyle returns the focused border when this panel owns keyboard focus,
-// and the muted border otherwise. Centralised so overview and detail stay in
-// sync as the focus state flips.
+// borderStyle returns the correct border for the panel's current focus /
+// dim state, following the workspace trio: focused → Primary anchor,
+// dimmed (overlay masking) → Subtle, otherwise → Muted. Focus trumps dim
+// so an active input target never reads as inactive chrome even with an
+// overlay open on top. Centralised so overview and detail stay in sync
+// as the state flips.
 func (m Model) borderStyle() lipgloss.Style {
-	if m.focused {
+	switch {
+	case m.focused:
 		return style.PanelFocusedBorderStyle
+	case m.dimmed:
+		return style.PanelDimBorderStyle
 	}
 	return style.PanelBorderStyle
 }
