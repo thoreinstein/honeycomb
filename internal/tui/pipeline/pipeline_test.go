@@ -1173,39 +1173,61 @@ func TestPadSelectionLine_FillsInnerWidth(t *testing.T) {
 		"helper must not truncate payloads wider than innerWidth")
 }
 
-// TestRenderOverview_SelectedRowSpansInnerWidth anchors the integration
-// contract: when the operator's cursor sits on a row, the rendered line
-// in the overview must visibly span the full inner width of the panel
-// (innerWidth = m.width - 2 border columns). The test strips ANSI,
-// drops the rounded-border corners/verticals with strings.Trim, and
-// then measures the inner content to guard against the padding loop
-// being removed or misrouted.
-func TestRenderOverview_SelectedRowSpansInnerWidth(t *testing.T) {
+// TestRenderOverview_SelectedRowFillsHighlightBar anchors the routing
+// contract that Copilot pushed back on: the cursor row in the overview
+// must be rendered through padSelectionLine so the Accent highlight
+// bar actually covers the full row. A plain "strip ANSI and measure
+// line width" test is not sufficient — the outer lipgloss panel
+// already pads every row to the panel width with unstyled spaces, so
+// stripped width is innerWidth whether padSelectionLine is applied or
+// not. The distinguishing signal is in the raw bytes: when
+// padSelectionLine pads the content to innerWidth before wrapping
+// with StageSelectedStyle, the outer SGR reset ends up immediately
+// before the right-border column; when the selection is merely
+// StageSelectedStyle.Render(line), the outer reset ends early and the
+// panel pads afterwards with plain (unstyled) spaces.
+//
+// Concretely: in the cursor row's raw bytes, the byte sequence
+// "<reset><border-SGR>│" must appear (the outer reset snaps against
+// the border). We identify the outer reset uniquely by looking for
+// the literal trailing-space-plus-reset pattern that padSelectionLine
+// emits once the content is fully padded — `" " + sgrClose`.
+// StageSelectedStyle.Render("…refine") without padding would end
+// ".refine<reset>" (no trailing space before the outer reset), so the
+// pattern is a faithful signature of the padding having been applied.
+func TestRenderOverview_SelectedRowFillsHighlightBar(t *testing.T) {
 	style.Init()
 
 	m := testModel().SetSize(60, 20)
-	m.cursor = 0 // first row is the refine stage
+	m.cursor = 0
 
-	view := m.View()
-	const innerWidth = 60 - 2
-	const borderRunes = "╭╮╰╯│"
+	raw := m.View()
 
-	var cursorLine string
-	for _, ln := range strings.Split(view, "\n") {
-		stripped := strings.Trim(ansi.Strip(ln), borderRunes)
-		if strings.Contains(stripped, "> ") {
-			cursorLine = stripped
-			break
-		}
-	}
-	require.NotEmpty(t, cursorLine, "overview must contain a cursor line for row 0")
+	// Unwrap the deterministic SGR close that StageSelectedStyle emits
+	// in the current lipgloss version so the pattern we search for
+	// doesn't bake in a specific reset byte sequence.
+	wrapped := style.StageSelectedStyle.Render("x")
+	sgrClose := wrapped[strings.IndexByte(wrapped, 'x')+1:]
+	require.NotEmpty(t, sgrClose, "StageSelectedStyle must emit a closing SGR")
 
-	// The inner content width matches innerWidth exactly when the pad
-	// helper fills the row edge-to-edge. If the padding loop is
-	// removed, the line width collapses to the prefix + name + right
-	// side and this assertion fires.
-	assert.Equal(t, innerWidth, lipgloss.Width(cursorLine),
-		"selected row must span the full inner width (highlight bar contract)")
+	// A trailing space immediately before the outer close proves the
+	// selected content was padded out to the row edge before wrapping
+	// — padSelectionLine's signature. Without the pad, the reset
+	// lands right after "refine" (no preceding space), and the
+	// unstyled trailing spaces added by the outer panel would sit
+	// *after* the close instead of inside it.
+	signature := " " + sgrClose
+	assert.Contains(t, raw, signature,
+		"cursor row must end its StageSelectedStyle wrap with a padded space — "+
+			"if padSelectionLine is removed, the wrap collapses to the stage-name length "+
+			"and the highlight bar terminates mid-row")
+
+	// Moving the cursor to another row must shift which row carries
+	// the selection styling, guarding against a regression where the
+	// selection is statically hard-coded to row 0.
+	m.cursor = 1
+	assert.NotEqual(t, raw, m.View(),
+		"moving the cursor must change the rendered bytes — selection styling is cursor-driven")
 }
 
 func TestFormatDuration(t *testing.T) {
