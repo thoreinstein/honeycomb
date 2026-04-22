@@ -638,6 +638,55 @@ func TestFetchRecentKnowledge_RejectsInvalidRepo(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestFetchRecentKnowledge_RejectsUnknownTypeFilter verifies that a typo
+// in the type filter surfaces as an explicit error instead of silently
+// matching nothing. Pipeline stages prepend prior art by calling this
+// helper with a hard-coded filter string; a copy-paste typo like
+// "Patern" would otherwise return (nil, nil) and be hard to diagnose.
+// No dial is attempted — the validation runs before any network I/O.
+func TestFetchRecentKnowledge_RejectsUnknownTypeFilter(t *testing.T) {
+	p := &brokerPoster{addr: "fake://unused"}
+	ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
+	defer cancel()
+
+	_, err := p.FetchRecentKnowledge(ctx, "honeycomb", 1, "Patern")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unknown type filter",
+		"the error message must name the failure mode so a caller can diagnose a typo")
+}
+
+// TestCanonicalKnowledgeType locks the case-insensitive match against
+// the protocol constants. Each canonical value round-trips through
+// lower-case and mixed-case forms; any unrelated string returns
+// ("", false) so the caller can surface an explicit error.
+func TestCanonicalKnowledgeType(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		wantValue string
+		wantOK    bool
+	}{
+		{"pattern exact", "Pattern", "Pattern", true},
+		{"pattern lower", "pattern", "Pattern", true},
+		{"pattern upper", "PATTERN", "Pattern", true},
+		{"trap exact", "Trap", "Trap", true},
+		{"trap mixed", "tRaP", "Trap", true},
+		{"architectural truth exact", "ArchitecturalTruth", "ArchitecturalTruth", true},
+		{"architectural truth lower", "architecturaltruth", "ArchitecturalTruth", true},
+		{"unknown value", "Patern", "", false},
+		{"empty string", "", "", false},
+		{"random nonsense", "SomethingElse", "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := canonicalKnowledgeType(tc.input)
+			require.Equal(t, tc.wantOK, ok, "match predicate for %q", tc.input)
+			require.Equal(t, tc.wantValue, got, "canonical form for %q", tc.input)
+		})
+	}
+}
+
 // TestKnowledgeTypeMatches pins the classification fallback table:
 // header authority, subject prefix (three shapes), case insensitivity,
 // and non-match on unrelated types. Two subtle bits worth pinning:

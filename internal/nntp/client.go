@@ -74,9 +74,12 @@ func (c *Client) Group(name string) (count, first, last int, err error) {
 	if !strings.HasPrefix(resp, "211") {
 		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: unexpected response: %q", name, resp)
 	}
-	// Fields: "211 <count> <first> <last> <name>". Servers are permitted
-	// to append trailing text; we only parse the first four tokens after
-	// the status code.
+	// Fields: "211 <count> <first> <last> <name>" (RFC 3977 §6.1.1). We
+	// need count/first/last (fields [1]/[2]/[3]); the trailing <name> is
+	// the group we just selected, so we ignore it. Some servers emit
+	// further trailing text after <name>; strings.Fields tolerates that.
+	// Accepting len == 4 (status + three numbers, no name) is lenient
+	// against servers that omit the name — pragmatic rather than strict.
 	fields := strings.Fields(resp)
 	if len(fields) < 4 {
 		return 0, 0, 0, fmt.Errorf("nntp GROUP %s: malformed response: %q", name, resp)

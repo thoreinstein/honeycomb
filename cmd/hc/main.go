@@ -236,17 +236,27 @@ const knowledgeScanWindow = 200
 //
 // A 411 from GROUP (group absent) or an empty group returns (nil, nil)
 // rather than an error — the fetcher is advisory. Parse failures on
-// individual articles are logged into the returned error only when every
-// candidate fails; otherwise we return whatever parsed successfully so a
-// single malformed article can't blind the whole fetch.
+// individual articles are skipped, and we return whatever parsed
+// successfully so a single malformed article can't blind the whole
+// fetch. If every candidate is malformed, this returns (nil, nil) —
+// callers should treat an empty result as "no usable prior art"
+// regardless of whether the cause was an empty group or unparseable
+// bodies.
 func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilter string) ([]protocol.Article, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 
-	// Sanitize inputs before they hit the wire. sanitizeNNTPParam rejects
-	// CRLF and control characters so a hostile repo or typeFilter can't
-	// smuggle a second NNTP command onto the connection.
+	// Normalise inputs. repo goes on the wire via the GROUP command, so
+	// validateRepoName rejects any name whose bytes could smuggle a
+	// second NNTP command onto the connection (CRLF, control chars,
+	// non-group-name bytes). typeFilter stays off the wire — it's only
+	// used for local classification — but a CRLF-bearing filter is
+	// almost certainly a bug on the caller's side, and rejecting it
+	// here beats propagating a malformed value through classification.
+	// The filter is additionally constrained to the canonical
+	// KnowledgeType* values below so a typo like "Patern" surfaces as
+	// an explicit error rather than silently matching nothing.
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return nil, fmt.Errorf("fetch knowledge: empty repo")
@@ -257,6 +267,19 @@ func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, li
 	typeFilter = strings.TrimSpace(typeFilter)
 	if strings.ContainsAny(typeFilter, "\r\n") {
 		return nil, fmt.Errorf("fetch knowledge: type filter contains control characters")
+	}
+	if typeFilter != "" {
+		canonical, ok := canonicalKnowledgeType(typeFilter)
+		if !ok {
+			return nil, fmt.Errorf(
+				"fetch knowledge: unknown type filter %q (expected %s, %s, or %s)",
+				typeFilter,
+				protocol.KnowledgeTypePattern,
+				protocol.KnowledgeTypeTrap,
+				protocol.KnowledgeTypeArchitecturalTruth,
+			)
+		}
+		typeFilter = canonical
 	}
 
 	// Honour ctx deadline if present; otherwise cap at 30s so a wedged
@@ -448,6 +471,25 @@ func isTimeout(err error) bool {
 		return true
 	}
 	return false
+}
+
+// canonicalKnowledgeType maps a user-supplied filter string to the
+// exact protocol.KnowledgeType* constant spelling when the input
+// matches case-insensitively. Returns (canonical, true) on a match so
+// the caller can use the canonical form for downstream comparisons,
+// or ("", false) on an unknown value — the caller then surfaces an
+// explicit "unknown type filter" error instead of silently yielding
+// an empty result on a typo like "Patern".
+func canonicalKnowledgeType(s string) (string, bool) {
+	switch {
+	case strings.EqualFold(s, protocol.KnowledgeTypePattern):
+		return protocol.KnowledgeTypePattern, true
+	case strings.EqualFold(s, protocol.KnowledgeTypeTrap):
+		return protocol.KnowledgeTypeTrap, true
+	case strings.EqualFold(s, protocol.KnowledgeTypeArchitecturalTruth):
+		return protocol.KnowledgeTypeArchitecturalTruth, true
+	}
+	return "", false
 }
 
 // knowledgeTypeMatches reports whether an article classified by
