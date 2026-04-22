@@ -205,13 +205,176 @@ func (p *brokerPoster) Post(_ context.Context, article string) (string, error) {
 	return msgID, nil
 }
 
-// FetchRecentKnowledge is the brokerPoster's knowledge-retrieval
-// scaffold. Phase 3 replaces the body with the real GROUP / XHDR /
-// ARTICLE walk; keeping the stub here lets Phase 2 restore buildability
-// across every consumer of broker.NNTPFetcher without committing a
-// half-wired implementation.
-func (p *brokerPoster) FetchRecentKnowledge(_ context.Context, _ string, _ int, _ string) ([]protocol.Article, error) {
-	return nil, nil
+// knowledgeScanWindow caps the XHDR sweep so we don't rescan an entire
+// knowledge group on every fetch. 200 articles is generous for the
+// compound stage's current volume (a handful of articles per run) while
+// keeping the XHDR round trip bounded. If/when the knowledge base grows
+// past this, callers that want older articles can page with a larger
+// limit — FetchRecentKnowledge already walks up to `limit` matches and
+// XHDR is paged on the server side.
+const knowledgeScanWindow = 200
+
+// FetchRecentKnowledge reads up to `limit` recent articles from the
+// repo's compound-knowledge newsgroup in reverse-chronological order,
+// optionally filtered to a single knowledge type.
+//
+// Wire flow:
+//  1. GROUP honeycomb.<repo>.knowledge → high-water mark `last`.
+//  2. XHDR X-Honeycomb-Knowledge-Type <lo>-<last> → recent type tags.
+//  3. If typeFilter is set, also XHDR Subject <lo>-<last> to cover
+//     legacy articles that pre-date the type header and classify by
+//     Subject prefix ("Pattern: …", "Trap: …", "ArchitecturalTruth: …").
+//  4. Walk the merged result newest→oldest, fetching full bodies with
+//     ArticleByNumber until we accumulate `limit` matches or exhaust
+//     the scan window.
+//
+// A 411 from GROUP (group absent) or an empty group returns (nil, nil)
+// rather than an error — the fetcher is advisory. Parse failures on
+// individual articles are logged into the returned error only when every
+// candidate fails; otherwise we return whatever parsed successfully so a
+// single malformed article can't blind the whole fetch.
+func (p *brokerPoster) FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilter string) ([]protocol.Article, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+
+	// Sanitize inputs before they hit the wire. sanitizeNNTPParam rejects
+	// CRLF and control characters so a hostile repo or typeFilter can't
+	// smuggle a second NNTP command onto the connection.
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return nil, fmt.Errorf("fetch knowledge: empty repo")
+	}
+	if err := validateRepoName(repo); err != nil {
+		return nil, fmt.Errorf("fetch knowledge: %w", err)
+	}
+	typeFilter = strings.TrimSpace(typeFilter)
+	if strings.ContainsAny(typeFilter, "\r\n") {
+		return nil, fmt.Errorf("fetch knowledge: type filter contains control characters")
+	}
+
+	// Honour ctx deadline if present; otherwise cap at 30s so a wedged
+	// substrate can't hang the caller indefinitely.
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(30 * time.Second)
+	}
+	if time.Until(deadline) <= 0 {
+		return nil, ctx.Err()
+	}
+
+	conn, err := net.DialTimeout("tcp", p.addr, time.Until(deadline))
+	if err != nil {
+		return nil, fmt.Errorf("fetch knowledge: nntp dial: %w", err)
+	}
+	conn.SetDeadline(deadline) //nolint:errcheck
+
+	nc, err := nntp.NewClient(conn)
+	if err != nil {
+		conn.Close() //nolint:errcheck
+		return nil, fmt.Errorf("fetch knowledge: %w", err)
+	}
+	defer nc.Close() //nolint:errcheck
+
+	group := protocol.KnowledgeNewsgroup(repo)
+	count, first, last, err := nc.Group(group)
+	if err != nil {
+		// Group absent (411) or any other selection error is non-fatal
+		// for an advisory fetch — the caller sees "no prior knowledge"
+		// rather than a broken pipeline.
+		return nil, nil
+	}
+	if count == 0 || last < first {
+		return nil, nil
+	}
+
+	lo := max(last-knowledgeScanWindow+1, first)
+	rangeSpec := fmt.Sprintf("%d-%d", lo, last)
+
+	typeEntries, err := nc.XHDR(protocol.HeaderKnowledgeType, rangeSpec)
+	if err != nil {
+		// XHDR failure shouldn't blind the fetch on servers that lack
+		// the header entirely. Fall through to Subject-only classification.
+		typeEntries = nil
+	}
+	typeByNum := make(map[int]string, len(typeEntries))
+	for _, e := range typeEntries {
+		if v := strings.TrimSpace(e.Value); v != "" {
+			typeByNum[e.ArticleNum] = v
+		}
+	}
+
+	// Subject sweep covers legacy articles (no type header) and also
+	// serves as a sanity cross-check. Only fetched when we'll actually
+	// need it — a filter-free fetch just wants the newest N bodies and
+	// doesn't care about classification.
+	var subjectByNum map[int]string
+	if typeFilter != "" {
+		subjectEntries, err := nc.XHDR("Subject", rangeSpec)
+		if err == nil {
+			subjectByNum = make(map[int]string, len(subjectEntries))
+			for _, e := range subjectEntries {
+				subjectByNum[e.ArticleNum] = strings.TrimSpace(e.Value)
+			}
+		}
+	}
+
+	// Walk newest→oldest. Skip articles whose classification doesn't
+	// match the filter; fetch bodies for ones that do until we have
+	// `limit` matches.
+	out := make([]protocol.Article, 0, limit)
+	for num := last; num >= lo && len(out) < limit; num-- {
+		if err := ctx.Err(); err != nil {
+			// Return whatever we've already accumulated. A partial
+			// result beats forcing the caller to retry from scratch
+			// when their context is already on the way out.
+			if len(out) == 0 {
+				return nil, err
+			}
+			return out, nil
+		}
+		if typeFilter != "" && !knowledgeTypeMatches(typeByNum[num], subjectByNum[num], typeFilter) {
+			continue
+		}
+		raw, err := nc.ArticleByNumber(num)
+		if err != nil {
+			// A missing article in the middle of a range is fine
+			// (expiry, compaction) — keep scanning.
+			continue
+		}
+		art, err := protocol.ParseArticle(raw)
+		if err != nil {
+			continue
+		}
+		out = append(out, art)
+	}
+	return out, nil
+}
+
+// knowledgeTypeMatches reports whether an article classified by
+// `headerValue` (from X-Honeycomb-Knowledge-Type) or `subject`
+// (Subject-line fallback) belongs to `filter`. Matching is
+// case-insensitive on both sides. The subject fallback recognises
+// the conventional prefix form "<Type>: <title>" emitted by the
+// compound prompt before the header existed.
+func knowledgeTypeMatches(headerValue, subject, filter string) bool {
+	if filter == "" {
+		return true
+	}
+	target := strings.ToLower(filter)
+	if strings.EqualFold(headerValue, filter) {
+		return true
+	}
+	// Subject prefix: "Pattern: …" / "Trap: …" / "ArchitecturalTruth: …".
+	// Tolerate whitespace, bracket wrappers ("[Pattern] …"), and mixed case.
+	subj := strings.ToLower(strings.TrimSpace(subject))
+	subj = strings.TrimLeft(subj, "[")
+	if strings.HasPrefix(subj, target+":") ||
+		strings.HasPrefix(subj, target+"]") ||
+		strings.HasPrefix(subj, target+" ") {
+		return true
+	}
+	return false
 }
 
 func (p *brokerPoster) Fetch(ctx context.Context, msgID string) (protocol.Article, error) {

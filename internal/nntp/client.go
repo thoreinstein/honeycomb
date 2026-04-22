@@ -113,6 +113,30 @@ func (c *Client) ArticleByID(msgID string) (string, error) {
 	return body, nil
 }
 
+// ArticleByNumber retrieves an article by its group-local article
+// number. The caller must have issued GROUP first to select the
+// current group; article numbers are only meaningful within that
+// context. Returns raw article text (headers + blank line + body).
+// The server response must start with "220"; the body is dot-terminated.
+//
+// Added to support walking a range of recent articles (e.g. the
+// knowledge fetcher's reverse-chronological scan) without the extra
+// round trip of resolving each article number back to a Message-ID.
+func (c *Client) ArticleByNumber(num int) (string, error) {
+	resp, err := c.command("ARTICLE %d", num)
+	if err != nil {
+		return "", fmt.Errorf("nntp ARTICLE %d: %w", num, err)
+	}
+	if !strings.HasPrefix(resp, "220") {
+		return "", fmt.Errorf("nntp ARTICLE %d: unexpected response: %q", num, resp)
+	}
+	body, err := c.readBody()
+	if err != nil {
+		return "", fmt.Errorf("nntp ARTICLE %d body: %w", num, err)
+	}
+	return body, nil
+}
+
 // XHDREntry is a single article-number + header-value pair returned by
 // XHDR. The server's response format is "<article-number> <value>" per
 // line, dot-terminated. Entries with no value for the requested header
