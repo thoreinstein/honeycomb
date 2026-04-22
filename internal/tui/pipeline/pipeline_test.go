@@ -1452,3 +1452,110 @@ func TestUpdate_BrokerEventIgnoresUnknownStage(t *testing.T) {
 	require.Len(t, m.stages, 3)
 	assert.Equal(t, StateRunning, m.stages[0].State)
 }
+
+// TestFinished_AfterRejectedGateRetryCompletes is a regression test for the
+// correctness failure flagged by the Review stage on the prior implement pass.
+// Before the fix, EventGateRejected left the old iteration in StateGated, and
+// findOrInsertStage appended a fresh retry row above the pending placeholders
+// while preserving the stale StateGated row. Finished() then short-circuited
+// on the historical StateGated entry and returned false forever — the TUI
+// could never dismiss a pipeline whose gate was rejected, even after the
+// retry succeeded all the way through to the terminal stage.
+//
+// The fix is in Finished(): a StateGated stage is only "active" when its
+// GateState is still GateWaiting. A rejected gate is terminal for that
+// iteration, matching the discriminator already used by ManualGateActive and
+// ActiveGatedStage. This test drives the full retry flow end-to-end and
+// asserts the terminal condition so the regression can't slip back in.
+func TestFinished_AfterRejectedGateRetryCompletes(t *testing.T) {
+	m := testModel() // refine(gate) → analyze(gate) → implement
+
+	// 1. Refine runs, completes, gate opens.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", GateMode: "manual", Timestamp: time.Now(),
+	}})
+	require.False(t, m.Finished(), "gate waiting must block Finished")
+
+	// 2. Gate is rejected. The iteration stays in StateGated (intentional —
+	//    preserves the historical row), but Finished() must not treat it as
+	//    active once the gate is no longer waiting. Sanity-check that
+	//    behaviour in isolation before the retry inserts a new row.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateRejected, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+	require.Equal(t, StateGated, m.stages[0].State,
+		"rejected iteration is preserved in StateGated for the overview row")
+	require.Equal(t, GateRejected, m.stages[0].GateState)
+
+	// 3. Retry iteration of refine runs, completes, gate approves.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", RetryCount: 1, Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", RetryCount: 1, Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", GateMode: "manual", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateApproved, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+
+	// 4. Analyze runs + completes + gate approves.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageAnalyze,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageAnalyze,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateStarted, Stage: protocol.StageAnalyze,
+		TicketID: "ticket-1", GateMode: "manual", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventGateApproved, Stage: protocol.StageAnalyze,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+
+	// 5. Implement runs and completes.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageImplement,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageImplement,
+		TicketID: "ticket-1", Timestamp: time.Now(),
+	}})
+
+	// The rejected iteration must still be present in the history log so
+	// the user can drill back into it, but Finished() must return true so
+	// Esc can dismiss the panel.
+	var rejectedFound bool
+	for _, s := range m.stages {
+		if s.State == StateGated && s.GateState == GateRejected {
+			rejectedFound = true
+			break
+		}
+	}
+	assert.True(t, rejectedFound,
+		"rejected-gate iteration should persist as a historical row")
+	assert.True(t, m.Finished(),
+		"Finished() must return true once no stage is running and no gate is waiting, "+
+			"even if a prior iteration is retained in StateGated with GateRejected")
+}

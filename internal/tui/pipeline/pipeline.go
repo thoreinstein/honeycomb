@@ -530,11 +530,32 @@ func (m Model) switchDetailFocus() (Model, tea.Cmd) {
 }
 
 // Finished returns true if the pipeline has started (at least one stage
-// moved past pending) and no stages are currently Running or Gated.
+// moved past pending) and no stages are currently active.
+//
+// A stage is "active" (keeps Finished() returning false) if:
+//   - State == StateRunning, or
+//   - State == StateGated AND GateState == GateWaiting.
+//
+// A StateGated stage whose gate has already been approved or rejected is
+// terminal for that iteration. Approved gates transition to StateCompleted
+// in the EventGateApproved handler, but rejected gates are intentionally
+// retained in StateGated so the historical row keeps its "this iteration
+// was gated" affordance in the overview even after the retry iteration is
+// inserted. Without the GateWaiting discriminator here, a rejected-gate
+// retry path would leave Finished() returning false forever — no end-state
+// could ever be reached once a gate was rejected.
+//
+// ManualGateActive and ActiveGatedStage already use the same
+// StateGated+GateWaiting discriminator, so this keeps the "is anything
+// still pending a decision" contract consistent across the three call
+// sites.
 func (m Model) Finished() bool {
 	started := false
 	for _, s := range m.stages {
-		if s.State == StateRunning || s.State == StateGated {
+		if s.State == StateRunning {
+			return false
+		}
+		if s.State == StateGated && s.GateState == GateWaiting {
 			return false
 		}
 		if s.State != StatePending {
