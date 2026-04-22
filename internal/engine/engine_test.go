@@ -998,3 +998,89 @@ func TestEngine_WorktreeTTL(t *testing.T) {
 	assert.Equal(t, 48*time.Hour, pc.DefaultWorktreeTTL)
 	assert.Equal(t, 48*time.Hour, e.WorktreeTTL(pc), "accessor should surface the pipeline default")
 }
+
+// TestResolve_KnowledgeDefaults verifies that a pipeline using the
+// embedded default (or one that doesn't declare any [knowledge] blocks)
+// ends up with sensible per-stage injection defaults. The refine and
+// analyze stages focus on Patterns and ArchitecturalTruths; implement
+// focuses on Traps and Patterns; review and compound see all three.
+// Regression guard: if any stage silently drops Knowledge.Enabled, the
+// broker will post assignments with no prior art even for repos with a
+// populated knowledge base.
+func TestResolve_KnowledgeDefaults(t *testing.T) {
+	e := New(testConfig(t))
+	pc, err := e.Resolve(t.TempDir())
+	require.NoError(t, err)
+
+	cases := []struct {
+		stage     protocol.Stage
+		types     []string
+		limit     int
+		wantEnab  bool
+		describes string
+	}{
+		{protocol.StageRefine, []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeArchitecturalTruth}, 5, true, "refine sees Patterns + ArchitecturalTruths"},
+		{protocol.StageAnalyze, []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeArchitecturalTruth}, 5, true, "analyze sees Patterns + ArchitecturalTruths"},
+		{protocol.StageImplement, []string{protocol.KnowledgeTypeTrap, protocol.KnowledgeTypePattern}, 5, true, "implement sees Traps + Patterns"},
+		{protocol.StageReview, []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeTrap, protocol.KnowledgeTypeArchitecturalTruth}, 5, true, "review sees all three"},
+		{protocol.StageCompound, []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeTrap, protocol.KnowledgeTypeArchitecturalTruth}, 10, true, "compound sees all three with higher limit"},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.stage), func(t *testing.T) {
+			sc := pc.Stages[tc.stage]
+			assert.Equal(t, tc.wantEnab, sc.Knowledge.Enabled, tc.describes)
+			assert.Equal(t, tc.types, sc.Knowledge.Types)
+			assert.Equal(t, tc.limit, sc.Knowledge.Limit)
+		})
+	}
+}
+
+// TestResolve_KnowledgeOverride verifies a per-stage [knowledge] block
+// overrides the defaults field-by-field: fields that are set override,
+// fields that are omitted keep the default.
+func TestResolve_KnowledgeOverride(t *testing.T) {
+	dir := t.TempDir()
+	writePipeline(t, dir, `
+[pipeline]
+entry = "refine"
+
+[defaults]
+runner = "claude"
+
+[stages.refine]
+description = "refine"
+prompt = ".honeycomb/prompts/refine.md"
+on_success = "done"
+
+[stages.refine.knowledge]
+enabled = false
+
+[stages.done]
+description = "done"
+prompt = ".honeycomb/prompts/refine.md"
+
+[stages.done.knowledge]
+types = ["Trap"]
+limit = 2
+`)
+
+	e := New(testConfig(t))
+	pc, err := e.Resolve(dir)
+	require.NoError(t, err)
+
+	refine := pc.Stages[protocol.StageRefine]
+	assert.False(t, refine.Knowledge.Enabled, "explicit enabled=false must win")
+	// Types and Limit were not overridden — they keep the built-in refine default.
+	assert.Equal(t, []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeArchitecturalTruth}, refine.Knowledge.Types)
+	assert.Equal(t, 5, refine.Knowledge.Limit)
+
+	// "done" isn't a built-in stage, so its default KnowledgeConfig is
+	// the zero value. The [knowledge] block then layers in types and
+	// limit, but enabled stays false (default). This pins that a repo
+	// author who wants to enable injection on a custom stage must set
+	// enabled = true explicitly.
+	done := pc.Stages[protocol.Stage("done")]
+	assert.False(t, done.Knowledge.Enabled, "custom stage must explicitly opt in via enabled=true")
+	assert.Equal(t, []string{protocol.KnowledgeTypeTrap}, done.Knowledge.Types)
+	assert.Equal(t, 2, done.Knowledge.Limit)
+}

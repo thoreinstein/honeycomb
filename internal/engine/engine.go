@@ -169,6 +169,83 @@ func findPipelineFile(startDir string) string {
 	}
 }
 
+// defaultStageKnowledge returns the built-in prior-art injection defaults
+// for the five canonical pipeline stages. Pipelines that use non-standard
+// stage names or the pipeline defaults block, or that declare no
+// [stages.<name>.knowledge] table at all, fall through to the zero-value
+// KnowledgeConfig (Enabled=false) — injection is opt-in for anything
+// outside the built-in refine/analyze/implement/review/compound set.
+//
+// Rationale for the defaults:
+//   - refine/analyze draw on Patterns and ArchitecturalTruths: they shape
+//     design, so past design knowledge dominates.
+//   - implement emphasises Traps and Patterns: avoid known footguns,
+//     follow established code shapes.
+//   - review pulls all three types so the reviewer sees what patterns,
+//     traps, and truths have been established previously.
+//   - compound reads all three so new extraction doesn't re-derive
+//     existing knowledge; the limit is a bit higher so the extractor
+//     can meaningfully cross-reference.
+func defaultStageKnowledge(stage string) KnowledgeConfig {
+	switch stage {
+	case string(protocol.StageRefine):
+		return KnowledgeConfig{
+			Enabled: true,
+			Types:   []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeArchitecturalTruth},
+			Limit:   5,
+		}
+	case string(protocol.StageAnalyze):
+		return KnowledgeConfig{
+			Enabled: true,
+			Types:   []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeArchitecturalTruth},
+			Limit:   5,
+		}
+	case string(protocol.StageImplement):
+		return KnowledgeConfig{
+			Enabled: true,
+			Types:   []string{protocol.KnowledgeTypeTrap, protocol.KnowledgeTypePattern},
+			Limit:   5,
+		}
+	case string(protocol.StageReview):
+		return KnowledgeConfig{
+			Enabled: true,
+			Types:   []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeTrap, protocol.KnowledgeTypeArchitecturalTruth},
+			Limit:   5,
+		}
+	case string(protocol.StageCompound):
+		return KnowledgeConfig{
+			Enabled: true,
+			Types:   []string{protocol.KnowledgeTypePattern, protocol.KnowledgeTypeTrap, protocol.KnowledgeTypeArchitecturalTruth},
+			Limit:   10,
+		}
+	}
+	return KnowledgeConfig{}
+}
+
+// resolveKnowledgeConfig merges the built-in default for a stage with the
+// TOML override. A nil kt means "use the default verbatim"; non-nil fields
+// on kt override the corresponding default field. This mirrors the override
+// semantics the rest of convertPipeline uses for runner/model/endpoint.
+func resolveKnowledgeConfig(stage string, kt *knowledgeTOML) KnowledgeConfig {
+	cfg := defaultStageKnowledge(stage)
+	if kt == nil {
+		return cfg
+	}
+	if kt.Enabled != nil {
+		cfg.Enabled = *kt.Enabled
+	}
+	if kt.Limit != nil {
+		cfg.Limit = *kt.Limit
+	}
+	if kt.typesSet {
+		// typesSet=true with an empty Types slice means "match all types"
+		// (the fetch call receives an empty typeFilter per slot). Copy
+		// defensively so the caller doesn't alias TOML state.
+		cfg.Types = append([]string(nil), kt.Types...)
+	}
+	return cfg
+}
+
 // convertPipeline transforms a pipelineTOML into a PipelineConfig,
 // applying defaults where stage-level values are not set.
 func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) {
@@ -289,6 +366,11 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			}
 		}
 
+		// Resolve knowledge config: start from the built-in per-stage
+		// default, then apply any TOML overrides field-by-field via the
+		// pointer semantics on knowledgeTOML.
+		knowledge := resolveKnowledgeConfig(name, st.Knowledge)
+
 		stages[protocol.Stage(name)] = StageConfig{
 			Description: st.Description,
 			Prompt:      prompt,
@@ -306,6 +388,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			Verbose:     verbose,
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,
+			Knowledge:   knowledge,
 		}
 	}
 

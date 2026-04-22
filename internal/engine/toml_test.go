@@ -613,3 +613,85 @@ verbose = false
 	assert.False(t, *cfg.Stages["b"].Capture.Verbose,
 		"explicit false should override the top-level default")
 }
+
+// TestParsePipelineFile_KnowledgeBlock covers the per-stage [knowledge]
+// TOML block in its common shapes: omitted, partial override, full
+// override, and explicit empty types array. A stage with no [knowledge]
+// parses as Knowledge=nil so downstream code falls back to the built-in
+// default; a block with a single field (e.g. `limit = 3`) keeps the other
+// fields nil so defaults still apply to them; an explicit `types = []`
+// round-trips as typesSet=true with a nil/empty slice so
+// resolveKnowledgeConfig can treat it as "match all types".
+func TestParsePipelineFile_KnowledgeBlock(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.b]
+command = "/bin/true"
+
+[stages.b.knowledge]
+enabled = false
+
+[stages.c]
+command = "/bin/true"
+
+[stages.c.knowledge]
+enabled = true
+types = ["Pattern", "Trap"]
+limit = 3
+
+[stages.d]
+command = "/bin/true"
+
+[stages.d.knowledge]
+types = []
+`)
+	cfg, err := parsePipelineFile(data)
+	require.NoError(t, err)
+
+	assert.Nil(t, cfg.Stages["a"].Knowledge,
+		"stage without a [knowledge] block should parse as nil (inherit defaults)")
+
+	require.NotNil(t, cfg.Stages["b"].Knowledge)
+	require.NotNil(t, cfg.Stages["b"].Knowledge.Enabled)
+	assert.False(t, *cfg.Stages["b"].Knowledge.Enabled)
+	assert.Nil(t, cfg.Stages["b"].Knowledge.Limit)
+	assert.False(t, cfg.Stages["b"].Knowledge.typesSet)
+
+	require.NotNil(t, cfg.Stages["c"].Knowledge)
+	require.NotNil(t, cfg.Stages["c"].Knowledge.Enabled)
+	assert.True(t, *cfg.Stages["c"].Knowledge.Enabled)
+	assert.Equal(t, []string{"Pattern", "Trap"}, cfg.Stages["c"].Knowledge.Types)
+	assert.True(t, cfg.Stages["c"].Knowledge.typesSet)
+	require.NotNil(t, cfg.Stages["c"].Knowledge.Limit)
+	assert.Equal(t, 3, *cfg.Stages["c"].Knowledge.Limit)
+
+	require.NotNil(t, cfg.Stages["d"].Knowledge)
+	assert.True(t, cfg.Stages["d"].Knowledge.typesSet,
+		"explicit empty array should set typesSet=true so it overrides the default list")
+	assert.Empty(t, cfg.Stages["d"].Knowledge.Types)
+}
+
+// TestParsePipelineFile_KnowledgeUnknownField pins the strict-validation
+// contract: a typo in the [knowledge] block surfaces at parse time rather
+// than being silently dropped and leaving the pipeline with a
+// mis-configured default.
+func TestParsePipelineFile_KnowledgeUnknownField(t *testing.T) {
+	data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.a.knowledge]
+enbaled = true
+`)
+	_, err := parsePipelineFile(data)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown knowledge field")
+}

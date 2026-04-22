@@ -46,6 +46,29 @@ type StageConfig struct {
 	Verbose    bool
 	Timeout    time.Duration
 	MaxRetries int
+	// Knowledge controls whether the broker prepends compound-knowledge
+	// "prior art" to this stage's assignment body before posting. Zero value
+	// (Enabled=false) opts out; pipeline defaults populate sensible values
+	// for the built-in stages when the TOML omits the block.
+	Knowledge KnowledgeConfig
+}
+
+// KnowledgeConfig controls prior-art injection for a stage. When Enabled is
+// true, the broker fetches up to Limit recent articles from the repo's
+// knowledge newsgroup (filtered by Types when non-empty) and prepends a
+// "# Prior art" Markdown section to the stage's assignment body.
+//
+// Types holds canonical knowledge-type tokens (protocol.KnowledgeTypePattern
+// / Trap / ArchitecturalTruth). An empty Types slice means "all types".
+//
+// Limit caps the number of articles returned across all requested types.
+// Zero (or negative) means "injection disabled" regardless of Enabled — the
+// broker must defend against a misconfigured stage silently posting with no
+// prior art when the author expected some.
+type KnowledgeConfig struct {
+	Enabled bool
+	Types   []string
+	Limit   int
 }
 
 // GateConfig defines an optional review gate for a stage.

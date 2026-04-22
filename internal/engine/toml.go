@@ -84,9 +84,30 @@ type stageTOML struct {
 	// thing in both scopes. Nil means "inherit top-level"; a non-nil
 	// Capture with Verbose=nil is also "inherit"; a non-nil Capture with
 	// Verbose non-nil is an explicit override.
-	Capture    *stageCaptureOverride `toml:"capture"`
-	Timeout    durationString        `toml:"timeout"`
-	MaxRetries *int                  `toml:"max_retries"`
+	Capture *stageCaptureOverride `toml:"capture"`
+	// Knowledge is the per-stage [knowledge] table controlling prior-art
+	// injection. Nil means "inherit pipeline defaults" (see
+	// defaultStageKnowledge in engine.go); non-nil fields override the
+	// defaults field-by-field via the pointer semantics on knowledgeTOML.
+	Knowledge  *knowledgeTOML `toml:"knowledge"`
+	Timeout    durationString `toml:"timeout"`
+	MaxRetries *int           `toml:"max_retries"`
+}
+
+// knowledgeTOML describes the per-stage prior-art injection controls.
+// Pointer fields distinguish "unset" (inherit the built-in default) from
+// explicit opt-in or opt-out. `types` is nil when the key is omitted so the
+// default types for the stage apply; an explicit empty array (`types = []`)
+// means "all knowledge types".
+type knowledgeTOML struct {
+	Enabled *bool    `toml:"enabled"`
+	Types   []string `toml:"types"`
+	Limit   *int     `toml:"limit"`
+	// typesSet is true when the TOML explicitly supplied a `types` key
+	// (including an empty array). Without this flag we can't distinguish
+	// "author deliberately asked for all types" from "author omitted the
+	// key and wants the default list". Populated by decodeKnowledge.
+	typesSet bool
 }
 
 // gateTOML describes an optional review gate attached to a stage.
@@ -136,7 +157,12 @@ type shadowStage struct {
 	// array of tables ([[stages.X.gate]]). go-toml/v2 decodes the former
 	// as map[string]interface{} and the latter as []map[string]interface{};
 	// decodeGates normalises both shapes.
-	Gate       interface{}           `toml:"gate"`
+	Gate interface{} `toml:"gate"`
+	// Knowledge is decoded as interface{} so we can detect whether the
+	// `types` key was present in the TOML (vs. omitted). go-toml/v2
+	// decodes the table as map[string]interface{}; decodeKnowledge
+	// normalises it into a typed knowledgeTOML.
+	Knowledge  interface{}           `toml:"knowledge"`
 	Worktree   *bool                 `toml:"worktree"`
 	Capture    *stageCaptureOverride `toml:"capture"`
 	Timeout    string                `toml:"timeout"`
@@ -206,6 +232,11 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			return nil, fmt.Errorf("stages.%s.gate: %w", name, err)
 		}
 
+		knowledge, err := decodeKnowledge(ss.Knowledge)
+		if err != nil {
+			return nil, fmt.Errorf("stages.%s.knowledge: %w", name, err)
+		}
+
 		result.Stages[name] = stageTOML{
 			Description: ss.Description,
 			Prompt:      ss.Prompt,
@@ -219,6 +250,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Routing:     ss.Routing,
 			ExitCodes:   ss.ExitCodes,
 			Gates:       gates,
+			Knowledge:   knowledge,
 			Worktree:    ss.Worktree,
 			Capture:     ss.Capture,
 			Timeout:     stageTimeout,
@@ -332,6 +364,68 @@ func gateFromMap(m map[string]interface{}) (gateTOML, error) {
 		}
 	}
 	return g, nil
+}
+
+// decodeKnowledge normalises the `knowledge` field into a *knowledgeTOML.
+// A nil input (key omitted from TOML) returns (nil, nil) so callers know to
+// fall back to the per-stage defaults in convertPipeline. A present-but-empty
+// table returns a non-nil struct with all fields unset, which still signals
+// "inherit defaults" field-by-field via the pointer semantics.
+//
+// Validation is strict: unknown keys and wrong-typed values return an error
+// so a typo like `enbaled = true` surfaces at parse time instead of being
+// silently dropped.
+func decodeKnowledge(v interface{}) (*knowledgeTOML, error) {
+	if v == nil {
+		return nil, nil
+	}
+	m, ok := v.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("expected table, got %T", v)
+	}
+	k := &knowledgeTOML{}
+	for key, val := range m {
+		switch key {
+		case "enabled":
+			b, ok := val.(bool)
+			if !ok {
+				return nil, fmt.Errorf("enabled: expected bool, got %T", val)
+			}
+			k.Enabled = &b
+		case "limit":
+			// go-toml/v2 decodes TOML integers as int64 when the target
+			// is interface{}. Accept both int and int64 to be robust to
+			// small version differences.
+			var n int
+			switch typed := val.(type) {
+			case int64:
+				n = int(typed)
+			case int:
+				n = typed
+			default:
+				return nil, fmt.Errorf("limit: expected integer, got %T", val)
+			}
+			k.Limit = &n
+		case "types":
+			arr, ok := val.([]interface{})
+			if !ok {
+				return nil, fmt.Errorf("types: expected array, got %T", val)
+			}
+			types := make([]string, 0, len(arr))
+			for i, elem := range arr {
+				s, ok := elem.(string)
+				if !ok {
+					return nil, fmt.Errorf("types[%d]: expected string, got %T", i, elem)
+				}
+				types = append(types, s)
+			}
+			k.Types = types
+			k.typesSet = true
+		default:
+			return nil, fmt.Errorf("unknown knowledge field %q", key)
+		}
+	}
+	return k, nil
 }
 
 // parseDuration converts a duration string like "30m" into a durationString.
