@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,9 +12,45 @@ import (
 )
 
 // stubRunner returns a CommandRunner that returns the given output.
+// For `gh api repos/.../pulls/NUM/comments` (the inline review
+// comments call made from ViewPR) the stub returns an empty JSON
+// array so PR-view tests don't have to co-mock both calls; tests that
+// need inline review comments should use prViewRunner instead. Other
+// `gh api ...` calls (e.g. rate_limit) pass through to the generic
+// output so unrelated tests aren't short-circuited.
 func stubRunner(output string) CommandRunner {
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if isReviewCommentsAPICall(args) {
+			return []byte("[]"), nil
+		}
 		return []byte(output), nil
+	}
+}
+
+// isReviewCommentsAPICall reports whether the arg slice is a
+// `gh api repos/.../pulls/NUM/comments` invocation — the exact shape
+// listReviewComments emits. Matching on this exact shape (rather than
+// `args[0] == "api"`) keeps the stub from accidentally covering
+// rate-limit or issues-comments calls that other tests exercise.
+func isReviewCommentsAPICall(args []string) bool {
+	if len(args) < 2 || args[0] != "api" {
+		return false
+	}
+	// args[1] is the REST path, e.g. "repos/owner/repo/pulls/42/comments"
+	return strings.Contains(args[1], "/pulls/") && strings.HasSuffix(args[1], "/comments")
+}
+
+// prViewRunner returns a CommandRunner that dispatches between the
+// two gh calls ViewPR makes: `gh pr view ...` → prBody, and
+// `gh api repos/.../pulls/NUM/comments` → reviewCommentsBody. Tests
+// that exercise the combined ViewPR + listReviewComments path use
+// this helper to control both responses independently.
+func prViewRunner(prBody, reviewCommentsBody string) CommandRunner {
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if isReviewCommentsAPICall(args) {
+			return []byte(reviewCommentsBody), nil
+		}
+		return []byte(prBody), nil
 	}
 }
 
@@ -25,11 +62,17 @@ func errorRunner(msg string) CommandRunner {
 }
 
 // captureRunner records the command and args, then returns output.
+// As with stubRunner, `gh api .../pulls/NUM/comments` calls (inline
+// review comments) are short-circuited to "[]" so callers asserting
+// on the PR-view argv don't have to invent a second fixture per test.
 func captureRunner(output string) (CommandRunner, *[][]string) {
 	var calls [][]string
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		call := append([]string{name}, args...)
 		calls = append(calls, call)
+		if isReviewCommentsAPICall(args) {
+			return []byte("[]"), nil
+		}
 		return []byte(output), nil
 	}
 	return runner, &calls
@@ -427,12 +470,20 @@ func TestViewPR_PassesCorrectArgs(t *testing.T) {
 	_, err := c.ViewPR(t.Context(), 42)
 	require.NoError(t, err)
 
-	require.Len(t, *calls, 1)
+	// ViewPR makes two gh calls per invocation: `gh pr view --json ...`
+	// for PR metadata, then `gh api repos/OWNER/REPO/pulls/NUM/comments`
+	// for inline review comments. Assert on both to pin the exact argv
+	// we hand to gh — a rename of either shape should break the test.
+	require.Len(t, *calls, 2)
 	assert.Equal(t, []string{
 		"gh", "pr", "view", "42",
 		"--repo", "theappiary/honeycomb",
 		"--json", prFields,
 	}, (*calls)[0])
+	assert.Equal(t, []string{
+		"gh", "api", "repos/theappiary/honeycomb/pulls/42/comments",
+		"--paginate",
+	}, (*calls)[1])
 }
 
 func TestDetectRepo_ParsesOwnerRepo(t *testing.T) {
@@ -599,4 +650,121 @@ func TestViewPR_LegacyPendingIsNotTerminal(t *testing.T) {
 	assert.Equal(t, "legacy/lint", pr.StatusChecks[0].Name)
 	assert.Equal(t, "https://legacy/lint", pr.StatusChecks[0].DetailsURL)
 	assert.Equal(t, "legacy/deploy", pr.StatusChecks[1].Name)
+}
+
+func TestViewPR_MergesInlineReviewComments(t *testing.T) {
+	// ViewPR must fetch inline review comments via a second gh call
+	// (`gh api .../pulls/NUM/comments`) and graft them onto the same
+	// PRSnapshot.Comments slice as the issue-style comments from
+	// `gh pr view --json`. Path / Line / InReplyTo are the new metadata
+	// the Translator uses to route file-anchored feedback.
+	prBody := `{
+		"number": 42,
+		"state": "OPEN",
+		"title": "t",
+		"body": "",
+		"headRefName": "b",
+		"author": {"login": "alice"},
+		"url": "u",
+		"isDraft": false,
+		"updatedAt": "2026-04-22T10:00:00Z",
+		"createdAt": "2026-04-22T09:00:00Z",
+		"mergedAt": null,
+		"closedAt": null,
+		"comments": [
+			{"id": 100, "author": {"login": "bob"}, "body": "issue-level", "createdAt": "2026-04-22T09:15:00Z"}
+		],
+		"reviews": []
+	}`
+	// Two inline review comments: one top-level (no in_reply_to_id) and
+	// one reply. Replies are identified by a non-zero in_reply_to_id
+	// pointing at the parent comment's id.
+	reviewCommentsBody := `[
+		{
+			"id": 500,
+			"user": {"login": "carol"},
+			"body": "line-level nit",
+			"path": "internal/foo.go",
+			"line": 42,
+			"created_at": "2026-04-22T09:20:00Z"
+		},
+		{
+			"id": 501,
+			"user": {"login": "alice"},
+			"body": "reply",
+			"path": "internal/foo.go",
+			"line": 42,
+			"in_reply_to_id": 500,
+			"created_at": "2026-04-22T09:25:00Z"
+		}
+	]`
+
+	c := NewClient("owner/repo", WithRunner(prViewRunner(prBody, reviewCommentsBody)))
+	pr, err := c.ViewPR(t.Context(), 42)
+	require.NoError(t, err)
+
+	// Issue comment + two inline comments = 3 total. Issue comments
+	// come first (from `gh pr view`), inline comments appended after.
+	require.Len(t, pr.Comments, 3)
+
+	// Issue comment has empty Path / Line / InReplyTo.
+	assert.Equal(t, int64(100), pr.Comments[0].ID)
+	assert.Equal(t, "bob", pr.Comments[0].Author)
+	assert.Empty(t, pr.Comments[0].Path, "issue comments should leave Path zero-valued")
+	assert.Zero(t, pr.Comments[0].Line)
+	assert.Zero(t, pr.Comments[0].InReplyTo)
+
+	// Top-level inline comment: Path + Line populated, InReplyTo zero.
+	assert.Equal(t, int64(500), pr.Comments[1].ID)
+	assert.Equal(t, "carol", pr.Comments[1].Author)
+	assert.Equal(t, "internal/foo.go", pr.Comments[1].Path)
+	assert.Equal(t, 42, pr.Comments[1].Line)
+	assert.Zero(t, pr.Comments[1].InReplyTo, "top-level inline comment has no parent")
+
+	// Reply: InReplyTo points at parent ID.
+	assert.Equal(t, int64(501), pr.Comments[2].ID)
+	assert.Equal(t, int64(500), pr.Comments[2].InReplyTo,
+		"reply should carry parent comment ID so the Translator can thread them")
+}
+
+func TestViewPR_HandlesEmptyReviewCommentsBody(t *testing.T) {
+	// Some mock setups and older gh versions return a bare newline (or
+	// an empty body) when an array endpoint has no entries instead of
+	// the canonical "[]". listReviewComments must treat that as "no
+	// inline comments" — not as a parse error — so ViewPR stays
+	// resilient to minor response shape drift.
+	prBody := `{
+		"number":1,"state":"OPEN","title":"t","body":"","headRefName":"b",
+		"author":{"login":"a"},"url":"u","isDraft":false,
+		"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z",
+		"mergedAt":null,"closedAt":null,"comments":[],"reviews":[]
+	}`
+	c := NewClient("owner/repo", WithRunner(prViewRunner(prBody, "\n")))
+	pr, err := c.ViewPR(t.Context(), 1)
+	require.NoError(t, err)
+	assert.Empty(t, pr.Comments, "empty gh api response should yield zero inline comments")
+}
+
+func TestViewPR_PropagatesReviewCommentsError(t *testing.T) {
+	// A failure from `gh api pulls/.../comments` must surface as an
+	// error so the poller's per-run WARN log fires — silently falling
+	// back to "no inline comments" would mask real API outages and the
+	// broker would never emit inline-comment events for the affected
+	// PR.
+	prBody := `{
+		"number":1,"state":"OPEN","title":"t","body":"","headRefName":"b",
+		"author":{"login":"a"},"url":"u","isDraft":false,
+		"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z",
+		"mergedAt":null,"closedAt":null,"comments":[],"reviews":[]
+	}`
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "api" {
+			return nil, fmt.Errorf("gh api boom")
+		}
+		return []byte(prBody), nil
+	}
+	c := NewClient("owner/repo", WithRunner(runner))
+	_, err := c.ViewPR(t.Context(), 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gh api boom")
 }

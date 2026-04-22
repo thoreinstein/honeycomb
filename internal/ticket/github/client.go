@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -440,6 +441,16 @@ func (c *Client) ListPRs(ctx context.Context, branch string) ([]PRSnapshot, erro
 // every comment and review the poller needs to diff. The returned
 // error wraps gh's stderr, so callers can match on "no pull requests
 // found" to detect a deleted PR.
+//
+// Two gh calls happen here: `gh pr view --json ...` covers the PR
+// metadata, issue comments, reviews, and status-check rollup; a
+// second `gh api /repos/.../pulls/NUM/comments` fetches inline review
+// comments (path/line-anchored). The plan called for a single
+// `reviewComments` JSON field, but `gh pr view --json` doesn't expose
+// one — inline comments only surface via the REST API or a bespoke
+// GraphQL query. Splitting lets us reuse the well-tested --json path
+// and graft inline comments onto PRSnapshot.Comments in a single
+// unified slice, matching the spec.
 func (c *Client) ViewPR(ctx context.Context, number int) (PRSnapshot, error) {
 	if number <= 0 {
 		return PRSnapshot{}, fmt.Errorf("github view pr: number must be positive, got %d", number)
@@ -457,7 +468,84 @@ func (c *Client) ViewPR(ctx context.Context, number int) (PRSnapshot, error) {
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return PRSnapshot{}, fmt.Errorf("github view pr %d: parse pr: %w", number, err)
 	}
-	return raw.toPRSnapshot(), nil
+	snap := raw.toPRSnapshot()
+
+	// Graft inline review comments onto the same Comments slice. A
+	// failure here surfaces as an error so the poller logs WARN and
+	// retries next tick rather than silently dropping inline threads —
+	// inline comments are the primary signal for code-review routing.
+	inline, err := c.listReviewComments(ctx, number)
+	if err != nil {
+		return PRSnapshot{}, fmt.Errorf("github view pr %d: %w", number, err)
+	}
+	if len(inline) > 0 {
+		snap.Comments = append(snap.Comments, inline...)
+	}
+	return snap, nil
+}
+
+// ghReviewComment is the GitHub REST API shape for an inline PR
+// review comment (GET /repos/{owner}/{repo}/pulls/{num}/comments).
+// The `in_reply_to_id` field is absent for top-level comments; Go's
+// JSON decoder leaves it zero-valued, which matches PRComment's
+// "zero means thread root" convention.
+//
+// NB: these IDs live in a different REST namespace than issue
+// comments (GET /repos/{owner}/{repo}/issues/{num}/comments), but
+// GitHub's backing store has historically issued globally unique IDs
+// across the two tables. We therefore merge them into a single
+// Comments slice keyed by int64 ID without a Kind discriminator; if
+// GitHub ever recycles IDs between the two APIs the Translator's
+// dedup would silently collide and we'd need to add a namespacing
+// prefix (or a Kind field) to PRComment.
+type ghReviewComment struct {
+	ID   int64 `json:"id"`
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	Body        string    `json:"body"`
+	Path        string    `json:"path"`
+	Line        int       `json:"line"`
+	InReplyToID int64     `json:"in_reply_to_id"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// listReviewComments fetches inline review comments for a PR via the
+// GitHub REST API. `gh api --paginate` concatenates multi-page array
+// responses into a single valid JSON array, so one call handles PRs
+// with >30 review comments without our own pagination loop.
+//
+// Returns an empty slice (not nil) when the PR has no inline review
+// comments so callers can iterate without a nil check.
+func (c *Client) listReviewComments(ctx context.Context, number int) ([]PRComment, error) {
+	path := fmt.Sprintf("repos/%s/pulls/%d/comments", c.repo, number)
+	out, err := c.runner(ctx, "gh", "api", path, "--paginate")
+	if err != nil {
+		return nil, fmt.Errorf("list review comments pr %d: %w", number, err)
+	}
+	// Treat an empty response body as "no comments" rather than a
+	// parse error. gh normally emits `[]` for empty arrays but older
+	// shims and some mock setups return a bare newline.
+	if len(bytes.TrimSpace(out)) == 0 {
+		return []PRComment{}, nil
+	}
+	var raw []ghReviewComment
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, fmt.Errorf("list review comments pr %d: parse: %w", number, err)
+	}
+	comments := make([]PRComment, 0, len(raw))
+	for _, r := range raw {
+		comments = append(comments, PRComment{
+			ID:        r.ID,
+			Author:    r.User.Login,
+			Body:      r.Body,
+			CreatedAt: r.CreatedAt,
+			Path:      r.Path,
+			Line:      r.Line,
+			InReplyTo: r.InReplyToID,
+		})
+	}
+	return comments, nil
 }
 
 // List returns issues matching the given status. For StatusInProgress,
