@@ -837,3 +837,156 @@ func TestViewPR_FlattensMultiPageReviewComments(t *testing.T) {
 	assert.Equal(t, int64(1), pr.Comments[3].InReplyTo,
 		"reply metadata must survive flattening across pages")
 }
+
+func TestCreatePR(t *testing.T) {
+	tests := []struct {
+		name       string
+		req        CreatePRRequest
+		output     string
+		wantArgs   []string // substrings that must appear in the captured argv
+		absentArgs []string // substrings that must NOT appear
+		wantURL    string
+		wantNumber int
+		wantErr    string
+	}{
+		{
+			name: "happy path with base and no draft",
+			req: CreatePRRequest{
+				Title: "feat: add auto-PR",
+				Body:  "Implements hc-xyz.",
+				Head:  "honeycomb/run-abc123",
+				Base:  "main",
+			},
+			output:     "https://github.com/owner/repo/pull/42\n",
+			wantArgs:   []string{"pr", "create", "--title", "feat: add auto-PR", "--head", "honeycomb/run-abc123", "--base", "main"},
+			absentArgs: []string{"--draft"},
+			wantURL:    "https://github.com/owner/repo/pull/42",
+			wantNumber: 42,
+		},
+		{
+			name: "draft flag is passed",
+			req: CreatePRRequest{
+				Title: "draft feature",
+				Body:  "wip",
+				Head:  "honeycomb/run-draft",
+				Draft: true,
+			},
+			output:     "https://github.com/owner/repo/pull/7\n",
+			wantArgs:   []string{"--draft", "--head", "honeycomb/run-draft"},
+			absentArgs: []string{"--base"},
+			wantURL:    "https://github.com/owner/repo/pull/7",
+			wantNumber: 7,
+		},
+		{
+			name: "preamble line before URL is ignored",
+			req: CreatePRRequest{
+				Title: "x",
+				Body:  "",
+				Head:  "honeycomb/run-pre",
+			},
+			output: "Creating pull request for honeycomb/run-pre into main in owner/repo\n\nhttps://github.com/owner/repo/pull/101\n",
+			wantArgs: []string{"pr", "create", "--head", "honeycomb/run-pre",
+				"--body", ""},
+			wantURL:    "https://github.com/owner/repo/pull/101",
+			wantNumber: 101,
+		},
+		{
+			name: "empty title rejected before shelling out",
+			req: CreatePRRequest{
+				Title: "   ",
+				Head:  "honeycomb/run-x",
+			},
+			wantErr: "title is required",
+		},
+		{
+			name: "empty head rejected before shelling out",
+			req: CreatePRRequest{
+				Title: "valid",
+				Head:  "",
+			},
+			wantErr: "head branch is required",
+		},
+		{
+			name: "gh error is wrapped",
+			req: CreatePRRequest{
+				Title: "x",
+				Head:  "honeycomb/run-err",
+			},
+			wantErr: "gh failed",
+		},
+		{
+			name: "unparseable output surfaces error",
+			req: CreatePRRequest{
+				Title: "x",
+				Head:  "honeycomb/run-bad",
+			},
+			output:  "gh is sending you a cookie now\n",
+			wantErr: "could not parse PR URL",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured []string
+			var c *Client
+			if tt.wantErr == "gh failed" {
+				c = NewClient("owner/repo", WithRunner(errorRunner("gh failed")))
+			} else {
+				c = NewClient("owner/repo", WithRunner(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+					captured = append([]string{name}, args...)
+					return []byte(tt.output), nil
+				}))
+			}
+
+			got, err := c.CreatePR(t.Context(), tt.req)
+
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantURL, got.URL)
+			assert.Equal(t, tt.wantNumber, got.Number)
+
+			joined := strings.Join(captured, " ")
+			for _, want := range tt.wantArgs {
+				assert.Contains(t, joined, want, "expected argv to contain %q, got %q", want, joined)
+			}
+			for _, absent := range tt.absentArgs {
+				assert.NotContains(t, joined, absent, "argv must not contain %q", absent)
+			}
+			// Sanity: --repo and repo slug must always flow through.
+			assert.Contains(t, joined, "--repo owner/repo")
+		})
+	}
+}
+
+// Regression: when gh outputs multiple URLs (e.g. a remote URL followed
+// by the PR URL), parseCreatePROutput takes the last /pull/<N> match.
+func TestCreatePR_PicksLastPullURL(t *testing.T) {
+	const out = "https://github.com/owner/repo\nhttps://github.com/owner/repo/pull/99\n"
+	c := NewClient("owner/repo", WithRunner(stubRunner(out)))
+
+	got, err := c.CreatePR(t.Context(), CreatePRRequest{
+		Title: "x",
+		Head:  "honeycomb/run-multi",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 99, got.Number)
+	assert.Equal(t, "https://github.com/owner/repo/pull/99", got.URL)
+}
+
+// Trailing fragment/query on the URL (e.g. gh adds #issuecomment-... in
+// some layouts) must not break number parsing.
+func TestCreatePR_StripsTrailingFragment(t *testing.T) {
+	const out = "https://github.com/owner/repo/pull/123#issuecomment-123\n"
+	c := NewClient("owner/repo", WithRunner(stubRunner(out)))
+
+	got, err := c.CreatePR(t.Context(), CreatePRRequest{
+		Title: "x",
+		Head:  "honeycomb/run-frag",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 123, got.Number)
+}

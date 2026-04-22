@@ -54,6 +54,92 @@ func TestPath(t *testing.T) {
 	assert.Equal(t, expected, mgr.Path("honeycomb/run-abc123"))
 }
 
+func TestPush(t *testing.T) {
+	tests := []struct {
+		name        string
+		branch      string
+		remote      string
+		setUpstream bool
+		wantArgs    []string // ordered substrings that must appear in the captured command
+	}{
+		{
+			name:        "first push sets upstream",
+			branch:      "honeycomb/run-abc123",
+			remote:      "origin",
+			setUpstream: true,
+			wantArgs:    []string{"push", "-u", "origin", "honeycomb/run-abc123"},
+		},
+		{
+			name:        "subsequent push omits -u",
+			branch:      "honeycomb/run-abc123",
+			remote:      "origin",
+			setUpstream: false,
+			wantArgs:    []string{"push", "origin", "honeycomb/run-abc123"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured []string
+			runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				captured = append([]string{name}, args...)
+				return nil, nil
+			}
+
+			mgr := NewManager("/repo", WithRunner(runner))
+			err := mgr.Push(context.Background(), tt.branch, tt.remote, tt.setUpstream)
+			require.NoError(t, err)
+
+			// Command must run from inside the worktree (-C <wtPath>) so it
+			// touches the worktree's HEAD, not the main checkout's.
+			joined := strings.Join(captured, " ")
+			wtPath := filepath.Join("/repo", ".worktrees", tt.branch)
+			assert.Contains(t, joined, "-C "+wtPath,
+				"Push must run git from the worktree directory")
+
+			for _, want := range tt.wantArgs {
+				assert.Contains(t, joined, want)
+			}
+			if !tt.setUpstream {
+				// Avoid false positive from substring match: "-u" is also
+				// inside "push -u ..." — assert the -u token is absent by
+				// checking whitespace boundaries.
+				assert.NotContains(t, " "+joined+" ", " -u ",
+					"setUpstream=false must not emit -u")
+			}
+		})
+	}
+}
+
+func TestPush_RejectsEmptyInputs(t *testing.T) {
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		t.Fatalf("Push must validate inputs before invoking git: %v", args)
+		return nil, nil
+	}
+	mgr := NewManager("/repo", WithRunner(runner))
+
+	err := mgr.Push(context.Background(), "", "origin", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "branch")
+
+	err = mgr.Push(context.Background(), "honeycomb/run-x", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "remote")
+}
+
+func TestPush_WrapsGitError(t *testing.T) {
+	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return []byte("fatal: no upstream configured"), fmt.Errorf("exit status 128")
+	}
+	mgr := NewManager("/repo", WithRunner(runner))
+
+	err := mgr.Push(context.Background(), "honeycomb/run-x", "origin", false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "push branch")
+	assert.Contains(t, err.Error(), "honeycomb/run-x")
+	assert.Contains(t, err.Error(), "fatal: no upstream configured")
+}
+
 func TestCreate_Error(t *testing.T) {
 	repoRoot := t.TempDir()
 	runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {

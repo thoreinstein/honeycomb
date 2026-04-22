@@ -564,6 +564,110 @@ func (c *Client) listReviewComments(ctx context.Context, number int) ([]PRCommen
 	return comments, nil
 }
 
+// CreatePRRequest captures the arguments for opening a PR via `gh pr create`.
+// Body may be empty; Title and Head are required. Base defaults to the repo's
+// default branch when unset (gh handles this server-side).
+type CreatePRRequest struct {
+	Title string
+	Body  string
+	// Head is the source branch (must already exist on the remote).
+	Head string
+	// Base is the target branch. Empty means "let gh pick the default".
+	Base string
+	// Draft opens the PR as a draft when true.
+	Draft bool
+}
+
+// CreatePRResult is the parsed outcome of a successful `gh pr create` call.
+// URL is the canonical browser URL gh printed to stdout; Number is the
+// pull request number parsed from the trailing path segment.
+type CreatePRResult struct {
+	URL    string
+	Number int
+}
+
+// CreatePR opens a pull request via `gh pr create` and parses the URL and
+// number from gh's stdout. gh prints one URL per line — usually the PR URL
+// last — so we scan for the final github.com/.../pull/<N> match rather
+// than parsing the first line, which older gh versions use for preamble
+// ("Creating pull request for ...").
+//
+// Fails early on empty Title or Head — gh would reject either server-side,
+// but surfacing the error before shelling out keeps the broker's error
+// path clean and avoids opening a PR with the wrong metadata if a caller
+// passes partial fields.
+func (c *Client) CreatePR(ctx context.Context, req CreatePRRequest) (CreatePRResult, error) {
+	if strings.TrimSpace(req.Title) == "" {
+		return CreatePRResult{}, fmt.Errorf("github create pr: title is required")
+	}
+	if strings.TrimSpace(req.Head) == "" {
+		return CreatePRResult{}, fmt.Errorf("github create pr: head branch is required")
+	}
+
+	args := []string{"pr", "create",
+		"--repo", c.repo,
+		"--title", req.Title,
+		"--body", req.Body,
+		"--head", req.Head,
+	}
+	if strings.TrimSpace(req.Base) != "" {
+		args = append(args, "--base", req.Base)
+	}
+	if req.Draft {
+		args = append(args, "--draft")
+	}
+
+	out, err := c.runner(ctx, "gh", args...)
+	if err != nil {
+		return CreatePRResult{}, fmt.Errorf("github create pr for branch %s: %w", req.Head, err)
+	}
+
+	url, number, err := parseCreatePROutput(out)
+	if err != nil {
+		return CreatePRResult{}, fmt.Errorf("github create pr for branch %s: %w", req.Head, err)
+	}
+	return CreatePRResult{URL: url, Number: number}, nil
+}
+
+// parseCreatePROutput extracts the canonical PR URL and number from the
+// stdout of `gh pr create`. gh prints one URL per line (and sometimes a
+// preamble line before it), so we scan every line and keep the LAST
+// github.com/.../pull/<N> match — preamble and remote URLs (if any) are
+// discarded. Returns an error when no pull URL is found; the caller
+// wraps it so the operator sees the unparseable stdout in the log.
+func parseCreatePROutput(out []byte) (string, int, error) {
+	var lastURL string
+	var lastNum int
+	for line := range strings.SplitSeq(string(out), "\n") {
+		candidate := strings.TrimSpace(line)
+		if candidate == "" {
+			continue
+		}
+		// Only lines that look like a PR URL are considered. An exact
+		// "/pull/<digits>" segment at the tail is the unambiguous form
+		// gh emits for the PR it just created.
+		idx := strings.LastIndex(candidate, "/pull/")
+		if idx < 0 {
+			continue
+		}
+		tail := candidate[idx+len("/pull/"):]
+		// Strip any trailing path/fragment (e.g. "42#issuecomment-...").
+		if cut := strings.IndexAny(tail, "/?#"); cut >= 0 {
+			tail = tail[:cut]
+		}
+		n, err := strconv.Atoi(tail)
+		if err != nil || n <= 0 {
+			continue
+		}
+		lastURL = candidate
+		lastNum = n
+	}
+	if lastURL == "" {
+		return "", 0, fmt.Errorf("could not parse PR URL from gh output: %q", bytes.TrimSpace(out))
+	}
+	return lastURL, lastNum, nil
+}
+
 // List returns issues matching the given status. For StatusInProgress,
 // filters by the "in-progress" label. For StatusOpen, excludes issues
 // with the "in-progress" label so each status is a disjoint set.

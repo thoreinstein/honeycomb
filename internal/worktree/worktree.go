@@ -84,6 +84,32 @@ func (m *Manager) Path(branch string) string {
 	return filepath.Join(m.baseDir, branch)
 }
 
+// Push pushes the branch to the given remote. When setUpstream is true,
+// the push uses `-u` so subsequent `git push` calls (and `git status`)
+// can report divergence against the newly created remote-tracking ref;
+// this is the right mode for the first push of a fresh worktree branch.
+// Push runs git from within the worktree's directory (not the shared
+// repo root) so it operates on the worktree's HEAD and does not touch
+// the main checkout.
+func (m *Manager) Push(ctx context.Context, branch, remote string, setUpstream bool) error {
+	if strings.TrimSpace(branch) == "" {
+		return errors.New("push: branch is required")
+	}
+	if strings.TrimSpace(remote) == "" {
+		return errors.New("push: remote is required")
+	}
+	wtPath := filepath.Join(m.baseDir, branch)
+	args := []string{"-C", wtPath, "push"}
+	if setUpstream {
+		args = append(args, "-u")
+	}
+	args = append(args, remote, branch)
+	if out, err := m.runner(ctx, "git", args...); err != nil {
+		return fmt.Errorf("push branch %q to %q: %w: %s", branch, remote, err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
 // Remove removes a worktree and deletes its branch.
 // Uses --force because stage processes (e.g., implement) typically leave
 // modified or untracked files in the worktree.
