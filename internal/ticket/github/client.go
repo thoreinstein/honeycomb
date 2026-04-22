@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
+	"strings"
+	"time"
 )
 
 // Client interacts with GitHub Issues via the gh CLI.
@@ -174,6 +176,177 @@ func (c *Client) SetStatus(ctx context.Context, number string, status Status) er
 		return fmt.Errorf("github set status: unknown status %q", status)
 	}
 	return nil
+}
+
+// prFields is the JSON field list passed to `gh pr view --json`. Centralising
+// it here keeps ListPRs and ViewPR in lockstep — they hand the same fields
+// to the same decoder, so a field rename only happens in one place.
+const prFields = "number,state,title,body,headRefName,author,url,isDraft,mergedAt,closedAt,updatedAt,createdAt,comments,reviews"
+
+// ghPRAuthor is gh's nested author object for PRs, comments, and reviews.
+// The `login` field is "app/..." for apps, so we don't assume it's a human.
+type ghPRAuthor struct {
+	Login string `json:"login"`
+}
+
+// ghPRComment is the gh JSON shape for a PR issue-comment. gh emits
+// `createdAt` as RFC3339; time.Time can decode that directly.
+type ghPRComment struct {
+	ID        int64      `json:"id"`
+	Author    ghPRAuthor `json:"author"`
+	Body      string     `json:"body"`
+	CreatedAt time.Time  `json:"createdAt"`
+}
+
+// ghPRReview is the gh JSON shape for a completed PR review. gh emits
+// empty-string state when the review was dismissed without body; we
+// normalise it in toPR.
+type ghPRReview struct {
+	ID          int64      `json:"id"`
+	Author      ghPRAuthor `json:"author"`
+	State       string     `json:"state"`
+	Body        string     `json:"body"`
+	SubmittedAt time.Time  `json:"submittedAt"`
+}
+
+// ghPR is the JSON shape returned by `gh pr view/list --json`. Optional
+// timestamps (mergedAt, closedAt) are pointers because gh omits the
+// field entirely when the PR has not reached that state yet.
+type ghPR struct {
+	Number      int           `json:"number"`
+	State       string        `json:"state"`
+	Title       string        `json:"title"`
+	Body        string        `json:"body"`
+	HeadRefName string        `json:"headRefName"`
+	Author      ghPRAuthor    `json:"author"`
+	URL         string        `json:"url"`
+	IsDraft     bool          `json:"isDraft"`
+	MergedAt    *time.Time    `json:"mergedAt"`
+	ClosedAt    *time.Time    `json:"closedAt"`
+	UpdatedAt   time.Time     `json:"updatedAt"`
+	CreatedAt   time.Time     `json:"createdAt"`
+	Comments    []ghPRComment `json:"comments"`
+	Reviews     []ghPRReview  `json:"reviews"`
+}
+
+// prStateFromGH maps gh's state string to our PRState. gh uses uppercase
+// ("OPEN"/"CLOSED"/"MERGED"); anything unexpected falls back to PRStateOpen
+// rather than returning an error because the poller should degrade gracefully
+// when GitHub introduces a new state — the caller will still see the raw PR
+// and can decide how to react.
+func prStateFromGH(s string) PRState {
+	switch strings.ToUpper(s) {
+	case "MERGED":
+		return PRStateMerged
+	case "CLOSED":
+		return PRStateClosed
+	default:
+		return PRStateOpen
+	}
+}
+
+// toPR converts the gh JSON shape to our PR type. Pointer timestamps
+// become zero-valued time.Time when absent, matching Go's "no value" idiom
+// (callers can test with IsZero).
+func (g ghPR) toPR() PR {
+	pr := PR{
+		Number:      g.Number,
+		State:       prStateFromGH(g.State),
+		Title:       g.Title,
+		Body:        g.Body,
+		HeadRefName: g.HeadRefName,
+		Author:      g.Author.Login,
+		URL:         g.URL,
+		IsDraft:     g.IsDraft,
+		UpdatedAt:   g.UpdatedAt,
+		CreatedAt:   g.CreatedAt,
+	}
+	if g.MergedAt != nil {
+		pr.MergedAt = *g.MergedAt
+		pr.Merged = true
+	}
+	if g.ClosedAt != nil {
+		pr.ClosedAt = *g.ClosedAt
+	}
+	pr.Comments = make([]PRComment, 0, len(g.Comments))
+	for _, c := range g.Comments {
+		pr.Comments = append(pr.Comments, PRComment{
+			ID:        c.ID,
+			Author:    c.Author.Login,
+			Body:      c.Body,
+			CreatedAt: c.CreatedAt,
+		})
+	}
+	pr.Reviews = make([]PRReview, 0, len(g.Reviews))
+	for _, r := range g.Reviews {
+		pr.Reviews = append(pr.Reviews, PRReview{
+			ID:          r.ID,
+			Author:      r.Author.Login,
+			State:       PRReviewState(strings.ToUpper(r.State)),
+			Body:        r.Body,
+			SubmittedAt: r.SubmittedAt,
+		})
+	}
+	return pr
+}
+
+// ListPRs returns PRs whose head branch matches the given branch name.
+// Uses `gh pr list --head <branch> --state all` so the poller sees
+// merged/closed PRs as well as open ones — a merged PR is the signal
+// the broker uses to initiate cleanup, so filtering it out would break
+// the lifecycle. Empty branch returns an error rather than listing
+// every PR on the repo; the poller always knows which branch it is
+// polling, and an unbounded list would hit the API rate limit fast.
+func (c *Client) ListPRs(ctx context.Context, branch string) ([]PR, error) {
+	if strings.TrimSpace(branch) == "" {
+		return nil, fmt.Errorf("github list prs: branch is required")
+	}
+
+	out, err := c.runner(ctx, "gh", "pr", "list",
+		"--repo", c.repo,
+		"--head", branch,
+		"--state", "all",
+		"--json", prFields,
+		"--limit", "100",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("github list prs for branch %s: %w", branch, err)
+	}
+
+	var raw []ghPR
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, fmt.Errorf("github list prs for branch %s: parse prs: %w", branch, err)
+	}
+
+	prs := make([]PR, 0, len(raw))
+	for _, r := range raw {
+		prs = append(prs, r.toPR())
+	}
+	return prs, nil
+}
+
+// ViewPR returns the full snapshot of a single PR by number, including
+// every comment and review the poller needs to diff. The returned
+// error wraps gh's stderr, so callers can match on "no pull requests
+// found" to detect a deleted PR.
+func (c *Client) ViewPR(ctx context.Context, number int) (PR, error) {
+	if number <= 0 {
+		return PR{}, fmt.Errorf("github view pr: number must be positive, got %d", number)
+	}
+
+	out, err := c.runner(ctx, "gh", "pr", "view", strconv.Itoa(number),
+		"--repo", c.repo,
+		"--json", prFields,
+	)
+	if err != nil {
+		return PR{}, fmt.Errorf("github view pr %d: %w", number, err)
+	}
+
+	var raw ghPR
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return PR{}, fmt.Errorf("github view pr %d: parse pr: %w", number, err)
+	}
+	return raw.toPR(), nil
 }
 
 // List returns issues matching the given status. For StatusInProgress,

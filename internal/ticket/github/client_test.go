@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -266,4 +267,170 @@ func TestSetStatus_Error(t *testing.T) {
 	err := c.SetStatus(t.Context(), "10", StatusClosed)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
+}
+
+func TestListPRs(t *testing.T) {
+	openPR := `{"number":42,"state":"OPEN","title":"Add feature","body":"Body text","headRefName":"honeycomb/run-abc","author":{"login":"alice"},"url":"https://github.com/owner/repo/pull/42","isDraft":false,"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z","mergedAt":null,"closedAt":null,"comments":[],"reviews":[]}`
+	mergedPR := `{"number":43,"state":"MERGED","title":"Merge me","body":"","headRefName":"honeycomb/run-def","author":{"login":"bob"},"url":"https://github.com/owner/repo/pull/43","isDraft":false,"updatedAt":"2026-04-22T11:00:00Z","createdAt":"2026-04-22T09:30:00Z","mergedAt":"2026-04-22T11:00:00Z","closedAt":"2026-04-22T11:00:00Z","comments":[],"reviews":[]}`
+
+	t.Run("parses open and merged PRs", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner("["+openPR+","+mergedPR+"]")))
+		prs, err := c.ListPRs(t.Context(), "honeycomb/run-abc")
+		require.NoError(t, err)
+		require.Len(t, prs, 2)
+		assert.Equal(t, 42, prs[0].Number)
+		assert.Equal(t, PRStateOpen, prs[0].State)
+		assert.False(t, prs[0].Merged)
+		assert.Equal(t, "honeycomb/run-abc", prs[0].HeadRefName)
+		assert.Equal(t, "alice", prs[0].Author)
+		assert.Equal(t, 43, prs[1].Number)
+		assert.Equal(t, PRStateMerged, prs[1].State)
+		assert.True(t, prs[1].Merged)
+		assert.False(t, prs[1].MergedAt.IsZero())
+	})
+
+	t.Run("empty list", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner("[]")))
+		prs, err := c.ListPRs(t.Context(), "honeycomb/run-xyz")
+		require.NoError(t, err)
+		assert.Empty(t, prs)
+	})
+
+	t.Run("empty branch rejected", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner("[]")))
+		_, err := c.ListPRs(t.Context(), "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "branch is required")
+	})
+
+	t.Run("whitespace branch rejected", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner("[]")))
+		_, err := c.ListPRs(t.Context(), "   ")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "branch is required")
+	})
+
+	t.Run("malformed JSON wrapped with context", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner("not json")))
+		_, err := c.ListPRs(t.Context(), "honeycomb/run-xyz")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "parse prs")
+	})
+
+	t.Run("gh CLI error wrapped with branch context", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(errorRunner("gh exploded")))
+		_, err := c.ListPRs(t.Context(), "honeycomb/run-xyz")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "honeycomb/run-xyz")
+		assert.Contains(t, err.Error(), "gh exploded")
+	})
+}
+
+func TestListPRs_PassesCorrectArgs(t *testing.T) {
+	runner, calls := captureRunner("[]")
+	c := NewClient("theappiary/honeycomb", WithRunner(runner))
+
+	_, err := c.ListPRs(t.Context(), "honeycomb/run-abc")
+	require.NoError(t, err)
+
+	require.Len(t, *calls, 1)
+	assert.Equal(t, []string{
+		"gh", "pr", "list",
+		"--repo", "theappiary/honeycomb",
+		"--head", "honeycomb/run-abc",
+		"--state", "all",
+		"--json", prFields,
+		"--limit", "100",
+	}, (*calls)[0])
+}
+
+func TestViewPR(t *testing.T) {
+	body := `{
+		"number": 42,
+		"state": "OPEN",
+		"title": "Add feature",
+		"body": "desc",
+		"headRefName": "honeycomb/run-abc",
+		"author": {"login": "alice"},
+		"url": "https://github.com/owner/repo/pull/42",
+		"isDraft": false,
+		"updatedAt": "2026-04-22T10:00:00Z",
+		"createdAt": "2026-04-22T09:00:00Z",
+		"mergedAt": null,
+		"closedAt": null,
+		"comments": [
+			{"id": 100, "author": {"login": "bob"}, "body": "nice", "createdAt": "2026-04-22T09:15:00Z"},
+			{"id": 101, "author": {"login": "carol"}, "body": "fix this", "createdAt": "2026-04-22T09:20:00Z"}
+		],
+		"reviews": [
+			{"id": 200, "author": {"login": "dave"}, "state": "APPROVED", "body": "lgtm", "submittedAt": "2026-04-22T09:30:00Z"},
+			{"id": 201, "author": {"login": "erin"}, "state": "CHANGES_REQUESTED", "body": "no", "submittedAt": "2026-04-22T09:45:00Z"}
+		]
+	}`
+
+	t.Run("populates all fields", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner(body)))
+		pr, err := c.ViewPR(t.Context(), 42)
+		require.NoError(t, err)
+		assert.Equal(t, 42, pr.Number)
+		assert.Equal(t, PRStateOpen, pr.State)
+		assert.Equal(t, "alice", pr.Author)
+		require.Len(t, pr.Comments, 2)
+		assert.Equal(t, int64(100), pr.Comments[0].ID)
+		assert.Equal(t, "bob", pr.Comments[0].Author)
+		require.Len(t, pr.Reviews, 2)
+		assert.Equal(t, int64(200), pr.Reviews[0].ID)
+		assert.Equal(t, PRReviewApproved, pr.Reviews[0].State)
+		assert.Equal(t, PRReviewChangesRequested, pr.Reviews[1].State)
+	})
+
+	t.Run("merged PR populates MergedAt and Merged flag", func(t *testing.T) {
+		mergedBody := `{"number":43,"state":"MERGED","title":"m","body":"","headRefName":"h","author":{"login":"a"},"url":"u","isDraft":false,"mergedAt":"2026-04-22T12:00:00Z","closedAt":"2026-04-22T12:00:00Z","updatedAt":"2026-04-22T12:00:00Z","createdAt":"2026-04-22T11:00:00Z","comments":[],"reviews":[]}`
+		c := NewClient("owner/repo", WithRunner(stubRunner(mergedBody)))
+		pr, err := c.ViewPR(t.Context(), 43)
+		require.NoError(t, err)
+		assert.Equal(t, PRStateMerged, pr.State)
+		assert.True(t, pr.Merged)
+		expected := time.Date(2026, 4, 22, 12, 0, 0, 0, time.UTC)
+		assert.True(t, pr.MergedAt.Equal(expected), "MergedAt should be parsed RFC3339")
+	})
+
+	t.Run("rejects non-positive number", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner(body)))
+		_, err := c.ViewPR(t.Context(), 0)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "positive")
+		_, err = c.ViewPR(t.Context(), -1)
+		require.Error(t, err)
+	})
+
+	t.Run("gh CLI error wrapped with number", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(errorRunner("no pull requests found")))
+		_, err := c.ViewPR(t.Context(), 42)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "42")
+		assert.Contains(t, err.Error(), "no pull requests found")
+	})
+
+	t.Run("malformed JSON", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(stubRunner("{broken")))
+		_, err := c.ViewPR(t.Context(), 42)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "parse pr")
+	})
+}
+
+func TestViewPR_PassesCorrectArgs(t *testing.T) {
+	runner, calls := captureRunner(`{"number":42,"state":"OPEN","title":"T","body":"","headRefName":"b","author":{"login":"a"},"url":"u","isDraft":false,"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z","mergedAt":null,"closedAt":null,"comments":[],"reviews":[]}`)
+	c := NewClient("theappiary/honeycomb", WithRunner(runner))
+
+	_, err := c.ViewPR(t.Context(), 42)
+	require.NoError(t, err)
+
+	require.Len(t, *calls, 1)
+	assert.Equal(t, []string{
+		"gh", "pr", "view", "42",
+		"--repo", "theappiary/honeycomb",
+		"--json", prFields,
+	}, (*calls)[0])
 }
