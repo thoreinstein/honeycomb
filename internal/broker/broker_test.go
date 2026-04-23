@@ -67,7 +67,7 @@ func TestHelperProcess(t *testing.T) {
 
 func TestNewBroker(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
 
 	assert.NotNil(t, b)
 	assert.Empty(t, b.Tasks())
@@ -75,7 +75,7 @@ func TestNewBroker(t *testing.T) {
 
 func TestSubmit(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
 
 	taskID, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
@@ -90,7 +90,7 @@ func TestSubmit(t *testing.T) {
 
 func TestSubmit_MultipleTasks(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
 
 	id1, err := b.Submit(context.Background(), "ticket-1")
 	require.NoError(t, err)
@@ -101,18 +101,98 @@ func TestSubmit_MultipleTasks(t *testing.T) {
 	assert.Len(t, b.Tasks(), 2)
 }
 
-func TestRun_HappyPath_AllStages(t *testing.T) {
+func TestRun_LifetimeExtension_PendingMerge(t *testing.T) {
 	procMgr := process.NewManager()
+	obs := NewObserver(64)
+	// autoCleanup is FALSE by default, which is what we want to test.
 	b := NewBroker(procMgr, defaultStages).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
-		})
+		}).
+		WithObserver(obs)
 
-	_, err := b.Submit(context.Background(), "ticket-42")
+	taskID, err := b.Submit(context.Background(), "ticket-lifetime")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- b.Run(ctx) }()
+
+	// Wait for the task to reach pending_merge.
+	for {
+		select {
+		case e := <-obs.Events():
+			if e.Type == EventGateApproved && e.Stage == protocol.StageCompound {
+				goto reachedPending
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for task to reach pending_merge")
+		}
+	}
+reachedPending:
+
+	// Verify task is in pending_merge and still in memory.
+	// Give it a tiny bit of time for the event to process.
+	time.Sleep(10 * time.Millisecond)
+	tasks := b.Tasks()
+	require.Len(t, tasks, 1)
+	assert.Equal(t, task.StatePendingMerge, tasks[0].State)
+
+	// Ensure Run is still blocking.
+	select {
+	case err := <-runDone:
+		t.Fatalf("Broker.Run exited early with err=%v, expected it to block in StatePendingMerge", err)
+	case <-time.After(100 * time.Millisecond):
+		// Good, still blocking.
+	}
+
+	// Now signal cleanup completion.
+	b.Emit(BrokerEvent{
+		Type:   EventRunComplete,
+		TaskID: taskID,
+	})
+
+	// Now Broker.Run should return.
+	select {
+	case err := <-runDone:
+		assert.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Broker.Run timed out waiting for EventRunComplete to trigger exit")
+	}
+
+	assert.Empty(t, b.Tasks(), "task should be pruned after completion")
+}
+
+func TestRun_HappyPath_AllStages(t *testing.T) {
+	procMgr := process.NewManager()
+	obs := NewObserver(64)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithObserver(obs)
+
+	taskID, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+
+	// Simulate post-merge cleanup completion once the pipeline finishes.
+	go func() {
+		for e := range obs.Events() {
+			if e.Type == EventGateApproved && e.Stage == protocol.StageCompound {
+				// Task reached StatePendingMerge.
+				b.Emit(BrokerEvent{
+					Type:   EventRunComplete,
+					TaskID: taskID,
+				})
+				return
+			}
+		}
+	}()
 
 	// Run returns on its own when all tasks complete.
 	err = b.Run(ctx)
@@ -122,7 +202,7 @@ func TestRun_HappyPath_AllStages(t *testing.T) {
 
 func TestRun_FailedStage(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "false", nil
 		})
@@ -141,10 +221,12 @@ func TestRun_FailedStage(t *testing.T) {
 
 func TestRun_MultipleTasks(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	obs := NewObserver(64)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
-		})
+		}).
+		WithObserver(obs)
 
 	_, err := b.Submit(context.Background(), "ticket-1")
 	require.NoError(t, err)
@@ -154,6 +236,18 @@ func TestRun_MultipleTasks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
+	// Simulate post-merge cleanup for all tasks.
+	go func() {
+		for e := range obs.Events() {
+			if e.Type == EventGateApproved && e.Stage == protocol.StageCompound {
+				b.Emit(BrokerEvent{
+					Type:   EventRunComplete,
+					TaskID: e.TaskID,
+				})
+			}
+		}
+	}()
+
 	err = b.Run(ctx)
 	assert.NoError(t, err)
 	assert.Empty(t, b.Tasks())
@@ -161,7 +255,7 @@ func TestRun_MultipleTasks(t *testing.T) {
 
 func TestRun_ContextCancellation(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "cat", nil // blocks on stdin until killed
 		})
@@ -202,7 +296,7 @@ func TestRun_ContextCancellation_PreservesWorktrees(t *testing.T) {
 	))
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			if stage == protocol.StageImplement {
 				return "cat", nil // blocks on stdin until cancelled
@@ -227,7 +321,7 @@ func TestRun_ContextCancellation_PreservesWorktrees(t *testing.T) {
 
 func TestRun_NoTasks_ReturnsImmediately(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -267,7 +361,7 @@ func TestRun_InjectsGoCacheEnv(t *testing.T) {
 	t.Setenv(envFileEnvVar, envFile)
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement}).
+	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement}).WithAutoCleanup().
 		WithEntry(protocol.StageImplement).
 		WithDataDir(dataDir).
 		WithStageCommand(func(_ protocol.Stage, _ string) (string, []string) {
@@ -304,7 +398,7 @@ func TestRun_InjectsGoCacheEnv(t *testing.T) {
 // suite to provide a data dir just to spawn a stage.
 func TestBroker_EnvDisabledWithoutDataDir(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
 	assert.Nil(t, b.env())
 }
 
@@ -315,7 +409,7 @@ func TestBroker_EnvDisabledWithoutDataDir(t *testing.T) {
 // (via append past cap) corrupt another's environment.
 func TestBroker_EnvReturnsFreshSlice(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).WithDataDir(t.TempDir())
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().WithDataDir(t.TempDir())
 
 	first := b.env()
 	second := b.env()
@@ -335,7 +429,7 @@ func TestRun_LogsTaskSubmission(t *testing.T) {
 	ctx := hclog.NewContext(context.Background(), logger)
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		})
@@ -368,7 +462,7 @@ func (m *mockCoordinator) Route(_ context.Context, _ coordinator.RoutingRequest)
 func TestRun_FailedStage_WithCoordinator_Routes(t *testing.T) {
 	callCount := 0
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithCoordinator(&mockCoordinator{
 			decision: coordinator.RoutingDecision{
@@ -397,7 +491,7 @@ func TestRun_FailedStage_WithCoordinator_Routes(t *testing.T) {
 func TestRun_FailedStage_WithCoordinator_Error_StaysFailed(t *testing.T) {
 	mock := &mockCoordinator{err: fmt.Errorf("llm unavailable")}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithCoordinator(mock).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
@@ -417,7 +511,7 @@ func TestRun_FailedStage_WithCoordinator_Error_StaysFailed(t *testing.T) {
 
 func TestRun_FailedStage_NilCoordinator_StaysFailed(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "false", nil
 		})
@@ -445,7 +539,7 @@ func (m *mockEvaluator) Evaluate(_ protocol.Stage, _ int, _ []string) (protocol.
 func TestRun_FailedStage_WithEvaluator_Routes(t *testing.T) {
 	callCount := 0
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithRouteEvaluator(&mockEvaluator{
 			target:  protocol.StageRefine,
@@ -479,7 +573,7 @@ func TestRun_FailedStage_EvaluatorNoMatch_FallsToCoordinator(t *testing.T) {
 		},
 	}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithMaxRetries(func(_ protocol.Stage) int { return 1 }).
 		WithRouteEvaluator(&mockEvaluator{matched: false}).
 		WithCoordinator(mock).
@@ -504,7 +598,7 @@ func TestRun_FailedStage_EvaluatorNoMatch_FallsToCoordinator(t *testing.T) {
 
 func TestRun_FailedStage_EvaluatorNoMatch_NoCoordinator_Fails(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRouteEvaluator(&mockEvaluator{matched: false}).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "false", nil
@@ -523,7 +617,7 @@ func TestRun_FailedStage_EvaluatorNoMatch_NoCoordinator_Fails(t *testing.T) {
 
 func TestRun_UngatedStage_AutoApproves(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		})
@@ -540,7 +634,7 @@ func TestRun_UngatedStage_AutoApproves(t *testing.T) {
 
 func TestRun_GatedStage_Approves(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -572,7 +666,7 @@ func TestRun_MultiGate_BothApprove(t *testing.T) {
 	// dispatches["<stage>/<gateIndex>"] → number of times that gate fired.
 	dispatches := map[string]int{}
 
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -623,7 +717,7 @@ func TestRun_MultiGate_AutoApprovedFirstDispatchesSecond(t *testing.T) {
 	var mu sync.Mutex
 	dispatches := map[string]int{}
 
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -678,7 +772,7 @@ func TestRun_MultiGate_AllAutoApprovedAdvances(t *testing.T) {
 	var mu sync.Mutex
 	dispatches := map[string]int{}
 
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			mu.Lock()
 			dispatches["stage:"+string(stage)]++
@@ -729,7 +823,7 @@ func TestRun_MultiGate_FirstRejectsFailsStage(t *testing.T) {
 	var mu sync.Mutex
 	dispatches := map[string]int{}
 
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -769,7 +863,7 @@ func TestRun_MultiGate_FirstRejectsFailsStage(t *testing.T) {
 
 func TestRun_GatedStage_Rejects(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -793,7 +887,7 @@ func TestRun_GatedStage_Rejects(t *testing.T) {
 
 func TestRun_GateApproval_ThreadsParentChain(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -826,7 +920,7 @@ func TestRun_AutoApprove_ThreadsParentChain(t *testing.T) {
 	procMgr := process.NewManager()
 
 	var capturedParent string
-	b := NewBroker(procMgr, stages).
+	b := NewBroker(procMgr, stages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		})
@@ -881,7 +975,7 @@ func TestRun_WorktreeStage_CreatesAndPersists(t *testing.T) {
 	))
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -905,7 +999,7 @@ func TestRun_WorktreeStage_CreatesAndPersists(t *testing.T) {
 func TestPostAssignment_WithPoster(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
@@ -933,7 +1027,7 @@ func TestPostAssignment_WithPoster(t *testing.T) {
 func TestPostAssignment_WithModel(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
@@ -951,7 +1045,7 @@ func TestPostAssignment_WithModel(t *testing.T) {
 func TestDispatchGate_DoesNotInheritStageRunner(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "codex" }).
@@ -972,7 +1066,7 @@ func TestDispatchGate_DoesNotInheritStageRunner(t *testing.T) {
 
 func TestPostAssignment_NoPoster_ReturnsError(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
 
 	tsk := task.NewTask("run-123", "ticket-42", protocol.StageRefine, defaultStages, nil)
 
@@ -1004,7 +1098,7 @@ func (m *mockPoster) Post(_ context.Context, article string) (string, error) {
 func TestSubmit_PostsInitialArticle(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster)
 
@@ -1025,7 +1119,7 @@ func TestSubmit_PostsInitialArticle(t *testing.T) {
 
 func TestSubmit_NoPoster_StillWorks(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages)
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
 
 	_, err := b.Submit(context.Background(), "ticket-42")
 	assert.NoError(t, err)
@@ -1034,7 +1128,7 @@ func TestSubmit_NoPoster_StillWorks(t *testing.T) {
 func TestRun_GatedStage_RetriesOnRejection(t *testing.T) {
 	rejectCount := 0
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -1064,7 +1158,7 @@ func TestRun_GatedStage_RetriesOnRejection(t *testing.T) {
 
 func TestRun_GatedStage_RetriesExhausted(t *testing.T) {
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -1097,7 +1191,7 @@ func TestRun_GatedStage_Rejects_SkipsRouting(t *testing.T) {
 		},
 	}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -1150,7 +1244,7 @@ func TestSubmit_WithTicketFetcher(t *testing.T) {
 		},
 	}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithTicketFetcher(fetcher)
@@ -1175,7 +1269,7 @@ func TestSubmit_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {
 		err: fmt.Errorf("fetcher failed"),
 	}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithTicketFetcher(fetcher)
@@ -1191,7 +1285,7 @@ func TestSubmit_WithTicketFetcherError_ProceedsWithEmptyBody(t *testing.T) {
 func TestPostAssignment_UsesTaskTicketBody(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
@@ -1256,7 +1350,7 @@ func TestPostAssignment_PrependsPriorArt(t *testing.T) {
 	}
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithNNTPFetcher(fetcher).
@@ -1313,7 +1407,7 @@ func TestPostAssignment_SkipsPriorArtWhenDisabled(t *testing.T) {
 	}
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithNNTPFetcher(fetcher).
@@ -1346,7 +1440,7 @@ func TestPostAssignment_SkipsPriorArtWhenLimitZero(t *testing.T) {
 	fetcher := &priorArtFetcher{}
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithNNTPFetcher(fetcher).
@@ -1377,7 +1471,7 @@ func TestPostAssignment_PriorArtFetchErrorIsAdvisory(t *testing.T) {
 	}
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithNNTPFetcher(fetcher).
@@ -1402,7 +1496,7 @@ func TestPostAssignment_PriorArtFetchErrorIsAdvisory(t *testing.T) {
 func TestSubmit_NoFetcher_FallbackBody(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster)
 
@@ -1424,7 +1518,7 @@ func TestRun_GateFailure_WithRoutingRule_LoopsBack(t *testing.T) {
 
 	procMgr := process.NewManager()
 	poster := &mockPoster{}
-	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement, protocol.StageReview}).
+	b := NewBroker(procMgr, []protocol.Stage{protocol.StageImplement, protocol.StageReview}).WithAutoCleanup().
 		WithRepo("myrepo").
 		WithNNTPPoster(poster).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
@@ -1545,7 +1639,7 @@ func TestRun_WorktreeStage_CleanupOnStartFailure(t *testing.T) {
 	))
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			// Return a non-existent binary to trigger Start failure.
 			return "/non/existent/binary/path/that/should/fail", nil
@@ -1594,7 +1688,7 @@ func TestDispatchStage_WorktreeCleanup_AssignmentFailure(t *testing.T) {
 	))
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "@hc-agent", nil
 		}).
@@ -1623,7 +1717,7 @@ func TestDispatchStage_WorktreeCleanup_AssignmentFailure(t *testing.T) {
 func TestManualGate_ApproveAndReject(t *testing.T) {
 	t.Run("approve advances to next stage", func(t *testing.T) {
 		procMgr := process.NewManager()
-		b := NewBroker(procMgr, defaultStages).
+		b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
@@ -1682,7 +1776,7 @@ func TestManualGate_ApproveAndReject(t *testing.T) {
 
 	t.Run("reject fails the task", func(t *testing.T) {
 		procMgr := process.NewManager()
-		b := NewBroker(procMgr, defaultStages).
+		b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 			WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 				return "true", nil
 			}).
@@ -1751,7 +1845,7 @@ func TestManualGate_ApproveCascadesThroughAutoApprovedSibling(t *testing.T) {
 	var mu sync.Mutex
 	cmdCalls := map[string]int{}
 
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			mu.Lock()
 			cmdCalls["stage:"+string(stage)]++
@@ -1885,7 +1979,7 @@ func (m *mockRunStore) RecordVerdict(_ context.Context, v Verdict) error {
 func TestRun_ContextCancellation_PersistsCancelledState(t *testing.T) {
 	procMgr := process.NewManager()
 	store := &mockRunStore{}
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRunStore(store).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "sleep", []string{"10"}
@@ -1983,7 +2077,7 @@ func TestRun_AutomatedReaping(t *testing.T) {
 	wtMgr := worktree.NewManager(repoRoot, worktree.WithRunner(runner))
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithWorktreeManager(wtMgr).
 		WithWorktreeTTL(1 * time.Hour).
 		WithReapInterval(30 * time.Millisecond).
@@ -2044,7 +2138,7 @@ func TestRun_ReaperDisabled_WhenTTLZero(t *testing.T) {
 	wtMgr := worktree.NewManager(repoRoot, worktree.WithRunner(runner))
 
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithWorktreeManager(wtMgr).
 		// WithWorktreeTTL intentionally omitted — TTL defaults to zero.
 		WithReapInterval(20 * time.Millisecond).
@@ -2075,7 +2169,7 @@ func TestRun_ReaperDisabled_WhenTTLZero(t *testing.T) {
 func TestHandleProcessExit_RecordsStageThatActuallyRan(t *testing.T) {
 	procMgr := process.NewManager()
 	store := &mockRunStore{}
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRunStore(store).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
@@ -2122,7 +2216,7 @@ func TestHandleProcessExit_RecordsStageThatActuallyRan(t *testing.T) {
 func TestHandleProcessExit_ClearsGateIDOnApproval(t *testing.T) {
 	procMgr := process.NewManager()
 	store := &mockRunStore{}
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithRunStore(store).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
@@ -2225,7 +2319,7 @@ func TestRun_PRPoller_ErrorIsNotFatal(t *testing.T) {
 	// tick fires, but the broker still starts the ticker and must
 	// tolerate an error on any tick without wedging.
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -2248,7 +2342,7 @@ func TestRun_PRPoller_Nil_NoTicker(t *testing.T) {
 	// identically to the pre-poller code path — no ticker, no
 	// goroutines, no panic.
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		})
@@ -2272,7 +2366,7 @@ func TestRun_PRPoller_IntervalClamp(t *testing.T) {
 	// successfully — the clamp itself is unit-tested via the Run
 	// code path (no panic, no goroutine leak).
 	procMgr := process.NewManager()
-	b := NewBroker(procMgr, defaultStages).
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
