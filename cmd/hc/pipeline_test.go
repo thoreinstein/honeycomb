@@ -230,3 +230,73 @@ func TestPRAutoOpenerGuards_SatisfiedByConcreteTypes(t *testing.T) {
 // (*broker.NoopRunStore), so a distinct wrapper type defeats the check
 // even though the behaviour is identical.
 type nonNoopStore struct{ broker.NoopRunStore }
+
+// TestBuildPRCommentsAgent_NoopStore_Disabled — mirrors the
+// AutoOpener guard. Without persistence, the loop guard has nowhere
+// to store iteration counters, so re-runs would retrigger indefinitely.
+func TestBuildPRCommentsAgent_NoopStore_Disabled(t *testing.T) {
+	agent, observer, repo := buildPRCommentsAgent(
+		context.Background(),
+		&config.Config{},
+		&broker.NoopRunStore{},
+		pipelineFakeFetcher{},
+		worktree.NewManager(t.TempDir()),
+		"testrepo",
+	)
+	assert.Nil(t, agent, "NoopRunStore must disable the comments agent")
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+func TestBuildPRCommentsAgent_NilStore_Disabled(t *testing.T) {
+	agent, observer, repo := buildPRCommentsAgent(
+		context.Background(),
+		&config.Config{},
+		nil,
+		pipelineFakeFetcher{},
+		worktree.NewManager(t.TempDir()),
+		"testrepo",
+	)
+	assert.Nil(t, agent)
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+func TestBuildPRCommentsAgent_NilFetcher_Disabled(t *testing.T) {
+	agent, observer, repo := buildPRCommentsAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		nil,
+		worktree.NewManager(t.TempDir()),
+		"testrepo",
+	)
+	assert.Nil(t, agent)
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+func TestBuildPRCommentsAgent_NilWtMgr_Disabled(t *testing.T) {
+	agent, observer, repo := buildPRCommentsAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		pipelineFakeFetcher{},
+		nil,
+		"testrepo",
+	)
+	assert.Nil(t, agent)
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+// TestPRCommentsAgentGuards_SatisfiedByConcreteTypes pins the three
+// consumer-side interfaces the agent depends on to their production
+// types. Mirrors TestPRAutoOpenerGuards_SatisfiedByConcreteTypes —
+// a signature drift on any of these triggers a compile error here
+// and at pipeline.go's `var _ ...` block.
+func TestPRCommentsAgentGuards_SatisfiedByConcreteTypes(t *testing.T) {
+	var _ broker.PRCommentReplier = github.NewClient("owner/repo")
+	var _ broker.CodeFixGitClient = worktree.NewManager(t.TempDir())
+	var _ broker.TicketCreator = &beadsTicketCreator{}
+}

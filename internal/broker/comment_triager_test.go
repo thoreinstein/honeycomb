@@ -1,0 +1,99 @@
+package broker
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDeferTriager_AlwaysDefers(t *testing.T) {
+	tr := &DeferTriager{Labels: []string{"followup"}}
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		PRNumber:    42,
+		CommentPath: "pkg/foo.go",
+		CommentLine: 10,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Contains(t, got.DeferTitle, "PR #42")
+	assert.Contains(t, got.DeferTitle, "pkg/foo.go:10")
+	assert.ElementsMatch(t, []string{"followup"}, got.DeferLabels)
+	assert.NotEmpty(t, got.ReplyBody)
+}
+
+func TestDeferTriager_NoAnchor(t *testing.T) {
+	tr := &DeferTriager{}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 7})
+	require.NoError(t, err)
+	assert.Contains(t, got.DeferTitle, "PR #7")
+}
+
+func TestTriageJSONParser_Apply(t *testing.T) {
+	raw := `{
+		"action": "APPLY",
+		"reason": "fix typo",
+		"fix_prompt": "Rename Configurtion to Configuration",
+		"reply_body": ""
+	}`
+	got, err := TriageJSONParser(raw)
+	require.NoError(t, err)
+	assert.Equal(t, TriageApply, got.Action)
+	assert.Contains(t, got.FixPrompt, "Rename")
+}
+
+func TestTriageJSONParser_ReplyRequiresBody(t *testing.T) {
+	raw := `{"action":"REPLY","reply_body":""}`
+	_, err := TriageJSONParser(raw)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "REPLY")
+}
+
+func TestTriageJSONParser_DeferRequiresTitleAndBody(t *testing.T) {
+	_, err := TriageJSONParser(`{"action":"DEFER","defer_title":"x"}`)
+	require.Error(t, err)
+
+	_, err = TriageJSONParser(`{"action":"DEFER","reply_body":"hi"}`)
+	require.Error(t, err)
+
+	got, err := TriageJSONParser(`{"action":"DEFER","defer_title":"x","reply_body":"hi"}`)
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+}
+
+func TestTriageJSONParser_StripsFences(t *testing.T) {
+	raw := "```json\n{\"action\":\"REPLY\",\"reply_body\":\"ok\"}\n```"
+	got, err := TriageJSONParser(raw)
+	require.NoError(t, err)
+	assert.Equal(t, TriageReply, got.Action)
+}
+
+func TestTriageJSONParser_HandlesTrailingCommentary(t *testing.T) {
+	raw := `{"action":"REPLY","reply_body":"ok"}
+
+Note: some trailing commentary the LLM decided to add.`
+	got, err := TriageJSONParser(raw)
+	require.NoError(t, err)
+	assert.Equal(t, TriageReply, got.Action)
+}
+
+func TestTriageJSONParser_UnknownAction(t *testing.T) {
+	_, err := TriageJSONParser(`{"action":"bogus","reply_body":"x"}`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown action")
+}
+
+func TestTriageJSONParser_EmptyResponse(t *testing.T) {
+	_, err := TriageJSONParser("  ")
+	require.Error(t, err)
+}
+
+func TestTriageJSONParser_IgnoresBracesInsideStrings(t *testing.T) {
+	// The reply body legitimately contains a `}` character. The
+	// brace-matching logic must not cut the JSON off early.
+	raw := `{"action":"REPLY","reply_body":"template: func() { return 1 }"}`
+	got, err := TriageJSONParser(raw)
+	require.NoError(t, err)
+	assert.Equal(t, TriageReply, got.Action)
+	assert.Contains(t, got.ReplyBody, "return 1")
+}

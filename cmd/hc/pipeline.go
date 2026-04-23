@@ -243,12 +243,44 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		hclog.FromContext(ctx).InfoContext(ctx, "pr auto-opener enabled", "repo", openerDesc)
 	}
 
+	// Wire the PR Comments Agent when the prerequisites are met
+	// (real RunStore + detectable GitHub repo + working beads
+	// binary). Mirrors the auto-opener pattern: attach a dedicated
+	// observer to the broker, run the agent on a ctx that outlives
+	// the setup ctx's cancellation, and stop it from Cleanup.
+	//
+	// The Triager ships as a conservative DeferTriager — every
+	// incoming comment is tracked as a follow-up ticket with a short
+	// acknowledging reply. An LLM-backed Triager can be wired in a
+	// follow-up PR without touching the rest of the plumbing.
+	var prCommentsCancel context.CancelFunc
+	var prCommentsDone chan struct{}
+	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo); agent != nil {
+		b = b.WithObserver(observer)
+		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		prCommentsCancel = cancel
+		prCommentsDone = make(chan struct{})
+		go func() {
+			defer close(prCommentsDone)
+			_ = agent.Run(agentCtx)
+		}()
+		hclog.FromContext(ctx).InfoContext(ctx, "pr comments agent enabled", "repo", agentDesc)
+	}
+
 	cleanup := func() {
-		// Stop the auto-opener goroutine cleanly so its log "stopped"
-		// line fires in order and no stray events remain in flight.
+		// Stop background goroutines cleanly so their "stopped" log
+		// lines fire in order and no stray events remain in flight.
+		// Cancel the auto-opener first: its observer channel feeds
+		// the comments agent's, and tearing the opener down first
+		// means no new events arrive while the comments agent is
+		// still draining.
 		if prAutoCancel != nil {
 			prAutoCancel()
 			<-prAutoDone
+		}
+		if prCommentsCancel != nil {
+			prCommentsCancel()
+			<-prCommentsDone
 		}
 	}
 
@@ -319,6 +351,124 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 	_ = cfg // reserved: future per-repo base/ticket-prefix wiring
 	return opener, observer, ghRepo
 }
+
+// buildPRCommentsAgent wires a broker.PRCommentsAgent plus its
+// companion Observer when the prerequisites are met. Returns
+// (nil, nil, "") when the feature should be disabled — specifically
+// when the RunStore is a NoopRunStore, the worktree manager is
+// missing, or `gh` can't detect a repo for the current checkout.
+//
+// The third return value is a human-readable repo descriptor for
+// the startup log. Callers should not interpret it for anything
+// else.
+//
+// The Triager is the conservative DeferTriager — every incoming
+// comment is tracked as a follow-up ticket. Operators who want
+// LLM-driven triage will swap this for a GenkitTriager (or similar)
+// in a follow-up PR without touching the rest of the wiring.
+//
+// The CodeFixer runs a stub subagent command for now — running a
+// real LLM-backed editor subprocess requires assembly of an NNTP
+// assignment article and is out of scope for this change. The
+// current wiring produces a safe "no-op with confirmation" fix
+// path: the runner is a logger-only placeholder, the commit runner
+// is DefaultCommitRunner. Since the Triager defaults to DEFER the
+// APPLY path is never actually taken in production until both the
+// Triager and the code-fix subagent are upgraded.
+func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string) (*broker.PRCommentsAgent, *broker.Observer, string) {
+	logger := hclog.FromContext(ctx)
+
+	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: no RunStore configured")
+		return nil, nil, ""
+	}
+	if fetcher == nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: no NNTPFetcher configured")
+		return nil, nil, ""
+	}
+	if wtMgr == nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: no worktree manager configured")
+		return nil, nil, ""
+	}
+
+	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ghRepo, err := github.DetectRepo(detectCtx)
+	if err != nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: repo not detected",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	// Construct the code fixer with a placeholder runner and the
+	// default exec-based commit runner. The placeholder runner only
+	// logs the invocation — it does not actually edit files. A
+	// real implementation will be wired in a follow-up PR once the
+	// subagent assignment-article contract is in place.
+	placeholderRunner := func(ctx context.Context, args broker.CodeFixRunnerArgs) error {
+		hclog.FromContext(ctx).WarnContext(ctx,
+			"pr comments agent: code fix requested but subagent runner is a placeholder; no files edited",
+			"prompt", args.Prompt, "path", args.CommentPath, "line", args.CommentLine,
+		)
+		return nil
+	}
+	fixer, err := broker.NewSubagentCodeFixer(wtMgr, placeholderRunner, broker.DefaultCommitRunner())
+	if err != nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: fixer construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	ghClient := github.NewClient(ghRepo)
+	tickets := &beadsTicketCreator{inner: beads.NewClient(nil)}
+	triager := &broker.DeferTriager{}
+
+	observer := broker.NewObserver(64)
+	agent, err := broker.NewPRCommentsAgent(
+		observer,
+		store,
+		fetcher,
+		triager,
+		ghClient,
+		tickets,
+		fixer,
+		repoName,
+	)
+	if err != nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+	_ = cfg // reserved: future per-repo max-iterations / labels wiring
+	return agent, observer, ghRepo
+}
+
+// beadsTicketCreator adapts a *beads.Client to
+// broker.TicketCreator. The broker package defines its own narrow
+// TicketCreateRequest so the ticket/beads package doesn't have to
+// import internal/broker for the type; the adapter handles the
+// translation and lives at the wiring boundary.
+type beadsTicketCreator struct {
+	inner *beads.Client
+}
+
+func (a *beadsTicketCreator) Create(ctx context.Context, req broker.TicketCreateRequest) (string, error) {
+	return a.inner.Create(ctx, beads.CreateRequest{
+		Title:    req.Title,
+		Body:     req.Body,
+		Labels:   req.Labels,
+		ParentID: req.ParentID,
+	})
+}
+
+// prCommentsGuards pin the production types to the consumer-side
+// interfaces the agent and fixer depend on. A drift in any of these
+// signatures breaks the build here instead of at pipeline startup.
+var (
+	_ broker.PRCommentReplier = (*github.Client)(nil)
+	_ broker.CodeFixGitClient = (*worktree.Manager)(nil)
+	_ broker.TicketCreator    = (*beadsTicketCreator)(nil)
+)
 
 // prAutoOpenerGuard is a compile-time assertion that *worktree.Manager
 // satisfies the narrow Push contract broker.PRAutoOpener depends on.
