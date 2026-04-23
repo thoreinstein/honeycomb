@@ -50,6 +50,16 @@ const (
 	// manually; the run is NOT marked failed since the code shipped
 	// successfully.
 	EventPRCreationFailed BrokerEventType = "pr_creation_failed"
+	// EventRunComplete fires once the MergeCleanupAgent has finished
+	// all post-merge cleanup steps (ticket closed, knowledge persisted,
+	// worktree reaped) for a run. Downstream observers use this as
+	// the terminal "lifecycle done" signal — distinct from
+	// EventTaskCompleted which fires when the pipeline's final stage
+	// exits cleanly. Emitted exactly once per run per agent lifetime:
+	// the agent records MergeCleanupStateComplete in the run store so
+	// a broker restart that re-observes the same EventPRMerged does
+	// not double-emit.
+	EventRunComplete BrokerEventType = "run_complete"
 )
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.

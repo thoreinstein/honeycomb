@@ -78,7 +78,7 @@ func TestIntegration_Migrate_Idempotent(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM schema_migrations`,
 	).Scan(&count))
-	assert.Equal(t, 4, count, "schema_migrations should contain exactly the four embedded versions")
+	assert.Equal(t, 5, count, "schema_migrations should contain exactly the five embedded versions")
 }
 
 // TestIntegration_Migrate_DriftRepair simulates a legacy deployment:

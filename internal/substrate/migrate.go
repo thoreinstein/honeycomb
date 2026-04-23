@@ -315,6 +315,7 @@ func recordApplied(ctx context.Context, db *sql.DB, version int, name string) er
 //	    pipeline_runs AND both sibling tables (pipeline_stages,
 //	    gate_verdicts), but the 0004 pr_state column is missing.
 //	4 — 0004's pr_state column is also present.
+//	5 — 0005's merge_cleanup_state column is also present.
 //
 // The check is conservative: if any part of a migration's effect is
 // missing, we report the previous version. That way ApplyMigrations
@@ -371,10 +372,19 @@ func detectBootstrapVersion(ctx context.Context, db *sql.DB) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("check pr_state column: %w", err)
 	}
-	if hasPRState {
-		return 4, nil
+	if !hasPRState {
+		return 3, nil
 	}
-	return 3, nil
+	// 0005 adds a single nullable merge_cleanup_state column on
+	// pipeline_runs. Its presence is the sole artifact check.
+	hasCleanupState, err := columnExists(ctx, db, "pipeline_runs", "merge_cleanup_state")
+	if err != nil {
+		return 0, fmt.Errorf("check merge_cleanup_state column: %w", err)
+	}
+	if hasCleanupState {
+		return 5, nil
+	}
+	return 4, nil
 }
 
 // tableExists reports whether a table is present in the current database.

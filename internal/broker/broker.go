@@ -65,6 +65,18 @@ type TicketFetcher interface {
 	Fetch(ctx context.Context, ticketID string) (TicketContent, error)
 }
 
+// TicketCloser closes a ticket in the backing ticket tracker. The
+// MergeCleanupAgent uses it to close the issue associated with a run
+// after its PR has merged. Implementations must be idempotent: calling
+// Close on an already-closed ticket is a no-op (returns nil), not an
+// error. The concrete implementation for GitHub Issues wraps
+// `gh issue close`; the beads implementation wraps `bd close`. Both
+// wrappers swallow the "already closed" shape and surface only genuine
+// failures (missing CLI, auth error, unknown ticket) as errors.
+type TicketCloser interface {
+	Close(ctx context.Context, ticketID string) error
+}
+
 // StageCommand returns the command and args to run for a given stage and task.
 // The default returns ["echo", "<stage>-<taskID>"] for testing.
 type StageCommand func(stage protocol.Stage, taskID string) (string, []string)

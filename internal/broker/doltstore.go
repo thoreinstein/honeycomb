@@ -41,17 +41,27 @@ func NewDoltStore(db *sql.DB) *DoltStore {
 // path explicitly reads-modifies-writes so the other fields round-trip
 // untouched.
 func (s *DoltStore) Upsert(ctx context.Context, r RunRecord) error {
+	// merge_cleanup_state uses the same COALESCE(VALUES(col), col)
+	// pattern as pr_state: Upsert is the common broker write path,
+	// and most callers (stage transitions, gate decisions, poller
+	// snapshots) carry an empty CleanupState through RunRecord. Without
+	// the COALESCE a non-cleanup Upsert would clobber the agent's
+	// progress marker and force the MergeCleanupAgent to redo phases it
+	// had already completed. SetMergeCleanupState is the dedicated
+	// setter that intends to write the column; Upsert only carries it
+	// forward when the caller has explicitly populated the field.
 	query := `INSERT INTO pipeline_runs (
 	run_id, ticket_id, state, stage, gate_index, retry_count,
 	current_stage_result_id, current_gate_result_id, pr_state,
-	created_at, updated_at
+	merge_cleanup_state, created_at, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	gate_index = VALUES(gate_index), retry_count = VALUES(retry_count),
 	current_stage_result_id = VALUES(current_stage_result_id),
 	current_gate_result_id = VALUES(current_gate_result_id),
 	pr_state = COALESCE(VALUES(pr_state), pr_state),
+	merge_cleanup_state = COALESCE(VALUES(merge_cleanup_state), merge_cleanup_state),
 	updated_at = VALUES(updated_at)`
 
 	createdAt := r.CreatedAt
@@ -73,6 +83,7 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 		r.GateIndex, r.RetryCount,
 		nullString(r.CurrentStageResultID), nullString(r.CurrentGateResultID),
 		prStateJSON,
+		nullString(string(r.MergeCleanupState)),
 		createdAt, updatedAt,
 	)
 	if err != nil {
@@ -81,10 +92,48 @@ ON DUPLICATE KEY UPDATE state = VALUES(state), stage = VALUES(stage),
 	return nil
 }
 
+// SetMergeCleanupState writes just the merge_cleanup_state column for
+// a run. Used by the MergeCleanupAgent to advance its progress marker
+// one phase at a time without a full RunRecord round-trip; the narrow
+// update avoids clobbering fields the poller or broker may have
+// written in between.
+//
+// Returns ErrRunNotFound (via errors.Is) when the run does not exist.
+func (s *DoltStore) SetMergeCleanupState(ctx context.Context, runID string, state CleanupState) error {
+	query := `UPDATE pipeline_runs SET merge_cleanup_state = ?, updated_at = ? WHERE run_id = ?`
+	res, err := s.db.ExecContext(ctx, query, nullString(string(state)), time.Now(), runID)
+	if err != nil {
+		return fmt.Errorf("doltstore set merge_cleanup_state %s: %w", runID, err)
+	}
+	// RowsAffected is best-effort — Dolt's driver implements it, but
+	// an Upsert path that didn't change any bytes still returns 0 here.
+	// Distinguish "missing row" from "no-op write" via a follow-up read
+	// only when rows==0, keeping the happy path to a single round-trip.
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("doltstore set merge_cleanup_state %s: rows affected: %w", runID, err)
+	}
+	if n == 0 {
+		// Could be "no row" or "same value already persisted". A
+		// cheap SELECT tells us which; ErrRunNotFound is the signal
+		// the agent needs to abandon a stale run reference.
+		var exists int
+		row := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
+		if err := row.Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("doltstore set merge_cleanup_state %s: %w", runID, ErrRunNotFound)
+			}
+			return fmt.Errorf("doltstore set merge_cleanup_state %s: verify row: %w", runID, err)
+		}
+	}
+	return nil
+}
+
 // runRecordColumns is the SELECT list used by every read query so the
 // scan order stays in lockstep with scanRunRecord.
 const runRecordColumns = `run_id, ticket_id, state, stage, gate_index, retry_count,
-	current_stage_result_id, current_gate_result_id, pr_state, created_at, updated_at`
+	current_stage_result_id, current_gate_result_id, pr_state, merge_cleanup_state,
+	created_at, updated_at`
 
 // Active returns all runs not in a terminal state (completed, failed, or cancelled),
 // ordered by most recently updated first.
@@ -331,10 +380,10 @@ ORDER BY recorded_at ASC`
 func scanRunRecord(row *sql.Row) (RunRecord, error) {
 	var r RunRecord
 	var state, stage string
-	var stageResultID, gateResultID, prStateRaw sql.NullString
+	var stageResultID, gateResultID, prStateRaw, cleanupStateRaw sql.NullString
 	if err := row.Scan(&r.RunID, &r.TicketID, &state, &stage,
 		&r.GateIndex, &r.RetryCount,
-		&stageResultID, &gateResultID, &prStateRaw,
+		&stageResultID, &gateResultID, &prStateRaw, &cleanupStateRaw,
 		&r.CreatedAt, &r.UpdatedAt); err != nil {
 		return RunRecord{}, err
 	}
@@ -351,6 +400,9 @@ func scanRunRecord(row *sql.Row) (RunRecord, error) {
 		return RunRecord{}, err
 	}
 	r.PRState = prState
+	if cleanupStateRaw.Valid {
+		r.MergeCleanupState = CleanupState(cleanupStateRaw.String)
+	}
 	return r, nil
 }
 
@@ -361,10 +413,10 @@ func scanRunRecords(rows *sql.Rows) ([]RunRecord, error) {
 	for rows.Next() {
 		var r RunRecord
 		var state, stage string
-		var stageResultID, gateResultID, prStateRaw sql.NullString
+		var stageResultID, gateResultID, prStateRaw, cleanupStateRaw sql.NullString
 		if err := rows.Scan(&r.RunID, &r.TicketID, &state, &stage,
 			&r.GateIndex, &r.RetryCount,
-			&stageResultID, &gateResultID, &prStateRaw,
+			&stageResultID, &gateResultID, &prStateRaw, &cleanupStateRaw,
 			&r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
@@ -381,6 +433,9 @@ func scanRunRecords(rows *sql.Rows) ([]RunRecord, error) {
 			return nil, err
 		}
 		r.PRState = prState
+		if cleanupStateRaw.Valid {
+			r.MergeCleanupState = CleanupState(cleanupStateRaw.String)
+		}
 		records = append(records, r)
 	}
 	if err := rows.Err(); err != nil {

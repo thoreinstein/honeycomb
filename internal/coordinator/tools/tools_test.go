@@ -99,6 +99,11 @@ func (m *MockRunStore) RunVerdicts(ctx context.Context, runID string) ([]broker.
 	return args.Get(0).([]broker.Verdict), args.Error(1)
 }
 
+func (m *MockRunStore) SetMergeCleanupState(ctx context.Context, runID string, state broker.CleanupState) error {
+	args := m.Called(ctx, runID, state)
+	return args.Error(0)
+}
+
 // MockNNTPFetcher is a mock implementation of broker.NNTPFetcher.
 type MockNNTPFetcher struct {
 	mock.Mock

@@ -1,0 +1,27 @@
+-- 0005_add_cleanup_state.sql
+-- Adds the `merge_cleanup_state` column to pipeline_runs so the
+-- MergeCleanupAgent (hc-4ni.5) can persist its three-phase progress
+-- (ticket closed → knowledge persisted → worktree reaped) per run.
+--
+-- The column stores a short VARCHAR token mapping one-to-one with
+-- broker.CleanupState constants: empty/NULL = pending, "ticket_closed",
+-- "knowledge_persisted", or "complete". Keeping it as a small string
+-- (rather than a JSON blob or a boolean-per-phase set of columns)
+-- matches the agent's sequential state machine: each run is in
+-- exactly one phase at a time, and string compare is cheap.
+--
+-- Nullability: existing rows keep NULL until the agent first observes
+-- a merged PR for them and advances past pending. A NULL read maps
+-- back to CleanupStatePending via the sql.NullString scan path, so
+-- pre-0005 rows look identical to fresh post-0005 rows that have not
+-- yet seen a merge event.
+--
+-- Idempotency: Dolt 1.84 does not support `ADD COLUMN IF NOT EXISTS`,
+-- so a partial-crash replay of this migration will hit
+-- "Column already exists" on the ALTER. applyMigration tolerates that
+-- narrow error shape for ADD COLUMN statements — see the
+-- isAlreadyAppliedDDL doc-comment in internal/substrate/migrate.go.
+-- detectBootstrapVersion is extended alongside this migration to
+-- recognize a fully-applied 0005 via the merge_cleanup_state column.
+
+ALTER TABLE pipeline_runs ADD COLUMN merge_cleanup_state VARCHAR(32) NULL;

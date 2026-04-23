@@ -189,6 +189,10 @@ func (s *stubRunStore) RunVerdicts(_ context.Context, _ string) ([]broker.Verdic
 	return out, nil
 }
 
+func (s *stubRunStore) SetMergeCleanupState(_ context.Context, _ string, _ broker.CleanupState) error {
+	return nil
+}
+
 // fakeStage builds a StageRecord for detail-view tests. StartedAt uses
 // a deterministic offset so sort-order assertions don't depend on the
 // wall clock.

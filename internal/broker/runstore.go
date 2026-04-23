@@ -17,6 +17,39 @@ var ErrRunNotFound = errors.New("run not found")
 // verdict has been recorded for the given (RunID, Stage, GateIndex).
 var ErrVerdictNotFound = errors.New("verdict not found")
 
+// CleanupState is the persisted progress marker for the
+// MergeCleanupAgent's three-step post-merge cleanup. Each value
+// represents the LAST step that completed successfully, so a restart
+// can resume from the next unfinished step rather than repeating
+// work.
+//
+// The empty string is the zero value and means "cleanup has not
+// started" — it is also what existing rows hold before the 0005
+// migration backfills the column. CleanupStateComplete is the
+// terminal marker; once a run reaches it the agent ignores any
+// further EventPRMerged emissions for that run so a poller re-emit
+// does not redo the work.
+type CleanupState string
+
+const (
+	// CleanupStatePending is the zero value: no cleanup step has
+	// completed yet for this run.
+	CleanupStatePending CleanupState = ""
+	// CleanupStateTicketClosed marks Phase 1 done — the ticket has
+	// been closed via the configured TicketCloser. The agent moves on
+	// to knowledge persistence on the next observation.
+	CleanupStateTicketClosed CleanupState = "ticket_closed"
+	// CleanupStateKnowledgePersisted marks Phase 2 done — the compound
+	// stage's knowledge article has been verified present in (or
+	// copied to) honeycomb.<repo>.knowledge.
+	CleanupStateKnowledgePersisted CleanupState = "knowledge_persisted"
+	// CleanupStateComplete marks Phase 3 done — the worktree and its
+	// branch have been reaped. Terminal: EventRunComplete is emitted
+	// on the transition from KnowledgePersisted to Complete, and the
+	// agent ignores the run from then on.
+	CleanupStateComplete CleanupState = "complete"
+)
+
 // PRState is the persisted snapshot of the last-observed GitHub PR
 // state for a run. The GitHub Poller writes it after every successful
 // poll and reads it back to decide which events to emit on the next
@@ -104,9 +137,15 @@ type RunRecord struct {
 	// doc-comment. Zero-valued until the poller records a PR for the
 	// run's branch. Persisted as JSON in the pipeline_runs.pr_state
 	// column.
-	PRState   PRState
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	PRState PRState
+	// MergeCleanupState tracks the MergeCleanupAgent's progress for
+	// this run. Empty (CleanupStatePending) until the first EventPRMerged
+	// is observed and the agent begins Phase 1. Persisted in the
+	// pipeline_runs.merge_cleanup_state column so a broker restart can
+	// resume cleanup from the next unfinished phase.
+	MergeCleanupState CleanupState
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 // RunFilter narrows a List query. Zero-valued fields are ignored, so the
@@ -205,6 +244,17 @@ type RunStore interface {
 	// gate simply return nil. Errors are wrapped with context so
 	// callers can distinguish "no verdicts" from a store failure.
 	RunVerdicts(ctx context.Context, runID string) ([]Verdict, error)
+
+	// SetMergeCleanupState updates just the merge_cleanup_state column
+	// for a run. Kept as a narrow setter (rather than piggy-backing on
+	// Upsert) because the MergeCleanupAgent runs concurrently with the
+	// broker's stage/gate writes and the PR poller's snapshot writes —
+	// a full Upsert round-trip would require reading every field back
+	// first to avoid clobbering the other agents' in-flight work.
+	// Implementations must be idempotent: writing the same state
+	// twice is not an error, and writing to a missing run returns
+	// an error matching ErrRunNotFound.
+	SetMergeCleanupState(ctx context.Context, runID string, state CleanupState) error
 }
 
 // NoopRunStore discards all writes and returns empty results.
@@ -227,4 +277,7 @@ func (n *NoopRunStore) GateVerdict(context.Context, string, protocol.Stage, int)
 }
 func (n *NoopRunStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
 	return nil, nil
+}
+func (n *NoopRunStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
+	return nil
 }

@@ -731,3 +731,96 @@ func TestDoltStore_UpsertPreservesPRStateOnZeroIncoming(t *testing.T) {
 	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
 		"poller's check dedup set must not be clobbered by stage transitions")
 }
+
+// TestDoltStore_SetMergeCleanupState exercises the narrow cleanup-state
+// setter the MergeCleanupAgent uses to advance its phase marker without
+// re-Upserting the whole record. The test walks the full state machine
+// — pending → ticket_closed → knowledge_persisted → complete — then
+// verifies the ErrRunNotFound path for an unknown run.
+func TestDoltStore_SetMergeCleanupState(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-cleanup", TicketID: "ticket-42",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	// Initial state is pending (the zero value).
+	got, err := store.Get(ctx, "run-cleanup")
+	require.NoError(t, err)
+	assert.Equal(t, broker.CleanupStatePending, got.MergeCleanupState,
+		"fresh run should start with no cleanup progress")
+
+	// Phase 1 complete.
+	require.NoError(t, store.SetMergeCleanupState(ctx, "run-cleanup", broker.CleanupStateTicketClosed))
+	got, err = store.Get(ctx, "run-cleanup")
+	require.NoError(t, err)
+	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState)
+
+	// Phase 2 complete.
+	require.NoError(t, store.SetMergeCleanupState(ctx, "run-cleanup", broker.CleanupStateKnowledgePersisted))
+	got, err = store.Get(ctx, "run-cleanup")
+	require.NoError(t, err)
+	assert.Equal(t, broker.CleanupStateKnowledgePersisted, got.MergeCleanupState)
+
+	// Terminal.
+	require.NoError(t, store.SetMergeCleanupState(ctx, "run-cleanup", broker.CleanupStateComplete))
+	got, err = store.Get(ctx, "run-cleanup")
+	require.NoError(t, err)
+	assert.Equal(t, broker.CleanupStateComplete, got.MergeCleanupState)
+
+	// Writing the same state twice must not error (idempotency).
+	require.NoError(t, store.SetMergeCleanupState(ctx, "run-cleanup", broker.CleanupStateComplete))
+
+	// Missing run surfaces ErrRunNotFound so the agent can abandon
+	// stale references instead of silently no-op'ing.
+	err = store.SetMergeCleanupState(ctx, "run-missing", broker.CleanupStateTicketClosed)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
+		"expected ErrRunNotFound, got %v", err)
+}
+
+// TestDoltStore_UpsertPreservesCleanupStateOnZeroIncoming mirrors the
+// pr_state preservation guarantee for the merge_cleanup_state column.
+// The MergeCleanupAgent advances the marker out-of-band via
+// SetMergeCleanupState; a concurrent Upsert from the broker's event
+// loop (carrying a zero CleanupState) must not clobber the agent's
+// progress — otherwise the agent would redo every phase after a stage
+// transition landed between its writes.
+func TestDoltStore_UpsertPreservesCleanupStateOnZeroIncoming(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-cleanup-preserve", TicketID: "ticket-1",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	// Agent advances to phase 1.
+	require.NoError(t, store.SetMergeCleanupState(ctx, "run-cleanup-preserve", broker.CleanupStateTicketClosed))
+
+	// Broker posts a stage-transition Upsert with a zero CleanupState —
+	// the shape every non-cleanup caller produces.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-cleanup-preserve", TicketID: "ticket-1",
+		State: task.StateGated, Stage: protocol.StageImplement,
+		CreatedAt: now, UpdatedAt: now.Add(time.Second),
+	}))
+
+	got, err := store.Get(ctx, "run-cleanup-preserve")
+	require.NoError(t, err)
+	assert.Equal(t, task.StateGated, got.State, "stage transition must land")
+	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState,
+		"merge_cleanup_state must survive a non-cleanup Upsert that carries a zero CleanupState")
+}

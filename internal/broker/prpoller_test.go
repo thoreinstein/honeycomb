@@ -82,6 +82,9 @@ func (m *memRunStore) GateVerdict(context.Context, string, protocol.Stage, int) 
 func (m *memRunStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
 	return nil, nil
 }
+func (m *memRunStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
+	return nil
+}
 
 // fixedTranslator returns a Translator with a deterministic clock so
 // event timestamps are comparable across test runs.
