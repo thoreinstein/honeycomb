@@ -1023,6 +1023,28 @@ func TestAddReply_InlineThreadedReply(t *testing.T) {
 	assert.Contains(t, argv, "in_reply_to=777")
 }
 
+// TestAddReply_PreservesLeadingWhitespace pins the Copilot nit on the
+// doc/behaviour mismatch: AddReply's doc promises to trim trailing
+// whitespace only, but the implementation used strings.TrimSpace
+// which also stripped leading runs. Markdown treats a four-space
+// indent as a code block, so silently trimming the left side would
+// corrupt a reply the Triager chose to open with one. The body
+// passed to gh must preserve the leading indent verbatim while
+// still dropping the trailing newline the Triager tends to emit.
+func TestAddReply_PreservesLeadingWhitespace(t *testing.T) {
+	runner, calls := captureRunner("")
+	c := NewClient("owner/repo", WithRunner(runner))
+
+	require.NoError(t, c.AddReply(t.Context(), 42, 0, "    indented block\n"))
+
+	require.Len(t, *calls, 1)
+	argv := strings.Join((*calls)[0], " ")
+	assert.Contains(t, argv, "--body     indented block",
+		"leading whitespace (the Markdown code-block indent) must survive the trim")
+	assert.NotContains(t, argv, "indented block\n",
+		"trailing newline must still be dropped so gh doesn't reject the payload")
+}
+
 func TestAddReply_RejectsInvalidInputs(t *testing.T) {
 	c := NewClient("owner/repo", WithRunner(stubRunner("")))
 

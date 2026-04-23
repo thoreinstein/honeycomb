@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Client interacts with GitHub Issues via the gh CLI.
@@ -692,15 +693,19 @@ func parseCreatePROutput(out []byte) (string, int, error) {
 // a top-level PR comment — the common shape for issue-style comments
 // that don't participate in a file-anchored thread.
 //
-// Trims the body's trailing whitespace so gh / the REST API don't
-// reject the payload when the Triager leaves a trailing newline; an
-// empty body (post-trim) is an error because GitHub would reject it
-// server-side and the error message is clearer when raised here.
+// Trims the body's trailing whitespace only so gh / the REST API
+// don't reject the payload when the Triager leaves a trailing
+// newline. Leading whitespace is preserved because Markdown treats a
+// four-space indent as a code block, and trimming the left side
+// would silently corrupt a reviewer's reply when the Triager chose
+// to open with one. An empty body (post-trim) is an error because
+// GitHub would reject it server-side and the error message is
+// clearer when raised here.
 func (c *Client) AddReply(ctx context.Context, number int, inReplyToID int64, body string) error {
 	if number <= 0 {
 		return fmt.Errorf("github add reply: pr number must be positive, got %d", number)
 	}
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimRightFunc(body, unicode.IsSpace)
 	if trimmed == "" {
 		return fmt.Errorf("github add reply: body is empty")
 	}

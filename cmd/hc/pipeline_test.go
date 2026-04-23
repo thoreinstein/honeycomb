@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -309,6 +310,27 @@ func TestPlaceholderCodeFixRunner_FailsClosed(t *testing.T) {
 		"placeholder runner must return an error so SubagentCodeFixer skips the commit+push sequence")
 	assert.Contains(t, err.Error(), "placeholder",
 		"error must identify the failure cause so diagnostics name it clearly")
+}
+
+// TestPlaceholderPromptPreview_TruncatesLongPrompts pins the Copilot
+// nit on the placeholder runner's prompt logging: reviewer-provided
+// text can be long and occasionally carries code snippets operators
+// haven't chosen to publish, so the runner must log a bounded
+// preview rather than the full body. The prefix is preserved
+// verbatim up to the cap; past the cap an ellipsis marks the cut.
+func TestPlaceholderPromptPreview_TruncatesLongPrompts(t *testing.T) {
+	short := "small prompt"
+	assert.Equal(t, short, placeholderPromptPreview(short),
+		"prompts shorter than the cap must be logged verbatim")
+
+	long := strings.Repeat("x", 500)
+	preview := placeholderPromptPreview(long)
+	assert.Len(t, preview, 200+len("…"),
+		"long prompts must be truncated to the cap plus an ellipsis marker")
+	assert.True(t, strings.HasSuffix(preview, "…"),
+		"truncated preview must end with an ellipsis so readers can tell the body was cut")
+	assert.True(t, strings.HasPrefix(preview, strings.Repeat("x", 200)),
+		"first 200 runes must be preserved verbatim")
 }
 
 // TestBuildPRCommentsAgent_BDMissing_Disabled pins the Copilot nit on

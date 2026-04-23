@@ -510,9 +510,25 @@ var (
 func placeholderCodeFixRunner(ctx context.Context, args broker.CodeFixRunnerArgs) error {
 	hclog.FromContext(ctx).WarnContext(ctx,
 		"pr comments agent: code fix requested but subagent runner is a placeholder; apply is disabled",
-		"prompt", args.Prompt, "path", args.CommentPath, "line", args.CommentLine,
+		"prompt_preview", placeholderPromptPreview(args.Prompt),
+		"prompt_length", len(args.Prompt),
+		"path", args.CommentPath, "line", args.CommentLine,
 	)
 	return fmt.Errorf("pr comments agent code-fix runner is a placeholder; refusing to apply changes")
+}
+
+// placeholderPromptPreview returns a short leading slice of the fix
+// prompt for log context. The full prompt is reviewer-provided text
+// that can be long and occasionally contains snippets operators
+// haven't chosen to publish — logging only a preview plus the length
+// keeps the "something arrived here" signal without dumping the body
+// verbatim into structured logs.
+func placeholderPromptPreview(prompt string) string {
+	const maxPreview = 200
+	if len(prompt) <= maxPreview {
+		return prompt
+	}
+	return prompt[:maxPreview] + "…"
 }
 
 // prAutoOpenerGuard is a compile-time assertion that *worktree.Manager
