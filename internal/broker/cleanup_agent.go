@@ -1,0 +1,486 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+// Per-phase timeouts for the MergeCleanupAgent's external work. Each
+// cleanup phase runs on a context detached from the agent's Run ctx
+// (context.WithoutCancel + WithTimeout) so the pipeline's Cleanup —
+// which cancels the Run ctx as soon as the broker's main loop exits —
+// cannot SIGKILL a `bd`, `gh`, NNTP, or `git worktree remove`
+// subprocess mid-call. Same shield rationale as PRAutoOpener's
+// per-op timeouts.
+//
+// Exposed as vars (not consts) so tests can patch them to very small
+// values without waiting real seconds for a timeout to fire. Not part
+// of the public API — intentionally lowercase.
+var (
+	cleanupTicketTimeout    = 30 * time.Second
+	cleanupKnowledgeTimeout = 10 * time.Second
+	cleanupPostTimeout      = 10 * time.Second
+	cleanupWorktreeTimeout  = 60 * time.Second
+)
+
+// WorktreeReaper is the narrow contract the MergeCleanupAgent uses to
+// remove a run's worktree and delete its branch. The real
+// implementation is *worktree.Manager; tests supply a recorder.
+//
+// Remove is expected to be idempotent in the "already gone" sense —
+// calling Remove on a worktree that no longer exists must return the
+// same "not a working tree" / branch-missing error shape the agent
+// normalises in treatAsRemoved. Defining the contract consumer-side
+// keeps the broker package from depending on worktree internals
+// (which already depends on broker via the PRAutoOpener guard).
+type WorktreeReaper interface {
+	Remove(ctx context.Context, branch string) error
+}
+
+// MergeCleanupAgent runs the three-phase post-merge cleanup:
+//
+//  1. Ticket closure via the configured TicketCloser.
+//  2. Knowledge persistence — ensure the compound stage's result
+//     article is durable in honeycomb.<repo>.knowledge.
+//  3. Worktree reap — remove the run's worktree and delete its branch.
+//
+// The agent subscribes to an Observer and fires on every EventPRMerged.
+// Progress is persisted via RunStore.SetMergeCleanupState so a broker
+// restart resumes from the next unfinished phase rather than redoing
+// closed tickets / reposted articles / reaped worktrees. The agent is
+// safe under a re-emitted EventPRMerged (idempotency checkpoint is the
+// stored cleanup state) and under concurrent broker writes (the setter
+// is narrow so it cannot clobber PRState or stage transitions).
+//
+// Each phase is advisory in the operator-observability sense: a
+// failure logs at WARN, leaves the cleanup state on the last completed
+// phase, and lets the next observation retry. The run's pipeline work
+// has already shipped — cleanup running for longer than expected is
+// noise, not a breakage.
+type MergeCleanupAgent struct {
+	observer     *Observer
+	store        RunStore
+	fetcher      NNTPFetcher
+	poster       NNTPPoster
+	ticketCloser TicketCloser
+	worktree     WorktreeReaper
+	emit         func(BrokerEvent)
+	repo         string
+
+	// mu guards inFlight below. Each run is handled sequentially by
+	// the Run loop already; inFlight exists so a re-emitted merge
+	// event while an earlier cleanup is still in progress does not
+	// start a parallel run.
+	mu       sync.Mutex
+	inFlight map[string]bool
+}
+
+// MergeCleanupOption configures a MergeCleanupAgent.
+type MergeCleanupOption func(*MergeCleanupAgent)
+
+// WithMergeCleanupTicketCloser wires a ticket closer for Phase 1. When
+// nil (the default), Phase 1 is skipped — deployments without a ticket
+// tracker (or repos where ticket closure is manual) still progress
+// through phases 2 and 3.
+func WithMergeCleanupTicketCloser(c TicketCloser) MergeCleanupOption {
+	return func(a *MergeCleanupAgent) { a.ticketCloser = c }
+}
+
+// WithMergeCleanupPoster wires an NNTP poster for Phase 2's
+// repost-to-knowledge-newsgroup path. When nil, Phase 2 degrades to
+// verification only — it confirms the compound article is fetchable
+// and carries a KnowledgeType but will not re-post it if missing from
+// the knowledge newsgroup. Most deployments wire the same NNTP client
+// the broker uses for stage assignments.
+func WithMergeCleanupPoster(p NNTPPoster) MergeCleanupOption {
+	return func(a *MergeCleanupAgent) { a.poster = p }
+}
+
+// NewMergeCleanupAgent constructs the agent. observer, store, fetcher,
+// worktree, emit, and repo are required; ticketCloser and poster are
+// optional and wired via Options. Returns a validation error at
+// construction time for any missing required field so the broker can
+// fail fast at wiring rather than observe a nil-panic later.
+func NewMergeCleanupAgent(
+	observer *Observer,
+	store RunStore,
+	fetcher NNTPFetcher,
+	reaper WorktreeReaper,
+	emit func(BrokerEvent),
+	repo string,
+	opts ...MergeCleanupOption,
+) (*MergeCleanupAgent, error) {
+	switch {
+	case observer == nil:
+		return nil, errors.New("mergecleanupagent: observer is required")
+	case store == nil:
+		return nil, errors.New("mergecleanupagent: store is required")
+	case fetcher == nil:
+		return nil, errors.New("mergecleanupagent: fetcher is required")
+	case reaper == nil:
+		return nil, errors.New("mergecleanupagent: worktree reaper is required")
+	case emit == nil:
+		return nil, errors.New("mergecleanupagent: emit callback is required")
+	case strings.TrimSpace(repo) == "":
+		return nil, errors.New("mergecleanupagent: repo is required")
+	}
+
+	a := &MergeCleanupAgent{
+		observer: observer,
+		store:    store,
+		fetcher:  fetcher,
+		worktree: reaper,
+		emit:     emit,
+		repo:     repo,
+		inFlight: make(map[string]bool),
+	}
+	for _, o := range opts {
+		o(a)
+	}
+	return a, nil
+}
+
+// Run consumes observer events until ctx is cancelled or the observer
+// channel closes. Every EventPRMerged is processed synchronously in
+// this goroutine — the three external calls per phase are cheap
+// compared to broker fan-out and serialising avoids racing two
+// merge events for the same run (which should not happen, but the
+// agent must be robust against a poller re-emission).
+//
+// Returns ctx.Err() on cancellation and nil on channel close.
+func (a *MergeCleanupAgent) Run(ctx context.Context) error {
+	logger := hclog.FromContext(ctx)
+	logger.InfoContext(ctx, "merge cleanup agent starting", "repo", a.repo)
+	defer logger.InfoContext(ctx, "merge cleanup agent stopped")
+
+	events := a.observer.Events()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case e, ok := <-events:
+			if !ok {
+				return nil
+			}
+			if !a.shouldHandle(e) {
+				continue
+			}
+			a.handleMerge(ctx, e)
+		}
+	}
+}
+
+// shouldHandle reports whether the event is a PR-merged event for a
+// run we know about. TaskID / TicketID presence matters: a merge
+// event without TaskID would leave us with no record to advance.
+func (a *MergeCleanupAgent) shouldHandle(e BrokerEvent) bool {
+	return e.Type == EventPRMerged && strings.TrimSpace(e.TaskID) != ""
+}
+
+// handleMerge drives the state machine for a single run. The function
+// is idempotent against repeated EventPRMerged observations: the
+// persisted MergeCleanupState is the only fact that determines which
+// phase runs next, and a re-emitted event that finds state=Complete
+// exits without work.
+//
+// Each phase advances the persisted marker on success; a failure logs
+// at WARN and returns without touching the marker so the next
+// observation retries the same phase. This trades strict exactly-once
+// semantics for progress under flaky networks / CLIs — the operator
+// sees retries in the log rather than a wedged run with no
+// diagnostic.
+func (a *MergeCleanupAgent) handleMerge(ctx context.Context, e BrokerEvent) {
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, e.TaskID, hclog.KeyTicketID, e.TicketID)
+
+	// In-flight guard: if a prior invocation for the same run is
+	// still working through its phases, drop this event rather than
+	// stacking a parallel attempt. The next re-emission (or a manual
+	// retrigger) picks up from the persisted state.
+	a.mu.Lock()
+	if a.inFlight[e.TaskID] {
+		a.mu.Unlock()
+		logger.DebugContext(ctx, "merge cleanup agent: already in flight, skipping")
+		return
+	}
+	a.inFlight[e.TaskID] = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.inFlight, e.TaskID)
+		a.mu.Unlock()
+	}()
+
+	record, err := a.store.Get(ctx, e.TaskID)
+	if err != nil {
+		if errors.Is(err, ErrRunNotFound) {
+			logger.DebugContext(ctx, "merge cleanup agent: run not found, skipping")
+			return
+		}
+		logger.WarnContext(ctx, "merge cleanup agent: get run failed", hclog.KeyError, err)
+		return
+	}
+
+	if record.MergeCleanupState == CleanupStateComplete {
+		logger.DebugContext(ctx, "merge cleanup agent: already complete, skipping")
+		return
+	}
+
+	// Phase 1 — ticket closure.
+	if record.MergeCleanupState == CleanupStatePending {
+		if err := a.closeTicket(ctx, record.TicketID); err != nil {
+			logger.WarnContext(ctx, "merge cleanup agent: close ticket failed; will retry",
+				hclog.KeyError, err)
+			return
+		}
+		if err := a.store.SetMergeCleanupState(ctx, e.TaskID, CleanupStateTicketClosed); err != nil {
+			logger.WarnContext(ctx, "merge cleanup agent: persist ticket-closed state failed",
+				hclog.KeyError, err)
+			return
+		}
+		record.MergeCleanupState = CleanupStateTicketClosed
+		logger.InfoContext(ctx, "merge cleanup agent: ticket closed")
+	}
+
+	// Phase 2 — knowledge persistence.
+	if record.MergeCleanupState == CleanupStateTicketClosed {
+		if err := a.persistKnowledge(ctx, e.TaskID); err != nil {
+			logger.WarnContext(ctx, "merge cleanup agent: persist knowledge failed; will retry",
+				hclog.KeyError, err)
+			return
+		}
+		if err := a.store.SetMergeCleanupState(ctx, e.TaskID, CleanupStateKnowledgePersisted); err != nil {
+			logger.WarnContext(ctx, "merge cleanup agent: persist knowledge-persisted state failed",
+				hclog.KeyError, err)
+			return
+		}
+		record.MergeCleanupState = CleanupStateKnowledgePersisted
+		logger.InfoContext(ctx, "merge cleanup agent: knowledge persisted")
+	}
+
+	// Phase 3 — worktree reap.
+	if record.MergeCleanupState == CleanupStateKnowledgePersisted {
+		if err := a.reapWorktree(ctx, e.TaskID); err != nil {
+			logger.WarnContext(ctx, "merge cleanup agent: reap worktree failed; will retry",
+				hclog.KeyError, err)
+			return
+		}
+		if err := a.store.SetMergeCleanupState(ctx, e.TaskID, CleanupStateComplete); err != nil {
+			logger.WarnContext(ctx, "merge cleanup agent: persist complete state failed",
+				hclog.KeyError, err)
+			return
+		}
+		record.MergeCleanupState = CleanupStateComplete
+		logger.InfoContext(ctx, "merge cleanup agent: cleanup complete")
+	}
+
+	// Emit EventRunComplete exactly once per run. The state check
+	// above ensures we got here because this invocation was the one
+	// that flipped state to Complete; a re-emission with state
+	// already Complete returned early above.
+	a.emit(BrokerEvent{
+		Type:      EventRunComplete,
+		TaskID:    e.TaskID,
+		TicketID:  e.TicketID,
+		State:     e.State,
+		Stage:     e.Stage,
+		Timestamp: time.Now(),
+	})
+}
+
+// closeTicket runs the TicketCloser against the run's ticket id. The
+// context is detached from the Run ctx (with a bounded timeout) so a
+// shutdown mid-close cannot SIGKILL the bd / gh child process and
+// leave the ticket half-closed. A nil TicketCloser skips the phase —
+// deployments without a ticket tracker just advance through to
+// Phase 2.
+//
+// Trimming the ticket id before dispatch mirrors the empty-id guard
+// in beads.Client.Close / github.Client.Close: a whitespace-only id
+// is a wiring bug, not something to paper over by treating the phase
+// as complete. Returning an error here surfaces the misconfiguration
+// in the WARN log.
+func (a *MergeCleanupAgent) closeTicket(ctx context.Context, ticketID string) error {
+	if a.ticketCloser == nil {
+		return nil
+	}
+	ticketID = strings.TrimSpace(ticketID)
+	if ticketID == "" {
+		return errors.New("ticket id is empty")
+	}
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTicketTimeout)
+	defer cancel()
+	return a.ticketCloser.Close(callCtx, ticketID)
+}
+
+// persistKnowledge ensures the compound stage's result article is
+// durable in the repo's knowledge newsgroup. The check is:
+//
+//  1. Look up the most recent successful compound stage dispatch via
+//     StageHistory. Runs that rerouted past compound (or that have no
+//     successful compound dispatch yet) produce an empty message-id;
+//     the phase short-circuits on success rather than blocking
+//     cleanup.
+//  2. Fetch the article. An NNTP miss (article expired, fetcher
+//     misconfigured) is logged at DEBUG and skipped — the pipeline's
+//     already shipped.
+//  3. Inspect the article's KnowledgeType and Newsgroups headers. An
+//     empty KnowledgeType means the compound agent did not classify
+//     the output; nothing to persist.
+//  4. If the article already lists the knowledge newsgroup in its
+//     Newsgroups header, we are done. Otherwise, re-post the body
+//     into the knowledge newsgroup (when a poster is wired), using a
+//     fresh Message-ID and threading the original as In-Reply-To.
+//
+// Errors from step (1) or step (4) are returned so the phase retries
+// on the next observation. Errors from step (2) are swallowed — the
+// NNTP substrate is advisory, not the source of record for the
+// compound stage's code changes.
+func (a *MergeCleanupAgent) persistKnowledge(ctx context.Context, runID string) error {
+	records, err := a.store.StageHistory(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("stage history: %w", err)
+	}
+	var msgID string
+	for _, r := range records {
+		if r.Stage != protocol.StageCompound {
+			continue
+		}
+		if r.ExitCode != 0 {
+			continue
+		}
+		if strings.TrimSpace(r.ResultMessageID) == "" {
+			continue
+		}
+		msgID = r.ResultMessageID
+		break
+	}
+	if msgID == "" {
+		// No compound article to persist — advance without work.
+		return nil
+	}
+
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupKnowledgeTimeout)
+	defer cancel()
+	art, err := a.fetcher.Fetch(fetchCtx, msgID)
+	if err != nil {
+		// Advisory: a missing compound article (expired, substrate
+		// moved) should not wedge cleanup. Log at DEBUG and proceed.
+		hclog.FromContext(ctx).DebugContext(ctx,
+			"merge cleanup agent: fetch compound article failed; skipping knowledge persist",
+			"message_id", msgID, hclog.KeyError, err)
+		return nil
+	}
+	if strings.TrimSpace(art.KnowledgeType) == "" {
+		return nil
+	}
+
+	knowledgeNG := protocol.KnowledgeNewsgroup(a.repo)
+	// Article.Newsgroups is a comma-separated list per RFC 3977; a
+	// substring check is fine because valid newsgroup names cannot
+	// appear inside another by accident (dots are separators, so
+	// "honeycomb.foo.knowledge" cannot be a prefix of any valid
+	// fully-qualified group name other than itself or one suffixed
+	// with another segment). For defence-in-depth we also split on
+	// comma to avoid a partial-match false positive if the wire
+	// format ever grows whitespace padding that a literal Contains
+	// would miss.
+	for group := range strings.SplitSeq(art.Newsgroups, ",") {
+		if strings.TrimSpace(group) == knowledgeNG {
+			return nil
+		}
+	}
+
+	if a.poster == nil {
+		// Verification-only mode: we found a knowledge-typed article
+		// not in the knowledge newsgroup but have no way to repost.
+		// Log once at INFO so the operator sees the gap; do NOT fail
+		// the phase (the run already shipped).
+		hclog.FromContext(ctx).InfoContext(ctx,
+			"merge cleanup agent: knowledge article not in knowledge newsgroup and no poster wired; skipping repost",
+			"message_id", msgID, "knowledge_type", art.KnowledgeType)
+		return nil
+	}
+
+	reposted := art
+	reposted.Newsgroups = knowledgeNG
+	reposted.MessageID = protocol.NewMessageID()
+	// Stamp a fresh wall-clock Date header — the original article's
+	// Date belongs to the original post; this copy is a new message
+	// in the knowledge newsgroup with its own arrival time. FormatArticle
+	// requires a non-empty Date so this also satisfies the validation
+	// check there.
+	reposted.Date = time.Now().Format(time.RFC1123Z)
+	// Preserve the threading chain so readers can trace the repost
+	// back to the compound article.
+	reposted.InReplyTo = msgID
+	if strings.TrimSpace(reposted.References) == "" {
+		reposted.References = msgID
+	} else {
+		reposted.References = reposted.References + " " + msgID
+	}
+	formatted, err := protocol.FormatArticle(reposted)
+	if err != nil {
+		return fmt.Errorf("format repost article: %w", err)
+	}
+	postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), cleanupPostTimeout)
+	defer cancelPost()
+	if _, err := a.poster.Post(postCtx, formatted); err != nil {
+		return fmt.Errorf("post repost article: %w", err)
+	}
+	return nil
+}
+
+// reapWorktree removes the run's worktree and deletes its branch. A
+// worktree that's already gone (operator ran `hc worktree gc`
+// manually, or a prior cleanup attempt succeeded at Remove but failed
+// before SetMergeCleanupState landed) is treated as success so the
+// phase doesn't wedge on the happy post-state.
+func (a *MergeCleanupAgent) reapWorktree(ctx context.Context, runID string) error {
+	branch := branchForRun(runID)
+	if branch == "" {
+		// Should not happen — runID is required by shouldHandle — but
+		// guard anyway so a typo upstream surfaces as an error, not a
+		// wildcard `git worktree remove`.
+		return errors.New("empty run id")
+	}
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupWorktreeTimeout)
+	defer cancel()
+	if err := a.worktree.Remove(callCtx, branch); err != nil {
+		if treatAsRemoved(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// treatAsRemoved reports whether a worktree.Manager.Remove error
+// indicates the target is already gone — matching git's stderr for
+// missing worktrees or branches. Narrow substring match so unrelated
+// failures (dirty index, locked worktree, permission denied) still
+// surface as real errors the operator must triage.
+func treatAsRemoved(err error) bool {
+	if err == nil {
+		return false
+	}
+	lowered := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lowered, "is not a working tree"):
+		return true
+	case strings.Contains(lowered, "no such file or directory"):
+		return true
+	case strings.Contains(lowered, "not a git repository"):
+		return true
+	case strings.Contains(lowered, "not found"):
+		// branch-delete "branch 'X' not found" path.
+		return true
+	}
+	return false
+}

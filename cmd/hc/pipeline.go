@@ -268,6 +268,26 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		hclog.FromContext(ctx).InfoContext(ctx, "pr comments agent enabled", "repo", agentDesc)
 	}
 
+	// Wire the MergeCleanupAgent (hc-4ni.5) when the prerequisites are
+	// met. Mirrors the other agents' wiring shape: dedicated observer,
+	// detached ctx so setup-ctx cancellation doesn't kill mid-cleanup
+	// subprocesses, blocking Cleanup that waits for the goroutine to
+	// drain. Ordered last in the cancel sequence so any EventPRMerged
+	// that lands during shutdown still has an agent to consume it.
+	var mergeCleanupCancel context.CancelFunc
+	var mergeCleanupDone chan struct{}
+	if agent, observer, agentDesc := buildMergeCleanupAgent(ctx, cfg, store, fetcher, poster, wtMgr, b.Emit, repo); agent != nil {
+		b = b.WithObserver(observer)
+		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		mergeCleanupCancel = cancel
+		mergeCleanupDone = make(chan struct{})
+		go func() {
+			defer close(mergeCleanupDone)
+			_ = agent.Run(agentCtx)
+		}()
+		hclog.FromContext(ctx).InfoContext(ctx, "merge cleanup agent enabled", "repo", agentDesc)
+	}
+
 	cleanup := func() {
 		// Stop background goroutines cleanly so their "stopped" log
 		// lines fire in order and shutdown stays predictable. Each
@@ -278,7 +298,8 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		// the comments agent is shutting down. Each cancel is
 		// followed by a blocking receive on the goroutine's done
 		// channel so the function returns only after every
-		// auto-opener / comments-agent invocation has finished.
+		// auto-opener / comments-agent / cleanup-agent invocation
+		// has finished.
 		if prAutoCancel != nil {
 			prAutoCancel()
 			<-prAutoDone
@@ -286,6 +307,10 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		if prCommentsCancel != nil {
 			prCommentsCancel()
 			<-prCommentsDone
+		}
+		if mergeCleanupCancel != nil {
+			mergeCleanupCancel()
+			<-mergeCleanupDone
 		}
 	}
 
@@ -464,6 +489,99 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	_ = cfg // reserved: future per-repo max-iterations / labels wiring
 	return agent, observer, ghRepo
 }
+
+// buildMergeCleanupAgent assembles a broker.MergeCleanupAgent plus its
+// companion Observer when the prerequisites are met. Returns
+// (nil, nil, "") when the feature should be disabled — specifically:
+//   - The RunStore is a NoopRunStore: the agent's entire state machine
+//     depends on persisted CleanupState markers, and a restart under
+//     NoopRunStore would redo every phase on every EventPRMerged.
+//   - The NNTPFetcher is nil: Phase 2 cannot verify the compound
+//     article without it, and disabling rather than booting a
+//     partly-capable agent keeps the operator expectations clear.
+//   - The worktree manager is nil: Phase 3 has nothing to reap.
+//
+// The TicketCloser wired in is chosen by ticket-adapter availability:
+//   - When gh can detect a repo, a github.Client closes issues there.
+//   - Otherwise, when the bd binary is on PATH, a beads.Client closes
+//     beads tickets.
+//   - Otherwise the agent runs with ticketCloser==nil and Phase 1 is
+//     a no-op; Phase 2 and Phase 3 still fire.
+//
+// The third return value is a human-readable descriptor for the
+// startup log; callers should not interpret it for anything else.
+func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, poster broker.NNTPPoster, wtMgr *worktree.Manager, emit func(broker.BrokerEvent), repoName string) (*broker.MergeCleanupAgent, *broker.Observer, string) {
+	logger := hclog.FromContext(ctx)
+
+	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
+		logger.InfoContext(ctx, "merge cleanup agent disabled: no RunStore configured")
+		return nil, nil, ""
+	}
+	if fetcher == nil {
+		logger.InfoContext(ctx, "merge cleanup agent disabled: no NNTPFetcher configured")
+		return nil, nil, ""
+	}
+	if wtMgr == nil {
+		logger.InfoContext(ctx, "merge cleanup agent disabled: no worktree manager configured")
+		return nil, nil, ""
+	}
+
+	// Select the ticket closer. gh wins when a GitHub remote is
+	// available because that's the ticket tracker the merged PR is
+	// attached to; bd is the fallback for repos that track work in
+	// beads but still push through GitHub for PRs. A fully disabled
+	// closer is acceptable — the run's code already shipped and
+	// ticket closure is the operator's to drive in that deployment.
+	var closer broker.TicketCloser
+	var closerDesc string
+	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ghRepo, err := github.DetectRepo(detectCtx)
+	cancel()
+	switch {
+	case err == nil:
+		closer = github.NewClient(ghRepo)
+		closerDesc = "github:" + ghRepo
+	case isBdOnPath():
+		closer = beads.NewClient(nil)
+		closerDesc = "beads"
+	default:
+		closerDesc = "none"
+		logger.InfoContext(ctx, "merge cleanup agent: no ticket closer wired; Phase 1 will be a no-op",
+			hclog.KeyError, err)
+	}
+
+	observer := broker.NewObserver(64)
+	opts := []broker.MergeCleanupOption{}
+	if closer != nil {
+		opts = append(opts, broker.WithMergeCleanupTicketCloser(closer))
+	}
+	if poster != nil {
+		opts = append(opts, broker.WithMergeCleanupPoster(poster))
+	}
+	agent, err := broker.NewMergeCleanupAgent(observer, store, fetcher, wtMgr, emit, repoName, opts...)
+	if err != nil {
+		logger.InfoContext(ctx, "merge cleanup agent disabled: construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+	_ = cfg // reserved: future per-repo overrides (e.g., skip-ticket-close for read-only trackers)
+	return agent, observer, closerDesc
+}
+
+// isBdOnPath reports whether the `bd` CLI is resolvable via PATH.
+// Split out as a helper so the build decision in buildMergeCleanupAgent
+// stays readable; shells out via exec.LookPath which is a cheap
+// filesystem check (no process spawn).
+func isBdOnPath() bool {
+	_, err := exec.LookPath("bd")
+	return err == nil
+}
+
+// mergeCleanupAgentWorktreeGuard is a compile-time assertion that
+// *worktree.Manager satisfies the narrow WorktreeReaper contract the
+// MergeCleanupAgent depends on. Catches signature drift at build time
+// so the build breaks here instead of at runtime wiring.
+var _ broker.WorktreeReaper = (*worktree.Manager)(nil)
 
 // beadsTicketCreator adapts a *beads.Client to
 // broker.TicketCreator. The broker package defines its own narrow
