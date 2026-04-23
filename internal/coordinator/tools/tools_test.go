@@ -104,6 +104,11 @@ func (m *MockRunStore) SetMergeCleanupState(ctx context.Context, runID string, s
 	return args.Error(0)
 }
 
+func (m *MockRunStore) SetPRState(ctx context.Context, runID string, number int, state string) error {
+	args := m.Called(ctx, runID, number, state)
+	return args.Error(0)
+}
+
 func (m *MockRunStore) RunsNeedingCleanup(ctx context.Context) ([]broker.RunRecord, error) {
 	args := m.Called(ctx)
 	if v := args.Get(0); v != nil {

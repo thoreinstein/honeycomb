@@ -391,16 +391,25 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 // the run to PRPollerSink's cleanup-cohort filter
 // (prpoller.go: `LastState == merged → skip`), restarting cleanup
 // phases that had already run. Empty state is treated as "no update" —
-// we preserve whatever the store already holds rather than zeroing it.
+// RunStore.SetPRState preserves whatever the store already holds
+// rather than zeroing it.
 //
-// Failure handling: a Get-miss or Upsert error is logged at WARN but
-// does NOT block EventPROpened — the PR is already open on GitHub and
-// the operator should still see the opening event. The warn log
-// surfaces the state-persistence failure so it can be reconciled
-// manually (e.g., by rerunning the compound stage once the store is
-// reachable again). Store writes use context.WithoutCancel so a
-// Cleanup-racing-handler scenario can't truncate the Upsert half of
-// the Get→Upsert sequence.
+// Uses RunStore.SetPRState (narrow setter) rather than a Get→Upsert
+// cycle. The narrow setter only touches the pr_state + updated_at
+// columns, so a concurrent SetMergeCleanupState advance between the
+// opener's read and write cannot be clobbered — see the method doc on
+// RunStore.SetPRState for the full race rationale. Switching to the
+// narrow setter closes the state-clobber race that a prior review
+// flagged: a Get→Upsert would pull MergeCleanupState into memory and
+// write it back verbatim, regressing any in-flight cleanup progress.
+//
+// Failure handling: a SetPRState error is logged at WARN but does NOT
+// block EventPROpened — the PR is already open on GitHub and the
+// operator should still see the opening event. The warn log surfaces
+// the state-persistence failure so it can be reconciled manually
+// (e.g., by rerunning the compound stage once the store is reachable
+// again). Store writes use context.WithoutCancel so a
+// Cleanup-racing-handler scenario can't truncate the UPDATE.
 func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number int, state github.PRState) {
 	logger := hclog.FromContext(ctx).With(
 		hclog.KeyRunID, runID, "pr_number", number, "pr_state", string(state))
@@ -412,26 +421,9 @@ func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number 
 	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
-	record, err := p.store.Get(storeCtx, runID)
-	if err != nil {
+	if err := p.store.SetPRState(storeCtx, runID, number, string(state)); err != nil {
 		logger.WarnContext(ctx,
-			"pr auto-opener: load run for pr state persistence failed; pr opened but state not tracked",
-			hclog.KeyError, err)
-		return
-	}
-	record.PRState.PRNumber = number
-	// Guard: leave LastState untouched if the caller passed an
-	// empty value. An empty string would wipe any state the poller
-	// had already recorded (e.g. a prior observation of "merged"),
-	// which is the exact regression that prior code had on the
-	// existing-PR path where `state` was hard-coded to "open".
-	if state != "" {
-		record.PRState.LastState = string(state)
-	}
-	record.UpdatedAt = time.Now()
-	if err := p.store.Upsert(storeCtx, record); err != nil {
-		logger.WarnContext(ctx,
-			"pr auto-opener: upsert run with pr state failed; pr opened but state not tracked",
+			"pr auto-opener: persist pr state failed; pr opened but state not tracked",
 			hclog.KeyError, err)
 		return
 	}

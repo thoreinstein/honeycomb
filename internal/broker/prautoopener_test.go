@@ -114,7 +114,7 @@ func (f *fakeFetcher) FetchRecentKnowledge(ctx context.Context, _ string, _ int,
 
 // fakeRunStore provides a minimal in-memory RunStore scoped to
 // PRAutoOpener's needs. StageHistory feeds the PR body derivation;
-// Get + Upsert back the persistPRState path that writes a freshly-
+// SetPRState backs the persistPRState path that writes a freshly-
 // minted PR number onto the run's RunRecord so PRPollerSink can see
 // it on the next tick. Other methods fall through to NoopRunStore
 // because the opener does not exercise them.
@@ -124,14 +124,23 @@ type fakeRunStore struct {
 	history map[string][]StageRecord
 	records map[string]RunRecord
 	err     error
-	// getErr / upsertErr let tests force a Get or Upsert failure so
-	// the persistPRState WARN path can be exercised without blocking
+	// setPRStateErr lets tests force a SetPRState failure so the
+	// persistPRState WARN path can be exercised without blocking
 	// EventPROpened emission.
-	getErr    error
-	upsertErr error
-	// upserts captures every Upsert payload in order so tests can
-	// assert on the persisted PRState. Also handy as a call counter.
-	upserts []RunRecord
+	setPRStateErr error
+	// prStateWrites captures every SetPRState invocation in order so
+	// tests can assert on the persisted PR number + state. Also handy
+	// as a call counter.
+	prStateWrites []prStateWrite
+}
+
+// prStateWrite records the arguments of a single SetPRState call so
+// tests can assert on the narrow-setter's payload rather than on a
+// full-record Upsert snapshot.
+type prStateWrite struct {
+	RunID  string
+	Number int
+	State  string
 }
 
 func (f *fakeRunStore) StageHistory(ctx context.Context, runID string) ([]StageRecord, error) {
@@ -146,9 +155,6 @@ func (f *fakeRunStore) StageHistory(ctx context.Context, runID string) ([]StageR
 func (f *fakeRunStore) Get(_ context.Context, runID string) (RunRecord, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.getErr != nil {
-		return RunRecord{}, f.getErr
-	}
 	if f.records == nil {
 		return RunRecord{}, ErrRunNotFound
 	}
@@ -159,17 +165,32 @@ func (f *fakeRunStore) Get(_ context.Context, runID string) (RunRecord, error) {
 	return r, nil
 }
 
-func (f *fakeRunStore) Upsert(_ context.Context, r RunRecord) error {
+// SetPRState mirrors the DoltStore narrow-setter contract for tests:
+// it merges number/state into the record's PRState in place while
+// leaving every other RunRecord field — crucially MergeCleanupState —
+// untouched. Missing runs surface ErrRunNotFound so the persistPRState
+// WARN path stays exercisable.
+func (f *fakeRunStore) SetPRState(_ context.Context, runID string, number int, state string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.upsertErr != nil {
-		return f.upsertErr
+	if f.setPRStateErr != nil {
+		f.prStateWrites = append(f.prStateWrites, prStateWrite{RunID: runID, Number: number, State: state})
+		return f.setPRStateErr
 	}
 	if f.records == nil {
-		f.records = make(map[string]RunRecord)
+		return ErrRunNotFound
 	}
-	f.records[r.RunID] = r
-	f.upserts = append(f.upserts, r)
+	r, ok := f.records[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	r.PRState.PRNumber = number
+	if state != "" {
+		r.PRState.LastState = state
+	}
+	r.UpdatedAt = time.Now()
+	f.records[runID] = r
+	f.prStateWrites = append(f.prStateWrites, prStateWrite{RunID: runID, Number: number, State: state})
 	return nil
 }
 
@@ -362,13 +383,12 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 // transition would never be observed — the exact dead-on-arrival
 // scenario the feature tries to avoid.
 //
-// The test seeds the store with an existing RunRecord so Get succeeds
-// and Upsert can mutate; it then asserts (a) exactly one Upsert ran,
-// (b) the Upsert carried the PR number from CreatePRResult, and
-// (c) the baseline LastState was "open". Fields other than PRState
-// must round-trip unchanged to guard against the opener stomping on
-// CurrentStageResultID / CurrentGateResultID or similar in-flight
-// broker writes.
+// The test seeds the store with an existing RunRecord and asserts
+// (a) exactly one SetPRState ran, (b) it carried the PR number from
+// CreatePRResult, and (c) the baseline LastState was "open". Fields
+// other than PRState must round-trip unchanged — the narrow setter
+// must NOT clobber CurrentStageResultID, CurrentGateResultID, or any
+// other in-flight broker write.
 func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 	opener, observer, store, _, _, _, events := setup(t)
 
@@ -391,17 +411,22 @@ func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Len(t, store.upserts, 1, "exactly one Upsert must run on the success path")
-	got := store.upserts[0]
-	assert.Equal(t, runID, got.RunID)
-	assert.Equal(t, 42, got.PRState.PRNumber,
+	require.Len(t, store.prStateWrites, 1, "exactly one SetPRState must run on the success path")
+	write := store.prStateWrites[0]
+	assert.Equal(t, runID, write.RunID)
+	assert.Equal(t, 42, write.Number,
 		"persisted PRNumber must match CreatePRResult.Number")
-	assert.Equal(t, "open", got.PRState.LastState,
+	assert.Equal(t, "open", write.State,
 		"persisted LastState must be the baseline 'open' so the poller's translator "+
 			"produces no redundant EventPROpened on the next tick")
-	// Other record fields must round-trip unchanged — the Get-then-
-	// Upsert dance prevents the opener from clobbering in-flight
-	// writes from the broker's stage dispatch.
+	// Narrow-setter discipline: the rest of the RunRecord — stage
+	// result-IDs, ticket ID, stage, state — must round-trip unchanged.
+	// The fake applies SetPRState in place without touching anything
+	// else; the assertions below verify that property from the stored
+	// record rather than from the write-log payload.
+	got := store.records[runID]
+	assert.Equal(t, 42, got.PRState.PRNumber)
+	assert.Equal(t, "open", got.PRState.LastState)
 	assert.Equal(t, "hc-persist", got.TicketID)
 	assert.Equal(t, protocol.StageCompound, got.Stage)
 	assert.Equal(t, "<stage@local>", got.CurrentStageResultID)
@@ -442,10 +467,10 @@ func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Len(t, store.upserts, 1,
+	require.Len(t, store.prStateWrites, 1,
 		"re-emitting an existing PR must still persist the PR number on the RunRecord")
-	assert.Equal(t, 77, store.upserts[0].PRState.PRNumber)
-	assert.Equal(t, "open", store.upserts[0].PRState.LastState)
+	assert.Equal(t, 77, store.prStateWrites[0].Number)
+	assert.Equal(t, "open", store.prStateWrites[0].State)
 }
 
 // TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState pins the
@@ -497,11 +522,11 @@ func TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState(t *testing.T) {
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Len(t, store.upserts, 1)
-	got := store.upserts[0]
-	assert.Equal(t, 99, got.PRState.PRNumber,
+	require.Len(t, store.prStateWrites, 1)
+	write := store.prStateWrites[0]
+	assert.Equal(t, 99, write.Number,
 		"PRNumber must still land so PRPollerSink.ActiveRuns includes the run")
-	assert.Equal(t, "merged", got.PRState.LastState,
+	assert.Equal(t, "merged", write.State,
 		"LastState must reflect the snapshot's merged state — "+
 			"overwriting with 'open' would re-admit the run to the "+
 			"cleanup-cohort poll gate and retrigger merge cleanup")
@@ -542,13 +567,80 @@ func TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState(t *testing.T) {
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Len(t, store.upserts, 1)
-	assert.Equal(t, "closed", store.upserts[0].PRState.LastState,
+	require.Len(t, store.prStateWrites, 1)
+	assert.Equal(t, "closed", store.prStateWrites[0].State,
 		"closed-without-merge is a terminal state; must not be downgraded to 'open'")
 }
 
+// TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState pins the
+// state-clobber race the prior review flagged: persistPRState used to
+// do a Get→Upsert on the full RunRecord, so a MergeCleanupState value
+// already written to the row was pulled into memory at Get time and
+// then written back verbatim at Upsert time. If the MergeCleanupAgent
+// advanced the column between those two calls, its progress would be
+// regressed — phase 1 (ticket_closed) would reappear after the agent
+// had moved on to phase 2 (knowledge_persisted), causing the agent to
+// redo completed cleanup work.
+//
+// The fix is the narrow setter: SetPRState only UPDATEs the pr_state
+// and updated_at columns, never reads merge_cleanup_state, and never
+// writes merge_cleanup_state. The test verifies the fake applies that
+// discipline and — by extension — the prod DoltStore SetPRState
+// signature honours the same contract: we seed a non-zero
+// MergeCleanupState alongside a zero PRState, run the opener's
+// persist path, and assert the pre-seeded cleanup state survives
+// untouched.
+//
+// This is the exact scenario the correctness review called out —
+// without the narrow setter, the opener would stomp on an in-flight
+// MergeCleanupAgent advance and retrigger finished cleanup phases.
+func TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState(t *testing.T) {
+	opener, observer, store, _, _, _, events := setup(t)
+
+	const runID = "run-cleanup-preserve"
+	// Seed the record with a cleanup-agent write that landed first.
+	// Phase 1 (ticket_closed) is the most common real-world scenario:
+	// the agent finished closing the ticket and wrote the marker, then
+	// the PRAutoOpener sees the compound-completed event for a run that
+	// had already progressed into cleanup (e.g. the compound stage
+	// re-emitted after a broker restart).
+	store.records[runID] = RunRecord{
+		RunID:             runID,
+		TicketID:          "hc-cleanup-preserve",
+		State:             task.StateCompleted,
+		Stage:             protocol.StageCompound,
+		MergeCleanupState: CleanupStateTicketClosed,
+	}
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent(runID, "hc-cleanup-preserve")
+	e := waitForEvent(t, events)
+	require.Equal(t, EventPROpened, e.Type)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.prStateWrites, 1, "SetPRState must run exactly once on the success path")
+	got := store.records[runID]
+	assert.Equal(t, 42, got.PRState.PRNumber, "PRNumber must land")
+	assert.Equal(t, "open", got.PRState.LastState, "LastState must land as 'open'")
+	// The load-bearing assertion: MergeCleanupState must NOT be
+	// regressed. The narrow setter doesn't touch the column, so the
+	// seeded CleanupStateTicketClosed survives the opener's write. A
+	// Get-then-Upsert implementation would pull the "ticket_closed"
+	// value into memory at Get time and write it back at Upsert time;
+	// in a real run a concurrent SetMergeCleanupState advancing to
+	// "knowledge_persisted" would then be clobbered by that stale
+	// write. This test pins the property that makes the clobber
+	// impossible: the setter simply does not write the column.
+	assert.Equal(t, CleanupStateTicketClosed, got.MergeCleanupState,
+		"persistPRState must not touch MergeCleanupState — doing so "+
+			"would clobber any concurrent MergeCleanupAgent advance")
+}
+
 // TestPRAutoOpener_PersistFailureStillEmitsSuccess pins the documented
-// Risk from the plan: if Upsert fails, the PR is already open on
+// Risk from the plan: if SetPRState fails, the PR is already open on
 // GitHub so we MUST still fire EventPROpened; the operator sees a
 // WARN log about the state-persistence failure and can reconcile
 // manually. The inverse (swallowing the success event because the
@@ -556,7 +648,7 @@ func TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState(t *testing.T) {
 // forever for a PR that is actually open.
 func TestPRAutoOpener_PersistFailureStillEmitsSuccess(t *testing.T) {
 	opener, observer, store, _, _, _, events := setup(t)
-	store.upsertErr = errors.New("dolt transient write conflict")
+	store.setPRStateErr = errors.New("dolt transient write conflict")
 	store.records["run-store-fail"] = RunRecord{RunID: "run-store-fail"}
 
 	_, cancel := runOpener(t, opener)
@@ -566,7 +658,7 @@ func TestPRAutoOpener_PersistFailureStillEmitsSuccess(t *testing.T) {
 
 	e := waitForEvent(t, events)
 	assert.Equal(t, EventPROpened, e.Type,
-		"store Upsert failure must not block EventPROpened — the PR is already open on GitHub")
+		"store SetPRState failure must not block EventPROpened — the PR is already open on GitHub")
 	assert.Equal(t, 42, e.PRNumber)
 }
 

@@ -824,3 +824,110 @@ func TestDoltStore_UpsertPreservesCleanupStateOnZeroIncoming(t *testing.T) {
 	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState,
 		"merge_cleanup_state must survive a non-cleanup Upsert that carries a zero CleanupState")
 }
+
+// TestDoltStore_SetPRState walks the narrow PR-state setter through a
+// realistic sequence and pins each property the new contract makes
+// load-bearing:
+//
+//  1. Writing sets the pr_state columns verbatim on a row that had a
+//     zero PRState.
+//  2. A second SetPRState merges number/state into the existing blob,
+//     preserving the poller-owned dedup slices (SeenCommentIDs,
+//     SeenReviewIDs, CompletedCheckNames) that a prior poller tick had
+//     already persisted.
+//  3. An empty `state` string is a "do not touch LastState" signal —
+//     so a caller that only wants to set PRNumber cannot accidentally
+//     erase a previously-observed lifecycle state.
+//  4. A missing run surfaces ErrRunNotFound so callers can abandon
+//     stale references instead of silently no-op'ing.
+//  5. The load-bearing concurrency property: SetPRState does NOT read
+//     or write merge_cleanup_state, so a prior SetMergeCleanupState
+//     advance survives the PR-state write. This is the exact clobber
+//     the prior correctness review flagged on the Get→Upsert
+//     implementation.
+func TestDoltStore_SetPRState(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-set-pr", TicketID: "ticket-1",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	// First write: zero baseline → populated.
+	require.NoError(t, store.SetPRState(ctx, "run-set-pr", 42, "open"))
+	got, err := store.Get(ctx, "run-set-pr")
+	require.NoError(t, err)
+	assert.Equal(t, 42, got.PRState.PRNumber)
+	assert.Equal(t, "open", got.PRState.LastState)
+
+	// Seed poller-owned fields via the broker's Upsert path so the next
+	// SetPRState has something to preserve. Upsert's COALESCE keeps the
+	// merge_cleanup_state alone; we haven't set one yet so it remains
+	// pending.
+	pollerSnapshot := broker.PRState{
+		PRNumber:            42,
+		LastState:           "open",
+		LastObservedUpdAt:   now,
+		SeenCommentIDs:      []int64{1, 2, 3},
+		SeenReviewIDs:       []int64{100},
+		CompletedCheckNames: []string{"ci"},
+	}
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-set-pr", TicketID: "ticket-1",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		PRState:   pollerSnapshot,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	// Now advance the cleanup state out-of-band — the same shape the
+	// MergeCleanupAgent would use in production. The PR-state writer
+	// must not clobber this when it next fires.
+	require.NoError(t, store.SetMergeCleanupState(
+		ctx, "run-set-pr", broker.CleanupStateTicketClosed))
+
+	// SetPRState re-writes PRNumber + LastState to simulate an opener
+	// re-discovering the PR. The implementation must (a) preserve the
+	// poller-owned dedup slices and (b) NOT touch merge_cleanup_state.
+	require.NoError(t, store.SetPRState(ctx, "run-set-pr", 42, "merged"))
+	got, err = store.Get(ctx, "run-set-pr")
+	require.NoError(t, err)
+	assert.Equal(t, 42, got.PRState.PRNumber)
+	assert.Equal(t, "merged", got.PRState.LastState,
+		"LastState must advance to the fresh value")
+	assert.Equal(t, []int64{1, 2, 3}, got.PRState.SeenCommentIDs,
+		"poller-owned SeenCommentIDs must survive the narrow SetPRState write")
+	assert.Equal(t, []int64{100}, got.PRState.SeenReviewIDs,
+		"poller-owned SeenReviewIDs must survive the narrow SetPRState write")
+	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
+		"poller-owned CompletedCheckNames must survive the narrow SetPRState write")
+	// The load-bearing assertion: merge_cleanup_state is untouched.
+	// A Get→Upsert implementation would have pulled "ticket_closed"
+	// into memory at Get time and written it back verbatim at Upsert
+	// time; in a real run a concurrent SetMergeCleanupState advancing
+	// to "knowledge_persisted" in between would be clobbered. The
+	// narrow setter simply never names the column, so no clobber is
+	// possible regardless of interleaving.
+	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState,
+		"merge_cleanup_state must survive SetPRState verbatim — "+
+			"the setter must not read or write this column")
+
+	// Empty state string: do not touch LastState.
+	require.NoError(t, store.SetPRState(ctx, "run-set-pr", 77, ""))
+	got, err = store.Get(ctx, "run-set-pr")
+	require.NoError(t, err)
+	assert.Equal(t, 77, got.PRState.PRNumber)
+	assert.Equal(t, "merged", got.PRState.LastState,
+		"empty state string must leave LastState untouched")
+
+	// Missing run → ErrRunNotFound.
+	err = store.SetPRState(ctx, "run-missing", 1, "open")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
+		"expected ErrRunNotFound, got %v", err)
+}

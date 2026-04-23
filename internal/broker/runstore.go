@@ -256,6 +256,32 @@ type RunStore interface {
 	// an error matching ErrRunNotFound.
 	SetMergeCleanupState(ctx context.Context, runID string, state CleanupState) error
 
+	// SetPRState updates just the PRNumber and LastState fields within
+	// the pr_state JSON blob for a run. Kept as a narrow setter for the
+	// same reason as SetMergeCleanupState: the PRAutoOpener's one-shot
+	// write at PR-creation time races both the MergeCleanupAgent's
+	// progress advances and the PRPoller's per-tick snapshot writes.
+	// A full Get→Upsert round-trip would read back merge_cleanup_state
+	// and then write it back verbatim, regressing any in-flight cleanup
+	// progress the agent advanced between our read and our write.
+	// Writing only the pr_state + updated_at columns means we never
+	// even read merge_cleanup_state, so no staleness can leak into it.
+	//
+	// Other PRState fields owned by the poller (SeenCommentIDs,
+	// SeenReviewIDs, CompletedCheckNames, CommentIterations,
+	// LastObservedUpdAt) are preserved: implementations read the
+	// existing JSON blob, merge number/state in, and write the result
+	// back. An empty `state` string means "leave LastState untouched" —
+	// this lets the auto-opener's re-discovery branch pass through a
+	// zero value without downgrading an already-recorded LastState.
+	// Writing to a missing run returns an error matching ErrRunNotFound
+	// so callers can distinguish a pruned run from a store failure.
+	//
+	// Implementations must NOT touch merge_cleanup_state, state, stage,
+	// retry_count, or the gate/result-id columns on the way through —
+	// those are owned by the event loop and broker's Upsert path.
+	SetPRState(ctx context.Context, runID string, number int, state string) error
+
 	// RunsNeedingCleanup returns every run whose MergeCleanupState is
 	// not CleanupStateComplete. The MergeCleanupAgent's retry loop uses
 	// this to rediscover runs stuck in a partial cleanup phase after a
@@ -296,6 +322,9 @@ func (n *NoopRunStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
 	return nil, nil
 }
 func (n *NoopRunStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
+	return nil
+}
+func (n *NoopRunStore) SetPRState(context.Context, string, int, string) error {
 	return nil
 }
 func (n *NoopRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {

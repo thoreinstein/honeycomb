@@ -129,6 +129,92 @@ func (s *DoltStore) SetMergeCleanupState(ctx context.Context, runID string, stat
 	return nil
 }
 
+// SetPRState writes just the pr_state column for a run, merging the
+// fresh PRNumber and LastState into whatever JSON blob is already
+// persisted. Kept as a narrow setter (like SetMergeCleanupState) so
+// the PRAutoOpener's one-shot write at PR-creation time cannot race
+// a concurrent SetMergeCleanupState advance: the UPDATE SET clause
+// only names pr_state and updated_at, so merge_cleanup_state is never
+// read or written by this path. Previously persistPRState did a
+// Get→Upsert through RunRecord, which carried a possibly-stale
+// MergeCleanupState back through Upsert's ON DUPLICATE KEY UPDATE
+// clause; the COALESCE guard in Upsert only fires for NULL incoming
+// values, so a non-empty in-memory CleanupState would regress the DB
+// value if the agent had advanced in between.
+//
+// The other pr_state fields — SeenCommentIDs, SeenReviewIDs,
+// CompletedCheckNames, CommentIterations, LastObservedUpdAt — are
+// preserved: the implementation reads the existing JSON blob inside
+// the transaction, merges number/state, and writes back. An empty
+// state string means "leave LastState untouched" so the caller can
+// pass a zero value through the re-discovery branch without
+// downgrading an already-recorded LastState.
+//
+// Returns ErrRunNotFound (via errors.Is) when no row exists.
+func (s *DoltStore) SetPRState(ctx context.Context, runID string, number int, state string) error {
+	// A transaction gives us a consistent read for the SELECT →
+	// UPDATE pair: the SELECT establishes the baseline the UPDATE
+	// merges into, and the transaction prevents a concurrent poller
+	// write from racing in between (which would otherwise land a
+	// partial merge where the poller's new SeenCommentIDs would
+	// be lost when we write back our read-back blob).
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("doltstore set pr_state %s: begin tx: %w", runID, err)
+	}
+	// Rollback is a no-op after a successful Commit — it returns
+	// sql.ErrTxDone which we deliberately discard so the happy path
+	// stays lint-clean. The `_ =` form documents the intent without
+	// needing a //nolint directive.
+	defer func() { _ = tx.Rollback() }()
+
+	var prStateRaw sql.NullString
+	row := tx.QueryRowContext(ctx,
+		`SELECT pr_state FROM pipeline_runs WHERE run_id = ?`, runID)
+	if err := row.Scan(&prStateRaw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("doltstore set pr_state %s: %w", runID, ErrRunNotFound)
+		}
+		return fmt.Errorf("doltstore set pr_state %s: select: %w", runID, err)
+	}
+
+	var current PRState
+	if prStateRaw.Valid && prStateRaw.String != "" {
+		if err := json.Unmarshal([]byte(prStateRaw.String), &current); err != nil {
+			return fmt.Errorf("doltstore set pr_state %s: decode: %w", runID, err)
+		}
+	}
+	current.PRNumber = number
+	// Empty-state guard: leaves the persisted LastState untouched when
+	// the caller passes "". The PRAutoOpener's existing-PR branch never
+	// passes empty today, but keeping the guard here mirrors the
+	// persistPRState contract and makes the setter safe for future
+	// callers that only want to set PRNumber.
+	if state != "" {
+		current.LastState = state
+	}
+
+	encoded, err := marshalPRState(current)
+	if err != nil {
+		return fmt.Errorf("doltstore set pr_state %s: encode: %w", runID, err)
+	}
+
+	// Narrow UPDATE: only pr_state + updated_at are written. Nothing
+	// else — merge_cleanup_state, state, stage, retry_count, the
+	// result-id columns — is touched, so a concurrent setter on any
+	// of those columns cannot be clobbered by our write.
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE pipeline_runs SET pr_state = ?, updated_at = ? WHERE run_id = ?`,
+		encoded, time.Now(), runID); err != nil {
+		return fmt.Errorf("doltstore set pr_state %s: update: %w", runID, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("doltstore set pr_state %s: commit: %w", runID, err)
+	}
+	return nil
+}
+
 // RunsNeedingCleanup returns runs whose merge_cleanup_state is not
 // terminal (NULL/empty, "ticket_closed", or "knowledge_persisted").
 // The MergeCleanupAgent's retry loop calls this periodically so runs

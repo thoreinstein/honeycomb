@@ -193,6 +193,10 @@ func (s *stubRunStore) SetMergeCleanupState(_ context.Context, _ string, _ broke
 	return nil
 }
 
+func (s *stubRunStore) SetPRState(_ context.Context, _ string, _ int, _ string) error {
+	return nil
+}
+
 func (s *stubRunStore) RunsNeedingCleanup(_ context.Context) ([]broker.RunRecord, error) {
 	return nil, nil
 }

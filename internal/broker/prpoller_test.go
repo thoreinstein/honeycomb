@@ -86,6 +86,20 @@ func (m *memRunStore) SetMergeCleanupState(context.Context, string, CleanupState
 	return nil
 }
 
+func (m *memRunStore) SetPRState(_ context.Context, id string, number int, state string) error {
+	r, ok := m.records[id]
+	if !ok {
+		return ErrRunNotFound
+	}
+	r.PRState.PRNumber = number
+	if state != "" {
+		r.PRState.LastState = state
+	}
+	r.UpdatedAt = time.Now()
+	m.records[id] = r
+	return nil
+}
+
 func (m *memRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
 	out := make([]RunRecord, 0, len(m.records))
 	for _, r := range m.records {
