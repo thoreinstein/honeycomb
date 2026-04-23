@@ -45,6 +45,22 @@ var (
 	cleanupHandleTimeout = 5 * time.Minute
 )
 
+// defaultCleanupRetryInterval is the cadence at which the agent
+// rescans for runs stuck in a partial cleanup phase. The Translator
+// only emits EventPRMerged on the one-time OPEN -> MERGED arc, so
+// once the poller has persisted the merged state, no further event
+// source exists to re-drive cleanup after a transient external
+// failure (bd/gh offline, NNTP hiccup, locked worktree). The ticker
+// plugs that gap: every N it reads RunsNeedingCleanup from the store
+// and synthesises an EventPRMerged for each stuck run.
+//
+// A minute is slow enough to not hammer the store under steady-state
+// load (most ticks find nothing to do) and fast enough that an
+// operator who fixes the underlying flakiness doesn't wait long for
+// the run to make progress. Exposed as a var so tests can patch it to
+// milliseconds without waiting real seconds.
+var defaultCleanupRetryInterval = 60 * time.Second
+
 // WorktreeReaper is the narrow contract the MergeCleanupAgent uses to
 // remove a run's worktree and delete its branch. The real
 // implementation is *worktree.Manager; tests supply a recorder.
@@ -89,6 +105,13 @@ type MergeCleanupAgent struct {
 	emit         func(BrokerEvent)
 	repo         string
 
+	// retryInterval controls how often Run re-scans for runs stuck
+	// in a partial cleanup phase. Zero disables the retry ticker —
+	// handy in tests that want to drive the agent solely via observer
+	// events, or in deployments where the operator prefers an
+	// external cron. Defaults to defaultCleanupRetryInterval.
+	retryInterval time.Duration
+
 	// mu guards inFlight below. Each run is handled sequentially by
 	// the Run loop already; inFlight exists so a re-emitted merge
 	// event while an earlier cleanup is still in progress does not
@@ -116,6 +139,15 @@ func WithMergeCleanupTicketCloser(c TicketCloser) MergeCleanupOption {
 // the broker uses for stage assignments.
 func WithMergeCleanupPoster(p NNTPPoster) MergeCleanupOption {
 	return func(a *MergeCleanupAgent) { a.poster = p }
+}
+
+// WithMergeCleanupRetryInterval overrides the retry-ticker cadence.
+// Zero disables the ticker entirely (handy in unit tests that drive
+// the agent via synthetic events); a positive value is the period
+// between rescans of RunStore.RunsNeedingCleanup. Production callers
+// leave it at the default (defaultCleanupRetryInterval = 60s).
+func WithMergeCleanupRetryInterval(d time.Duration) MergeCleanupOption {
+	return func(a *MergeCleanupAgent) { a.retryInterval = d }
 }
 
 // NewMergeCleanupAgent constructs the agent. observer, store, fetcher,
@@ -148,13 +180,14 @@ func NewMergeCleanupAgent(
 	}
 
 	a := &MergeCleanupAgent{
-		observer: observer,
-		store:    store,
-		fetcher:  fetcher,
-		worktree: reaper,
-		emit:     emit,
-		repo:     repo,
-		inFlight: make(map[string]bool),
+		observer:      observer,
+		store:         store,
+		fetcher:       fetcher,
+		worktree:      reaper,
+		emit:          emit,
+		repo:          repo,
+		retryInterval: defaultCleanupRetryInterval,
+		inFlight:      make(map[string]bool),
 	}
 	for _, o := range opts {
 		o(a)
@@ -169,13 +202,35 @@ func NewMergeCleanupAgent(
 // merge events for the same run (which should not happen, but the
 // agent must be robust against a poller re-emission).
 //
+// A retry ticker runs alongside the event loop, rescanning the store
+// for runs stuck in a partial cleanup phase. The Translator only
+// emits EventPRMerged on the one-time OPEN -> MERGED arc, so once
+// the poller has persisted that snapshot no further observer event
+// will fire for the run — even if a downstream phase failed
+// transiently. The ticker plugs that gap by synthesising a merge
+// event from the persisted RunRecord and re-driving handleMerge; the
+// in-flight guard prevents overlap with an observer-driven
+// invocation for the same run. Setting retryInterval to zero
+// (WithMergeCleanupRetryInterval(0)) disables the ticker entirely.
+//
 // Returns ctx.Err() on cancellation and nil on channel close.
 func (a *MergeCleanupAgent) Run(ctx context.Context) error {
 	logger := hclog.FromContext(ctx)
-	logger.InfoContext(ctx, "merge cleanup agent starting", "repo", a.repo)
+	logger.InfoContext(ctx, "merge cleanup agent starting", "repo", a.repo,
+		"retry_interval", a.retryInterval)
 	defer logger.InfoContext(ctx, "merge cleanup agent stopped")
 
 	events := a.observer.Events()
+
+	// A nil channel never fires in a select, so a zero retryInterval
+	// cleanly disables the ticker branch without a second case-guard.
+	var tickC <-chan time.Time
+	if a.retryInterval > 0 {
+		ticker := time.NewTicker(a.retryInterval)
+		defer ticker.Stop()
+		tickC = ticker.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -188,8 +243,76 @@ func (a *MergeCleanupAgent) Run(ctx context.Context) error {
 				continue
 			}
 			a.handleMerge(ctx, e)
+		case <-tickC:
+			a.reprocessStuck(ctx)
 		}
 	}
+}
+
+// reprocessStuck lists every run whose merge_cleanup_state is not
+// CleanupStateComplete, filters down to the subset whose persisted PR
+// is MERGED (the only ones the cleanup contract applies to), and
+// re-drives handleMerge for each. This is the retry path the review
+// called out as missing: without it, a transient failure at any
+// phase would leave the run pinned at that phase forever because the
+// Translator never re-emits EventPRMerged for a PR that is already
+// merged.
+//
+// Errors from the store are logged at WARN and swallowed — the next
+// tick retries, and a Dolt blip should not tear down the agent's
+// event loop. Runs that have never seen a PR (PRState.IsZero()) are
+// skipped because there is no merge contract to honour yet; the
+// poller cohort will promote them once a PR is observed.
+func (a *MergeCleanupAgent) reprocessStuck(ctx context.Context) {
+	logger := hclog.FromContext(ctx)
+	records, err := a.store.RunsNeedingCleanup(ctx)
+	if err != nil {
+		logger.WarnContext(ctx, "merge cleanup agent: list stuck runs failed; will retry",
+			hclog.KeyError, err)
+		return
+	}
+	for _, r := range records {
+		if strings.TrimSpace(r.RunID) == "" {
+			// Defensive: the store should never emit empty RunIDs,
+			// but a corrupt row must not crash the tick.
+			continue
+		}
+		if r.MergeCleanupState == CleanupStateComplete {
+			continue
+		}
+		// Only runs whose PR has actually merged are within the
+		// cleanup contract — skip runs whose PR is still open or
+		// was never observed. Using a dedicated constant (the
+		// github package's PRStateMerged) keeps the comparison in
+		// lockstep with what the translator persists; we store the
+		// string form in PRState.LastState so a direct string
+		// compare is sufficient.
+		if !isPersistedPRMerged(r.PRState) {
+			continue
+		}
+		logger.DebugContext(ctx, "merge cleanup agent: re-driving stuck cleanup",
+			hclog.KeyRunID, r.RunID, hclog.KeyTicketID, r.TicketID,
+			"cleanup_state", string(r.MergeCleanupState))
+		a.handleMerge(ctx, BrokerEvent{
+			Type:      EventPRMerged,
+			TaskID:    r.RunID,
+			TicketID:  r.TicketID,
+			State:     r.State,
+			Stage:     r.Stage,
+			PRNumber:  r.PRState.PRNumber,
+			Timestamp: time.Now(),
+		})
+	}
+}
+
+// isPersistedPRMerged reports whether the run's persisted PR state
+// captures the MERGED terminal status. Kept as a package-level helper
+// so both the retry loop and any future cleanup-trigger can agree on
+// the comparison semantics. The on-disk encoding stores the gh state
+// string verbatim (see translator.go fromPollerState), so a direct
+// compare is authoritative — the github package owns the enum.
+func isPersistedPRMerged(p PRState) bool {
+	return p.LastState == "merged"
 }
 
 // shouldHandle reports whether the event is a PR-merged event for a

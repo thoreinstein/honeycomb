@@ -14,6 +14,7 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/ticket/github"
 )
 
 // cleanupAgentRunStore is an in-memory RunStore tailored to the
@@ -92,6 +93,22 @@ func (s *cleanupAgentRunStore) setHistory(runID string, recs []StageRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.history[runID] = recs
+}
+
+// RunsNeedingCleanup returns every record whose MergeCleanupState is
+// not Complete. The in-memory retry tests rely on this to surface
+// stuck runs without reaching a real Dolt store.
+func (s *cleanupAgentRunStore) RunsNeedingCleanup(_ context.Context) ([]RunRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]RunRecord, 0, len(s.records))
+	for _, r := range s.records {
+		if r.MergeCleanupState == CleanupStateComplete {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 // cleanupAgentFetcher is a narrow NNTPFetcher that returns a
@@ -783,6 +800,420 @@ func TestMergeCleanupAgent_ShutdownMidCleanup_PersistsStateAfterCancel(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, CleanupStateComplete, record.MergeCleanupState,
 		"state must reach Complete so the next startup does not retry a mutated phase")
+}
+
+// integrationRunStore is the subset of RunStore the end-to-end
+// integration tests exercise: a RunRecord map with read/upsert, plus
+// the compound StageHistory the agent's Phase 2 walks. Enough methods
+// to back a real PRPollerSink + Translator + MergeCleanupAgent
+// pipeline end-to-end without touching Dolt.
+type integrationRunStore struct {
+	NoopRunStore
+	mu      sync.Mutex
+	records map[string]RunRecord
+	history map[string][]StageRecord
+}
+
+func newIntegrationRunStore() *integrationRunStore {
+	return &integrationRunStore{
+		records: make(map[string]RunRecord),
+		history: make(map[string][]StageRecord),
+	}
+}
+
+func (s *integrationRunStore) Upsert(_ context.Context, r RunRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Mirror the DoltStore's COALESCE behaviour for pr_state /
+	// merge_cleanup_state so a poller-driven Upsert doesn't clobber
+	// the agent's progress marker. The real Dolt path handles this
+	// via ON DUPLICATE KEY UPDATE COALESCE; the in-memory store must
+	// match or tests would diverge from production.
+	if existing, ok := s.records[r.RunID]; ok {
+		if r.PRState.IsZero() {
+			r.PRState = existing.PRState
+		}
+		if r.MergeCleanupState == CleanupStatePending {
+			r.MergeCleanupState = existing.MergeCleanupState
+		}
+	}
+	s.records[r.RunID] = r
+	return nil
+}
+
+func (s *integrationRunStore) Active(_ context.Context) ([]RunRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]RunRecord, 0, len(s.records))
+	for _, r := range s.records {
+		if !isTerminalState(r.State) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *integrationRunStore) Get(_ context.Context, runID string) (RunRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.records[runID]
+	if !ok {
+		return RunRecord{}, ErrRunNotFound
+	}
+	return r, nil
+}
+
+func (s *integrationRunStore) SetMergeCleanupState(_ context.Context, runID string, state CleanupState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.records[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	r.MergeCleanupState = state
+	s.records[runID] = r
+	return nil
+}
+
+func (s *integrationRunStore) StageHistory(_ context.Context, runID string) ([]StageRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.history[runID], nil
+}
+
+func (s *integrationRunStore) RunsNeedingCleanup(_ context.Context) ([]RunRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]RunRecord, 0, len(s.records))
+	for _, r := range s.records {
+		if r.MergeCleanupState == CleanupStateComplete {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *integrationRunStore) setRecord(r RunRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records[r.RunID] = r
+}
+
+func (s *integrationRunStore) setHistory(runID string, recs []StageRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.history[runID] = recs
+}
+
+// integrationPRClient is a minimal github.PRClient that scripts a
+// branch-to-snapshot response. The end-to-end integration tests use
+// it to drive a real github.Poller against the real PRPollerSink
+// without touching gh or the network.
+type integrationPRClient struct {
+	mu        sync.Mutex
+	byBranch  map[string]github.PRSnapshot
+	byNumber  map[int]github.PRSnapshot
+	listCalls int
+	viewCalls int
+}
+
+func (c *integrationPRClient) setSnapshot(branch string, snap github.PRSnapshot) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byBranch == nil {
+		c.byBranch = make(map[string]github.PRSnapshot)
+	}
+	if c.byNumber == nil {
+		c.byNumber = make(map[int]github.PRSnapshot)
+	}
+	c.byBranch[branch] = snap
+	c.byNumber[snap.Number] = snap
+}
+
+func (c *integrationPRClient) ListPRs(_ context.Context, branch string) ([]github.PRSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listCalls++
+	snap, ok := c.byBranch[branch]
+	if !ok {
+		return nil, nil
+	}
+	return []github.PRSnapshot{snap}, nil
+}
+
+func (c *integrationPRClient) ViewPR(_ context.Context, number int) (github.PRSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.viewCalls++
+	snap, ok := c.byNumber[number]
+	if !ok {
+		return github.PRSnapshot{}, fmt.Errorf("no view pr for number %d", number)
+	}
+	return snap, nil
+}
+
+// TestMergeCleanupAgent_Integration_CompletedRunPRMergedDrivesCleanup
+// is the end-to-end correctness guard the previous review demanded:
+// it drives the real PRPollerSink + Translator + MergeCleanupAgent
+// pipeline to prove that a terminal-state run whose PR later merges
+// still reaches CleanupStateComplete. Before the fix, the poller's
+// Active-only filter would have excluded the completed run, so
+// EventPRMerged would never reach the agent. This test fails without
+// the prpoller.ActiveRuns change.
+func TestMergeCleanupAgent_Integration_CompletedRunPRMergedDrivesCleanup(t *testing.T) {
+	runID := "run-integration-merged"
+	ticketID := "bd-integration-1"
+	branch := branchForRun(runID)
+
+	store := newIntegrationRunStore()
+	// The pipeline has already shipped (State=Completed) and the poller
+	// has previously observed the PR as OPEN. That is the exact
+	// scenario the old ActiveRuns filter excluded — the review's fail
+	// case: completed task + open PR = never polled again.
+	store.setRecord(RunRecord{
+		RunID: runID, TicketID: ticketID,
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		PRState: PRState{
+			PRNumber:          42,
+			LastState:         string(github.PRStateOpen),
+			LastObservedUpdAt: time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC),
+		},
+	})
+	compoundMsgID := "<compound-integration-merged@honeycomb.local>"
+	store.setHistory(runID, []StageRecord{{
+		RunID: runID, Stage: protocol.StageCompound,
+		ResultMessageID: compoundMsgID, ExitCode: 0,
+		StartedAt: time.Now().Add(-time.Minute),
+		EndedAt:   time.Now(),
+	}})
+
+	observer := NewObserver(16)
+	fetcher := &cleanupAgentFetcher{articles: map[string]protocol.Article{
+		compoundMsgID: {
+			Newsgroups:    protocol.KnowledgeNewsgroup("honeycomb"),
+			MessageID:     compoundMsgID,
+			KnowledgeType: protocol.KnowledgeTypePattern,
+			Body:          "already in knowledge newsgroup",
+		},
+	}}
+	closer := &cleanupAgentCloser{}
+	reaper := &cleanupAgentReaper{errForOnce: map[string]error{}}
+	events := make(chan BrokerEvent, 16)
+
+	// Wire the real PRPollerSink to the Observer so Translator events
+	// flow to the MergeCleanupAgent exactly as they would in
+	// production. This is the integration coverage the review asked
+	// for — no synthetic events short-circuit the path under test.
+	emit := func(e BrokerEvent) { observer.ch <- e }
+	sink := NewPRPollerSink(store, emit)
+
+	// Fake gh client returns a MERGED snapshot for the run's branch.
+	// ListPRs → 1 result with statusCheckRollup; the poller's short-
+	// circuit logic sees a new updatedAt so it calls ViewPR next.
+	mergedAt := time.Date(2026, 4, 22, 11, 0, 0, 0, time.UTC)
+	client := &integrationPRClient{}
+	client.setSnapshot(branch, github.PRSnapshot{
+		Number:         42,
+		State:          github.PRStateMerged,
+		URL:            "https://example/pr/42",
+		UpdatedAt:      mergedAt,
+		MergeCommitOID: "abcdef0123456789",
+	})
+
+	agent, err := NewMergeCleanupAgent(
+		observer, store, fetcher, reaper,
+		func(e BrokerEvent) { events <- e },
+		"honeycomb",
+		WithMergeCleanupTicketCloser(closer),
+		// Disable the retry ticker for this test — we want to prove
+		// the poller-driven path works end-to-end, not the retry.
+		WithMergeCleanupRetryInterval(0),
+	)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = agent.Run(ctx)
+		close(done)
+	}()
+
+	// Poll once through the real github.Poller → PRPollerSink →
+	// Translator → Observer → MergeCleanupAgent path. A merged PR on
+	// top of the persisted OPEN snapshot emits EventPRMerged.
+	poller := github.NewPoller(client, sink)
+	require.NoError(t, poller.Poll(ctx))
+
+	select {
+	case e := <-events:
+		assert.Equal(t, EventRunComplete, e.Type)
+		assert.Equal(t, runID, e.TaskID)
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventRunComplete not observed — poller/translator/agent pipeline is wedged")
+	}
+
+	// Confirm the agent actually did the work (not just fired the
+	// event). Tickets closed, worktree reaped, state persisted.
+	assert.Equal(t, []string{ticketID}, closer.closed)
+	assert.Equal(t, []string{branch}, reaper.removed)
+
+	got, err := store.Get(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, CleanupStateComplete, got.MergeCleanupState)
+	assert.Equal(t, string(github.PRStateMerged), got.PRState.LastState,
+		"poller must have persisted the MERGED snapshot")
+
+	cancel()
+	<-done
+}
+
+// TestMergeCleanupAgent_Integration_RetryTickRecoversStuckCleanup
+// proves the retry path the review called out as missing. A run is
+// pre-seeded in CleanupStateTicketClosed (as if Phase 1 succeeded on
+// a previous invocation that then died before Phase 2 could land),
+// with PRState.LastState already MERGED. No EventPRMerged will ever
+// fire again — the translator only emits it on the OPEN -> MERGED
+// edge. Without reprocessStuck, the run is wedged. With it, the
+// ticker rediscovers the stuck cleanup and drives it to completion.
+func TestMergeCleanupAgent_Integration_RetryTickRecoversStuckCleanup(t *testing.T) {
+	runID := "run-integration-stuck"
+	ticketID := "bd-integration-2"
+	branch := branchForRun(runID)
+
+	store := newIntegrationRunStore()
+	// Pre-seed mid-cleanup state: Phase 1 (ticket close) is done, but
+	// Phase 2 (knowledge persist) and Phase 3 (worktree reap) are not.
+	// The PR's persisted LastState is MERGED so no further
+	// EventPRMerged will be emitted by the translator.
+	store.setRecord(RunRecord{
+		RunID: runID, TicketID: ticketID,
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		MergeCleanupState: CleanupStateTicketClosed,
+		PRState: PRState{
+			PRNumber:  99,
+			LastState: string(github.PRStateMerged),
+		},
+	})
+	// No compound StageHistory — Phase 2 short-circuits (advances to
+	// KnowledgePersisted without an NNTP round-trip).
+
+	observer := NewObserver(4)
+	fetcher := &cleanupAgentFetcher{articles: map[string]protocol.Article{}}
+	closer := &cleanupAgentCloser{} // should NOT be called — Phase 1 already done
+	reaper := &cleanupAgentReaper{errForOnce: map[string]error{}}
+	events := make(chan BrokerEvent, 4)
+
+	agent, err := NewMergeCleanupAgent(
+		observer, store, fetcher, reaper,
+		func(e BrokerEvent) { events <- e },
+		"honeycomb",
+		WithMergeCleanupTicketCloser(closer),
+		// Aggressive tick so the test finishes in a few ms. The
+		// ticker is the component under test: every tick calls
+		// RunsNeedingCleanup, filters on PRState.LastState=MERGED,
+		// and synthesises an EventPRMerged for each stuck run.
+		WithMergeCleanupRetryInterval(10*time.Millisecond),
+	)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = agent.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case e := <-events:
+		assert.Equal(t, EventRunComplete, e.Type,
+			"retry tick must re-drive stuck cleanup to completion without a fresh EventPRMerged")
+		assert.Equal(t, runID, e.TaskID)
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry tick did not recover stuck cleanup")
+	}
+
+	// Phase 1 was already complete in the pre-seeded state — the
+	// retry must not re-close the ticket.
+	assert.Empty(t, closer.closed,
+		"retry must not redo Phase 1 when MergeCleanupState is already TicketClosed")
+	// Phase 3 ran because the retry tick picked the run up.
+	assert.Equal(t, []string{branch}, reaper.removed)
+
+	got, err := store.Get(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, CleanupStateComplete, got.MergeCleanupState)
+
+	cancel()
+	<-done
+}
+
+// TestMergeCleanupAgent_Integration_RetryTickSkipsUnmergedRuns guards
+// against the retry loop triggering cleanup for runs whose PR never
+// merged. The cleanup contract only applies to MERGED PRs; a run in
+// CleanupStatePending with an OPEN PR (or no PR at all) must stay
+// untouched by the ticker.
+func TestMergeCleanupAgent_Integration_RetryTickSkipsUnmergedRuns(t *testing.T) {
+	store := newIntegrationRunStore()
+
+	// Run with an OPEN PR — must NOT be re-driven.
+	store.setRecord(RunRecord{
+		RunID: "run-open", TicketID: "bd-open",
+		State: task.StateRunning, Stage: protocol.StageCompound,
+		PRState: PRState{PRNumber: 10, LastState: string(github.PRStateOpen)},
+	})
+	// Run with no PR observed yet — must NOT be re-driven.
+	store.setRecord(RunRecord{
+		RunID: "run-nopr", TicketID: "bd-nopr",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+	})
+	// Run with MERGED PR and cleanup already complete — must NOT be
+	// re-driven (nothing left to do).
+	store.setRecord(RunRecord{
+		RunID: "run-done", TicketID: "bd-done",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		MergeCleanupState: CleanupStateComplete,
+		PRState:           PRState{PRNumber: 20, LastState: string(github.PRStateMerged)},
+	})
+
+	observer := NewObserver(4)
+	fetcher := &cleanupAgentFetcher{articles: map[string]protocol.Article{}}
+	closer := &cleanupAgentCloser{}
+	reaper := &cleanupAgentReaper{errForOnce: map[string]error{}}
+	events := make(chan BrokerEvent, 4)
+
+	agent, err := NewMergeCleanupAgent(
+		observer, store, fetcher, reaper,
+		func(e BrokerEvent) { events <- e },
+		"honeycomb",
+		WithMergeCleanupTicketCloser(closer),
+		WithMergeCleanupRetryInterval(10*time.Millisecond),
+	)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = agent.Run(ctx)
+		close(done)
+	}()
+
+	// Give the ticker a few periods to fire. Any activity would
+	// surface as an EventRunComplete or a closer/reaper side effect.
+	select {
+	case e := <-events:
+		t.Fatalf("retry tick produced unexpected event: %+v", e)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	assert.Empty(t, closer.closed, "ticker must not close tickets for unmerged/already-clean runs")
+	assert.Empty(t, reaper.removed, "ticker must not reap worktrees for unmerged/already-clean runs")
+
+	cancel()
+	<-done
 }
 
 func TestTreatAsRemoved(t *testing.T) {
