@@ -86,25 +86,120 @@ func (m *memRunStore) SetMergeCleanupState(context.Context, string, CleanupState
 	return nil
 }
 
+func (m *memRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
+	out := make([]RunRecord, 0, len(m.records))
+	for _, r := range m.records {
+		if r.MergeCleanupState == CleanupStateComplete {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 // fixedTranslator returns a Translator with a deterministic clock so
 // event timestamps are comparable across test runs.
 func fixedTranslator(at time.Time) *Translator {
 	return NewTranslator().WithClock(func() time.Time { return at })
 }
 
-func TestPRPollerSink_ActiveRuns_SkipsTerminal(t *testing.T) {
+func TestPRPollerSink_ActiveRuns_IncludesTerminalWithPendingCleanup(t *testing.T) {
+	// Two cohorts must feed ActiveRuns:
+	//   1. Non-terminal runs — their pipeline is still in flight.
+	//   2. Terminal runs whose MergeCleanupState is not Complete —
+	//      the pipeline shipped but the PR may only merge later, so
+	//      the poller must keep observing until cleanup finishes.
+	// Runs with MergeCleanupState=Complete stay excluded: there is
+	// nothing left for the MergeCleanupAgent to do, so re-polling
+	// them only burns API budget. This is the fix for the review's
+	// "merged PR for a completed run is never observed" finding.
 	store := newMemStore(
 		RunRecord{RunID: "run-active", TicketID: "t1", State: task.StateRunning},
-		RunRecord{RunID: "run-done", TicketID: "t2", State: task.StateCompleted},
-		RunRecord{RunID: "run-fail", TicketID: "t3", State: task.StateFailed},
+		RunRecord{RunID: "run-done-pending", TicketID: "t2", State: task.StateCompleted},
+		RunRecord{RunID: "run-fail-pending", TicketID: "t3", State: task.StateFailed},
+		RunRecord{
+			RunID: "run-done-cleaned", TicketID: "t4",
+			State:             task.StateCompleted,
+			MergeCleanupState: CleanupStateComplete,
+		},
+		RunRecord{
+			RunID: "run-done-midcleanup", TicketID: "t5",
+			State:             task.StateCompleted,
+			MergeCleanupState: CleanupStateTicketClosed,
+		},
 	)
 
 	sink := NewPRPollerSink(store, func(BrokerEvent) {})
 	snaps, err := sink.ActiveRuns(t.Context())
 	require.NoError(t, err)
-	require.Len(t, snaps, 1, "terminal runs should be skipped")
-	assert.Equal(t, "run-active", snaps[0].RunID)
-	assert.Equal(t, "honeycomb/run-active", snaps[0].Branch)
+
+	ids := make(map[string]bool, len(snaps))
+	for _, s := range snaps {
+		ids[s.RunID] = true
+	}
+	assert.True(t, ids["run-active"], "non-terminal runs always included")
+	assert.True(t, ids["run-done-pending"],
+		"terminal run with pending cleanup must be polled so a future merge is observed")
+	assert.True(t, ids["run-fail-pending"],
+		"terminal-failed run with pending cleanup must be polled too")
+	assert.True(t, ids["run-done-midcleanup"],
+		"terminal run mid-cleanup must be polled until cleanup completes")
+	assert.False(t, ids["run-done-cleaned"],
+		"terminal run with MergeCleanupState=Complete must NOT be polled")
+}
+
+// TestPRPollerSink_ActiveRuns_DedupsAcrossCohorts guards against a
+// RunStore whose Active() and RunsNeedingCleanup() overlap. The two
+// queries are disjoint by intent (non-terminal vs terminal-incomplete),
+// but the poller must dedup defensively — any duplicate snapshot would
+// trigger two ViewPR calls per tick.
+func TestPRPollerSink_ActiveRuns_DedupsAcrossCohorts(t *testing.T) {
+	store := &duplicatingStore{memRunStore: newMemStore(RunRecord{
+		RunID: "run-1", TicketID: "t1", State: task.StateRunning,
+	})}
+	sink := NewPRPollerSink(store, func(BrokerEvent) {})
+	snaps, err := sink.ActiveRuns(t.Context())
+	require.NoError(t, err)
+	require.Len(t, snaps, 1, "duplicate RunID across cohorts must collapse to a single poll snapshot")
+}
+
+// duplicatingStore intentionally returns the same record from both
+// Active() and RunsNeedingCleanup() to exercise the sink's dedup path.
+type duplicatingStore struct {
+	*memRunStore
+}
+
+func (d *duplicatingStore) RunsNeedingCleanup(ctx context.Context) ([]RunRecord, error) {
+	// Mirror every record Active() would have returned so the sink
+	// sees overlap between the two cohorts.
+	return d.Active(ctx)
+}
+
+// TestPRPollerSink_ActiveRuns_CleanupLookupErrorDegradesGracefully
+// ensures a transient RunsNeedingCleanup failure does not take down
+// polling for the in-flight cohort. The sink logs and returns the
+// partial result rather than erroring.
+func TestPRPollerSink_ActiveRuns_CleanupLookupErrorDegradesGracefully(t *testing.T) {
+	store := &cleanupErrStore{
+		memRunStore: newMemStore(RunRecord{
+			RunID: "run-1", TicketID: "t1", State: task.StateRunning,
+		}),
+		err: errors.New("dolt offline"),
+	}
+	sink := NewPRPollerSink(store, func(BrokerEvent) {})
+	snaps, err := sink.ActiveRuns(t.Context())
+	require.NoError(t, err, "cleanup-query failure must not abort active polling")
+	require.Len(t, snaps, 1)
+	assert.Equal(t, "run-1", snaps[0].RunID)
+}
+
+type cleanupErrStore struct {
+	*memRunStore
+	err error
+}
+
+func (c *cleanupErrStore) RunsNeedingCleanup(_ context.Context) ([]RunRecord, error) {
+	return nil, c.err
 }
 
 func TestPRPollerSink_ActiveRuns_ProjectsPRState(t *testing.T) {

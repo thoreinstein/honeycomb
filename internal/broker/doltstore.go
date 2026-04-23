@@ -129,6 +129,42 @@ func (s *DoltStore) SetMergeCleanupState(ctx context.Context, runID string, stat
 	return nil
 }
 
+// RunsNeedingCleanup returns runs whose merge_cleanup_state is not
+// terminal (NULL/empty, "ticket_closed", or "knowledge_persisted").
+// The MergeCleanupAgent's retry loop calls this periodically so runs
+// stuck after a transient external failure — or runs that never saw a
+// fresh EventPRMerged because the broker restarted past the
+// OPEN -> MERGED edge — still get re-driven to completion.
+//
+// Rows with merge_cleanup_state = 'complete' are excluded because the
+// agent has nothing left to do for them. Everything else is returned;
+// callers (the retry loop in particular) filter further in Go on
+// PRState.LastState so the tight filter stays alongside the event
+// schema rather than leaking into SQL. Ordered by updated_at DESC so
+// the most recently touched runs surface first.
+func (s *DoltStore) RunsNeedingCleanup(ctx context.Context) ([]RunRecord, error) {
+	// `merge_cleanup_state IS NULL OR != 'complete'` captures all three
+	// non-terminal phases (pending/ticket_closed/knowledge_persisted).
+	// NULL-safe compare is required because pending is encoded as SQL
+	// NULL (nullString in marshalCleanupState), not an empty string.
+	query := `SELECT ` + runRecordColumns + `
+FROM pipeline_runs
+WHERE merge_cleanup_state IS NULL OR merge_cleanup_state <> 'complete'
+ORDER BY updated_at DESC`
+
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore runs needing cleanup: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+
+	records, err := scanRunRecords(rows)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore runs needing cleanup: %w", err)
+	}
+	return records, nil
+}
+
 // runRecordColumns is the SELECT list used by every read query so the
 // scan order stays in lockstep with scanRunRecord.
 const runRecordColumns = `run_id, ticket_id, state, stage, gate_index, retry_count,

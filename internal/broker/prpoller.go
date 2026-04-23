@@ -74,29 +74,85 @@ func (s *PRPollerSink) WithTranslator(tr *Translator) *PRPollerSink {
 }
 
 // ActiveRuns returns a RunSnapshot for every run the poller should
-// query this tick. Terminal runs (Completed / Failed / Cancelled) are
-// excluded — their worktree may still exist, but a PR transition is
-// no longer interesting to the broker. The run's LastObservedPR is
-// projected from the persisted PRState so the poller can short-circuit
-// on unchanged updatedAt.
+// query this tick. Two disjoint cohorts feed the result:
+//
+//  1. Non-terminal runs (Queued / Running / Gated) — their pipeline is
+//     still in flight and every PR transition is interesting.
+//  2. Terminal runs (Completed / Failed / Cancelled) whose
+//     MergeCleanupState has not yet reached CleanupStateComplete.
+//     These are the runs the MergeCleanupAgent still cares about:
+//     the pipeline has shipped, but the PR may only merge later. If
+//     ActiveRuns dropped them the moment the pipeline finished, the
+//     poller would never observe the OPEN -> MERGED edge and the
+//     agent would never fire — exactly the dead-on-arrival scenario
+//     hc-4ni.5's review surfaced.
+//
+// Runs whose MergeCleanupState is already CleanupStateComplete stay
+// excluded — there is nothing left for the agent to do, so re-polling
+// them only burns GitHub API budget on a settled state.
+//
+// The run's LastObservedPR is projected from the persisted PRState so
+// the poller can short-circuit on unchanged updatedAt.
 func (s *PRPollerSink) ActiveRuns(ctx context.Context) ([]github.RunSnapshot, error) {
 	if s.store == nil {
 		return nil, errors.New("prpoller sink: store is nil")
 	}
-	records, err := s.store.Active(ctx)
+	active, err := s.store.Active(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("prpoller sink: list active runs: %w", err)
 	}
-	snaps := make([]github.RunSnapshot, 0, len(records))
-	for _, r := range records {
-		if s.onlyActive && isTerminalState(r.State) {
-			continue
+
+	snaps := make([]github.RunSnapshot, 0, len(active))
+	// seen guards against double-polling a run that appeared in both
+	// Active() (if the underlying impl leaks terminal rows) and
+	// RunsNeedingCleanup() — the poller dedups by RunID so the fan-out
+	// is stable.
+	seen := make(map[string]struct{}, len(active))
+	appendSnap := func(r RunRecord) {
+		if r.RunID == "" {
+			return
 		}
+		if _, ok := seen[r.RunID]; ok {
+			return
+		}
+		seen[r.RunID] = struct{}{}
 		snaps = append(snaps, github.RunSnapshot{
 			RunID:          r.RunID,
 			Branch:         branchForRun(r.RunID),
 			LastObservedPR: toPollerState(r.PRState),
 		})
+	}
+
+	for _, r := range active {
+		if s.onlyActive && isTerminalState(r.State) {
+			continue
+		}
+		appendSnap(r)
+	}
+
+	// Cohort 2: terminal runs that still need cleanup. Querying
+	// RunsNeedingCleanup covers both fresh-completions (pipeline just
+	// ended, PR may or may not have merged yet) and resumed-from-
+	// partial cleanups (broker restart mid-phase). Errors here are
+	// non-fatal: we still return the active cohort so in-flight runs
+	// keep getting polled while the cleanup cohort is temporarily
+	// absent. The error is surfaced to the caller (the github.Poller)
+	// wrapped so WARN logs attribute it correctly.
+	pending, err := s.store.RunsNeedingCleanup(ctx)
+	if err != nil {
+		hclog.FromContext(ctx).WarnContext(ctx,
+			"prpoller sink: list runs needing cleanup failed; continuing with active cohort only",
+			hclog.KeyError, err)
+		return snaps, nil
+	}
+	for _, r := range pending {
+		if r.MergeCleanupState == CleanupStateComplete {
+			// Defensive: the store filter excludes Complete, but a
+			// racing SetMergeCleanupState could land between the query
+			// and this loop. Skip so we don't re-poll a settled run.
+			continue
+		}
+		appendSnap(r)
 	}
 	return snaps, nil
 }

@@ -255,6 +255,23 @@ type RunStore interface {
 	// twice is not an error, and writing to a missing run returns
 	// an error matching ErrRunNotFound.
 	SetMergeCleanupState(ctx context.Context, runID string, state CleanupState) error
+
+	// RunsNeedingCleanup returns every run whose MergeCleanupState is
+	// not CleanupStateComplete. The MergeCleanupAgent's retry loop uses
+	// this to rediscover runs stuck in a partial cleanup phase after a
+	// transient external failure (bd/gh offline, NNTP hiccup, locked
+	// worktree) without relying on a fresh EventPRMerged — the
+	// translator only emits that event on the one-time OPEN -> MERGED
+	// arc, so once a run has observed MERGED, no further event source
+	// exists to re-drive cleanup.
+	//
+	// The returned set is intentionally broad: callers filter further
+	// in Go (typically on PRState.LastState == "merged") because the
+	// number of in-flight cleanups is tiny compared to the total run
+	// history, and the tighter filter is cheap to apply client-side.
+	// Ordering is implementation-defined; callers that need a stable
+	// iteration order must sort after fetch.
+	RunsNeedingCleanup(ctx context.Context) ([]RunRecord, error)
 }
 
 // NoopRunStore discards all writes and returns empty results.
@@ -280,4 +297,7 @@ func (n *NoopRunStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
 }
 func (n *NoopRunStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
 	return nil
+}
+func (n *NoopRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
+	return nil, nil
 }

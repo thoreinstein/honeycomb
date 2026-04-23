@@ -193,6 +193,10 @@ func (s *stubRunStore) SetMergeCleanupState(_ context.Context, _ string, _ broke
 	return nil
 }
 
+func (s *stubRunStore) RunsNeedingCleanup(_ context.Context) ([]broker.RunRecord, error) {
+	return nil, nil
+}
+
 // fakeStage builds a StageRecord for detail-view tests. StartedAt uses
 // a deterministic offset so sort-order assertions don't depend on the
 // wall clock.
