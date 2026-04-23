@@ -11,6 +11,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/ticket/beads"
 	"github.com/theappiary/honeycomb/internal/ticket/github"
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
@@ -365,4 +366,137 @@ func TestPRCommentsAgentGuards_SatisfiedByConcreteTypes(t *testing.T) {
 	var _ broker.PRCommentReplier = github.NewClient("owner/repo")
 	var _ broker.CodeFixGitClient = worktree.NewManager(t.TempDir())
 	var _ broker.TicketCreator = &beadsTicketCreator{}
+}
+
+// fetcherWithoutCloser satisfies broker.TicketFetcher but NOT
+// broker.TicketCloser, exercising the "fetcher cannot close" branch
+// of pickTicketCloser. No compile-time guard is needed because Go's
+// interface satisfaction already enforces the absence of Close.
+type fetcherWithoutCloser struct{}
+
+func (fetcherWithoutCloser) Fetch(context.Context, string) (broker.TicketContent, error) {
+	return broker.TicketContent{}, nil
+}
+
+// fetcherAndCloser satisfies BOTH broker.TicketFetcher and
+// broker.TicketCloser, used to exercise the backend-neutral success
+// path of pickTicketCloser. The fake lets the test stand in for a
+// future tracker without depending on the real beads or github
+// clients' behaviour.
+type fetcherAndCloser struct {
+	fetchErr error
+	closeErr error
+}
+
+func (f *fetcherAndCloser) Fetch(context.Context, string) (broker.TicketContent, error) {
+	return broker.TicketContent{}, f.fetchErr
+}
+
+func (f *fetcherAndCloser) Close(context.Context, string) error { return f.closeErr }
+
+// TestPickTicketCloser_BeadsFetcher is the primary regression guard
+// for the review finding that the previous implementation preferred
+// gh whenever `gh repo view` succeeded, regardless of which backend
+// actually issued the ticket IDs flowing into runs. When the wired
+// TicketFetcher is beads, the selected closer MUST be the same beads
+// client — anything else dispatches beads-shaped IDs to the wrong
+// tracker and fails permanently.
+func TestPickTicketCloser_BeadsFetcher(t *testing.T) {
+	fetcher := beads.NewClient(nil)
+	closer, desc := pickTicketCloser(context.Background(), fetcher)
+	require.NotNil(t, closer, "beads.Client implements TicketCloser; picker must reuse it")
+	assert.Same(t, broker.TicketCloser(fetcher), closer,
+		"closer must be the same instance as the fetcher so ticket IDs stay within one backend")
+	assert.Contains(t, desc, "beads.Client",
+		"descriptor must name the backend so the startup log is unambiguous")
+	assert.NotContains(t, desc, "github",
+		"descriptor must not mention github when the configured fetcher is beads")
+}
+
+// TestPickTicketCloser_ArbitraryFetcherAndCloser exercises the generic
+// "fetcher also implements TicketCloser" branch without depending on
+// a specific production backend. Guards against a future refactor
+// that accidentally adds backend-specific logic (e.g. a type switch
+// on *beads.Client) to what must remain a plain interface-assertion
+// picker.
+func TestPickTicketCloser_ArbitraryFetcherAndCloser(t *testing.T) {
+	fetcher := &fetcherAndCloser{}
+	closer, desc := pickTicketCloser(context.Background(), fetcher)
+	require.NotNil(t, closer)
+	assert.Same(t, broker.TicketCloser(fetcher), closer,
+		"picker must reuse the fetcher instance; any other behaviour risks id/backend mismatch")
+	assert.NotEqual(t, "none", desc,
+		"descriptor must name the backend when closing is available")
+}
+
+// TestPickTicketCloser_NilFetcher covers the disabled-closer
+// deployment: no TicketFetcher wired means Phase 1 is an explicit
+// no-op, and the descriptor reports "none" so the startup log is
+// explicit about why.
+func TestPickTicketCloser_NilFetcher(t *testing.T) {
+	closer, desc := pickTicketCloser(context.Background(), nil)
+	assert.Nil(t, closer)
+	assert.Equal(t, "none", desc)
+}
+
+// TestPickTicketCloser_FetcherWithoutCloser covers a future backend
+// whose fetcher does not implement broker.TicketCloser. Phase 1 must
+// degrade silently — the regression we're avoiding is the old
+// implementation's PATH-probe fallback, which would have guessed
+// at a second backend whenever gh or bd happened to be installed.
+func TestPickTicketCloser_FetcherWithoutCloser(t *testing.T) {
+	closer, desc := pickTicketCloser(context.Background(), fetcherWithoutCloser{})
+	assert.Nil(t, closer, "a fetcher that cannot close must yield a nil closer")
+	assert.Equal(t, "none", desc)
+}
+
+// TestBuildMergeCleanupAgent_UsesFetcherAsCloser is the end-to-end
+// wiring assertion for the closer selection: when the ticketFetcher
+// is a *beads.Client, the constructed agent's closer descriptor must
+// name the beads backend (and NOT github), regardless of whether gh
+// is on PATH or a GitHub remote is detectable. The prior
+// implementation detected gh independently and preferred it, so a
+// beads-tracking deployment running on a GitHub-hosted repo would
+// dispatch beads IDs to `gh issue close` and fail permanently.
+func TestBuildMergeCleanupAgent_UsesFetcherAsCloser(t *testing.T) {
+	fetcher := beads.NewClient(nil)
+	agent, observer, desc := buildMergeCleanupAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		pipelineFakeFetcher{},
+		nil, // poster optional
+		fetcher,
+		worktree.NewManager(t.TempDir()),
+		func(broker.BrokerEvent) {},
+		"testrepo",
+	)
+	require.NotNil(t, agent, "agent must be constructed when non-noop deps are present")
+	require.NotNil(t, observer, "observer must be wired alongside the agent")
+	assert.Contains(t, desc, "beads.Client",
+		"closer descriptor must identify the beads backend, not github")
+	assert.NotContains(t, desc, "github",
+		"closer must not fall back to github when a beads fetcher is configured")
+}
+
+// TestBuildMergeCleanupAgent_NilFetcher_BuildsWithDisabledCloser
+// covers the deployment that runs without a ticket tracker at all:
+// Phase 1 must be a no-op but Phases 2 and 3 should still wire, and
+// the descriptor should say "none" so the operator can see why from
+// the startup log.
+func TestBuildMergeCleanupAgent_NilFetcher_BuildsWithDisabledCloser(t *testing.T) {
+	agent, observer, desc := buildMergeCleanupAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		pipelineFakeFetcher{},
+		nil, // poster optional
+		nil, // ticketFetcher absent
+		worktree.NewManager(t.TempDir()),
+		func(broker.BrokerEvent) {},
+		"testrepo",
+	)
+	require.NotNil(t, agent, "agent must still build without a ticket closer")
+	require.NotNil(t, observer)
+	assert.Equal(t, "none", desc)
 }

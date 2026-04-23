@@ -20,6 +20,16 @@ import (
 // subprocess mid-call. Same shield rationale as PRAutoOpener's
 // per-op timeouts.
 //
+// cleanupHandleTimeout bounds the entire handleMerge cycle (external
+// call + state write + external call + state write + …). The shield
+// ensures that if the Run ctx is cancelled mid-handle — e.g. by
+// pipeline shutdown landing while a detached bd/gh/NNTP call is still
+// in flight — the companion SetMergeCleanupState write still lands on
+// a live context. Without this pairing, the external side effect
+// would succeed and the state write would fail with context.Canceled,
+// causing the next startup to retry an already-mutated phase (the
+// bug the persisted-resume contract exists to prevent).
+//
 // Exposed as vars (not consts) so tests can patch them to very small
 // values without waiting real seconds for a timeout to fire. Not part
 // of the public API — intentionally lowercase.
@@ -28,6 +38,11 @@ var (
 	cleanupKnowledgeTimeout = 10 * time.Second
 	cleanupPostTimeout      = 10 * time.Second
 	cleanupWorktreeTimeout  = 60 * time.Second
+	// Generous: the sum of per-phase external timeouts above is
+	// ~110s; the outer bound exists to stop a wedged Dolt write from
+	// blocking shutdown indefinitely, not to tighten the per-phase
+	// discipline.
+	cleanupHandleTimeout = 5 * time.Minute
 )
 
 // WorktreeReaper is the narrow contract the MergeCleanupAgent uses to
@@ -198,6 +213,19 @@ func (a *MergeCleanupAgent) shouldHandle(e BrokerEvent) bool {
 // diagnostic.
 func (a *MergeCleanupAgent) handleMerge(ctx context.Context, e BrokerEvent) {
 	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, e.TaskID, hclog.KeyTicketID, e.TicketID)
+
+	// Shield the per-event cycle from Run-ctx cancellation so every
+	// external side effect (ticket close, knowledge repost, worktree
+	// reap) and its companion SetMergeCleanupState write land as a
+	// pair. Pipeline shutdown blocks on the agent's done channel
+	// after cancelling Run's ctx, so handleMerge is always allowed
+	// to drain; the WithTimeout bound keeps that wait finite if a
+	// downstream write (Dolt, NNTP) hangs. Shadowing `ctx` here
+	// means every call-site below — Get, SetMergeCleanupState, the
+	// per-phase helpers — picks up the shielded ctx without threading
+	// a new variable through.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupHandleTimeout)
+	defer cancel()
 
 	// In-flight guard: if a prior invocation for the same run is
 	// still working through its phases, drop this event rather than

@@ -274,9 +274,15 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	// subprocesses, blocking Cleanup that waits for the goroutine to
 	// drain. Ordered last in the cancel sequence so any EventPRMerged
 	// that lands during shutdown still has an agent to consume it.
+	//
+	// Pass the same ticketFetcher wired into the broker so the
+	// MergeCleanupAgent's closer selection sees it and can reuse the
+	// same client instance when it satisfies broker.TicketCloser. See
+	// buildMergeCleanupAgent for the reasoning — fetcher and closer
+	// must be paired by backend, not chosen independently.
 	var mergeCleanupCancel context.CancelFunc
 	var mergeCleanupDone chan struct{}
-	if agent, observer, agentDesc := buildMergeCleanupAgent(ctx, cfg, store, fetcher, poster, wtMgr, b.Emit, repo); agent != nil {
+	if agent, observer, agentDesc := buildMergeCleanupAgent(ctx, cfg, store, fetcher, poster, ticketFetcher, wtMgr, b.Emit, repo); agent != nil {
 		b = b.WithObserver(observer)
 		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		mergeCleanupCancel = cancel
@@ -501,23 +507,26 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 //     partly-capable agent keeps the operator expectations clear.
 //   - The worktree manager is nil: Phase 3 has nothing to reap.
 //
-// The TicketCloser wired in is chosen by ticket-adapter availability:
-//   - When gh can detect a repo, a github.Client closes issues there.
-//   - Otherwise, when the bd binary is on PATH, a beads.Client closes
-//     beads tickets.
-//   - Otherwise the agent runs with ticketCloser==nil and Phase 1 is
-//     a no-op; Phase 2 and Phase 3 still fire.
+// The TicketCloser MUST be the same backend as the TicketFetcher
+// that fed this run's ticket IDs — a closer keyed on a different
+// tracker would try to dispatch a beads-shaped ID to `gh issue
+// close` (or vice versa) and fail permanently. We achieve that by
+// reusing the ticketFetcher itself when it also satisfies
+// broker.TicketCloser (both *beads.Client and *github.Client do).
+// If the fetcher cannot close, Phase 1 is a no-op; we deliberately
+// do NOT probe PATH for a second tracker, because the fetcher's
+// backend is the source of truth for ticket ID shape.
 //
 // The third return value is a human-readable descriptor for the
 // startup log; callers should not interpret it for anything else.
-func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, poster broker.NNTPPoster, wtMgr *worktree.Manager, emit func(broker.BrokerEvent), repoName string) (*broker.MergeCleanupAgent, *broker.Observer, string) {
+func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, nntpFetcher broker.NNTPFetcher, poster broker.NNTPPoster, ticketFetcher broker.TicketFetcher, wtMgr *worktree.Manager, emit func(broker.BrokerEvent), repoName string) (*broker.MergeCleanupAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
 		logger.InfoContext(ctx, "merge cleanup agent disabled: no RunStore configured")
 		return nil, nil, ""
 	}
-	if fetcher == nil {
+	if nntpFetcher == nil {
 		logger.InfoContext(ctx, "merge cleanup agent disabled: no NNTPFetcher configured")
 		return nil, nil, ""
 	}
@@ -526,29 +535,7 @@ func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broke
 		return nil, nil, ""
 	}
 
-	// Select the ticket closer. gh wins when a GitHub remote is
-	// available because that's the ticket tracker the merged PR is
-	// attached to; bd is the fallback for repos that track work in
-	// beads but still push through GitHub for PRs. A fully disabled
-	// closer is acceptable — the run's code already shipped and
-	// ticket closure is the operator's to drive in that deployment.
-	var closer broker.TicketCloser
-	var closerDesc string
-	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	ghRepo, err := github.DetectRepo(detectCtx)
-	cancel()
-	switch {
-	case err == nil:
-		closer = github.NewClient(ghRepo)
-		closerDesc = "github:" + ghRepo
-	case isBdOnPath():
-		closer = beads.NewClient(nil)
-		closerDesc = "beads"
-	default:
-		closerDesc = "none"
-		logger.InfoContext(ctx, "merge cleanup agent: no ticket closer wired; Phase 1 will be a no-op",
-			hclog.KeyError, err)
-	}
+	closer, closerDesc := pickTicketCloser(ctx, ticketFetcher)
 
 	observer := broker.NewObserver(64)
 	opts := []broker.MergeCleanupOption{}
@@ -558,7 +545,7 @@ func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broke
 	if poster != nil {
 		opts = append(opts, broker.WithMergeCleanupPoster(poster))
 	}
-	agent, err := broker.NewMergeCleanupAgent(observer, store, fetcher, wtMgr, emit, repoName, opts...)
+	agent, err := broker.NewMergeCleanupAgent(observer, store, nntpFetcher, wtMgr, emit, repoName, opts...)
 	if err != nil {
 		logger.InfoContext(ctx, "merge cleanup agent disabled: construction failed",
 			hclog.KeyError, err)
@@ -568,13 +555,38 @@ func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broke
 	return agent, observer, closerDesc
 }
 
-// isBdOnPath reports whether the `bd` CLI is resolvable via PATH.
-// Split out as a helper so the build decision in buildMergeCleanupAgent
-// stays readable; shells out via exec.LookPath which is a cheap
-// filesystem check (no process spawn).
-func isBdOnPath() bool {
-	_, err := exec.LookPath("bd")
-	return err == nil
+// pickTicketCloser returns the TicketCloser paired with the given
+// TicketFetcher. The pipeline's TicketFetcher is the source of truth
+// for which ticket backend issues the IDs carried on every run, so
+// the closer MUST use the same backend: a beads-issued ID passed to
+// `gh issue close` (or vice versa) would fail permanently, and an
+// independent PATH-probe for gh/bd would silently pick the wrong
+// backend whenever both tools happen to be installed alongside the
+// "other" tracker — the exact regression surfaced by the review.
+//
+// The contract is: if the fetcher itself satisfies TicketCloser (both
+// *beads.Client and *github.Client do; the compile-time guards live in
+// pipeline.go's `var _ ...` block and in the beads package), reuse the
+// same instance. Otherwise Phase 1 becomes a no-op and the startup log
+// says so at INFO. The second return is a short descriptor for the
+// startup log; callers should not interpret it for anything else.
+//
+// Split out of buildMergeCleanupAgent so the selection is directly
+// unit-testable without constructing a full agent + worktree manager.
+func pickTicketCloser(ctx context.Context, ticketFetcher broker.TicketFetcher) (broker.TicketCloser, string) {
+	logger := hclog.FromContext(ctx)
+	if ticketFetcher == nil {
+		logger.InfoContext(ctx, "merge cleanup agent: no ticket fetcher configured; Phase 1 will be a no-op")
+		return nil, "none"
+	}
+	tc, ok := ticketFetcher.(broker.TicketCloser)
+	if !ok {
+		logger.InfoContext(ctx,
+			"merge cleanup agent: ticket fetcher does not implement TicketCloser; Phase 1 will be a no-op",
+			"fetcher_type", fmt.Sprintf("%T", ticketFetcher))
+		return nil, "none"
+	}
+	return tc, fmt.Sprintf("%T", ticketFetcher)
 }
 
 // mergeCleanupAgentWorktreeGuard is a compile-time assertion that

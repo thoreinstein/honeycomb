@@ -635,6 +635,156 @@ func TestMergeCleanupAgent_Validation(t *testing.T) {
 	}
 }
 
+// blockingCloser is a TicketCloser that blocks every Close call on the
+// gate channel until the test releases it, and signals entered the
+// first time a call enters. Tests use it to park Phase 1 in flight so
+// they can race the Run-ctx cancel against the external call.
+type blockingCloser struct {
+	mu        sync.Mutex
+	closed    []string
+	gate      chan struct{}
+	entered   chan struct{}
+	enterOnce sync.Once
+}
+
+func (c *blockingCloser) Close(_ context.Context, ticketID string) error {
+	c.enterOnce.Do(func() { close(c.entered) })
+	<-c.gate
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = append(c.closed, ticketID)
+	return nil
+}
+
+// ctxRecordingStore wraps cleanupAgentRunStore to capture the
+// ctx.Err() observed at each SetMergeCleanupState call. The
+// shutdown-race test uses the recorded errors to prove that
+// handleMerge shields its state writes from Run-ctx cancellation.
+type ctxRecordingStore struct {
+	*cleanupAgentRunStore
+	ctxMu   sync.Mutex
+	ctxErrs []error
+}
+
+func (s *ctxRecordingStore) SetMergeCleanupState(ctx context.Context, runID string, state CleanupState) error {
+	s.ctxMu.Lock()
+	s.ctxErrs = append(s.ctxErrs, ctx.Err())
+	s.ctxMu.Unlock()
+	return s.cleanupAgentRunStore.SetMergeCleanupState(ctx, runID, state)
+}
+
+// TestMergeCleanupAgent_ShutdownMidCleanup_PersistsStateAfterCancel is
+// a regression guard for a correctness defect surfaced during review:
+// pipeline.Cleanup cancels the agent's Run ctx before waiting for Run
+// to drain, so handleMerge can land mid-phase with a cancelled ctx. If
+// the state writes used that ctx unchanged, the external side effect
+// (e.g. `gh issue close`) would succeed and the companion
+// SetMergeCleanupState write would fail with context.Canceled; on the
+// next startup, the agent would then retry an already-mutated phase.
+//
+// The test cancels the Run ctx while Phase 1 is blocked inside the
+// closer, then asserts that every SetMergeCleanupState call received a
+// ctx whose Err() was nil (the handleMerge shield held) and that the
+// final persisted state is CleanupStateComplete (a resume-on-startup
+// would have nothing to do).
+func TestMergeCleanupAgent_ShutdownMidCleanup_PersistsStateAfterCancel(t *testing.T) {
+	observer := NewObserver(4)
+	store := &ctxRecordingStore{cleanupAgentRunStore: newCleanupStore()}
+	fetcher := &cleanupAgentFetcher{articles: map[string]protocol.Article{}}
+	reaper := &cleanupAgentReaper{errForOnce: map[string]error{}}
+
+	runID := "run-shutdown"
+	ticketID := "bd-101"
+	store.setRecord(RunRecord{
+		RunID: runID, TicketID: ticketID,
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+	})
+	// No compound history → Phase 2 advances to KnowledgePersisted
+	// without fetching an article; reaper.errForOnce is empty so Phase
+	// 3 succeeds at once. Phase 1's closer is the only blocker, which
+	// is exactly the point: we want cancellation to land while a
+	// detached external call is still in flight so the shield is
+	// exercised at the point the regression used to strike.
+
+	closer := &blockingCloser{
+		gate:    make(chan struct{}),
+		entered: make(chan struct{}),
+	}
+
+	events := make(chan BrokerEvent, 4)
+	agent, err := NewMergeCleanupAgent(
+		observer, store, fetcher, reaper,
+		func(e BrokerEvent) { events <- e },
+		"honeycomb",
+		WithMergeCleanupTicketCloser(closer),
+	)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = agent.Run(ctx)
+		close(done)
+	}()
+
+	observer.ch <- mergedEvent(runID, ticketID)
+
+	// Wait for the closer to be entered — Phase 1 is now in flight.
+	select {
+	case <-closer.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Phase 1 to enter the closer")
+	}
+
+	// Cancel the Run ctx while Phase 1 is blocked inside the closer.
+	// Without the handleMerge shield, the subsequent state writes
+	// would fail with context.Canceled. Match the ordering used by
+	// pipeline.Cleanup (cancel → drain), but drain after releasing
+	// the closer so handleMerge can actually finish.
+	cancel()
+
+	// Release the closer so handleMerge can continue through Phases
+	// 2 and 3. The shield should keep the state writes on a live ctx.
+	close(closer.gate)
+
+	// Expect EventRunComplete — the full sequence must land despite
+	// the mid-phase cancel.
+	select {
+	case e := <-events:
+		assert.Equal(t, EventRunComplete, e.Type)
+		assert.Equal(t, runID, e.TaskID)
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected EventRunComplete despite shutdown mid-phase; handleMerge shield is broken")
+	}
+
+	// Run goroutine must drain — pipeline.Cleanup blocks on this.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel + handleMerge completion")
+	}
+
+	// Every SetMergeCleanupState call must have seen a ctx.Err()==nil.
+	// A non-nil Err here is the regression — shutdown tore down the
+	// state write alongside the external side effect.
+	store.ctxMu.Lock()
+	recorded := append([]error(nil), store.ctxErrs...)
+	store.ctxMu.Unlock()
+	require.Len(t, recorded, 3,
+		"expected three SetMergeCleanupState calls (one per phase); got %d", len(recorded))
+	for i, got := range recorded {
+		assert.NoError(t, got,
+			"SetMergeCleanupState call %d ran on a cancelled ctx; the handleMerge shield is broken", i)
+	}
+
+	// Final state must be Complete so a resume-on-startup finds
+	// nothing to retry.
+	record, err := store.Get(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, CleanupStateComplete, record.MergeCleanupState,
+		"state must reach Complete so the next startup does not retry a mutated phase")
+}
+
 func TestTreatAsRemoved(t *testing.T) {
 	cases := []struct {
 		err     error
