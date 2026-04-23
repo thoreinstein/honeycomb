@@ -220,6 +220,85 @@ func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
 	assert.Equal(t, int64(2), reply.PRCommentInReplyTo)
 }
 
+// TestTranslator_CommentAuthorBodyPropagate pins the body-plumbing
+// fix: the PR Comments Agent's LLM-backed triager needs the
+// reviewer's text to classify feedback. Pre-fix, the translator
+// discarded PRComment.Author / PRComment.Body even though the
+// github.Client already populates them from gh's response, and the
+// agent's commentAuthorFor / commentBodyFor helpers returned "". The
+// LLM was classifying every live comment against an empty body,
+// which made the triager unreliable for any request that didn't fit
+// the DEFER shape. This test anchors the round-trip so the Author
+// and Body fields can't silently drop out of BrokerEvent again.
+func TestTranslator_CommentAuthorBodyPropagate(t *testing.T) {
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{
+		{ID: 1, Author: "alice", Body: "please rename this variable"},
+		{ID: 2, Author: "bob", Body: "inline nit: spacing", Path: "pkg/x.go", Line: 7},
+	}
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: snap.State,
+	}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+	byID := make(map[int64]BrokerEvent)
+	for _, ev := range events {
+		if ev.Type == EventPRCommented {
+			byID[ev.PRCommentID] = ev
+		}
+	}
+
+	issue := byID[1]
+	assert.Equal(t, "alice", issue.PRCommentAuthor,
+		"issue-comment author must round-trip onto the event")
+	assert.Equal(t, "please rename this variable", issue.PRCommentBody,
+		"issue-comment body must round-trip so the triager has text to classify")
+
+	inline := byID[2]
+	assert.Equal(t, "bob", inline.PRCommentAuthor)
+	assert.Equal(t, "inline nit: spacing", inline.PRCommentBody,
+		"inline-comment body must round-trip alongside Path/Line")
+}
+
+// TestTranslator_ReviewAuthorBodyPropagate mirrors the comment test
+// for EventPRReviewed. A review summary body is often empty (the
+// signal lives in attached inline comments) but when present it
+// MUST reach the agent so the triager can classify against the
+// reviewer's framing. An empty body is a valid outcome, not a bug,
+// and the triager's fallback (DeferTriager) handles that case.
+func TestTranslator_ReviewAuthorBodyPropagate(t *testing.T) {
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Reviews = []github.PRReview{
+		{ID: 100, Author: "carol", State: github.PRReviewChangesRequested, Body: "several concerns listed below"},
+		{ID: 101, Author: "dave", State: github.PRReviewApproved}, // empty body is legal
+	}
+	prior := github.PRPersistedState{
+		PRNumber:  snap.Number,
+		LastState: snap.State,
+	}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+	byID := make(map[int64]BrokerEvent)
+	for _, ev := range events {
+		if ev.Type == EventPRReviewed {
+			byID[ev.PRReviewID] = ev
+		}
+	}
+
+	changes := byID[100]
+	assert.Equal(t, "carol", changes.PRReviewAuthor)
+	assert.Equal(t, "several concerns listed below", changes.PRReviewBody,
+		"review body must reach the triager when the reviewer wrote one")
+
+	approved := byID[101]
+	assert.Equal(t, "dave", approved.PRReviewAuthor)
+	assert.Empty(t, approved.PRReviewBody,
+		"empty review body is valid (signal lives in inline comments); no fabrication")
+}
+
 func TestTranslator_NewReviews_EmitsPerID(t *testing.T) {
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()

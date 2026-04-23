@@ -528,13 +528,26 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 // Selection rules:
 //
 //   - g != nil AND model != "" → GenkitTriager (LLM-backed) with a
-//     DeferTriager fallback. The prompt path points at
+//     DeferTriager fallback, wrapped in a DisableApplyTriager so any
+//     APPLY verdict is demoted to DEFER until the CodeFixer is out
+//     of placeholder mode (see buildPRCommentsAgent for the fixer
+//     rationale). The prompt path points at
 //     `<repo_root>/.honeycomb/prompts/pr-comment.md` when cfg.RepoRoot
 //     is set; when it isn't (greenfield invocation, tests), the path
 //     stays empty and the triager reads the embedded default.
 //   - Otherwise → DeferTriager. Matches the pre-LLM behaviour so an
 //     operator without an API key still gets follow-up-ticket tracking
-//     and idempotent event handling.
+//     and idempotent event handling. No clamp needed since
+//     DeferTriager never emits APPLY.
+//
+// The APPLY-demotion wrapper is applied uniformly around every
+// LLM-backed triager to keep the agent's dispatch path safe: a
+// successful APPLY would hit `placeholderCodeFixRunner`, which always
+// errors, and PRCommentsAgent.handleEvent treats dispatch errors as
+// "retry on the next poller tick" without marking the comment
+// processed — a deterministic retry storm. The clamp keeps the
+// idempotency contract intact without changing the Triager interface
+// or the agent's loop logic.
 //
 // The timeout arg is consumed as-is; callers are responsible for
 // choosing a sensible default (SetupPipelineWithDeps mirrors the
@@ -549,14 +562,21 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 	if root := strings.TrimSpace(cfg.RepoRoot); root != "" {
 		promptPath = filepath.Join(root, ".honeycomb", "prompts", "pr-comment.md")
 	}
-	logger.InfoContext(ctx, "pr comments: using GenkitTriager",
+	logger.InfoContext(ctx, "pr comments: using GenkitTriager with APPLY demotion",
 		"model", model, "prompt_override", promptPath)
-	return &broker.GenkitTriager{
+	genkitTriager := &broker.GenkitTriager{
 		Genkit:     g,
 		Model:      model,
 		Timeout:    timeout,
 		PromptPath: promptPath,
 		Fallback:   &broker.DeferTriager{},
+	}
+	// Wrap in DisableApplyTriager so an LLM-proposed APPLY gets
+	// demoted to DEFER before it reaches the agent's dispatch loop.
+	// Remove this wrapper when placeholderCodeFixRunner is replaced
+	// with a production-grade subagent runner.
+	return &broker.DisableApplyTriager{
+		Inner: genkitTriager,
 	}
 }
 

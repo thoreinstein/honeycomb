@@ -171,15 +171,20 @@ func translateLifecycle(baselineReset bool, prior github.PRPersistedState, snaps
 // The inline-review metadata (Path / Line / InReplyTo) is populated
 // only when the comment has a non-empty Path — issue comments leave
 // those three fields zero-valued so observers can filter inline
-// threads on `PRCommentPath != ""`.
+// threads on `PRCommentPath != ""`. Author / Body are passed through
+// verbatim so the PR Comments Agent's LLM-backed triager has the
+// reviewer's text to classify against; without them the triager
+// would be classifying an empty body and degrade to DEFER every time.
 func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, now time.Time) BrokerEvent {
 	ev := BrokerEvent{
-		Type:        EventPRCommented,
-		TaskID:      runID,
-		PRNumber:    snapshot.Number,
-		PRURL:       snapshot.URL,
-		PRCommentID: c.ID,
-		Timestamp:   now,
+		Type:            EventPRCommented,
+		TaskID:          runID,
+		PRNumber:        snapshot.Number,
+		PRURL:           snapshot.URL,
+		PRCommentID:     c.ID,
+		PRCommentAuthor: c.Author,
+		PRCommentBody:   c.Body,
+		Timestamp:       now,
 	}
 	if c.Path != "" {
 		ev.PRCommentPath = c.Path
@@ -192,16 +197,22 @@ func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, 
 // reviewEvent builds the EventPRReviewed payload for a new review.
 // PRReviewState round-trips gh's APPROVED / CHANGES_REQUESTED /
 // COMMENTED / DISMISSED string so observers can gate routing on the
-// review verdict without a second lookup.
+// review verdict without a second lookup. Author / Body are passed
+// through so the PR Comments Agent's triager has the reviewer's
+// summary text to classify against; the body is often empty on
+// reviews whose signal lives in attached inline comments, but when
+// present it's the reviewer's framing of the overall review.
 func reviewEvent(runID string, snapshot github.PRSnapshot, r github.PRReview, now time.Time) BrokerEvent {
 	return BrokerEvent{
-		Type:          EventPRReviewed,
-		TaskID:        runID,
-		PRNumber:      snapshot.Number,
-		PRURL:         snapshot.URL,
-		PRReviewID:    r.ID,
-		PRReviewState: string(r.State),
-		Timestamp:     now,
+		Type:           EventPRReviewed,
+		TaskID:         runID,
+		PRNumber:       snapshot.Number,
+		PRURL:          snapshot.URL,
+		PRReviewID:     r.ID,
+		PRReviewState:  string(r.State),
+		PRReviewAuthor: r.Author,
+		PRReviewBody:   r.Body,
+		Timestamp:      now,
 	}
 }
 

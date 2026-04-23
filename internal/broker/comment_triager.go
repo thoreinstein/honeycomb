@@ -482,6 +482,146 @@ func appendTriageContext(rendered string, data TriagePromptData) string {
 // signature drift on the interface before the pipeline wiring does.
 var _ Triager = (*GenkitTriager)(nil)
 
+// DisableApplyTriager wraps another Triager and coerces APPLY
+// verdicts to DEFER. It exists to keep the agent loop idempotent
+// while the CodeFixer is a placeholder: the pipeline currently wires
+// `placeholderCodeFixRunner`, which returns an error on every
+// invocation. An APPLY verdict that reaches the agent's dispatch
+// path fails the Fix call, PRCommentsAgent.handleEvent skips the
+// "mark processed" step (the documented "retry on the next poller
+// tick" contract for transient failures), and the same comment gets
+// re-triaged on every tick — a deterministic retry storm that burns
+// the triage quota and floods the replier with duplicate attempts.
+//
+// Clamping at the Triager boundary keeps the invariant simple: the
+// agent never dispatches APPLY until a real fixer is wired. When a
+// production CodeFixer replaces the placeholder, the wiring can drop
+// this wrapper with a one-line edit and APPLY will flow end-to-end.
+//
+// The clamp is a strict demotion, not a silent drop: the wrapper
+// preserves the LLM's reason / reply (when drafted) and constructs a
+// DEFER verdict that still opens a follow-up ticket so the feedback
+// isn't lost. The resulting verdict is fully valid (title + body non-
+// empty) so handleDefer won't error out.
+type DisableApplyTriager struct {
+	// Inner is the wrapped Triager whose verdicts get clamped. Must
+	// be non-nil — a nil Inner would silently drop every comment,
+	// which is a harder failure mode than a misconfigured pipeline
+	// surface at construction time.
+	Inner Triager
+	// Reason is the short string appended to the demoted verdict's
+	// Reason so operators inspecting the audit log can trace why the
+	// agent downgraded an APPLY. Defaults to a canonical explanation
+	// when empty; callers can override it to reference a specific
+	// config flag or issue number.
+	Reason string
+	// DefaultReply is the reply body used when the inner Triager's
+	// APPLY verdict did not draft a ReplyBody of its own. Must leave
+	// DEFER's invariant (non-empty reply body) holding; an empty
+	// value here would make the demoted verdict fail the agent's
+	// handleDefer validation and retry forever — the exact regression
+	// this wrapper exists to prevent. A sensible default is used
+	// when the field is empty.
+	DefaultReply string
+	// DefaultLabels applies to demoted tickets when the inner verdict
+	// had no DeferLabels. Nil/empty is fine; the beads client treats
+	// "no labels" uniformly.
+	DefaultLabels []string
+}
+
+const (
+	disableApplyDefaultReason = "APPLY demoted to DEFER; automated code-fixer is disabled"
+	disableApplyDefaultReply  = "Thanks for the review. The automated code-fixer is not enabled in this deployment, so I'm tracking this as a follow-up rather than attempting to apply it directly."
+)
+
+// Triage delegates to Inner and rewrites any APPLY verdict into an
+// equivalent DEFER. Non-APPLY verdicts (REPLY / DEFER) pass through
+// unchanged. An error from Inner also passes through so the outer
+// fallback wiring (e.g. GenkitTriager → DeferTriager) still runs.
+func (d *DisableApplyTriager) Triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
+	if d.Inner == nil {
+		return TriageVerdict{}, errors.New("disable-apply triager: inner is nil")
+	}
+	v, err := d.Inner.Triage(ctx, req)
+	if err != nil {
+		return v, err
+	}
+	if v.Action != TriageApply {
+		return v, nil
+	}
+
+	reason := strings.TrimSpace(d.Reason)
+	if reason == "" {
+		reason = disableApplyDefaultReason
+	}
+	innerReason := strings.TrimSpace(v.Reason)
+	if innerReason != "" {
+		reason = fmt.Sprintf("%s (original: %s)", reason, innerReason)
+	}
+
+	reply := strings.TrimSpace(v.ReplyBody)
+	if reply == "" {
+		reply = strings.TrimSpace(d.DefaultReply)
+	}
+	if reply == "" {
+		reply = disableApplyDefaultReply
+	}
+
+	title := strings.TrimSpace(v.DeferTitle)
+	if title == "" {
+		title = disableApplyDemoteTitle(req)
+	}
+
+	labels := v.DeferLabels
+	if len(labels) == 0 {
+		labels = d.DefaultLabels
+	}
+
+	// Log the demotion at INFO — the operator should know the
+	// automated apply path is being short-circuited, but the body of
+	// the comment and the drafted fix-prompt stay at DEBUG level
+	// (they may contain reviewer-provided snippets the operator
+	// hasn't chosen to surface in structured logs). The metadata
+	// here is already cleared by the translator's ID/anchor-only
+	// shape, so naming the pr_number is safe at INFO.
+	hclog.FromContext(ctx).InfoContext(ctx,
+		"pr comments: demoting APPLY to DEFER (code-fixer disabled)",
+		hclog.KeyRunID, req.RunID,
+		hclog.KeyTicketID, req.TicketID,
+		"pr_number", req.PRNumber,
+		"comment_id", req.CommentID,
+	)
+
+	return TriageVerdict{
+		Action:      TriageDefer,
+		Reason:      reason,
+		ReplyBody:   reply,
+		DeferTitle:  title,
+		DeferLabels: labels,
+	}, nil
+}
+
+// disableApplyDemoteTitle derives a follow-up ticket title for a
+// demoted APPLY when the inner verdict did not supply one. Mirrors
+// DeferTriager.Triage's anchor-aware formatting so the operator sees
+// a consistent title shape across conservative and demoted paths.
+func disableApplyDemoteTitle(req TriageRequest) string {
+	commentPath := strings.TrimSpace(req.CommentPath)
+	switch {
+	case commentPath != "" && req.CommentLine > 0:
+		return fmt.Sprintf("Follow up on PR #%d code fix at %s:%d", req.PRNumber, commentPath, req.CommentLine)
+	case commentPath != "":
+		return fmt.Sprintf("Follow up on PR #%d code fix at %s", req.PRNumber, commentPath)
+	default:
+		return fmt.Sprintf("Follow up on PR #%d code fix request", req.PRNumber)
+	}
+}
+
+// guardDisableApplyTriagerSatisfiesTriager pins DisableApplyTriager
+// against the Triager contract so a signature drift breaks here
+// rather than at wiring time.
+var _ Triager = (*DisableApplyTriager)(nil)
+
 // matchingBraceEnd returns the index (exclusive) of the closing
 // brace that matches the first opening brace in s, or 0 if none
 // exists. Ignores brace-like characters inside JSON string literals

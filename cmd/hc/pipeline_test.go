@@ -379,15 +379,22 @@ func TestPRCommentsAgentGuards_SatisfiedByConcreteTypes(t *testing.T) {
 // TestBuildCommentTriager_UsesGenkitWhenModelConfigured is the
 // primary regression guard for the GenkitTriager wiring: when the
 // outer pipeline has a Genkit instance and a non-empty model, the
-// comment-agent builder must pick the LLM-backed triager. Anything
-// else — including a stale DeferTriager fallback — silently disables
-// the intelligent triage path for every deployment that actually
-// configured a coordinator.
+// comment-agent builder must pick the LLM-backed triager — BUT
+// wrap it in a DisableApplyTriager so any APPLY verdict is demoted
+// to DEFER before the agent's dispatch loop can hand it to the
+// placeholder code-fixer (an unguarded APPLY would return an error,
+// leave the event un-processed, and retry on every poller tick —
+// the exact regression the review caught). Anything else — a bare
+// DeferTriager fallback, or an un-wrapped GenkitTriager — silently
+// breaks the pipeline for every deployment that configured a
+// coordinator model.
 func TestBuildCommentTriager_UsesGenkitWhenModelConfigured(t *testing.T) {
 	g := genkit.Init(context.Background())
 	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o-mini", 10*time.Second)
-	gt, ok := got.(*broker.GenkitTriager)
-	require.True(t, ok, "GenkitTriager must be selected when a model is configured; got %T", got)
+	wrap, ok := got.(*broker.DisableApplyTriager)
+	require.True(t, ok, "DisableApplyTriager must wrap the LLM triager while the code-fixer is a placeholder; got %T", got)
+	gt, ok := wrap.Inner.(*broker.GenkitTriager)
+	require.True(t, ok, "DisableApplyTriager must wrap a GenkitTriager when a model is configured; got inner %T", wrap.Inner)
 	assert.Same(t, g, gt.Genkit,
 		"triager must reuse the same Genkit instance as the coordinator so the plugin is initialised exactly once")
 	assert.Equal(t, "openai/gpt-4o-mini", gt.Model,
@@ -397,6 +404,44 @@ func TestBuildCommentTriager_UsesGenkitWhenModelConfigured(t *testing.T) {
 		"GenkitTriager must always ship with a fallback so LLM failures never drop comments")
 	_, ok = gt.Fallback.(*broker.DeferTriager)
 	assert.True(t, ok, "default Fallback must be a DeferTriager (conservative default)")
+}
+
+// TestBuildCommentTriager_ClampsApplyEndToEnd is the regression guard
+// for the "APPLY hits placeholder fixer and retries forever" failure
+// the previous review flagged. The wiring must produce a triager
+// that, given an APPLY-shaped inner verdict, returns DEFER instead —
+// even without mocking Genkit. We replace the wrapper's Inner with a
+// stub that pretends to be an LLM and verify the clamp fires.
+func TestBuildCommentTriager_ClampsApplyEndToEnd(t *testing.T) {
+	g := genkit.Init(context.Background())
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o-mini", time.Second)
+	wrap, ok := got.(*broker.DisableApplyTriager)
+	require.True(t, ok, "wiring must return a DisableApplyTriager; got %T", got)
+
+	// Swap Inner for a stub that emits APPLY. The wrapper shape is
+	// the same one production code sees; only the LLM layer is
+	// stubbed so the test runs without network access.
+	wrap.Inner = &applyStubTriager{}
+	verdict, err := wrap.Triage(context.Background(), broker.TriageRequest{PRNumber: 42})
+	require.NoError(t, err)
+	assert.Equal(t, broker.TriageDefer, verdict.Action,
+		"a production wiring must never let an APPLY verdict reach the agent while the code-fixer is a placeholder")
+	assert.NotEmpty(t, verdict.DeferTitle, "DEFER invariant: non-empty title")
+	assert.NotEmpty(t, verdict.ReplyBody, "DEFER invariant: non-empty reply body")
+}
+
+// applyStubTriager is a local test double used by
+// TestBuildCommentTriager_ClampsApplyEndToEnd — it emits a valid
+// APPLY verdict unconditionally so the clamp's demotion path is
+// exercised without running the full Genkit pipeline.
+type applyStubTriager struct{}
+
+func (*applyStubTriager) Triage(context.Context, broker.TriageRequest) (broker.TriageVerdict, error) {
+	return broker.TriageVerdict{
+		Action:    broker.TriageApply,
+		Reason:    "stub: pretend the LLM wanted APPLY",
+		FixPrompt: "Rename X",
+	}, nil
 }
 
 // TestBuildCommentTriager_UsesDeferWhenNoModel covers the absent-
@@ -436,7 +481,9 @@ func TestBuildCommentTriager_UsesRepoRootForPromptOverride(t *testing.T) {
 	repoRoot := t.TempDir()
 	cfg := &config.Config{RepoRoot: repoRoot}
 	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", 5*time.Second)
-	gt, ok := got.(*broker.GenkitTriager)
+	wrap, ok := got.(*broker.DisableApplyTriager)
+	require.True(t, ok, "wiring must return a DisableApplyTriager wrapping the GenkitTriager; got %T", got)
+	gt, ok := wrap.Inner.(*broker.GenkitTriager)
 	require.True(t, ok)
 	wantPath := filepath.Join(repoRoot, ".honeycomb", "prompts", "pr-comment.md")
 	assert.Equal(t, wantPath, gt.PromptPath,
@@ -453,7 +500,9 @@ func TestBuildCommentTriager_UsesRepoRootForPromptOverride(t *testing.T) {
 func TestBuildCommentTriager_EmptyRepoRootLeavesPromptPathEmpty(t *testing.T) {
 	g := genkit.Init(context.Background())
 	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o", time.Second)
-	gt, ok := got.(*broker.GenkitTriager)
+	wrap, ok := got.(*broker.DisableApplyTriager)
+	require.True(t, ok, "wiring must return a DisableApplyTriager wrapping the GenkitTriager; got %T", got)
+	gt, ok := wrap.Inner.(*broker.GenkitTriager)
 	require.True(t, ok)
 	assert.Empty(t, gt.PromptPath,
 		"empty RepoRoot must leave PromptPath empty so the triager uses the embedded default")

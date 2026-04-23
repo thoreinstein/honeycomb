@@ -100,11 +100,37 @@ type BrokerEvent struct {
 	PRCommentPath      string
 	PRCommentLine      int
 	PRCommentInReplyTo int64
+	// PRCommentAuthor / PRCommentBody carry the reviewer's GitHub
+	// login and the comment text on EventPRCommented. The PR Comments
+	// Agent's LLM-backed triager needs the body text to classify the
+	// feedback — an empty body forces the triager to guess. The
+	// translator fills these from gh's `comments[*].author.login` and
+	// `comments[*].body` fields; they are empty on every non-comment
+	// event so observers that only care about IDs can ignore them.
+	//
+	// INFO-level logs must NOT render the body verbatim (it can carry
+	// reviewer-provided snippets an operator hasn't chosen to expose
+	// in a structured log); DEBUG logs can include a preview. See the
+	// sensitive-payload guidance in CLAUDE.md.
+	PRCommentAuthor string
+	PRCommentBody   string
 	// PRReviewState carries the gh review state (APPROVED,
 	// CHANGES_REQUESTED, COMMENTED, DISMISSED) on EventPRReviewed so
 	// observers can gate routing on a review's verdict without
 	// re-fetching the PR. Empty on every non-review event.
 	PRReviewState string
+	// PRReviewAuthor / PRReviewBody carry the reviewer's GitHub login
+	// and the review summary body on EventPRReviewed. Same posture as
+	// the comment equivalents — the triager needs the text to
+	// classify, and the translator fills them from gh's
+	// `reviews[*].author.login` and `reviews[*].body` fields. Empty
+	// on every non-review event. Note that a review with state
+	// COMMENTED frequently has an empty summary body (the signal is
+	// the inline comments the reviewer attached), which is why the
+	// triager falls back to a DEFER when both body and summary are
+	// blank rather than hallucinating content.
+	PRReviewAuthor string
+	PRReviewBody   string
 	// PRMergeCommitOID is populated on EventPRMerged with the SHA gh
 	// reported in the PR's `mergeCommit` field. Empty on every other
 	// event so observers can distinguish "no merge yet" from "merged

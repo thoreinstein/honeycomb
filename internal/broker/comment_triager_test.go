@@ -548,6 +548,223 @@ func TestGenkitTriager_FallsBackWhenModelEmpty(t *testing.T) {
 	assert.Equal(t, 1, fallback.Calls())
 }
 
+// stubTriager is a minimal Triager test double used by the
+// DisableApplyTriager suite. It returns a preconfigured verdict and
+// error so each test can exercise a specific APPLY/REPLY/DEFER/
+// error path without pulling in the full Genkit fake model.
+type stubTriager struct {
+	verdict TriageVerdict
+	err     error
+	calls   int
+}
+
+func (s *stubTriager) Triage(_ context.Context, _ TriageRequest) (TriageVerdict, error) {
+	s.calls++
+	if s.err != nil {
+		return TriageVerdict{}, s.err
+	}
+	return s.verdict, nil
+}
+
+func TestDisableApplyTriager_ClampsApplyToDeferWithDefaults(t *testing.T) {
+	// This is the core regression fix: an LLM-proposed APPLY must
+	// never reach the agent's dispatch path while the code-fixer is
+	// a placeholder, because a failed Fix() leaves the event un-
+	// processed and the same comment retries on every poller tick.
+	// A demoted DEFER verdict must (a) satisfy handleDefer's
+	// non-empty title/body invariant and (b) preserve the inner
+	// Triager's reason so the audit trail survives the demotion.
+	inner := &stubTriager{
+		verdict: TriageVerdict{
+			Action:    TriageApply,
+			Reason:    "LLM thinks this is a safe rename",
+			FixPrompt: "Rename Configurtion to Configuration",
+		},
+	}
+	tr := &DisableApplyTriager{Inner: inner}
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		PRNumber:    42,
+		CommentPath: "pkg/foo.go",
+		CommentLine: 7,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action,
+		"APPLY must be clamped to DEFER while the code-fixer is a placeholder")
+	assert.NotEmpty(t, got.DeferTitle,
+		"DEFER invariant: handleDefer errors on empty title, which would re-trigger the retry storm the clamp is preventing")
+	assert.NotEmpty(t, got.ReplyBody,
+		"DEFER invariant: handleDefer errors on empty reply body")
+	assert.Contains(t, got.Reason, "LLM thinks this is a safe rename",
+		"inner verdict's reason must survive the demotion so operators can trace the original judgement")
+	assert.Contains(t, got.DeferTitle, "PR #42",
+		"default anchored title must reference the PR number")
+	assert.Contains(t, got.DeferTitle, "pkg/foo.go:7",
+		"default anchored title must render the comment anchor cleanly")
+	assert.Equal(t, 1, inner.calls, "inner Triager must be called exactly once")
+}
+
+func TestDisableApplyTriager_PassesThroughReply(t *testing.T) {
+	// REPLY verdicts are safe with the placeholder fixer (the agent
+	// only invokes the fixer on APPLY), so the clamp must pass them
+	// through unchanged. Any rewrite here would silently suppress
+	// legitimate explanatory replies.
+	inner := &stubTriager{
+		verdict: TriageVerdict{
+			Action:    TriageReply,
+			Reason:    "explanation requested",
+			ReplyBody: "The design uses X because of Y.",
+		},
+	}
+	tr := &DisableApplyTriager{Inner: inner}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 7})
+	require.NoError(t, err)
+	assert.Equal(t, TriageReply, got.Action)
+	assert.Equal(t, "The design uses X because of Y.", got.ReplyBody)
+	assert.Equal(t, "explanation requested", got.Reason,
+		"REPLY verdicts must pass through with reason intact — no hidden rewrites")
+}
+
+func TestDisableApplyTriager_PassesThroughDefer(t *testing.T) {
+	// Similar to REPLY — DEFER verdicts from the inner Triager must
+	// pass through untouched, because they're already the shape the
+	// clamp produces. Rewriting a valid DEFER would discard the
+	// inner Triager's DeferTitle / DeferLabels work.
+	inner := &stubTriager{
+		verdict: TriageVerdict{
+			Action:      TriageDefer,
+			DeferTitle:  "Revisit cache invalidation",
+			DeferLabels: []string{"performance"},
+			ReplyBody:   "Tracking this as a follow-up.",
+			Reason:      "out of scope",
+		},
+	}
+	tr := &DisableApplyTriager{Inner: inner}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 7})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, "Revisit cache invalidation", got.DeferTitle,
+		"DEFER title from inner Triager must survive unchanged")
+	assert.ElementsMatch(t, []string{"performance"}, got.DeferLabels,
+		"DEFER labels from inner Triager must survive unchanged")
+}
+
+func TestDisableApplyTriager_PreservesInnerReplyBody(t *testing.T) {
+	// When the LLM drafts an APPLY verdict with an explanatory
+	// ReplyBody, the clamp should preserve it rather than clobbering
+	// with the default "automated code-fixer is not enabled" prose.
+	// The reviewer still gets to see the LLM's reasoning; the
+	// difference is the agent opens a follow-up ticket instead of
+	// shelling out to the placeholder fixer.
+	inner := &stubTriager{
+		verdict: TriageVerdict{
+			Action:    TriageApply,
+			FixPrompt: "Rename Configurtion to Configuration",
+			ReplyBody: "Good catch — I've noted the rename.",
+		},
+	}
+	tr := &DisableApplyTriager{Inner: inner}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 7})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, "Good catch — I've noted the rename.", got.ReplyBody,
+		"inner verdict's ReplyBody must be preserved so the reviewer still sees the LLM's response")
+}
+
+func TestDisableApplyTriager_UsesCustomDefaults(t *testing.T) {
+	// Operators can override the default reply and labels used for
+	// demoted verdicts. The custom values must flow through when the
+	// inner verdict doesn't provide its own.
+	inner := &stubTriager{
+		verdict: TriageVerdict{
+			Action:    TriageApply,
+			FixPrompt: "Rename X",
+		},
+	}
+	tr := &DisableApplyTriager{
+		Inner:         inner,
+		Reason:        "code-fixer disabled in production config",
+		DefaultReply:  "Custom demoted reply text.",
+		DefaultLabels: []string{"followup", "apply-demoted"},
+	}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 42})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, "Custom demoted reply text.", got.ReplyBody)
+	assert.ElementsMatch(t, []string{"followup", "apply-demoted"}, got.DeferLabels)
+	assert.Contains(t, got.Reason, "code-fixer disabled in production config")
+}
+
+func TestDisableApplyTriager_PropagatesInnerError(t *testing.T) {
+	// An error from the inner Triager must propagate so the outer
+	// wiring (e.g. GenkitTriager's fallback) can handle it. The
+	// clamp is a verdict-rewriter, not an error-swallower.
+	inner := &stubTriager{err: errors.New("upstream 503")}
+	tr := &DisableApplyTriager{Inner: inner}
+	_, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 1})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "upstream 503")
+}
+
+func TestDisableApplyTriager_NilInnerErrors(t *testing.T) {
+	// Construction with a nil Inner must not silently drop comments.
+	// A nil-guard returns an error here so the failure surfaces at
+	// the first event rather than producing zero-valued verdicts the
+	// agent would dispatch as "unknown action" forever.
+	tr := &DisableApplyTriager{Inner: nil}
+	_, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 1})
+	require.Error(t, err)
+}
+
+func TestDisableApplyTriager_AnchorlessDefaultTitle(t *testing.T) {
+	// A request without a file anchor (issue-style PR comment, formal
+	// review) must still produce a DEFER verdict with a non-empty
+	// title — DEFER's invariant holds regardless of the comment
+	// anchor shape.
+	inner := &stubTriager{
+		verdict: TriageVerdict{
+			Action:    TriageApply,
+			FixPrompt: "Do the thing",
+		},
+	}
+	tr := &DisableApplyTriager{Inner: inner}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 99})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.NotEmpty(t, got.DeferTitle)
+	assert.Contains(t, got.DeferTitle, "PR #99")
+	assert.NotContains(t, got.DeferTitle, ":0",
+		"zero CommentLine must not leak as `:0` into the demoted title")
+}
+
+// TestDisableApplyTriager_WrapsGenkitAndDemotesLLMApply is the
+// end-to-end path a real operator hits: Genkit returns a valid
+// APPLY verdict, but the outer wrapper demotes it before the
+// dispatch path sees it. This test anchors the composition pattern
+// used in cmd/hc/pipeline.go's buildCommentTriager so a future
+// refactor that separates the layers still has a working reference.
+func TestDisableApplyTriager_WrapsGenkitAndDemotesLLMApply(t *testing.T) {
+	fallback := &recordingFallback{}
+	genkitTr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse(`{
+			"action": "APPLY",
+			"reason": "typo",
+			"fix_prompt": "Rename Configurtion to Configuration in foo.go"
+		}`), nil
+	})
+	tr := &DisableApplyTriager{Inner: genkitTr}
+
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		RunID:       "run-1",
+		PRNumber:    7,
+		CommentBody: "Fix the typo `Configurtion`.",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action,
+		"APPLY from the LLM must be demoted to DEFER before the agent dispatches it")
+	assert.Equal(t, 0, fallback.Calls(),
+		"the Genkit fallback must not fire — the LLM succeeded; the demotion is a post-success rewrite")
+}
+
 func TestGenkitTriager_DefaultFallbackIsDeferTriager(t *testing.T) {
 	// An unset Fallback must still produce a DEFER verdict so callers
 	// who forget to wire one do not silently drop comments. Uses a

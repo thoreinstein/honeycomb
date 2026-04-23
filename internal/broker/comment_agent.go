@@ -709,14 +709,39 @@ func dedupKey(runID string, eventID int64) string {
 }
 
 // commentAuthorFor / commentBodyFor return the best-available author
-// and body text from the event envelope. The broker currently
-// enriches events with IDs + anchors but not bodies; when the body
-// is missing the Triager must read it from the PR snapshot stored
-// by the poller. Kept as helpers so the future body-enrichment
-// change (adding PRCommentBody / PRReviewBody fields to BrokerEvent)
-// has a single call site to update.
-func commentAuthorFor(_ BrokerEvent) string { return "" }
-func commentBodyFor(_ BrokerEvent) string   { return "" }
+// and body text from the event envelope. The translator enriches
+// EventPRCommented with PRCommentAuthor / PRCommentBody (filled from
+// gh's comments[*].author.login and comments[*].body) and
+// EventPRReviewed with PRReviewAuthor / PRReviewBody (same for
+// reviews[*]). Returning the correct pair per event type means the
+// LLM-backed triager sees the reviewer's actual text instead of
+// classifying an empty body — which is the regression reviewers
+// spotted when these helpers returned "" unconditionally.
+//
+// The body may legitimately be empty for a COMMENTED review whose
+// signal lives entirely in attached inline comments; the triager's
+// fallback (DeferTriager) handles the empty-body case conservatively.
+func commentAuthorFor(e BrokerEvent) string {
+	switch e.Type {
+	case EventPRCommented:
+		return e.PRCommentAuthor
+	case EventPRReviewed:
+		return e.PRReviewAuthor
+	default:
+		return ""
+	}
+}
+
+func commentBodyFor(e BrokerEvent) string {
+	switch e.Type {
+	case EventPRCommented:
+		return e.PRCommentBody
+	case EventPRReviewed:
+		return e.PRReviewBody
+	default:
+		return ""
+	}
+}
 
 // applyReplyBody formats the confirmation reply for an APPLY action.
 // The subagent's own ReplyBody overrides the default when set; the

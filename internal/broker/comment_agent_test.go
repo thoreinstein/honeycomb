@@ -878,6 +878,98 @@ func TestApplyReplyBody(t *testing.T) {
 	}
 }
 
+// TestAssembleContext_CommentAuthorBodyReachTriager pins the fix
+// for the "LLM triages an empty body" regression the reviewer
+// caught: before the fix, BrokerEvent carried IDs and anchors only,
+// and commentAuthorFor / commentBodyFor returned "" unconditionally.
+// The LLM-backed triager would then classify every live comment
+// against an empty Request Context body, which produced unreliable
+// verdicts outside the DEFER shape. After the fix, the translator
+// populates PRCommentAuthor / PRCommentBody on every
+// EventPRCommented and the agent plumbs both fields straight onto
+// the TriageRequest. This test drives the full event loop and
+// asserts the values reach the triager, so a regression in the
+// helpers or the BrokerEvent shape breaks here rather than
+// silently degrading triage quality.
+func TestAssembleContext_CommentAuthorBodyReachTriager(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-body", "hc-body")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "noted"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- BrokerEvent{
+		Type:            EventPRCommented,
+		TaskID:          "run-body",
+		TicketID:        "hc-body",
+		PRNumber:        42,
+		PRCommentID:     501,
+		PRCommentAuthor: "reviewer-daisy",
+		PRCommentBody:   "please rename `Configurtion` to `Configuration` in pkg/foo.go",
+		Timestamp:       time.Now(),
+	}
+
+	waitFor(t, func() bool {
+		fx.triager.mu.Lock()
+		defer fx.triager.mu.Unlock()
+		return len(fx.triager.requests) == 1
+	})
+
+	fx.triager.mu.Lock()
+	defer fx.triager.mu.Unlock()
+	require.Len(t, fx.triager.requests, 1)
+	got := fx.triager.requests[0]
+	assert.Equal(t, "reviewer-daisy", got.CommentAuthor,
+		"BrokerEvent.PRCommentAuthor must reach TriageRequest.CommentAuthor so the triager can reference the reviewer")
+	assert.Equal(t, "please rename `Configurtion` to `Configuration` in pkg/foo.go",
+		got.CommentBody,
+		"BrokerEvent.PRCommentBody must reach TriageRequest.CommentBody so the triager classifies against the reviewer's actual text")
+}
+
+// TestAssembleContext_ReviewAuthorBodyReachTriager is the review-
+// event analogue of the comment body test. Review summary bodies
+// may legitimately be empty (signal lives in inline comments) but
+// when present they must reach the triager via the PRReviewBody /
+// PRReviewAuthor fields, NOT via PRCommentAuthor / PRCommentBody —
+// those are zero-valued on review events and reading them would
+// reproduce the old "empty body" regression for reviews.
+func TestAssembleContext_ReviewAuthorBodyReachTriager(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-rev-body", "hc-rev-body")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "noted"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- BrokerEvent{
+		Type:           EventPRReviewed,
+		TaskID:         "run-rev-body",
+		TicketID:       "hc-rev-body",
+		PRNumber:       42,
+		PRReviewID:     902,
+		PRReviewState:  "CHANGES_REQUESTED",
+		PRReviewAuthor: "reviewer-ivy",
+		PRReviewBody:   "Several concerns before this can merge.",
+		Timestamp:      time.Now(),
+	}
+
+	waitFor(t, func() bool {
+		fx.triager.mu.Lock()
+		defer fx.triager.mu.Unlock()
+		return len(fx.triager.requests) == 1
+	})
+
+	fx.triager.mu.Lock()
+	defer fx.triager.mu.Unlock()
+	require.Len(t, fx.triager.requests, 1)
+	got := fx.triager.requests[0]
+	assert.Equal(t, "reviewer-ivy", got.CommentAuthor,
+		"PRReviewAuthor must flow onto TriageRequest.CommentAuthor on review events")
+	assert.Equal(t, "Several concerns before this can merge.", got.CommentBody,
+		"PRReviewBody must flow onto TriageRequest.CommentBody on review events")
+}
+
 // TestAssembleContext_ReviewEventCarriesReviewID pins the Copilot nit
 // on TriageRequest.CommentID: before the fix, assembleContext always
 // set CommentID from e.PRCommentID, which is zero on EventPRReviewed.
