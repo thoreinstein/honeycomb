@@ -45,6 +45,39 @@ func TestPRState_IsZero(t *testing.T) {
 		p := PRState{SeenCommentIDs: []int64{42}}
 		assert.False(t, p.IsZero())
 	})
+
+	t.Run("populated comment iterations is non-zero", func(t *testing.T) {
+		// A PRState carrying only loop-guard iteration counts still
+		// needs to serialize through Upsert — otherwise an agent that
+		// processed a comment (bumping the counter) but never saw the
+		// PR from the poller (e.g. tests, cold start) would round-trip
+		// as SQL NULL and lose the guard.
+		p := PRState{CommentIterations: map[string]int{"12345": 1}}
+		assert.False(t, p.IsZero())
+	})
+}
+
+func TestPRState_LoopGuard(t *testing.T) {
+	// Confirms CommentIterations survives marshal → unmarshal through
+	// the pr_state JSON column. This is the persistence anchor for the
+	// PR Comments Agent's 2-round limit; without a round-trip test a
+	// schema/typo regression could silently reset counters on every
+	// broker restart.
+	orig := PRState{
+		PRNumber: 10,
+		CommentIterations: map[string]int{
+			"99":  1,
+			"100": 2,
+		},
+	}
+	encoded, err := marshalPRState(orig)
+	require.NoError(t, err)
+	raw := sql.NullString{Valid: true, String: encoded.(string)}
+
+	got, err := unmarshalPRState(raw)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.CommentIterations["99"])
+	assert.Equal(t, 2, got.CommentIterations["100"])
 }
 
 func TestMarshalPRState(t *testing.T) {
