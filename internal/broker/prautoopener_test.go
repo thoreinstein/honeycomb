@@ -113,13 +113,25 @@ func (f *fakeFetcher) FetchRecentKnowledge(ctx context.Context, _ string, _ int,
 }
 
 // fakeRunStore provides a minimal in-memory RunStore scoped to
-// PRAutoOpener's needs — only StageHistory is read, so other methods
-// return zero values.
+// PRAutoOpener's needs. StageHistory feeds the PR body derivation;
+// Get + Upsert back the persistPRState path that writes a freshly-
+// minted PR number onto the run's RunRecord so PRPollerSink can see
+// it on the next tick. Other methods fall through to NoopRunStore
+// because the opener does not exercise them.
 type fakeRunStore struct {
 	NoopRunStore
 	mu      sync.Mutex
 	history map[string][]StageRecord
+	records map[string]RunRecord
 	err     error
+	// getErr / upsertErr let tests force a Get or Upsert failure so
+	// the persistPRState WARN path can be exercised without blocking
+	// EventPROpened emission.
+	getErr    error
+	upsertErr error
+	// upserts captures every Upsert payload in order so tests can
+	// assert on the persisted PRState. Also handy as a call counter.
+	upserts []RunRecord
 }
 
 func (f *fakeRunStore) StageHistory(ctx context.Context, runID string) ([]StageRecord, error) {
@@ -131,13 +143,46 @@ func (f *fakeRunStore) StageHistory(ctx context.Context, runID string) ([]StageR
 	return f.history[runID], nil
 }
 
+func (f *fakeRunStore) Get(_ context.Context, runID string) (RunRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return RunRecord{}, f.getErr
+	}
+	if f.records == nil {
+		return RunRecord{}, ErrRunNotFound
+	}
+	r, ok := f.records[runID]
+	if !ok {
+		return RunRecord{}, ErrRunNotFound
+	}
+	return r, nil
+}
+
+func (f *fakeRunStore) Upsert(_ context.Context, r RunRecord) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.upsertErr != nil {
+		return f.upsertErr
+	}
+	if f.records == nil {
+		f.records = make(map[string]RunRecord)
+	}
+	f.records[r.RunID] = r
+	f.upserts = append(f.upserts, r)
+	return nil
+}
+
 // setup returns a wired-up opener plus the knobs tests pull to assert
 // on downstream behaviour. The test-emit callback pushes events into
 // the returned channel so assertions can receive them with a timeout.
 func setup(t *testing.T, opts ...PRAutoOpenerOption) (*PRAutoOpener, *Observer, *fakeRunStore, *fakeFetcher, *fakeGitClient, *fakeGithubClient, chan BrokerEvent) {
 	t.Helper()
 	observer := NewObserver(16)
-	store := &fakeRunStore{history: make(map[string][]StageRecord)}
+	store := &fakeRunStore{
+		history: make(map[string][]StageRecord),
+		records: make(map[string]RunRecord),
+	}
 	fetcher := &fakeFetcher{articles: make(map[string]protocol.Article)}
 	git := &fakeGitClient{}
 	gh := &fakeGithubClient{createDefaultOn: true}
@@ -306,6 +351,119 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 	assert.Contains(t, create.Body, "## Review")
 	assert.Contains(t, create.Body, "VERDICT: PASS")
 	assert.Contains(t, create.Body, "Closes https://github.com/owner/repo/issues/hc-42")
+}
+
+// TestPRAutoOpener_PersistsPRStateOnSuccess pins the GitHub rate-limit
+// remediation: when CreatePR returns a fresh PR, the opener MUST
+// persist the new PR number and a baseline "open" LastState onto the
+// run's RunRecord BEFORE EventPROpened fires. Without this write,
+// PRPollerSink.ActiveRuns (which now gates on PRNumber > 0) would
+// never include the run in its poll set, and the OPEN → MERGED
+// transition would never be observed — the exact dead-on-arrival
+// scenario the feature tries to avoid.
+//
+// The test seeds the store with an existing RunRecord so Get succeeds
+// and Upsert can mutate; it then asserts (a) exactly one Upsert ran,
+// (b) the Upsert carried the PR number from CreatePRResult, and
+// (c) the baseline LastState was "open". Fields other than PRState
+// must round-trip unchanged to guard against the opener stomping on
+// CurrentStageResultID / CurrentGateResultID or similar in-flight
+// broker writes.
+func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
+	opener, observer, store, _, _, _, events := setup(t)
+
+	const runID = "run-persist"
+	store.records[runID] = RunRecord{
+		RunID:                runID,
+		TicketID:             "hc-persist",
+		State:                task.StateCompleted,
+		Stage:                protocol.StageCompound,
+		CurrentStageResultID: "<stage@local>",
+		CurrentGateResultID:  "<gate@local>",
+	}
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent(runID, "hc-persist")
+	e := waitForEvent(t, events)
+	require.Equal(t, EventPROpened, e.Type)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.upserts, 1, "exactly one Upsert must run on the success path")
+	got := store.upserts[0]
+	assert.Equal(t, runID, got.RunID)
+	assert.Equal(t, 42, got.PRState.PRNumber,
+		"persisted PRNumber must match CreatePRResult.Number")
+	assert.Equal(t, "open", got.PRState.LastState,
+		"persisted LastState must be the baseline 'open' so the poller's translator "+
+			"produces no redundant EventPROpened on the next tick")
+	// Other record fields must round-trip unchanged — the Get-then-
+	// Upsert dance prevents the opener from clobbering in-flight
+	// writes from the broker's stage dispatch.
+	assert.Equal(t, "hc-persist", got.TicketID)
+	assert.Equal(t, protocol.StageCompound, got.Stage)
+	assert.Equal(t, "<stage@local>", got.CurrentStageResultID)
+	assert.Equal(t, "<gate@local>", got.CurrentGateResultID)
+}
+
+// TestPRAutoOpener_PersistsPRStateOnExistingPR mirrors the happy-path
+// persistence test for the idempotency branch: when ListPRs finds a
+// prior PR for the same branch (e.g. a crashed run reopened in a
+// previous process lifetime), the re-emit path must ALSO persist the
+// PR number. Otherwise a resume-from-crash leaves the RunRecord's
+// PRNumber at zero and the poller gating excludes the run forever.
+func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
+	opener, observer, store, _, _, gh, events := setup(t)
+	gh.listPRs = []github.PRSnapshot{
+		{Number: 77, URL: "https://github.com/owner/repo/pull/77", CreatedAt: time.Now()},
+	}
+
+	const runID = "run-existing-persist"
+	store.records[runID] = RunRecord{
+		RunID:    runID,
+		TicketID: "hc-existing",
+		State:    task.StateCompleted,
+	}
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent(runID, "hc-existing")
+	e := waitForEvent(t, events)
+	require.Equal(t, EventPROpened, e.Type)
+	require.Equal(t, 77, e.PRNumber)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.upserts, 1,
+		"re-emitting an existing PR must still persist the PR number on the RunRecord")
+	assert.Equal(t, 77, store.upserts[0].PRState.PRNumber)
+	assert.Equal(t, "open", store.upserts[0].PRState.LastState)
+}
+
+// TestPRAutoOpener_PersistFailureStillEmitsSuccess pins the documented
+// Risk from the plan: if Upsert fails, the PR is already open on
+// GitHub so we MUST still fire EventPROpened; the operator sees a
+// WARN log about the state-persistence failure and can reconcile
+// manually. The inverse (swallowing the success event because the
+// local store hiccuped) would leave the TUI showing "PR pending"
+// forever for a PR that is actually open.
+func TestPRAutoOpener_PersistFailureStillEmitsSuccess(t *testing.T) {
+	opener, observer, store, _, _, _, events := setup(t)
+	store.upsertErr = errors.New("dolt transient write conflict")
+	store.records["run-store-fail"] = RunRecord{RunID: "run-store-fail"}
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent("run-store-fail", "hc-store-fail")
+
+	e := waitForEvent(t, events)
+	assert.Equal(t, EventPROpened, e.Type,
+		"store Upsert failure must not block EventPROpened — the PR is already open on GitHub")
+	assert.Equal(t, 42, e.PRNumber)
 }
 
 func TestPRAutoOpener_IgnoresIrrelevantEvents(t *testing.T) {

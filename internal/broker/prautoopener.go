@@ -295,6 +295,14 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 		pr := pickLatestPR(existing)
 		logger.InfoContext(ctx, "pr auto-opener: pr already exists, re-emitting",
 			"pr_number", pr.Number, "pr_url", pr.URL)
+		// Persist the PR number + baseline state to the RunStore
+		// BEFORE emitting EventPROpened. This is the authoritative
+		// moment the broker learns the PR number for the run —
+		// without it, PRPollerSink.ActiveRuns (which now gates on
+		// PRNumber > 0 to avoid GraphQL rate-limit burn on discovery)
+		// would skip the run on every subsequent tick, and the
+		// OPEN → MERGED transition would never be observed.
+		p.persistPRState(ctx, e.TaskID, pr.Number)
 		p.emitSuccess(ctx, e, branch, pr.URL, pr.Number)
 		success = true
 		return
@@ -339,8 +347,59 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 
 	logger.InfoContext(ctx, "pr auto-opener: pr opened",
 		"pr_number", result.Number, "pr_url", result.URL)
+	// Persist the PR number + baseline state to the RunStore BEFORE
+	// emitting EventPROpened. See the matching comment on the
+	// existing-PR branch above — this is the only place the broker
+	// learns the PR number for the run, and PRPollerSink.ActiveRuns
+	// now gates on PRNumber > 0 to avoid burning GraphQL budget on
+	// discovery polls for runs without a known PR.
+	p.persistPRState(ctx, e.TaskID, result.Number)
 	p.emitSuccess(ctx, e, branch, result.URL, result.Number)
 	success = true
+}
+
+// persistPRState writes the freshly-minted PR number and a baseline
+// "open" state onto the run's RunRecord.PRState. Called exactly once
+// per successful PR creation (or re-discovery of an existing PR) so
+// that PRPollerSink.ActiveRuns can see a non-zero PRNumber on the next
+// tick and include the run in its poll set. Without this write, the
+// poller's new gating filter would silently skip the run forever and
+// the OPEN → MERGED transition would never fire.
+//
+// Failure handling: a Get-miss or Upsert error is logged at WARN but
+// does NOT block EventPROpened — the PR is already open on GitHub and
+// the operator should still see the opening event. The warn log
+// surfaces the state-persistence failure so it can be reconciled
+// manually (e.g., by rerunning the compound stage once the store is
+// reachable again). Store writes use context.WithoutCancel so a
+// Cleanup-racing-handler scenario can't truncate the Upsert half of
+// the Get→Upsert sequence.
+func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number int) {
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, runID, "pr_number", number)
+
+	// Shield the store I/O from the handler's Run-ctx cancellation
+	// (see the same rationale on ListPRs/Push/CreatePR above). A 10s
+	// ceiling is generous for a local Dolt write; the default in-mem
+	// NoopRunStore returns immediately.
+	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	record, err := p.store.Get(storeCtx, runID)
+	if err != nil {
+		logger.WarnContext(ctx,
+			"pr auto-opener: load run for pr state persistence failed; pr opened but state not tracked",
+			hclog.KeyError, err)
+		return
+	}
+	record.PRState.PRNumber = number
+	record.PRState.LastState = string(github.PRStateOpen)
+	record.UpdatedAt = time.Now()
+	if err := p.store.Upsert(storeCtx, record); err != nil {
+		logger.WarnContext(ctx,
+			"pr auto-opener: upsert run with pr state failed; pr opened but state not tracked",
+			hclog.KeyError, err)
+		return
+	}
 }
 
 // fetchStageBody returns the most recent successful stage article's
