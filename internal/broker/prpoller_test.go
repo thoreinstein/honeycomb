@@ -113,19 +113,37 @@ func TestPRPollerSink_ActiveRuns_IncludesTerminalWithPendingCleanup(t *testing.T
 	// nothing left for the MergeCleanupAgent to do, so re-polling
 	// them only burns API budget. This is the fix for the review's
 	// "merged PR for a completed run is never observed" finding.
+	// Every record carries a non-zero PRState.PRNumber so the new
+	// "no PR discovered yet" gate in ActiveRuns doesn't filter these
+	// out before the cohort logic runs. The gate is proven separately
+	// by TestPRPollerSink_ActiveRuns_GatesOnPRNumber.
 	store := newMemStore(
-		RunRecord{RunID: "run-active", TicketID: "t1", State: task.StateRunning},
-		RunRecord{RunID: "run-done-pending", TicketID: "t2", State: task.StateCompleted},
-		RunRecord{RunID: "run-fail-pending", TicketID: "t3", State: task.StateFailed},
+		RunRecord{
+			RunID: "run-active", TicketID: "t1",
+			State:   task.StateRunning,
+			PRState: PRState{PRNumber: 10, LastState: "open"},
+		},
+		RunRecord{
+			RunID: "run-done-pending", TicketID: "t2",
+			State:   task.StateCompleted,
+			PRState: PRState{PRNumber: 20, LastState: "open"},
+		},
+		RunRecord{
+			RunID: "run-fail-pending", TicketID: "t3",
+			State:   task.StateFailed,
+			PRState: PRState{PRNumber: 30, LastState: "open"},
+		},
 		RunRecord{
 			RunID: "run-done-cleaned", TicketID: "t4",
 			State:             task.StateCompleted,
 			MergeCleanupState: CleanupStateComplete,
+			PRState:           PRState{PRNumber: 40, LastState: "merged"},
 		},
 		RunRecord{
 			RunID: "run-done-midcleanup", TicketID: "t5",
 			State:             task.StateCompleted,
 			MergeCleanupState: CleanupStateTicketClosed,
+			PRState:           PRState{PRNumber: 50, LastState: "open"},
 		},
 	)
 
@@ -156,6 +174,10 @@ func TestPRPollerSink_ActiveRuns_IncludesTerminalWithPendingCleanup(t *testing.T
 func TestPRPollerSink_ActiveRuns_DedupsAcrossCohorts(t *testing.T) {
 	store := &duplicatingStore{memRunStore: newMemStore(RunRecord{
 		RunID: "run-1", TicketID: "t1", State: task.StateRunning,
+		// PRNumber non-zero so the new gate does not filter this row
+		// out before the dedup path runs — we're testing dedup here,
+		// not the gate.
+		PRState: PRState{PRNumber: 11, LastState: "open"},
 	})}
 	sink := NewPRPollerSink(store, func(BrokerEvent) {})
 	snaps, err := sink.ActiveRuns(t.Context())
@@ -185,13 +207,24 @@ func (d *duplicatingStore) RunsNeedingCleanup(ctx context.Context) ([]RunRecord,
 func TestPRPollerSink_ActiveRuns_SkipsNonTerminalCleanupCohort(t *testing.T) {
 	store := &overlappingCohortStore{
 		memRunStore: newMemStore(
-			RunRecord{RunID: "run-active", TicketID: "t1", State: task.StateRunning},
+			RunRecord{
+				RunID: "run-active", TicketID: "t1",
+				State: task.StateRunning,
+				// PRNumber non-zero so the new gate is not what drops
+				// the duplicate — the cohort filter is what this test
+				// exercises.
+				PRState: PRState{PRNumber: 11, LastState: "open"},
+			},
 		),
 		needsCleanup: []RunRecord{
 			// Non-terminal row in the cleanup cohort — a wiring or
 			// ordering bug upstream could produce this. The sink
 			// must skip it so we don't ViewPR the same run twice.
-			{RunID: "run-active", TicketID: "t1", State: task.StateRunning},
+			{
+				RunID: "run-active", TicketID: "t1",
+				State:   task.StateRunning,
+				PRState: PRState{PRNumber: 11, LastState: "open"},
+			},
 		},
 	}
 	sink := NewPRPollerSink(store, func(BrokerEvent) {})
@@ -234,6 +267,67 @@ func TestPRPollerSink_ActiveRuns_SkipsAlreadyMergedFromCleanupCohort(t *testing.
 		"open / non-merged cleanup cohort entries must still be polled")
 }
 
+// TestPRPollerSink_ActiveRuns_GatesOnPRNumber pins the GitHub
+// rate-limit remediation: a run whose PRState.PRNumber is still zero
+// has no PR for the poller to GraphQL against. Before this gate, each
+// tick would spend a `gh pr list --head <branch>` round-trip per such
+// run trying to discover one — at 10s tick × ~20 in-flight runs that
+// alone would torch the 5000 req/hr budget within a few hours. The
+// gate drops these runs from the poll set entirely; PRAutoOpener is
+// now the authoritative writer of PRNumber (see phase 1), so by the
+// time a run actually has a PR the number is populated here.
+//
+// The test seeds both cohorts with rows that have PRNumber==0 and
+// confirms ActiveRuns returns an empty poll set — the "zero-call
+// proof" the plan's testing strategy calls for.
+func TestPRPollerSink_ActiveRuns_GatesOnPRNumber(t *testing.T) {
+	store := &overlappingCohortStore{
+		memRunStore: newMemStore(
+			// Cohort 1: non-terminal, no PR discovered yet.
+			RunRecord{
+				RunID: "run-no-pr-active", TicketID: "t1",
+				State:   task.StateRunning,
+				PRState: PRState{PRNumber: 0},
+			},
+			// Cohort 1 sanity: a run WITH a PR must still make it
+			// through so this test doesn't accidentally pass by
+			// dropping everything.
+			RunRecord{
+				RunID: "run-has-pr-active", TicketID: "t2",
+				State:   task.StateRunning,
+				PRState: PRState{PRNumber: 99, LastState: "open"},
+			},
+		),
+		// Cohort 2: terminal, cleanup pending, no PR discovered yet.
+		// Exercising the cleanup branch proves the gate fires in both
+		// cohorts rather than only the active loop.
+		needsCleanup: []RunRecord{
+			{
+				RunID: "run-no-pr-cleanup", TicketID: "t3",
+				State:             task.StateCompleted,
+				MergeCleanupState: CleanupStateTicketClosed,
+				PRState:           PRState{PRNumber: 0},
+			},
+		},
+	}
+
+	sink := NewPRPollerSink(store, func(BrokerEvent) {})
+	snaps, err := sink.ActiveRuns(t.Context())
+	require.NoError(t, err)
+
+	ids := make(map[string]bool, len(snaps))
+	for _, s := range snaps {
+		ids[s.RunID] = true
+	}
+	assert.False(t, ids["run-no-pr-active"],
+		"active run with PRNumber==0 must be dropped so the poller does not burn a GraphQL call discovering a PR that PRAutoOpener has not yet opened")
+	assert.False(t, ids["run-no-pr-cleanup"],
+		"cleanup-cohort run with PRNumber==0 must also be dropped — same rate-limit rationale")
+	assert.True(t, ids["run-has-pr-active"],
+		"runs with a known PRNumber must still be polled; the gate targets PRNumber==0 only")
+	assert.Len(t, snaps, 1, "exactly the one run with PRNumber>0 should remain")
+}
+
 // overlappingCohortStore lets each test decide what ActiveRuns and
 // RunsNeedingCleanup return independently so the filter paths can
 // exercise overlaps the memRunStore's default dedup logic hides.
@@ -254,6 +348,10 @@ func TestPRPollerSink_ActiveRuns_CleanupLookupErrorDegradesGracefully(t *testing
 	store := &cleanupErrStore{
 		memRunStore: newMemStore(RunRecord{
 			RunID: "run-1", TicketID: "t1", State: task.StateRunning,
+			// PRNumber non-zero so the new gate lets the row through;
+			// this test is about cleanup-query error handling, not the
+			// gate.
+			PRState: PRState{PRNumber: 11, LastState: "open"},
 		}),
 		err: errors.New("dolt offline"),
 	}

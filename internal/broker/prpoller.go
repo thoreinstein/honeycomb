@@ -112,6 +112,22 @@ func (s *PRPollerSink) ActiveRuns(ctx context.Context) ([]github.RunSnapshot, er
 		if r.RunID == "" {
 			return
 		}
+		// Gate on PRNumber > 0: without a known PR, every poll tick
+		// would spend a `gh pr list --head <branch>` round-trip trying
+		// to discover one, and at 10s tick × ~20 active runs that
+		// alone exhausts the 5000 req/hr GraphQL budget in a few
+		// hours. PRAutoOpener is now responsible for writing PRNumber
+		// onto the record the moment it opens (or rediscovers) a PR
+		// for the run's branch, so by the time this run is active in
+		// a real pipeline the number is populated. Runs with
+		// PRNumber==0 are excluded until the opener has filled them
+		// in; this deliberately drops the "human opens a PR manually
+		// for a run's branch and honeycomb auto-adopts it" path (see
+		// plan Risks) as an acceptable trade for not torching the
+		// rate limit.
+		if r.PRState.PRNumber == 0 {
+			return
+		}
 		if _, ok := seen[r.RunID]; ok {
 			return
 		}
