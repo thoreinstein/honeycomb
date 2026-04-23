@@ -134,10 +134,9 @@ func (s *PRPollerSink) ActiveRuns(ctx context.Context) ([]github.RunSnapshot, er
 	// RunsNeedingCleanup covers both fresh-completions (pipeline just
 	// ended, PR may or may not have merged yet) and resumed-from-
 	// partial cleanups (broker restart mid-phase). Errors here are
-	// non-fatal: we still return the active cohort so in-flight runs
-	// keep getting polled while the cleanup cohort is temporarily
-	// absent. The error is surfaced to the caller (the github.Poller)
-	// wrapped so WARN logs attribute it correctly.
+	// non-fatal and suppressed: logged at WARN so operators can see
+	// the degraded pass, then swallowed so the active cohort still
+	// gets polled while the cleanup cohort is temporarily absent.
 	pending, err := s.store.RunsNeedingCleanup(ctx)
 	if err != nil {
 		hclog.FromContext(ctx).WarnContext(ctx,
@@ -150,6 +149,21 @@ func (s *PRPollerSink) ActiveRuns(ctx context.Context) ([]github.RunSnapshot, er
 			// Defensive: the store filter excludes Complete, but a
 			// racing SetMergeCleanupState could land between the query
 			// and this loop. Skip so we don't re-poll a settled run.
+			continue
+		}
+		if !isTerminalState(r.State) {
+			// RunsNeedingCleanup's contract allows non-terminal rows
+			// to surface if cleanup state was written before the task
+			// state settled. In-flight runs are already covered by
+			// cohort 1; adding them here would double-poll on every
+			// tick and burn GitHub API budget.
+			continue
+		}
+		if r.PRState.LastState == string(github.PRStateMerged) {
+			// Once merged is already persisted, no further PR-state
+			// transitions are possible and the cleanup agent's retry
+			// ticker drives the remaining phases on its own clock.
+			// Polling adds no signal — drop the run from this tick.
 			continue
 		}
 		appendSnap(r)

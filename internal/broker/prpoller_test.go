@@ -175,6 +175,77 @@ func (d *duplicatingStore) RunsNeedingCleanup(ctx context.Context) ([]RunRecord,
 	return d.Active(ctx)
 }
 
+// TestPRPollerSink_ActiveRuns_SkipsNonTerminalCleanupCohort pins the
+// Copilot nit on the cleanup-cohort filter: RunsNeedingCleanup's
+// contract allows non-terminal rows to surface if cleanup state was
+// written before the task state settled. In-flight runs are already
+// covered by cohort 1, so adding them again here would double-poll
+// every tick and burn GitHub API budget. The sink must drop such
+// rows from cohort 2.
+func TestPRPollerSink_ActiveRuns_SkipsNonTerminalCleanupCohort(t *testing.T) {
+	store := &overlappingCohortStore{
+		memRunStore: newMemStore(
+			RunRecord{RunID: "run-active", TicketID: "t1", State: task.StateRunning},
+		),
+		needsCleanup: []RunRecord{
+			// Non-terminal row in the cleanup cohort — a wiring or
+			// ordering bug upstream could produce this. The sink
+			// must skip it so we don't ViewPR the same run twice.
+			{RunID: "run-active", TicketID: "t1", State: task.StateRunning},
+		},
+	}
+	sink := NewPRPollerSink(store, func(BrokerEvent) {})
+	snaps, err := sink.ActiveRuns(t.Context())
+	require.NoError(t, err)
+	require.Len(t, snaps, 1,
+		"non-terminal row in the cleanup cohort must not duplicate the active-cohort entry")
+	assert.Equal(t, "run-active", snaps[0].RunID)
+}
+
+// TestPRPollerSink_ActiveRuns_SkipsAlreadyMergedFromCleanupCohort pins
+// the Copilot nit on the merged-already filter: once a run's PR is
+// persisted as MERGED, no further PR-state transitions are possible
+// and the cleanup agent's retry ticker drives the remaining phases
+// from its own clock. Polling adds no signal, only API load.
+func TestPRPollerSink_ActiveRuns_SkipsAlreadyMergedFromCleanupCohort(t *testing.T) {
+	store := &overlappingCohortStore{
+		memRunStore: newMemStore(),
+		needsCleanup: []RunRecord{
+			{
+				RunID: "run-merged", TicketID: "t1",
+				State:             task.StateCompleted,
+				MergeCleanupState: CleanupStateKnowledgePersisted,
+				PRState:           PRState{PRNumber: 99, LastState: string(github.PRStateMerged)},
+			},
+			{
+				RunID: "run-open", TicketID: "t2",
+				State:             task.StateCompleted,
+				MergeCleanupState: CleanupStatePending,
+				PRState:           PRState{PRNumber: 100, LastState: "open"},
+			},
+		},
+	}
+	sink := NewPRPollerSink(store, func(BrokerEvent) {})
+	snaps, err := sink.ActiveRuns(t.Context())
+	require.NoError(t, err)
+	require.Len(t, snaps, 1,
+		"already-merged runs must be dropped from the poll set; the cleanup retry ticker owns them now")
+	assert.Equal(t, "run-open", snaps[0].RunID,
+		"open / non-merged cleanup cohort entries must still be polled")
+}
+
+// overlappingCohortStore lets each test decide what ActiveRuns and
+// RunsNeedingCleanup return independently so the filter paths can
+// exercise overlaps the memRunStore's default dedup logic hides.
+type overlappingCohortStore struct {
+	*memRunStore
+	needsCleanup []RunRecord
+}
+
+func (o *overlappingCohortStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
+	return o.needsCleanup, nil
+}
+
 // TestPRPollerSink_ActiveRuns_CleanupLookupErrorDegradesGracefully
 // ensures a transient RunsNeedingCleanup failure does not take down
 // polling for the in-flight cohort. The sink logs and returns the

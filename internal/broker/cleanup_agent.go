@@ -12,6 +12,7 @@ import (
 
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/ticket/github"
 )
 
 // Per-phase timeouts for the MergeCleanupAgent's external work. Each
@@ -311,15 +312,20 @@ func (a *MergeCleanupAgent) reprocessStuck(ctx context.Context) {
 // captures the MERGED terminal status. Kept as a package-level helper
 // so both the retry loop and any future cleanup-trigger can agree on
 // the comparison semantics. The on-disk encoding stores the gh state
-// string verbatim (see translator.go fromPollerState), so a direct
-// compare is authoritative — the github package owns the enum.
+// string verbatim (see translator.go fromPollerState), so comparing
+// against github.PRStateMerged is authoritative — the github package
+// owns the enum and any renaming ripples here automatically.
 func isPersistedPRMerged(p PRState) bool {
-	return p.LastState == "merged"
+	return p.LastState == string(github.PRStateMerged)
 }
 
 // shouldHandle reports whether the event is a PR-merged event for a
-// run we know about. TaskID / TicketID presence matters: a merge
-// event without TaskID would leave us with no record to advance.
+// run we can look up and advance. TaskID presence matters here: a
+// merge event without TaskID leaves us with no run record to load,
+// so the whole pipeline downstream of the store.Get would run on a
+// zero-valued record. TicketID is loaded from the record itself on
+// every handle, so its presence on the inbound event is irrelevant
+// to this gate.
 func (a *MergeCleanupAgent) shouldHandle(e BrokerEvent) bool {
 	return e.Type == EventPRMerged && strings.TrimSpace(e.TaskID) != ""
 }
@@ -458,12 +464,20 @@ func (a *MergeCleanupAgent) handleMerge(ctx context.Context, e BrokerEvent) {
 	// above ensures we got here because this invocation was the one
 	// that flipped state to Complete; a re-emission with state
 	// already Complete returned early above.
+	//
+	// Fill TicketID/State/Stage from the loaded record rather than
+	// the inbound event: the retry ticker synthesises EventPRMerged
+	// values carrying only TaskID, and any observer that forwarded
+	// the event from upstream may have a stale State/Stage. The
+	// store-backed record is the authoritative snapshot taken at
+	// handle time, so downstream consumers get correct context even
+	// on retry-driven completions.
 	a.emit(BrokerEvent{
 		Type:      EventRunComplete,
 		TaskID:    e.TaskID,
-		TicketID:  e.TicketID,
-		State:     e.State,
-		Stage:     e.Stage,
+		TicketID:  record.TicketID,
+		State:     record.State,
+		Stage:     record.Stage,
 		Timestamp: time.Now(),
 	})
 }

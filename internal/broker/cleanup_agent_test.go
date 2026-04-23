@@ -350,6 +350,57 @@ func TestMergeCleanupAgent_HappyPath_AdvancesAllPhases(t *testing.T) {
 	}, states)
 }
 
+// TestMergeCleanupAgent_EmitUsesRecordFields pins the Copilot nit on
+// the emit site: the retry ticker synthesises EventPRMerged carrying
+// only TaskID, and any observer that forwarded a merge from upstream
+// may have stale State/Stage. EventRunComplete must carry the values
+// from the loaded RunRecord — that's the authoritative snapshot taken
+// at handle time — so downstream consumers never see a zero-valued
+// TicketID/State/Stage on retry-driven completions.
+func TestMergeCleanupAgent_EmitUsesRecordFields(t *testing.T) {
+	f := newAgentFixture(t)
+	runID := "run-retry"
+	recordTicket := "bd-99"
+	f.store.setRecord(RunRecord{
+		RunID: runID, TicketID: recordTicket,
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+	})
+	compoundMsgID := "<compound-retry@honeycomb.local>"
+	f.store.setHistory(runID, []StageRecord{{
+		RunID: runID, Stage: protocol.StageCompound,
+		ResultMessageID: compoundMsgID, ExitCode: 0,
+		StartedAt: time.Now().Add(-time.Minute), EndedAt: time.Now(),
+	}})
+	f.fetcher.articles[compoundMsgID] = protocol.Article{
+		From: "agent@honeycomb.local", Newsgroups: "honeycomb.honeycomb.knowledge",
+		Subject: "Pattern", MessageID: compoundMsgID, Date: time.Now().Format(time.RFC1123Z),
+		Stage: protocol.StageCompound, RunID: runID, TicketID: recordTicket,
+		Status: protocol.StatusComplete, Repo: "honeycomb",
+		KnowledgeType: protocol.KnowledgeTypePattern, Body: "KNOWLEDGE_TYPE: Pattern\n\nx\n",
+	}
+
+	stop := f.runAgent()
+	defer stop()
+
+	// Bare merge event — the shape the retry ticker produces. No
+	// TicketID, zero-valued Stage/State.
+	f.observer.ch <- BrokerEvent{
+		Type:      EventPRMerged,
+		TaskID:    runID,
+		Timestamp: time.Now(),
+	}
+
+	e := f.waitForEvent()
+	assert.Equal(t, EventRunComplete, e.Type)
+	assert.Equal(t, runID, e.TaskID)
+	assert.Equal(t, recordTicket, e.TicketID,
+		"TicketID must come from the loaded record, not the inbound event")
+	assert.Equal(t, task.StateCompleted, e.State,
+		"State must come from the loaded record so retry-driven completions are fully-formed")
+	assert.Equal(t, protocol.StageCompound, e.Stage,
+		"Stage must come from the loaded record so retry-driven completions are fully-formed")
+}
+
 func TestMergeCleanupAgent_AlreadyComplete_IsNoop(t *testing.T) {
 	f := newAgentFixture(t)
 	runID := "run-done"

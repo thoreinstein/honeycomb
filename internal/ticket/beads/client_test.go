@@ -190,4 +190,41 @@ func TestClient_Close(t *testing.T) {
 		err := c.Close(context.Background(), "   ")
 		assert.Error(t, err)
 	})
+
+	// Pin the Copilot nit on isAlreadyClosedErr's scope: a loose
+	// `strings.Contains(..., "already")` swallows unrelated errors
+	// whose text happens to mention "already" — e.g. a context-
+	// cancelled stderr tail or a wiring bug. The guard must only
+	// treat command-execution errors as benign, and only for the
+	// specific "already closed" / "already done" phrases bd emits.
+	t.Run("non-exec error containing 'already' surfaces", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			// No "exit status" marker; not an *exec.ExitError. The
+			// close path must treat this as a real failure even
+			// though the message mentions "already".
+			return nil, fmt.Errorf("context deadline exceeded; bd already drained")
+		}
+		c := NewClient(runner)
+		err := c.Close(context.Background(), "bd-7")
+		assert.Error(t, err,
+			"non-exec errors must not be swallowed merely because they mention 'already'")
+	})
+
+	t.Run("exec error with unrelated 'already' phrase surfaces", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return nil, fmt.Errorf("exit status 2: dependency already removed")
+		}
+		c := NewClient(runner)
+		err := c.Close(context.Background(), "bd-7")
+		assert.Error(t, err,
+			"exec errors not matching the specific 'already closed'/'already done' phrases must surface")
+	})
+
+	t.Run("already-done variant also treated as success", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return nil, fmt.Errorf("exit status 1: ticket already done")
+		}
+		c := NewClient(runner)
+		assert.NoError(t, c.Close(context.Background(), "bd-7"))
+	})
 }
