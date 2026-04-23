@@ -9,9 +9,53 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
+
+// doltSerializationRetries bounds how many times the store will
+// re-issue a single-statement write that Dolt aborted with a
+// serialization failure (MySQL error 1213 / SQLSTATE 40001). Dolt uses
+// optimistic concurrency control: two transactions that modify the
+// same row both proceed, and the one that commits second is aborted
+// with "serialization failure" so the client can retry on a fresh
+// snapshot. For idempotent narrow setters (like SetPRState) a bounded
+// retry is the standard recovery — the write is pure overwrite of the
+// same two JSON keys, so replaying it on fresh state produces the
+// intended effect without compound drift.
+//
+// Five attempts is ample for the expected contention surface: a single
+// PRPollerSink goroutine racing a burst of PRAutoOpener completions,
+// where the opener writes happen at most a few times per run. A higher
+// cap would only matter under pathological test stress; production
+// contention is nowhere near that busy.
+const doltSerializationRetries = 5
+
+// isDoltSerializationFailure reports whether err is a retryable Dolt
+// serialization failure. Dolt surfaces optimistic-commit conflicts as
+// MySQL error 1213 with SQLSTATE 40001 — the same envelope MySQL's
+// InnoDB engine uses for deadlock retries, so the driver's
+// *mysql.MySQLError is the authoritative source. String matching on
+// the message is deliberately avoided: the wording varies between
+// Dolt versions ("serialization failure:", "transaction conflicts
+// with a committed transaction", …) and errors.As keeps the check
+// forward-compatible.
+func isDoltSerializationFailure(err error) bool {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) {
+		return false
+	}
+	if me.Number == 1213 {
+		return true
+	}
+	// SQLSTATE 40001 is the SQL-standard class for transaction
+	// serialization failures; keep the check as a belt-and-suspenders
+	// match in case a future Dolt release changes the vendor error
+	// number while keeping the SQLSTATE stable.
+	return string(me.SQLState[:]) == "40001"
+}
 
 // DoltStore is a RunStore backed by a Dolt SQL database.
 type DoltStore struct {
@@ -129,90 +173,140 @@ func (s *DoltStore) SetMergeCleanupState(ctx context.Context, runID string, stat
 	return nil
 }
 
-// SetPRState writes just the pr_state column for a run, merging the
-// fresh PRNumber and LastState into whatever JSON blob is already
-// persisted. Kept as a narrow setter (like SetMergeCleanupState) so
-// the PRAutoOpener's one-shot write at PR-creation time cannot race
-// a concurrent SetMergeCleanupState advance: the UPDATE SET clause
-// only names pr_state and updated_at, so merge_cleanup_state is never
-// read or written by this path. Previously persistPRState did a
-// Get→Upsert through RunRecord, which carried a possibly-stale
-// MergeCleanupState back through Upsert's ON DUPLICATE KEY UPDATE
-// clause; the COALESCE guard in Upsert only fires for NULL incoming
-// values, so a non-empty in-memory CleanupState would regress the DB
-// value if the agent had advanced in between.
+// SetPRState writes just the pr_number and last_state keys inside the
+// pr_state JSON blob for a run. Kept as a narrow setter (like
+// SetMergeCleanupState) so the PRAutoOpener's one-shot write at
+// PR-creation time cannot race a concurrent SetMergeCleanupState
+// advance: the UPDATE SET clause only names pr_state and updated_at,
+// so merge_cleanup_state is never read or written by this path.
 //
-// The other pr_state fields — SeenCommentIDs, SeenReviewIDs,
-// CompletedCheckNames, CommentIterations, LastObservedUpdAt — are
-// preserved: the implementation reads the existing JSON blob inside
-// the transaction, merges number/state, and writes back. An empty
-// state string means "leave LastState untouched" so the caller can
-// pass a zero value through the re-discovery branch without
-// downgrading an already-recorded LastState.
+// Implementation — atomic JSON_SET, NOT read-modify-write. A prior
+// revision did a SELECT + UPDATE inside a transaction and merged the
+// blob in Go. The reviewer flagged that a transaction alone does not
+// prevent a concurrent poller Upsert from committing between the
+// SELECT and the UPDATE, which would cause SeenCommentIDs / SeenReviewIDs
+// / CompletedCheckNames / CommentIterations / LastObservedUpdAt to be
+// reverted to the stale snapshot the setter had read. That critique is
+// correct — MySQL REPEATABLE READ gives transaction A a consistent
+// snapshot of rows it has already read but does not block a
+// simultaneous write from transaction B landing between A's read and
+// A's write. SELECT ... FOR UPDATE would close the gap by taking an
+// X-lock on the row, but a single-statement JSON_SET update goes
+// further: it eliminates the read-modify-write entirely. The poller's
+// fields are never pulled into the broker's memory, so there is
+// nothing stale to write back.
 //
-// Returns ErrRunNotFound (via errors.Is) when no row exists.
+// JSON_SET(COALESCE(pr_state, JSON_OBJECT()), '$.pr_number', ?, …)
+// mutates only the two target keys atomically on the server. Every
+// other key in the blob (seen_comment_ids, seen_review_ids,
+// completed_check_names, comment_iterations, last_observed_updated_at)
+// is preserved by construction — JSON_SET writes back a NEW JSON value
+// with just those two paths replaced, without reading or touching any
+// other path. The COALESCE seeds an empty object for cold-start rows
+// whose pr_state is still NULL; without it JSON_SET on NULL would
+// return NULL and the two paths would not be created.
+//
+// An empty `state` string is the "do not touch LastState" signal: the
+// two-argument JSON_SET (pr_number only) is used instead of the
+// three-argument form. This lets the auto-opener's re-discovery branch
+// pass through a zero value without downgrading an already-recorded
+// LastState.
+//
+// Returns ErrRunNotFound (via errors.Is) when no row exists. A
+// zero-rows-affected result is ambiguous with MySQL/Dolt's convention
+// for "no change" idempotent writes, so a follow-up existence probe
+// disambiguates missing-row from same-value no-ops — matching the
+// pattern in SetMergeCleanupState.
 func (s *DoltStore) SetPRState(ctx context.Context, runID string, number int, state string) error {
-	// A transaction gives us a consistent read for the SELECT →
-	// UPDATE pair: the SELECT establishes the baseline the UPDATE
-	// merges into, and the transaction prevents a concurrent poller
-	// write from racing in between (which would otherwise land a
-	// partial merge where the poller's new SeenCommentIDs would
-	// be lost when we write back our read-back blob).
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("doltstore set pr_state %s: begin tx: %w", runID, err)
+	var (
+		query string
+		args  []any
+	)
+	if state == "" {
+		// Two-path JSON_SET: only pr_number is rewritten. last_state is
+		// preserved exactly as persisted — or stays absent if the key
+		// was never set.
+		query = `UPDATE pipeline_runs
+SET pr_state = JSON_SET(COALESCE(pr_state, JSON_OBJECT()), '$.pr_number', ?),
+    updated_at = ?
+WHERE run_id = ?`
+		args = []any{number, nil, runID} // placeholder for updated_at, overwritten per attempt
+	} else {
+		// Three-path JSON_SET: both pr_number and last_state are
+		// rewritten. Every other key in the JSON blob (poller-owned
+		// dedup slices, timestamps, comment_iterations) is preserved
+		// by JSON_SET's definition.
+		query = `UPDATE pipeline_runs
+SET pr_state = JSON_SET(COALESCE(pr_state, JSON_OBJECT()), '$.pr_number', ?, '$.last_state', ?),
+    updated_at = ?
+WHERE run_id = ?`
+		args = []any{number, state, nil, runID} // placeholder for updated_at, overwritten per attempt
 	}
-	// Rollback is a no-op after a successful Commit — it returns
-	// sql.ErrTxDone which we deliberately discard so the happy path
-	// stays lint-clean. The `_ =` form documents the intent without
-	// needing a //nolint directive.
-	defer func() { _ = tx.Rollback() }()
+	// Timestamp index is the second-to-last argument in both query
+	// shapes; the retry loop refreshes it on every attempt so a retried
+	// write reflects the actual wall-clock time it lands rather than
+	// the time the first attempt started.
+	tsIdx := len(args) - 2
 
-	var prStateRaw sql.NullString
-	row := tx.QueryRowContext(ctx,
-		`SELECT pr_state FROM pipeline_runs WHERE run_id = ?`, runID)
-	if err := row.Scan(&prStateRaw); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("doltstore set pr_state %s: %w", runID, ErrRunNotFound)
+	// Retry loop for Dolt's optimistic-serialization aborts. The write
+	// is a single idempotent UPDATE — replaying it is always safe
+	// because JSON_SET just rewrites the same two keys to the same
+	// values regardless of what the intervening writer changed on the
+	// other keys. Context cancellation is honoured between attempts so
+	// a shutdown doesn't stretch the retry into a hang.
+	//
+	// A tiny backoff between retries keeps two goroutines that
+	// serialisation-failed on each other from re-colliding in lockstep
+	// on the very next attempt. The growth is bounded (10ms doubling
+	// up to 80ms) so the whole retry budget clears in well under a
+	// second even at the cap — acceptable for a write that only fires
+	// at PR-open time.
+	var lastErr error
+	for attempt := range doltSerializationRetries {
+		if ctx.Err() != nil {
+			return fmt.Errorf("doltstore set pr_state %s: %w", runID, ctx.Err())
 		}
-		return fmt.Errorf("doltstore set pr_state %s: select: %w", runID, err)
-	}
-
-	var current PRState
-	if prStateRaw.Valid && prStateRaw.String != "" {
-		if err := json.Unmarshal([]byte(prStateRaw.String), &current); err != nil {
-			return fmt.Errorf("doltstore set pr_state %s: decode: %w", runID, err)
+		if attempt > 0 {
+			backoff := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("doltstore set pr_state %s: %w", runID, ctx.Err())
+			case <-time.After(backoff):
+			}
 		}
+		args[tsIdx] = time.Now()
+		res, err := s.db.ExecContext(ctx, query, args...)
+		if err != nil {
+			if isDoltSerializationFailure(err) {
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("doltstore set pr_state %s: %w", runID, err)
+		}
+		// RowsAffected is best-effort — Dolt's driver reports the
+		// matched row count, which can be 0 for a write whose JSON_SET
+		// produced the same blob the column already held. Distinguish
+		// "missing row" from "no-op write" via a follow-up existence
+		// probe only when rows==0, matching the pattern in
+		// SetMergeCleanupState.
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("doltstore set pr_state %s: rows affected: %w", runID, err)
+		}
+		if n == 0 {
+			var exists int
+			row := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
+			if err := row.Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("doltstore set pr_state %s: %w", runID, ErrRunNotFound)
+				}
+				return fmt.Errorf("doltstore set pr_state %s: verify row: %w", runID, err)
+			}
+		}
+		return nil
 	}
-	current.PRNumber = number
-	// Empty-state guard: leaves the persisted LastState untouched when
-	// the caller passes "". The PRAutoOpener's existing-PR branch never
-	// passes empty today, but keeping the guard here mirrors the
-	// persistPRState contract and makes the setter safe for future
-	// callers that only want to set PRNumber.
-	if state != "" {
-		current.LastState = state
-	}
-
-	encoded, err := marshalPRState(current)
-	if err != nil {
-		return fmt.Errorf("doltstore set pr_state %s: encode: %w", runID, err)
-	}
-
-	// Narrow UPDATE: only pr_state + updated_at are written. Nothing
-	// else — merge_cleanup_state, state, stage, retry_count, the
-	// result-id columns — is touched, so a concurrent setter on any
-	// of those columns cannot be clobbered by our write.
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE pipeline_runs SET pr_state = ?, updated_at = ? WHERE run_id = ?`,
-		encoded, time.Now(), runID); err != nil {
-		return fmt.Errorf("doltstore set pr_state %s: update: %w", runID, err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("doltstore set pr_state %s: commit: %w", runID, err)
-	}
-	return nil
+	return fmt.Errorf("doltstore set pr_state %s: serialization failure after %d retries: %w",
+		runID, doltSerializationRetries, lastErr)
 }
 
 // RunsNeedingCleanup returns runs whose merge_cleanup_state is not

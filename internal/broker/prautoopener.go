@@ -395,13 +395,22 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 // rather than zeroing it.
 //
 // Uses RunStore.SetPRState (narrow setter) rather than a Get→Upsert
-// cycle. The narrow setter only touches the pr_state + updated_at
-// columns, so a concurrent SetMergeCleanupState advance between the
-// opener's read and write cannot be clobbered — see the method doc on
-// RunStore.SetPRState for the full race rationale. Switching to the
-// narrow setter closes the state-clobber race that a prior review
-// flagged: a Get→Upsert would pull MergeCleanupState into memory and
-// write it back verbatim, regressing any in-flight cleanup progress.
+// cycle. The production DoltStore implementation does the write as a
+// single atomic JSON_SET statement that mutates only the pr_number and
+// last_state keys inside the pr_state JSON blob, leaving every other
+// key (poller-owned dedup slices, timestamps, comment_iterations) and
+// every other column (merge_cleanup_state, state, stage, retry_count,
+// result-id columns) untouched. That closes two races a prior review
+// flagged: (1) a full Get→Upsert round-trip would pull
+// MergeCleanupState into memory and write it back verbatim, regressing
+// any in-flight cleanup progress the MergeCleanupAgent advanced between
+// our read and write; and (2) a naive SELECT-then-UPDATE
+// implementation inside a transaction would still leave a window for a
+// concurrent poller Upsert to commit between the SELECT and UPDATE,
+// reverting SeenCommentIDs / SeenReviewIDs / CompletedCheckNames to
+// the stale value the setter had read. The single-statement JSON_SET
+// eliminates the read entirely — the DB merges the two target keys
+// server-side, so there is no stale Go-side memory to write back.
 //
 // Failure handling: a SetPRState error is logged at WARN but does NOT
 // block EventPROpened — the PR is already open on GitHub and the

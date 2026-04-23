@@ -5,6 +5,9 @@ package broker_test
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -930,4 +933,220 @@ func TestDoltStore_SetPRState(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
 		"expected ErrRunNotFound, got %v", err)
+}
+
+// TestDoltStore_SetPRState_ConcurrentWithUpsert is the load-bearing
+// concurrency test that pins the race the prior review flagged: with a
+// plain-SELECT + UPDATE implementation wrapped in a transaction, a
+// concurrent Upsert on the same row can commit between the SELECT and
+// the UPDATE, so poller-owned JSON keys (seen_comment_ids,
+// seen_review_ids, completed_check_names, comment_iterations,
+// last_observed_updated_at) get reverted to the stale value the setter
+// had read. The production fix uses atomic JSON_SET so there is no
+// read-modify-write window at all — the two target keys are mutated
+// server-side and every other key is preserved by JSON_SET's
+// definition.
+//
+// The test mirrors the production contention surface: one simulated
+// PRPollerSink.Notify loop doing Get → append a unique comment ID →
+// Upsert, racing against a burst of PRAutoOpener.SetPRState writes on
+// the same row. Dolt uses optimistic concurrency control and surfaces
+// a MySQL 1213 / SQLSTATE 40001 "serialization failure" when two
+// transactions modify the same row — the test treats that as retryable
+// for the simulated poller (which in production would retry on the
+// next poll tick anyway) so the property under test is the only thing
+// the assertions check: SetPRState must never drop a poller Upsert
+// that successfully committed.
+//
+// The buggy pre-fix implementation would have SetPRState read the
+// blob before the poller Upsert, the poller would Upsert its
+// [seed...ID] slice, and then SetPRState's UPDATE would write the
+// stale [seed] blob back — dropping the ID. With atomic JSON_SET the
+// opener never reads or writes seen_comment_ids at all, so there is
+// no stale read to write back and no drop is possible regardless of
+// interleaving.
+func TestDoltStore_SetPRState_ConcurrentWithUpsert(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	const runID = "run-race"
+	// Seed a row with a non-zero PRState so the scenario matches
+	// production: ActiveRuns has admitted the run (PRNumber>0), the
+	// poller is already polling it, and the opener is about to
+	// re-write pr_number/last_state from a re-discovery path.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: runID, TicketID: "ticket-race",
+		State: task.StateRunning, Stage: protocol.StageCompound,
+		PRState: broker.PRState{
+			PRNumber:       42,
+			LastState:      "open",
+			SeenCommentIDs: []int64{1, 2, 3},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	// isSerializationFailure matches Dolt's optimistic-commit abort.
+	// The go-sql-driver/mysql package exposes the structured error, but
+	// this test file is the only place that needs to recognise it —
+	// rather than add a second import chain we match on the stable
+	// error-message fragment Dolt emits. A string match is acceptable
+	// here because (a) a misclassification only costs us a test retry
+	// on a different error class (the test already fails loudly on
+	// wrong-error cases via the final assertions), and (b) the package
+	// under test owns the authoritative helper via
+	// isDoltSerializationFailure in doltstore.go — this test-local
+	// fallback only covers what the store surfaces back to its
+	// callers.
+	isSerializationFailure := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		// Dolt 1.84's wording. Matches "serialization failure" within
+		// the error path the store wraps.
+		return strings.Contains(err.Error(), "serialization failure")
+	}
+
+	// Contention levels chosen to stress-test the race while staying
+	// in the realistic neighbourhood of what production sees. In
+	// production there is exactly one PRPollerSink loop and at most a
+	// handful of PRAutoOpener completions racing it; the test adds a
+	// few more of each to ensure interleavings are actually exercised
+	// in the CI environment without pushing the workload into
+	// pathological retry-exhaustion territory.
+	const openers = 3
+	const openerIterations = 3
+	const pollerIterations = 12
+
+	var wg sync.WaitGroup
+	wg.Add(openers + 1)
+
+	// persistedIDs records the comment IDs that actually landed in a
+	// successful Upsert write-back. The final SeenCommentIDs slice
+	// must be a superset of this set — SetPRState must never revert
+	// an Upsert that has already committed.
+	var persistedIDs sync.Map
+	var upsertsCommitted atomic.Int64
+
+	// Single simulated poller loop: mirrors PRPollerSink.Notify's
+	// Get→modify→Upsert cycle, which is serialised in production by
+	// the poll ticker. Retries on serialization failure the same way
+	// the real poller's outer loop effectively retries on the next
+	// tick.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < pollerIterations; i++ {
+			commentID := int64(100 + i)
+			committed := false
+			for attempt := 0; attempt < 10 && !committed; attempt++ {
+				rec, err := store.Get(ctx, runID)
+				if err != nil {
+					t.Errorf("simulated poller Get iter=%d: %v", i, err)
+					return
+				}
+				rec.PRState.SeenCommentIDs = append(rec.PRState.SeenCommentIDs, commentID)
+				rec.UpdatedAt = time.Now()
+				if err := store.Upsert(ctx, rec); err != nil {
+					if isSerializationFailure(err) {
+						// Dolt rolled back our write because an
+						// opener committed first. Re-read and retry.
+						continue
+					}
+					t.Errorf("simulated poller Upsert iter=%d: %v", i, err)
+					return
+				}
+				committed = true
+			}
+			if !committed {
+				// Contention was pathological — all 10 attempts lost
+				// the race to SetPRState writes. This is rare but
+				// possible; skip the iteration rather than fail the
+				// test because the property under test (SetPRState
+				// never drops committed poller writes) is orthogonal
+				// to how many poller writes land.
+				continue
+			}
+			persistedIDs.Store(commentID, struct{}{})
+			upsertsCommitted.Add(1)
+		}
+	}()
+
+	// Opener goroutines: fire SetPRState calls concurrently with the
+	// poller. Each opener uses a distinct PRNumber so the surviving
+	// value is observable; only one will win the last-writer race on
+	// those two keys, which is acceptable — the property under test
+	// is that none of the poller-owned keys are touched.
+	for i := 0; i < openers; i++ {
+		prNumber := 1000 + i
+		go func() {
+			defer wg.Done()
+			// Each opener writes a handful of times to maximise the
+			// opportunity for interleaving with the poller loop.
+			// SetPRState has its own internal retry loop for
+			// serialization failures, so each call either succeeds
+			// or returns a non-retryable error.
+			for j := 0; j < openerIterations; j++ {
+				if err := store.SetPRState(ctx, runID, prNumber, "merged"); err != nil {
+					t.Errorf("simulated opener SetPRState i=%d j=%d: %v", prNumber, j, err)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	final, err := store.Get(ctx, runID)
+	require.NoError(t, err)
+
+	// Seed values are inviolate: the setter must never drop them and
+	// no Upsert in this test removed them (every simulated poller
+	// only appended).
+	assert.Contains(t, final.PRState.SeenCommentIDs, int64(1),
+		"seed SeenCommentIDs must survive the concurrent workload")
+	assert.Contains(t, final.PRState.SeenCommentIDs, int64(2))
+	assert.Contains(t, final.PRState.SeenCommentIDs, int64(3))
+
+	// The load-bearing assertion: every comment ID that a poller
+	// Upsert SUCCESSFULLY committed must still be present. With the
+	// pre-fix read-modify-write implementation, a SetPRState that
+	// interleaved between a poller's Get and its Upsert could cause
+	// the opener's UPDATE to clobber the poller's write — dropping
+	// the ID. With atomic JSON_SET the opener never reads or writes
+	// seen_comment_ids at all, so no drop is possible.
+	seen := make(map[int64]struct{}, len(final.PRState.SeenCommentIDs))
+	for _, id := range final.PRState.SeenCommentIDs {
+		seen[id] = struct{}{}
+	}
+
+	var missing []int64
+	persistedIDs.Range(func(key, _ any) bool {
+		id := key.(int64)
+		if _, ok := seen[id]; !ok {
+			missing = append(missing, id)
+		}
+		return true
+	})
+
+	require.Positive(t, upsertsCommitted.Load(),
+		"at least one simulated poller Upsert must have committed for this test to be meaningful")
+	assert.Empty(t, missing,
+		"every SeenCommentID that a poller Upsert committed must survive SetPRState interleaving — "+
+			"a missing ID proves SetPRState read a stale JSON blob and wrote it back, "+
+			"clobbering the poller's committed write. Got missing=%v, final=%v",
+		missing, final.PRState.SeenCommentIDs)
+
+	// LastState must be the value the last-winning opener wrote —
+	// "merged" for every opener goroutine, so regardless of ordering
+	// the final value is "merged". This pins that SetPRState is
+	// actually writing its target keys, not only protecting others.
+	assert.Equal(t, "merged", final.PRState.LastState,
+		"SetPRState must still write its target last_state key")
+	assert.GreaterOrEqual(t, final.PRState.PRNumber, 1000,
+		"SetPRState must still write its target pr_number key")
+	assert.Less(t, final.PRState.PRNumber, 1000+openers,
+		"final PRNumber must be one of the values the openers wrote")
 }

@@ -269,17 +269,31 @@ type RunStore interface {
 	//
 	// Other PRState fields owned by the poller (SeenCommentIDs,
 	// SeenReviewIDs, CompletedCheckNames, CommentIterations,
-	// LastObservedUpdAt) are preserved: implementations read the
-	// existing JSON blob, merge number/state in, and write the result
-	// back. An empty `state` string means "leave LastState untouched" —
-	// this lets the auto-opener's re-discovery branch pass through a
-	// zero value without downgrading an already-recorded LastState.
-	// Writing to a missing run returns an error matching ErrRunNotFound
-	// so callers can distinguish a pruned run from a store failure.
+	// LastObservedUpdAt) MUST be preserved across the write. An empty
+	// `state` string means "leave LastState untouched" — this lets the
+	// auto-opener's re-discovery branch pass through a zero value
+	// without downgrading an already-recorded LastState. Writing to a
+	// missing run returns an error matching ErrRunNotFound so callers
+	// can distinguish a pruned run from a store failure.
 	//
 	// Implementations must NOT touch merge_cleanup_state, state, stage,
 	// retry_count, or the gate/result-id columns on the way through —
 	// those are owned by the event loop and broker's Upsert path.
+	//
+	// Concurrency contract: implementations must guarantee that a
+	// concurrent Upsert from the PRPoller on the same row CANNOT cause
+	// any poller-owned PRState field to be reverted to a stale value
+	// this setter had read. A plain SELECT-then-UPDATE inside a
+	// transaction is NOT sufficient — MySQL REPEATABLE READ will let a
+	// competing writer commit between the SELECT and the UPDATE, and
+	// the setter's subsequent write will land with the stale poller
+	// fields from its own read. Acceptable implementations include:
+	// (a) a single-statement atomic UPDATE that mutates only the two
+	// target JSON keys server-side (the production DoltStore path),
+	// (b) SELECT ... FOR UPDATE + narrow UPDATE inside one transaction,
+	// or (c) an optimistic CAS with a version column. The
+	// DoltStore.SetPRState doc comment describes the authoritative
+	// mechanism and the race the production implementation closes.
 	SetPRState(ctx context.Context, runID string, number int, state string) error
 
 	// RunsNeedingCleanup returns every run whose MergeCleanupState is
