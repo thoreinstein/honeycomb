@@ -1,0 +1,280 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+
+	hclog "github.com/theappiary/honeycomb/internal/log"
+)
+
+// CodeFixRunner executes the subagent that actually edits files in
+// the worktree. The runner is responsible for shelling out (e.g. to
+// `hc agent`, a Claude Code CLI invocation, or a test stub) and
+// returning an error if the subagent failed. It must NOT commit —
+// commit/push is centralised in SubagentCodeFixer so every fixer
+// goes through the same code path.
+//
+// The dir argument is the absolute path to the worktree. The prompt
+// carries the Triager's FixPrompt verbatim plus a short system
+// header the subagent can use to orient itself. When CommentPath /
+// CommentLine are non-empty, the runner is expected to read the
+// referenced file before editing.
+type CodeFixRunner func(ctx context.Context, args CodeFixRunnerArgs) error
+
+// CodeFixRunnerArgs is the payload handed to a CodeFixRunner. Kept
+// as a struct so additional fields (e.g. CommentPath, CommentLine,
+// model override) can be added without breaking callers.
+type CodeFixRunnerArgs struct {
+	Dir         string
+	Prompt      string
+	CommentPath string
+	CommentLine int
+	RunID       string
+	TicketID    string
+	Branch      string
+}
+
+// CodeFixGitClient is the narrow git contract the SubagentCodeFixer
+// needs: enough to stage a commit, capture its SHA, and push the
+// branch. Consumer-side interface so tests don't need a real
+// worktree manager; production passes *worktree.Manager plus a
+// CommitRunner backed by exec.CommandContext.
+type CodeFixGitClient interface {
+	// Path returns the absolute filesystem path of the worktree for
+	// the given branch. Used to scope `git add / commit / status`
+	// invocations to the right directory.
+	Path(branch string) string
+	// Push pushes the branch to the remote. Mirrors
+	// worktree.Manager.Push.
+	Push(ctx context.Context, branch, remote string, setUpstream bool) error
+}
+
+// CommitRunner commits any pending changes in the worktree and
+// returns the new commit SHA, or "" if nothing changed. Separate
+// from CodeFixRunner so tests can substitute a deterministic commit
+// helper even when the edit step is a no-op. The default (exec-
+// based) implementation lives in DefaultCommitRunner; tests pass
+// their own.
+type CommitRunner func(ctx context.Context, dir, message string) (CommitResult, error)
+
+// CommitResult is the outcome of a CommitRunner invocation. SHA is
+// empty when there was nothing to commit — that is not an error,
+// the fixer surfaces it as CodeFixResult.NoChange = true.
+type CommitResult struct {
+	SHA       string
+	NothingTo bool
+}
+
+// SubagentCodeFixer implements CodeFixer by running an external
+// subagent in the run's worktree, committing its changes, and
+// pushing the branch. All external invocations go through injected
+// callbacks so the fixer is fully testable without exec.
+//
+// The sequence for a successful fix:
+//
+//  1. Resolve worktree path via git.Path(branch).
+//  2. Invoke the CodeFixRunner (e.g. `hc agent` or Claude Code CLI).
+//  3. Invoke the CommitRunner to stage any dirty paths and create
+//     a new commit. No-op when the worktree is clean post-subagent.
+//  4. Push via git.Push with setUpstream=false (the branch already
+//     exists remotely at this point — PRAutoOpener pushed it).
+//
+// A failure at any step aborts and returns an error; the caller
+// (PRCommentsAgent.handleApply) posts no reply, and the iteration
+// counter is NOT bumped so the next tick can retry after a
+// transient failure (e.g. push rejected due to lock contention).
+type SubagentCodeFixer struct {
+	git     CodeFixGitClient
+	runner  CodeFixRunner
+	commit  CommitRunner
+	remote  string
+	timeout time.Duration
+}
+
+// SubagentCodeFixerOption configures a SubagentCodeFixer.
+type SubagentCodeFixerOption func(*SubagentCodeFixer)
+
+// WithSubagentRemote overrides the git remote used on push.
+// Default is "origin".
+func WithSubagentRemote(remote string) SubagentCodeFixerOption {
+	return func(f *SubagentCodeFixer) {
+		if strings.TrimSpace(remote) != "" {
+			f.remote = remote
+		}
+	}
+}
+
+// WithSubagentTimeout caps the total wall-clock runtime of a single
+// Fix invocation. Values below 1s are coerced to 1s to avoid a
+// configuration typo disabling the cap entirely. Default 15m — an
+// LLM-driven edit + commit + push should finish well inside that.
+func WithSubagentTimeout(d time.Duration) SubagentCodeFixerOption {
+	return func(f *SubagentCodeFixer) {
+		if d < time.Second {
+			d = time.Second
+		}
+		f.timeout = d
+	}
+}
+
+// NewSubagentCodeFixer wires a SubagentCodeFixer. All three
+// callbacks are required — a nil runner would always produce a
+// no-op fix; a nil git client would crash on path lookup; a nil
+// commit runner would treat every invocation as "nothing changed"
+// and never actually persist the subagent's edits.
+func NewSubagentCodeFixer(git CodeFixGitClient, runner CodeFixRunner, commit CommitRunner, opts ...SubagentCodeFixerOption) (*SubagentCodeFixer, error) {
+	switch {
+	case git == nil:
+		return nil, errors.New("subagent fixer: git client is required")
+	case runner == nil:
+		return nil, errors.New("subagent fixer: runner is required")
+	case commit == nil:
+		return nil, errors.New("subagent fixer: commit runner is required")
+	}
+	f := &SubagentCodeFixer{
+		git:     git,
+		runner:  runner,
+		commit:  commit,
+		remote:  "origin",
+		timeout: 15 * time.Minute,
+	}
+	for _, o := range opts {
+		o(f)
+	}
+	return f, nil
+}
+
+// Fix runs the subagent against the worktree and pushes the
+// resulting commit. See SubagentCodeFixer for the step sequence.
+func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFixResult, error) {
+	logger := hclog.FromContext(ctx).With(
+		hclog.KeyRunID, req.RunID, hclog.KeyTicketID, req.TicketID,
+		"branch", req.Branch,
+	)
+
+	if strings.TrimSpace(req.Branch) == "" {
+		return CodeFixResult{}, errors.New("subagent fixer: branch is required")
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return CodeFixResult{}, errors.New("subagent fixer: prompt is required")
+	}
+
+	dir := f.git.Path(req.Branch)
+	if strings.TrimSpace(dir) == "" {
+		return CodeFixResult{}, fmt.Errorf("subagent fixer: worktree path empty for branch %q", req.Branch)
+	}
+
+	fixCtx, cancel := context.WithTimeout(ctx, f.timeout)
+	defer cancel()
+
+	logger.InfoContext(ctx, "subagent fixer: running", "dir", dir)
+	err := f.runner(fixCtx, CodeFixRunnerArgs{
+		Dir:         dir,
+		Prompt:      req.Prompt,
+		CommentPath: req.CommentPath,
+		CommentLine: req.CommentLine,
+		RunID:       req.RunID,
+		TicketID:    req.TicketID,
+		Branch:      req.Branch,
+	})
+	if err != nil {
+		return CodeFixResult{}, fmt.Errorf("subagent fixer: run: %w", err)
+	}
+
+	// Commit whatever the subagent left in the worktree. The commit
+	// message echoes a truncated prompt so `git log` reads naturally;
+	// a longer body goes into the PR reply rather than the commit.
+	message := commitMessageFor(req.Prompt, req.CommentPath, req.CommentLine)
+	commitCtx, commitCancel := context.WithTimeout(ctx, 60*time.Second)
+	cr, err := f.commit(commitCtx, dir, message)
+	commitCancel()
+	if err != nil {
+		return CodeFixResult{}, fmt.Errorf("subagent fixer: commit: %w", err)
+	}
+	if cr.NothingTo {
+		logger.InfoContext(ctx, "subagent fixer: no changes to commit")
+		return CodeFixResult{NoChange: true}, nil
+	}
+
+	// Push. setUpstream is false — the branch already has a remote-
+	// tracking ref from PRAutoOpener's initial push.
+	pushCtx, pushCancel := context.WithTimeout(ctx, 60*time.Second)
+	err = f.git.Push(pushCtx, req.Branch, f.remote, false)
+	pushCancel()
+	if err != nil {
+		return CodeFixResult{}, fmt.Errorf("subagent fixer: push: %w", err)
+	}
+
+	logger.InfoContext(ctx, "subagent fixer: pushed", "sha", cr.SHA)
+	return CodeFixResult{CommitSHA: cr.SHA}, nil
+}
+
+// DefaultCommitRunner returns a CommitRunner backed by exec. It
+// runs `git add -A` followed by `git commit -m <message>`, then
+// `git rev-parse HEAD` to capture the new SHA. When `git status
+// --porcelain` reports no changes, the commit is skipped and the
+// result is (NothingTo: true). Stderr is captured and surfaced on
+// any failure so the operator sees why git rejected the commit.
+func DefaultCommitRunner() CommitRunner {
+	return func(ctx context.Context, dir, message string) (CommitResult, error) {
+		run := func(args ...string) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+			}
+			return out, nil
+		}
+
+		status, err := run("status", "--porcelain")
+		if err != nil {
+			return CommitResult{}, fmt.Errorf("git status: %w", err)
+		}
+		if len(bytes.TrimSpace(status)) == 0 {
+			return CommitResult{NothingTo: true}, nil
+		}
+
+		if _, err := run("add", "-A"); err != nil {
+			return CommitResult{}, fmt.Errorf("git add: %w", err)
+		}
+		if _, err := run("commit", "-m", message); err != nil {
+			return CommitResult{}, fmt.Errorf("git commit: %w", err)
+		}
+
+		shaBytes, err := run("rev-parse", "HEAD")
+		if err != nil {
+			return CommitResult{}, fmt.Errorf("git rev-parse: %w", err)
+		}
+		return CommitResult{SHA: strings.TrimSpace(string(shaBytes))}, nil
+	}
+}
+
+// commitMessageFor builds a one-line commit subject from the fix
+// prompt, prefixing with "pr-fix:" so `git log` can distinguish
+// bot-applied commits from human ones at a glance. The prompt is
+// truncated to 60 runes to fit under the conventional 72-char
+// subject ceiling after the prefix; any remaining text is dropped
+// (the full prompt is preserved in the PR reply, so the commit
+// message doesn't need to carry it).
+func commitMessageFor(prompt, path string, line int) string {
+	const maxRunes = 60
+	subject := strings.TrimSpace(strings.ReplaceAll(prompt, "\n", " "))
+	runes := []rune(subject)
+	if len(runes) > maxRunes {
+		subject = string(runes[:maxRunes-1]) + "…"
+	}
+	prefix := "pr-fix: "
+	if path != "" && line > 0 {
+		prefix = fmt.Sprintf("pr-fix(%s:%d): ", path, line)
+	} else if path != "" {
+		prefix = fmt.Sprintf("pr-fix(%s): ", path)
+	}
+	return prefix + subject
+}
