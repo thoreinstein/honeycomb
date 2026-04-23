@@ -295,14 +295,22 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 		pr := pickLatestPR(existing)
 		logger.InfoContext(ctx, "pr auto-opener: pr already exists, re-emitting",
 			"pr_number", pr.Number, "pr_url", pr.URL)
-		// Persist the PR number + baseline state to the RunStore
+		// Persist the PR number + observed state to the RunStore
 		// BEFORE emitting EventPROpened. This is the authoritative
 		// moment the broker learns the PR number for the run —
 		// without it, PRPollerSink.ActiveRuns (which now gates on
 		// PRNumber > 0 to avoid GraphQL rate-limit burn on discovery)
 		// would skip the run on every subsequent tick, and the
 		// OPEN → MERGED transition would never be observed.
-		p.persistPRState(ctx, e.TaskID, pr.Number)
+		//
+		// ListPRs uses `--state all`, so `pr.State` can be merged or
+		// closed on a rerun after the PR has already settled. Passing
+		// the snapshot's state through (rather than hard-coding
+		// "open") avoids downgrading a persisted "merged"/"closed"
+		// LastState — which would wrongly re-admit the run to
+		// PRPollerSink.ActiveRuns's cleanup-cohort filter at
+		// prpoller.go:178 and restart already-completed cleanup work.
+		p.persistPRState(ctx, e.TaskID, pr.Number, pr.State)
 		p.emitSuccess(ctx, e, branch, pr.URL, pr.Number)
 		success = true
 		return
@@ -347,24 +355,43 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 
 	logger.InfoContext(ctx, "pr auto-opener: pr opened",
 		"pr_number", result.Number, "pr_url", result.URL)
-	// Persist the PR number + baseline state to the RunStore BEFORE
-	// emitting EventPROpened. See the matching comment on the
+	// Persist the PR number + baseline "open" state to the RunStore
+	// BEFORE emitting EventPROpened. See the matching comment on the
 	// existing-PR branch above — this is the only place the broker
 	// learns the PR number for the run, and PRPollerSink.ActiveRuns
 	// now gates on PRNumber > 0 to avoid burning GraphQL budget on
 	// discovery polls for runs without a known PR.
-	p.persistPRState(ctx, e.TaskID, result.Number)
+	//
+	// A freshly-created PR is always open — unlike the existing-PR
+	// branch we don't need to read state from a snapshot. CreatePR
+	// has no "already merged" path because gh would have returned an
+	// error we'd have surfaced above.
+	p.persistPRState(ctx, e.TaskID, result.Number, github.PRStateOpen)
 	p.emitSuccess(ctx, e, branch, result.URL, result.Number)
 	success = true
 }
 
-// persistPRState writes the freshly-minted PR number and a baseline
-// "open" state onto the run's RunRecord.PRState. Called exactly once
-// per successful PR creation (or re-discovery of an existing PR) so
-// that PRPollerSink.ActiveRuns can see a non-zero PRNumber on the next
-// tick and include the run in its poll set. Without this write, the
-// poller's new gating filter would silently skip the run forever and
-// the OPEN → MERGED transition would never fire.
+// persistPRState writes the freshly-observed PR number and lifecycle
+// state onto the run's RunRecord.PRState. Called exactly once per
+// successful PR creation (or re-discovery of an existing PR) so that
+// PRPollerSink.ActiveRuns can see a non-zero PRNumber on the next tick
+// and include the run in its poll set. Without this write, the
+// poller's gating filter would silently skip the run forever and the
+// OPEN → MERGED transition would never fire.
+//
+// `state` must reflect the lifecycle state GitHub reports for the PR
+// right now:
+//   - CreatePR just succeeded → PRStateOpen.
+//   - ListPRs returned an existing PR (uses `--state all`) →
+//     whatever pr.State is, including merged/closed for reruns after
+//     the PR settled.
+//
+// Hard-coding PRStateOpen on the existing-PR path would regress a
+// previously-observed merged/closed state back to "open" and re-admit
+// the run to PRPollerSink's cleanup-cohort filter
+// (prpoller.go: `LastState == merged → skip`), restarting cleanup
+// phases that had already run. Empty state is treated as "no update" —
+// we preserve whatever the store already holds rather than zeroing it.
 //
 // Failure handling: a Get-miss or Upsert error is logged at WARN but
 // does NOT block EventPROpened — the PR is already open on GitHub and
@@ -374,8 +401,9 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 // reachable again). Store writes use context.WithoutCancel so a
 // Cleanup-racing-handler scenario can't truncate the Upsert half of
 // the Get→Upsert sequence.
-func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number int) {
-	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, runID, "pr_number", number)
+func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number int, state github.PRState) {
+	logger := hclog.FromContext(ctx).With(
+		hclog.KeyRunID, runID, "pr_number", number, "pr_state", string(state))
 
 	// Shield the store I/O from the handler's Run-ctx cancellation
 	// (see the same rationale on ListPRs/Push/CreatePR above). A 10s
@@ -392,7 +420,14 @@ func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number 
 		return
 	}
 	record.PRState.PRNumber = number
-	record.PRState.LastState = string(github.PRStateOpen)
+	// Guard: leave LastState untouched if the caller passed an
+	// empty value. An empty string would wipe any state the poller
+	// had already recorded (e.g. a prior observation of "merged"),
+	// which is the exact regression that prior code had on the
+	// existing-PR path where `state` was hard-coded to "open".
+	if state != "" {
+		record.PRState.LastState = string(state)
+	}
 	record.UpdatedAt = time.Now()
 	if err := p.store.Upsert(storeCtx, record); err != nil {
 		logger.WarnContext(ctx,

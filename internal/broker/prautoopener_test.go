@@ -417,7 +417,12 @@ func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
 	opener, observer, store, _, _, gh, events := setup(t)
 	gh.listPRs = []github.PRSnapshot{
-		{Number: 77, URL: "https://github.com/owner/repo/pull/77", CreatedAt: time.Now()},
+		{
+			Number:    77,
+			State:     github.PRStateOpen,
+			URL:       "https://github.com/owner/repo/pull/77",
+			CreatedAt: time.Now(),
+		},
 	}
 
 	const runID = "run-existing-persist"
@@ -441,6 +446,105 @@ func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
 		"re-emitting an existing PR must still persist the PR number on the RunRecord")
 	assert.Equal(t, 77, store.upserts[0].PRState.PRNumber)
 	assert.Equal(t, "open", store.upserts[0].PRState.LastState)
+}
+
+// TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState pins the
+// correctness bug surfaced by the prior review: ListPRs uses
+// `gh pr list --state all` (see internal/ticket/github/client.go and
+// its test TestListPRs), so on a compound rerun after the PR has
+// already been merged, the existing-PR path receives a PRSnapshot with
+// State == PRStateMerged. Writing "open" into RunRecord.PRState.LastState
+// in that case would regress the persisted terminal state and re-admit
+// the run to PRPollerSink's cleanup-cohort gate
+// (prpoller.go: runs with LastState == "merged" are skipped), causing
+// merge-cleanup work to fire a second time for an already-settled run.
+//
+// Expectations:
+//   - Upsert runs exactly once (mirrors the open-PR test).
+//   - The persisted LastState is "merged" — verbatim from the snapshot,
+//     NOT "open".
+//   - PRNumber still lands on the record so the poller's PRNumber>0
+//     gate does not spuriously drop the run.
+//   - EventPROpened is still emitted (no regression on event shape —
+//     the re-emit contract is pre-existing and not in scope).
+func TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState(t *testing.T) {
+	opener, observer, store, _, _, gh, events := setup(t)
+	gh.listPRs = []github.PRSnapshot{
+		{
+			Number:    99,
+			State:     github.PRStateMerged,
+			URL:       "https://github.com/owner/repo/pull/99",
+			CreatedAt: time.Now().Add(-time.Hour),
+			MergedAt:  time.Now().Add(-30 * time.Minute),
+			Merged:    true,
+		},
+	}
+
+	const runID = "run-existing-merged"
+	store.records[runID] = RunRecord{
+		RunID:    runID,
+		TicketID: "hc-merged",
+		State:    task.StateCompleted,
+	}
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent(runID, "hc-merged")
+	e := waitForEvent(t, events)
+	require.Equal(t, EventPROpened, e.Type)
+	require.Equal(t, 99, e.PRNumber)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.upserts, 1)
+	got := store.upserts[0]
+	assert.Equal(t, 99, got.PRState.PRNumber,
+		"PRNumber must still land so PRPollerSink.ActiveRuns includes the run")
+	assert.Equal(t, "merged", got.PRState.LastState,
+		"LastState must reflect the snapshot's merged state — "+
+			"overwriting with 'open' would re-admit the run to the "+
+			"cleanup-cohort poll gate and retrigger merge cleanup")
+}
+
+// TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState covers the
+// symmetric closed-without-merge case. A closed PR (abandoned before
+// merge) is also a terminal state; downgrading it to "open" would make
+// the poller treat the run as pollable and re-emit transition events
+// for a lifecycle that had already ended. Same shape as the merged
+// test — the distinction is just the PRState value we pass through.
+func TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState(t *testing.T) {
+	opener, observer, store, _, _, gh, events := setup(t)
+	gh.listPRs = []github.PRSnapshot{
+		{
+			Number:    101,
+			State:     github.PRStateClosed,
+			URL:       "https://github.com/owner/repo/pull/101",
+			CreatedAt: time.Now().Add(-2 * time.Hour),
+			ClosedAt:  time.Now().Add(-time.Hour),
+		},
+	}
+
+	const runID = "run-existing-closed"
+	store.records[runID] = RunRecord{
+		RunID:    runID,
+		TicketID: "hc-closed",
+		State:    task.StateCompleted,
+	}
+
+	_, cancel := runOpener(t, opener)
+	defer cancel()
+
+	observer.ch <- compoundEvent(runID, "hc-closed")
+	e := waitForEvent(t, events)
+	require.Equal(t, EventPROpened, e.Type)
+	require.Equal(t, 101, e.PRNumber)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.upserts, 1)
+	assert.Equal(t, "closed", store.upserts[0].PRState.LastState,
+		"closed-without-merge is a terminal state; must not be downgraded to 'open'")
 }
 
 // TestPRAutoOpener_PersistFailureStillEmitsSuccess pins the documented
