@@ -261,10 +261,15 @@ func fromPollerState(p github.PRPersistedState) PRState {
 	}
 }
 
-// isTerminalState reports whether a task state is one the broker has
-// already pruned or intends to prune — Completed, Failed, or Cancelled.
-// The poller skips these rows because their worktrees are either gone
-// or scheduled for removal.
+// isTerminalState reports whether a task has finished pipeline
+// execution — Completed, Failed, Cancelled, or PendingMerge. The
+// label is "terminal" in the dispatch sense: the event loop will
+// not route another stage for these tasks. It is NOT "terminal for
+// polling": PendingMerge runs are still polled via the cleanup
+// cohort so the OPEN→MERGED transition is observed and drives the
+// MergeCleanupAgent. Worktrees for PendingMerge runs are typically
+// still present — reaping happens in the cleanup agent's phase 3,
+// after merge.
 func isTerminalState(s task.State) bool {
 	switch s {
 	case task.StateCompleted, task.StateFailed, task.StateCancelled, task.StatePendingMerge:

@@ -47,7 +47,7 @@ var transitions = map[transitionKey]State{
 	{StateQueued, EventStageStarted}:          StateRunning,
 	{StateRunning, EventStageComplete}:        StateGated,
 	{StateRunning, EventStageFailed}:          StateFailed,
-	{StateGated, EventGateApproved}:           StateQueued, // or StateCompleted on final stage
+	{StateGated, EventGateApproved}:           StateQueued, // final-stage approval routes to StatePendingMerge via Task.Transition's final-stage special case; StateCompleted is then reached only on EventCleanupComplete
 	{StateGated, EventGateRejected}:           StateFailed,
 	{StateGated, EventStageFailed}:            StateFailed,
 	{StateGated, EventStageRetry}:             StateQueued, // gate rejected, retry same stage

@@ -663,16 +663,20 @@ func (b *Broker) emit(e BrokerEvent) {
 	// while b.mu is held (via handleProcessExit) and the EventRunComplete
 	// send above is blocking; a direct call would deadlock against the
 	// Run loop that needs b.mu to drain the internal channel.
-	if b.autoCleanup && e.Type == EventGateApproved {
-		isFinal := len(b.stages) > 0 && e.Stage == b.stages[len(b.stages)-1]
-		if isFinal {
-			go b.Emit(BrokerEvent{
-				Type:      EventRunComplete,
-				TaskID:    e.TaskID,
-				TicketID:  e.TicketID,
-				Timestamp: time.Now(),
-			})
-		}
+	// Trigger auto-cleanup off the post-transition state rather than a
+	// slice-position check on e.Stage. Task.Transition's final-stage
+	// special case routes the gate-approval into StatePendingMerge; if
+	// that's the state we're fanning out, it IS the terminal gate
+	// regardless of whether the pipeline is a linear slice (b.stages)
+	// or a DAG (WithSuccessors). Keying on Stage would miss runs
+	// whose terminal stage isn't at the slice tail.
+	if b.autoCleanup && e.Type == EventGateApproved && e.State == task.StatePendingMerge {
+		go b.Emit(BrokerEvent{
+			Type:      EventRunComplete,
+			TaskID:    e.TaskID,
+			TicketID:  e.TicketID,
+			Timestamp: time.Now(),
+		})
 	}
 
 	for _, o := range b.observers {

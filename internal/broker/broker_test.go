@@ -130,10 +130,17 @@ func TestRun_AutoCleanup_EmitsRunCompleteOnFinalGate(t *testing.T) {
 }
 
 // TestRun_AutoCleanup_DoesNotFireOnNonFinalGate guards against the
-// helper being over-eager: only the final stage's gate should trigger
-// the auto-emission. An intermediate-stage approval must leave the
-// task in its normal mid-pipeline state, not short-circuit to
-// StatePendingMerge.
+// helper being over-eager: only a gate approval that landed the task
+// in StatePendingMerge should trigger the auto-emission. An
+// intermediate-stage approval (task.Transition returned StateQueued)
+// must NOT spawn an EventRunComplete.
+//
+// The post-transition State on the emitted event is what the guard
+// keys on, so this test emits with State == StateQueued (the shape a
+// non-final gate approval produces) to actually exercise the check.
+// assert.Never watches internalEvents for a window so a delayed /
+// buggy goroutine would still be caught; a fixed time.Sleep is both
+// flakier and adds unconditional latency to every test run.
 func TestRun_AutoCleanup_DoesNotFireOnNonFinalGate(t *testing.T) {
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
@@ -143,18 +150,19 @@ func TestRun_AutoCleanup_DoesNotFireOnNonFinalGate(t *testing.T) {
 		TaskID:   "run-irrelevant",
 		TicketID: "ticket-irrelevant",
 		Stage:    protocol.StageRefine, // not the final stage
+		State:    task.StateQueued,     // post-transition shape for a non-final gate
 	})
 
-	// Give any spawned goroutine a moment to (incorrectly) post to the
-	// internal channel. A correct implementation posts nothing.
-	time.Sleep(20 * time.Millisecond)
-
-	select {
-	case e := <-b.internalEvents:
-		t.Fatalf("auto-cleanup fired on a non-final gate: %+v", e)
-	default:
-		// Good — no stray EventRunComplete emitted.
-	}
+	assert.Never(t, func() bool {
+		select {
+		case e := <-b.internalEvents:
+			t.Logf("auto-cleanup fired unexpectedly: %+v", e)
+			return true
+		default:
+			return false
+		}
+	}, 100*time.Millisecond, 10*time.Millisecond,
+		"auto-cleanup must not post to internalEvents for a non-final gate approval")
 }
 
 func TestRun_LifetimeExtension_PendingMerge(t *testing.T) {

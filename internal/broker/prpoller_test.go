@@ -615,11 +615,12 @@ func TestIsTerminalState(t *testing.T) {
 	assert.True(t, isTerminalState(task.StateCompleted))
 	assert.True(t, isTerminalState(task.StateFailed))
 	assert.True(t, isTerminalState(task.StateCancelled))
-	// StatePendingMerge is terminal from the PR poller's point of view:
-	// the pipeline has finished execution and the worktree has been
-	// pruned, so there is nothing left for the poller to act on. The
-	// MergeCleanupAgent — not the poller — drives the final transition
-	// to StateCompleted via EventRunComplete.
+	// StatePendingMerge is terminal for pipeline execution — the
+	// event loop won't route another stage — but the poller DOES
+	// keep observing these runs via the RunsNeedingCleanup cohort so
+	// the OPEN→MERGED transition fires and drives MergeCleanupAgent.
+	// Worktrees for PendingMerge runs are typically still present;
+	// reaping happens in the cleanup agent's phase 3, after merge.
 	assert.True(t, isTerminalState(task.StatePendingMerge))
 	assert.False(t, isTerminalState(task.StateRunning))
 	assert.False(t, isTerminalState(task.StateGated))
