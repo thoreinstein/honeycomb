@@ -1,10 +1,22 @@
 package broker
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/genkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
 func TestDeferTriager_AlwaysDefers(t *testing.T) {
@@ -135,4 +147,429 @@ func TestTriageJSONParser_IgnoresBracesInsideStrings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, TriageReply, got.Action)
 	assert.Contains(t, got.ReplyBody, "return 1")
+}
+
+// recordingFallback is a fake Triager that captures each Triage call
+// and returns a deterministic verdict. Used in the GenkitTriager tests
+// to observe exactly when and why the fallback path fires — a pure
+// counter would not tell us which request it was handed, and asserting
+// on the underlying DeferTriager's output would conflate the Genkit
+// failure mode with DeferTriager behaviour already covered above.
+type recordingFallback struct {
+	mu       sync.Mutex
+	calls    int
+	lastReq  TriageRequest
+	verdict  TriageVerdict
+	errValue error
+}
+
+func (r *recordingFallback) Triage(_ context.Context, req TriageRequest) (TriageVerdict, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	r.lastReq = req
+	if r.errValue != nil {
+		return TriageVerdict{}, r.errValue
+	}
+	if r.verdict.Action == "" {
+		return TriageVerdict{
+			Action:     TriageDefer,
+			Reason:     "recorded fallback",
+			DeferTitle: "fallback",
+			ReplyBody:  "fallback body",
+		}, nil
+	}
+	return r.verdict, nil
+}
+
+func (r *recordingFallback) Calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func (r *recordingFallback) LastRequest() TriageRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastReq
+}
+
+// newTestTriager wires a GenkitTriager against an in-memory Genkit
+// model whose callback is the supplied responder. Mirrors the pattern
+// in internal/coordinator/genkit_chatter_test.go — each test declares
+// exactly the LLM response (or error) it needs. The triager points at
+// `promptPath` so tests can exercise both the on-disk override and
+// the embedded fallback by passing "" for the latter.
+func newTestTriager(t *testing.T, promptPath string, fallback Triager, responder func(*ai.ModelRequest) (*ai.ModelResponse, error)) *GenkitTriager {
+	t.Helper()
+	const modelName = "test/triager"
+	g := genkit.Init(context.Background())
+	genkit.DefineModel(g, modelName, &ai.ModelOptions{
+		Label:    "test triager",
+		Supports: &ai.ModelSupports{SystemRole: true},
+	}, func(_ context.Context, req *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		resp, err := responder(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.FinishReason == "" {
+			resp.FinishReason = ai.FinishReasonStop
+		}
+		resp.Request = req
+		return resp, nil
+	})
+	return &GenkitTriager{
+		Genkit:     g,
+		Model:      modelName,
+		Timeout:    2 * time.Second,
+		PromptPath: promptPath,
+		Fallback:   fallback,
+	}
+}
+
+// triagerTextResponse is a convenience for tests that want the model
+// to return a single text part. Mirrors textResponse() in the
+// coordinator tests but is local to the broker package so the two
+// test suites stay independent.
+func triagerTextResponse(text string) *ai.ModelResponse {
+	return &ai.ModelResponse{
+		Message: &ai.Message{
+			Role:    ai.RoleModel,
+			Content: []*ai.Part{ai.NewTextPart(text)},
+		},
+	}
+}
+
+func TestGenkitTriager_Apply_VerdictFromLLM(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse(`{
+			"action": "APPLY",
+			"reason": "typo",
+			"fix_prompt": "Rename Configurtion to Configuration in foo.go"
+		}`), nil
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		RunID:       "run-1",
+		TicketID:    "t-42",
+		PRNumber:    7,
+		CommentBody: "Fix the typo `Configurtion`.",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageApply, got.Action)
+	assert.Contains(t, got.FixPrompt, "Configuration")
+	assert.Equal(t, 0, fallback.Calls(), "fallback must not fire when LLM returns valid JSON")
+}
+
+func TestGenkitTriager_Reply_VerdictFromLLM(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse(`{"action":"REPLY","reply_body":"The design uses X because of Y.","reason":"context question"}`), nil
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 1, CommentBody: "Why X?"})
+	require.NoError(t, err)
+	assert.Equal(t, TriageReply, got.Action)
+	assert.Contains(t, got.ReplyBody, "design uses X")
+	assert.Equal(t, 0, fallback.Calls())
+}
+
+func TestGenkitTriager_Defer_VerdictFromLLM(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse(`{
+			"action":"DEFER",
+			"defer_title":"Revisit cache invalidation",
+			"defer_labels":["followup","performance"],
+			"reply_body":"Tracking this as a follow-up.",
+			"reason":"out of scope"
+		}`), nil
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 2})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, "Revisit cache invalidation", got.DeferTitle)
+	assert.ElementsMatch(t, []string{"followup", "performance"}, got.DeferLabels)
+	assert.Equal(t, 0, fallback.Calls())
+}
+
+func TestGenkitTriager_FallsBackOnLLMError(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return nil, errors.New("upstream 503")
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		RunID:    "run-x",
+		TicketID: "t-1",
+		PRNumber: 9,
+	})
+	require.NoError(t, err, "fallback wrapper swallows the LLM error")
+	assert.Equal(t, TriageDefer, got.Action, "recordingFallback default is DEFER")
+	require.Equal(t, 1, fallback.Calls(), "LLM failure must delegate to the fallback exactly once")
+	assert.Equal(t, "run-x", fallback.LastRequest().RunID,
+		"fallback must receive the same TriageRequest so downstream dedup still applies")
+}
+
+func TestGenkitTriager_FallsBackOnInvalidJSON(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse("this is not json at all"), nil
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 3})
+	require.NoError(t, err, "parse failure must not bubble — fallback handles it")
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, 1, fallback.Calls())
+}
+
+func TestGenkitTriager_FallsBackOnMalformedVerdict(t *testing.T) {
+	// APPLY with no fix_prompt is rejected by TriageJSONParser because
+	// the executor would have nothing to do — the fallback must fire
+	// so the comment is at least deferred rather than silently dropped.
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse(`{"action":"APPLY","reason":"missing prompt"}`), nil
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 4})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, 1, fallback.Calls())
+}
+
+func TestGenkitTriager_FallsBackOnTemplateError(t *testing.T) {
+	// A syntactically invalid template on disk must not kill the
+	// triager — the fallback has to pick it up so the pipeline keeps
+	// draining events until the operator fixes their prompt file.
+	dir := t.TempDir()
+	promptPath := filepath.Join(dir, "pr-comment.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("broken {{ template"), 0o600))
+
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, promptPath, fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		t.Fatal("model must not be called when prompt parsing fails")
+		return nil, nil
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 5})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, 1, fallback.Calls())
+}
+
+func TestGenkitTriager_PromptOverrideOnDiskUsed(t *testing.T) {
+	dir := t.TempDir()
+	promptPath := filepath.Join(dir, "pr-comment.md")
+	const sentinel = "## Overridden prompt content — SENTINEL_ABC_123"
+	require.NoError(t, os.WriteFile(promptPath, []byte(sentinel+"\n"), 0o600))
+
+	var captured atomic.Value
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, promptPath, fallback, func(req *ai.ModelRequest) (*ai.ModelResponse, error) {
+		// Snapshot the rendered prompt so the assertion runs after Triage returns.
+		var buf strings.Builder
+		for _, m := range req.Messages {
+			for _, p := range m.Content {
+				if p.IsText() {
+					buf.WriteString(p.Text)
+				}
+			}
+		}
+		captured.Store(buf.String())
+		return triagerTextResponse(`{"action":"REPLY","reply_body":"ok"}`), nil
+	})
+	_, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 6, CommentBody: "thoughts?"})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, sentinel,
+		"the override file content must be present in the rendered prompt")
+}
+
+func TestGenkitTriager_MissingOverrideFallsBackToEmbedded(t *testing.T) {
+	// Pointing at a non-existent path must transparently fall back to
+	// the embedded default — the same posture as engine.resolvePrompt,
+	// so operators can delete their override file and keep running
+	// without a reboot.
+	nonExistent := filepath.Join(t.TempDir(), "does-not-exist.md")
+	fallback := &recordingFallback{}
+	var captured atomic.Value
+	tr := newTestTriager(t, nonExistent, fallback, func(req *ai.ModelRequest) (*ai.ModelResponse, error) {
+		var buf strings.Builder
+		for _, m := range req.Messages {
+			for _, p := range m.Content {
+				if p.IsText() {
+					buf.WriteString(p.Text)
+				}
+			}
+		}
+		captured.Store(buf.String())
+		return triagerTextResponse(`{"action":"REPLY","reply_body":"ok"}`), nil
+	})
+	_, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 7})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	// The embedded default starts with "# PR Comment Triage" — anchor
+	// on that marker to detect the embedded content without coupling
+	// the test to the exact wording of the guidelines below it.
+	assert.Contains(t, got, "# PR Comment Triage",
+		"missing override must fall back to the embedded default prompt")
+	assert.Equal(t, 0, fallback.Calls())
+}
+
+func TestGenkitTriager_AppendsRequestContext(t *testing.T) {
+	// The deterministic context block is built in Go (not the prompt
+	// template) so an operator override that forgets template
+	// directives still gets the request data. This test pins that
+	// invariant: every field the LLM needs must appear in the rendered
+	// prompt for a fully-populated request.
+	var captured atomic.Value
+	tr := newTestTriager(t, "", nil, func(req *ai.ModelRequest) (*ai.ModelResponse, error) {
+		var buf strings.Builder
+		for _, m := range req.Messages {
+			for _, p := range m.Content {
+				if p.IsText() {
+					buf.WriteString(p.Text)
+				}
+			}
+		}
+		captured.Store(buf.String())
+		return triagerTextResponse(`{"action":"REPLY","reply_body":"ok"}`), nil
+	})
+	_, err := tr.Triage(t.Context(), TriageRequest{
+		RunID:         "run-ctx",
+		TicketID:      "t-ctx",
+		PRNumber:      42,
+		CommentAuthor: "daisy",
+		CommentBody:   "look at `internal/foo.go` please",
+		CommentPath:   "internal/foo.go",
+		CommentLine:   10,
+		Branch:        "feature/x",
+		Articles: []protocol.Article{
+			{
+				Stage:   protocol.StageImplement,
+				Subject: "Implement phase 2",
+				From:    "implement@honeycomb.local",
+				Body:    "The fix lives in parseFoo().",
+			},
+		},
+	})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, "run-ctx", "run id must reach the prompt")
+	assert.Contains(t, got, "t-ctx", "ticket id must reach the prompt")
+	assert.Contains(t, got, "PR #42", "PR number must reach the prompt")
+	assert.Contains(t, got, "daisy", "comment author must reach the prompt")
+	assert.Contains(t, got, "internal/foo.go:10", "anchor must include both path and line")
+	assert.Contains(t, got, "feature/x", "branch name must reach the prompt")
+	assert.Contains(t, got, "look at `internal/foo.go`",
+		"comment body must be present verbatim so the LLM can quote it back")
+	assert.Contains(t, got, "Implement phase 2",
+		"pipeline article subject must appear so the LLM can ground the response")
+	assert.Contains(t, got, "The fix lives in parseFoo",
+		"pipeline article body must appear so the LLM sees implementation context")
+}
+
+func TestGenkitTriager_AppendsRequestContext_NoAnchor(t *testing.T) {
+	// A file-level review comment has a path but no line. The context
+	// block must drop the `:0` suffix so the prompt reads cleanly —
+	// matches the DeferTriager title and deferBodyFromVerdict shapes
+	// already covered in the agent tests. Whitespace-only paths must
+	// be treated as no anchor at all.
+	cases := []struct {
+		name         string
+		path         string
+		line         int
+		wantAnchor   bool
+		wantContains string
+	}{
+		{"file-level", "pkg/bar.go", 0, true, "Anchor: `pkg/bar.go`"},
+		{"inline", "pkg/bar.go", 17, true, "Anchor: `pkg/bar.go:17`"},
+		{"whitespace-only path", "   ", 0, false, ""},
+		{"empty path", "", 5, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured atomic.Value
+			tr := newTestTriager(t, "", nil, func(req *ai.ModelRequest) (*ai.ModelResponse, error) {
+				var buf strings.Builder
+				for _, m := range req.Messages {
+					for _, p := range m.Content {
+						if p.IsText() {
+							buf.WriteString(p.Text)
+						}
+					}
+				}
+				captured.Store(buf.String())
+				return triagerTextResponse(`{"action":"REPLY","reply_body":"ok"}`), nil
+			})
+			_, err := tr.Triage(t.Context(), TriageRequest{
+				PRNumber:    1,
+				CommentPath: tc.path,
+				CommentLine: tc.line,
+			})
+			require.NoError(t, err)
+			got, _ := captured.Load().(string)
+			if tc.wantAnchor {
+				assert.Contains(t, got, tc.wantContains)
+				assert.NotContains(t, got, ":0`",
+					"zero line number must not render as `path:0`")
+			} else {
+				assert.NotContains(t, got, "Anchor:",
+					"no-anchor requests must not render an Anchor line")
+			}
+		})
+	}
+}
+
+func TestGenkitTriager_FallsBackWhenGenkitNil(t *testing.T) {
+	// A misconfigured triager (no Genkit instance) must still produce
+	// a verdict via the fallback rather than erroring out the agent.
+	fallback := &recordingFallback{}
+	tr := &GenkitTriager{
+		Genkit:   nil,
+		Model:    "irrelevant",
+		Fallback: fallback,
+	}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 99})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, 1, fallback.Calls())
+}
+
+func TestGenkitTriager_FallsBackWhenModelEmpty(t *testing.T) {
+	// Same posture for a missing model name — the triager should not
+	// crash the dispatch loop, just delegate to the conservative
+	// fallback and let the operator fix the config.
+	fallback := &recordingFallback{}
+	tr := &GenkitTriager{
+		Genkit:   genkit.Init(context.Background()),
+		Model:    "   ",
+		Fallback: fallback,
+	}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 100})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, 1, fallback.Calls())
+}
+
+func TestGenkitTriager_DefaultFallbackIsDeferTriager(t *testing.T) {
+	// An unset Fallback must still produce a DEFER verdict so callers
+	// who forget to wire one do not silently drop comments. Uses a
+	// deliberately broken prompt path so buildPrompt errors early —
+	// this also pins the "no Generate call when the build fails"
+	// invariant (the fake model below fails the test if invoked).
+	dir := t.TempDir()
+	promptPath := filepath.Join(dir, "pr-comment.md")
+	require.NoError(t, os.WriteFile(promptPath, []byte("{{"), 0o600))
+
+	tr := newTestTriager(t, promptPath, nil, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		t.Fatal("model must not be called when prompt build fails")
+		return nil, nil
+	})
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		PRNumber:    55,
+		CommentPath: "pkg/z.go",
+		CommentLine: 9,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action,
+		"nil Fallback must default to a conservative DeferTriager verdict")
+	assert.Contains(t, got.DeferTitle, "PR #55",
+		"default DeferTriager must still format the follow-up title for the anchor")
 }
