@@ -123,12 +123,15 @@ func (c *Client) Create(ctx context.Context, req CreateRequest) (string, error) 
 // bd missing, network / auth error) surface as errors.
 //
 // bd's CLI does not emit a machine-readable "already closed" code;
-// the shape we match is the lowercased substring "already" in
-// combination with a CLI exit code. A stricter match would risk
-// breaking when bd rephrases the message in a later release. If bd
-// ever changes the phrase this helper may require adjustment —
-// better a brittle string match than a silent swallow of the real
-// error class.
+// the helper therefore treats the failure as benign only when the
+// error looks like a CLI exit failure (an *exec.ExitError or a
+// wrapped "exit status" tail) AND the lowercased text contains one
+// of bd's current phrases for this condition: "already closed" or
+// "already done". Either axis on its own is insufficient — that's
+// what keeps an unrelated stderr mentioning "already" from being
+// swallowed. If bd rephrases the message in a later release this
+// helper may require adjustment rather than silently widening the
+// swallowed error class.
 func (c *Client) Close(ctx context.Context, ticketID string) error {
 	if strings.TrimSpace(ticketID) == "" {
 		return fmt.Errorf("beads close: ticket id is required")

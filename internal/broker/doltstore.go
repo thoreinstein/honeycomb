@@ -146,7 +146,8 @@ func (s *DoltStore) RunsNeedingCleanup(ctx context.Context) ([]RunRecord, error)
 	// `merge_cleanup_state IS NULL OR != 'complete'` captures all three
 	// non-terminal phases (pending/ticket_closed/knowledge_persisted).
 	// NULL-safe compare is required because pending is encoded as SQL
-	// NULL (nullString in marshalCleanupState), not an empty string.
+	// NULL — see the nullString(string(state)) call in Upsert and
+	// SetMergeCleanupState — not as an empty string.
 	query := `SELECT ` + runRecordColumns + `
 FROM pipeline_runs
 WHERE merge_cleanup_state IS NULL OR merge_cleanup_state <> 'complete'

@@ -1750,21 +1750,38 @@ func TestKnowledgeRepostMessageID(t *testing.T) {
 	}
 }
 
+// TestTreatAsRemoved pins the narrowed matcher introduced by the
+// Copilot review: only the two specific stderr shapes `git worktree
+// remove` and `git branch -D` emit for a missing target are accepted.
+// Broad phrases like "no such file or directory", "not a git
+// repository", or a bare "not found" can also surface for wiring
+// bugs (misconfigured repo root, git invoked against the wrong cwd)
+// where silently advancing cleanup to Complete would mask a real
+// failure — those must now return false.
 func TestTreatAsRemoved(t *testing.T) {
 	cases := []struct {
+		name    string
 		err     error
 		treated bool
 	}{
-		{errors.New("fatal: 'path' is not a working tree"), true},
-		{errors.New("no such file or directory"), true},
-		{errors.New("error: branch 'foo' not found"), true},
-		{errors.New("fatal: not a git repository"), true},
-		{errors.New("fatal: worktree is locked"), false},
-		{errors.New("permission denied"), false},
-		{nil, false},
+		// Accepted: specific missing-target shapes.
+		{"worktree remove target missing", errors.New("fatal: 'path' is not a working tree"), true},
+		{"branch -D target missing", errors.New("error: branch 'foo' not found"), true},
+
+		// Rejected by the narrowing: previously accepted as benign,
+		// now surface as real failures so operators triage them.
+		{"generic ENOENT no longer swallowed", errors.New("no such file or directory"), false},
+		{"generic 'not a git repository' no longer swallowed", errors.New("fatal: not a git repository"), false},
+		{"bare 'not found' no longer swallowed", errors.New("object not found"), false},
+
+		// Negative cases kept from the original table.
+		{"locked worktree", errors.New("fatal: worktree is locked"), false},
+		{"permission denied", errors.New("permission denied"), false},
+		{"nil", nil, false},
 	}
 	for _, c := range cases {
-		got := treatAsRemoved(c.err)
-		assert.Equal(t, c.treated, got, "err=%v", c.err)
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.treated, treatAsRemoved(c.err))
+		})
 	}
 }

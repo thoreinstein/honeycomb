@@ -343,7 +343,13 @@ func (a *MergeCleanupAgent) shouldHandle(e BrokerEvent) bool {
 // sees retries in the log rather than a wedged run with no
 // diagnostic.
 func (a *MergeCleanupAgent) handleMerge(ctx context.Context, e BrokerEvent) {
-	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, e.TaskID, hclog.KeyTicketID, e.TicketID)
+	// Bind the logger to TaskID up front; TicketID is re-bound after
+	// the store.Get below so every per-phase log line carries the
+	// record's authoritative ticket id. The inbound event may carry
+	// an empty or stale TicketID (retry-tick shape, stale upstream
+	// forwarder), so keying the logger on e.TicketID would leak that
+	// staleness into the log stream.
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, e.TaskID)
 
 	// Shield the per-event cycle from Run-ctx cancellation so every
 	// external side effect (ticket close, knowledge repost, worktree
@@ -385,6 +391,10 @@ func (a *MergeCleanupAgent) handleMerge(ctx context.Context, e BrokerEvent) {
 		logger.WarnContext(ctx, "merge cleanup agent: get run failed", hclog.KeyError, err)
 		return
 	}
+	// Now that we have the authoritative record, attach its TicketID
+	// to the logger so every subsequent per-phase line routes with
+	// the correct ticket context.
+	logger = logger.With(hclog.KeyTicketID, record.TicketID)
 
 	if record.MergeCleanupState == CleanupStateComplete {
 		logger.DebugContext(ctx, "merge cleanup agent: already complete, skipping")
@@ -722,25 +732,39 @@ func knowledgeRepostMessageID(runID, originalMsgID string) string {
 }
 
 // treatAsRemoved reports whether a worktree.Manager.Remove error
-// indicates the target is already gone — matching git's stderr for
-// missing worktrees or branches. Narrow substring match so unrelated
-// failures (dirty index, locked worktree, permission denied) still
-// surface as real errors the operator must triage.
+// indicates the target is already gone — matching the specific stderr
+// shapes `git worktree remove` and `git branch -D` emit when their
+// target is missing. The match is deliberately narrow:
+//
+//   - "is not a working tree" is git worktree remove's fatal for a
+//     missing path (`fatal: '<path>' is not a working tree`).
+//   - "error: branch '...' not found" is git branch -D's stderr when
+//     the branch is absent.
+//
+// Broader phrases like "not found" alone, "no such file or directory",
+// or "not a git repository" are avoided because they can also be
+// emitted for wiring bugs (repo root misconfigured, upstream `git`
+// invoked against the wrong cwd) where silently marking cleanup
+// complete would mask a real failure.
 func treatAsRemoved(err error) bool {
 	if err == nil {
 		return false
 	}
 	lowered := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(lowered, "is not a working tree"):
-		return true
-	case strings.Contains(lowered, "no such file or directory"):
-		return true
-	case strings.Contains(lowered, "not a git repository"):
-		return true
-	case strings.Contains(lowered, "not found"):
-		// branch-delete "branch 'X' not found" path.
-		return true
-	}
-	return false
+	return worktreeTargetMissing(lowered) || branchTargetMissing(lowered)
+}
+
+// worktreeTargetMissing matches the stderr `git worktree remove`
+// emits when the target path is not tracked as a worktree.
+func worktreeTargetMissing(lowered string) bool {
+	return strings.Contains(lowered, "is not a working tree")
+}
+
+// branchTargetMissing matches the stderr `git branch -D` emits when
+// the branch is absent: `error: branch '<name>' not found.`. Both
+// marker substrings must be present so a generic "not found" in some
+// other stderr path doesn't slip through.
+func branchTargetMissing(lowered string) bool {
+	return strings.Contains(lowered, "error: branch '") &&
+		strings.Contains(lowered, "' not found")
 }
