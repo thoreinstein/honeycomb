@@ -2,6 +2,8 @@ package broker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -580,9 +582,47 @@ func (a *MergeCleanupAgent) persistKnowledge(ctx context.Context, runID string) 
 		return nil
 	}
 
+	// Idempotency guard for the post-success / state-write-failure
+	// window. If a previous attempt posted the repost article but then
+	// failed to persist CleanupStateKnowledgePersisted (Dolt hiccup,
+	// ctx cancel landing between the two calls), the next retry would
+	// otherwise post a SECOND copy with a fresh Message-ID — the
+	// duplicate-post bug the persisted-resume contract is supposed to
+	// prevent.
+	//
+	// The fix is a deterministic Message-ID derived from (runID,
+	// original compound msgID) so we can probe NNTP for the existence
+	// of our own prior repost before posting. A successful fetch on
+	// the deterministic ID proves the earlier attempt landed the side
+	// effect; we advance without re-posting. A fetch miss (any error)
+	// means either we have never posted or the substrate lost the
+	// article — in both cases we post once under the deterministic ID
+	// so the next retry can see it.
+	repostMsgID := knowledgeRepostMessageID(runID, msgID)
+	if repostMsgID == "" {
+		// Defensive: should never happen — runID is guarded by
+		// shouldHandle and msgID is non-empty here — but a wildcard
+		// Message-ID would poison the repost stream, so surface the
+		// misconfiguration as an error rather than fall through.
+		return errors.New("derive repost message-id: empty input")
+	}
+	existsCtx, cancelExists := context.WithTimeout(context.WithoutCancel(ctx), cleanupKnowledgeTimeout)
+	_, existsErr := a.fetcher.Fetch(existsCtx, repostMsgID)
+	cancelExists()
+	if existsErr == nil {
+		// Repost article is already in the substrate under our
+		// deterministic Message-ID — a prior attempt posted but the
+		// subsequent SetMergeCleanupState write did not land. Advance
+		// without re-posting.
+		hclog.FromContext(ctx).DebugContext(ctx,
+			"merge cleanup agent: repost article already present; skipping re-post",
+			"message_id", repostMsgID, "original_message_id", msgID)
+		return nil
+	}
+
 	reposted := art
 	reposted.Newsgroups = knowledgeNG
-	reposted.MessageID = protocol.NewMessageID()
+	reposted.MessageID = repostMsgID
 	// Stamp a fresh wall-clock Date header — the original article's
 	// Date belongs to the original post; this copy is a new message
 	// in the knowledge newsgroup with its own arrival time. FormatArticle
@@ -638,6 +678,33 @@ func (a *MergeCleanupAgent) reapWorktree(ctx context.Context, runID string) erro
 		return fmt.Errorf("reap worktree %s (run %s): %w", branch, runID, err)
 	}
 	return nil
+}
+
+// knowledgeRepostMessageID returns the deterministic Message-ID used
+// for a run's repost of the compound article into the knowledge
+// newsgroup. Derived from a SHA-256 of (runID, originalMsgID) so the
+// same inputs always yield the same Message-ID — the idempotency key
+// Phase 2 relies on to detect a prior repost that landed on the
+// substrate but whose companion SetMergeCleanupState write did not.
+//
+// An empty runID or originalMsgID returns an empty string so callers
+// can surface the misconfiguration rather than emit a wildcard
+// Message-ID; both inputs are required by the cleanup contract
+// (shouldHandle guarantees runID, and the Phase-2 caller only invokes
+// this helper after confirming a non-empty compound msgID from
+// StageHistory).
+//
+// Using a SHA-256 truncated to 16 hex characters keeps the Message-ID
+// short while preserving enough entropy that a (runID, msgID)
+// collision is astronomically unlikely. The fixed prefix makes
+// substrate-side audits ("which articles are knowledge reposts?")
+// trivial via a simple Grep on Message-ID.
+func knowledgeRepostMessageID(runID, originalMsgID string) string {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(originalMsgID) == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(runID + "\x00" + originalMsgID))
+	return fmt.Sprintf("<knowledge-repost-%s@%s>", hex.EncodeToString(h[:8]), protocol.MessageIDDomain)
 }
 
 // treatAsRemoved reports whether a worktree.Manager.Remove error

@@ -156,7 +156,13 @@ ORDER BY updated_at DESC`
 	if err != nil {
 		return nil, fmt.Errorf("doltstore runs needing cleanup: %w", err)
 	}
-	defer rows.Close() //nolint:errcheck
+	// rows.Close returns an error only from the underlying driver's
+	// release path; scanRunRecords has already drained the cursor
+	// (or returned an error we are about to propagate), so a Close
+	// failure here would be spurious and mask the real result. This
+	// matches the convention used by the other read queries in this
+	// file (Active, Get, List) that all suppress Close's return.
+	defer rows.Close() //nolint:errcheck // see comment above — spurious Close error would mask scan result
 
 	records, err := scanRunRecords(rows)
 	if err != nil {

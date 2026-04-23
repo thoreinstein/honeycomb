@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1350,6 +1351,352 @@ func TestMergeCleanupAgent_RetryTickSkipsActiveRunMerge(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+// phase2StateFailStore wraps cleanupAgentRunStore to fail
+// SetMergeCleanupState exactly once when the target state matches
+// failOn. Subsequent calls pass through to the underlying store.
+// Used to reproduce the post-success / state-write-failure window in
+// Phase 2: the external side effect (poster.Post) landed but the
+// companion state transition did not, so the next retry needs to
+// detect the prior side effect rather than redo it.
+type phase2StateFailStore struct {
+	*cleanupAgentRunStore
+	mu      sync.Mutex
+	failOn  CleanupState
+	failErr error
+	failed  bool
+}
+
+func (s *phase2StateFailStore) SetMergeCleanupState(_ context.Context, runID string, state CleanupState) error {
+	s.mu.Lock()
+	// Record the call on the underlying store even if we are about to
+	// fail it — the test inspects setCalls to prove the write was
+	// attempted on the first try and not on the second. Use the inner
+	// store's mutex directly; embedded-field selector is explicit to
+	// avoid ambiguity with phase2StateFailStore.mu on the outer type.
+	inner := s.cleanupAgentRunStore
+	inner.mu.Lock()
+	inner.setCalls = append(inner.setCalls, setCleanupCall{runID, state})
+	inner.mu.Unlock()
+
+	if !s.failed && state == s.failOn {
+		s.failed = true
+		s.mu.Unlock()
+		return s.failErr
+	}
+	s.mu.Unlock()
+	// Delegate to the underlying store's record-mutating logic without
+	// re-recording the setCall (we already did it above). Inline the
+	// mutation that cleanupAgentRunStore.SetMergeCleanupState would
+	// perform after the setErr short-circuit.
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	r, ok := inner.records[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	r.MergeCleanupState = state
+	inner.records[runID] = r
+	return nil
+}
+
+// postingFetcherPoster is a test double that couples a poster to a
+// fetcher: every successful Post also seeds the fetcher's articles
+// map with the posted article, keyed by the Message-ID extracted from
+// the formatted wire text. This mirrors a real NNTP substrate where a
+// post-then-fetch round-trip resolves the freshly-posted Message-ID
+// on subsequent reads — and is the fulcrum of the Phase-2
+// idempotency test: once a post lands, the retry path must see the
+// deterministic Message-ID already in the substrate and skip the
+// second post.
+type postingFetcherPoster struct {
+	mu      sync.Mutex
+	posts   []string
+	fetcher *cleanupAgentFetcher
+}
+
+func (p *postingFetcherPoster) Post(_ context.Context, article string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.posts = append(p.posts, article)
+	msgID := extractHeaderFromWire(article, "Message-ID")
+	if msgID != "" && p.fetcher != nil {
+		p.fetcher.mu.Lock()
+		p.fetcher.articles[msgID] = protocol.Article{
+			MessageID:  msgID,
+			Newsgroups: extractHeaderFromWire(article, "Newsgroups"),
+		}
+		p.fetcher.mu.Unlock()
+	}
+	return msgID, nil
+}
+
+// extractHeaderFromWire is a minimal test helper — not a
+// production-grade parser, but sufficient for the formatted article
+// produced by protocol.FormatArticle in this package's tests.
+func extractHeaderFromWire(article, header string) string {
+	needle := strings.ToLower(header) + ":"
+	for line := range strings.SplitSeq(article, "\r\n") {
+		if strings.HasPrefix(strings.ToLower(line), needle) {
+			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+		}
+	}
+	return ""
+}
+
+// TestMergeCleanupAgent_Phase2PostSucceedsStateWriteFails_NoDoublePost
+// is the regression guard for the correctness defect flagged by the
+// previous review: Phase 2 was not idempotent under a post-success /
+// state-write-failure window. If poster.Post landed the reposted
+// article on the substrate and the subsequent
+// SetMergeCleanupState(CleanupStateKnowledgePersisted) write failed,
+// the run stayed at CleanupStateTicketClosed and the next retry
+// posted a second copy with a fresh Message-ID — a silent
+// duplicate-post into the knowledge newsgroup.
+//
+// The fix is a deterministic Message-ID derived from
+// (runID, originalCompoundMsgID) so the retry probes NNTP for the
+// existence of its own prior repost via Fetch before posting.
+// A successful Fetch on that deterministic ID proves the earlier
+// attempt landed the side effect; the retry advances state without
+// re-posting. A Fetch miss means we have never posted (or the
+// substrate lost the article) and we post once.
+//
+// The test wires a store that fails the first
+// SetMergeCleanupState(..., CleanupStateKnowledgePersisted) write and
+// a poster that seeds the fetcher with the reposted article on
+// success. After the first (failing) cycle and a retry tick, the
+// poster must have been called exactly once and the run must reach
+// CleanupStateComplete.
+func TestMergeCleanupAgent_Phase2PostSucceedsStateWriteFails_NoDoublePost(t *testing.T) {
+	runID := "run-phase2-retry"
+	ticketID := "bd-phase2"
+	compoundMsgID := "<compound-phase2@honeycomb.local>"
+
+	inner := newCleanupStore()
+	// Pre-seed past Phase 1. The post-success / state-write-failure
+	// window only exists in Phase 2, so start the test at exactly the
+	// state a successful Phase 1 would leave the record in.
+	inner.setRecord(RunRecord{
+		RunID: runID, TicketID: ticketID,
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		MergeCleanupState: CleanupStateTicketClosed,
+		// Persisted PR is MERGED so the retry ticker's
+		// reprocessStuck surfaces this run every tick.
+		PRState: PRState{PRNumber: 7, LastState: "merged"},
+	})
+	inner.setHistory(runID, []StageRecord{{
+		RunID: runID, Stage: protocol.StageCompound,
+		ResultMessageID: compoundMsgID, ExitCode: 0,
+		StartedAt: time.Now().Add(-time.Minute),
+		EndedAt:   time.Now(),
+	}})
+
+	// The store fails the first SetMergeCleanupState(...,
+	// CleanupStateKnowledgePersisted) write. Subsequent writes
+	// succeed so Phase 3 and the final Complete transition can land
+	// on the retry.
+	store := &phase2StateFailStore{
+		cleanupAgentRunStore: inner,
+		failOn:               CleanupStateKnowledgePersisted,
+		failErr:              errors.New("dolt: transient connection drop"),
+	}
+
+	fetcher := &cleanupAgentFetcher{articles: map[string]protocol.Article{
+		compoundMsgID: {
+			// Full set of required fields so FormatArticle succeeds on
+			// the repost — a minimal article would trip the header
+			// validator and the test would observe "format error",
+			// not the idempotency path under test.
+			From:          "compound@honeycomb.local",
+			Newsgroups:    "honeycomb.honeycomb.pipeline.compound",
+			Subject:       "Pattern: phase-2 idempotency",
+			MessageID:     compoundMsgID,
+			Date:          time.Now().Format(time.RFC1123Z),
+			Stage:         protocol.StageCompound,
+			RunID:         runID,
+			TicketID:      ticketID,
+			Status:        protocol.StatusComplete,
+			Repo:          "honeycomb",
+			KnowledgeType: protocol.KnowledgeTypePattern,
+			Body:          "pattern body",
+		},
+	}}
+	// Poster seeds the fetcher on successful post so the retry's
+	// existence probe resolves the deterministic Message-ID — exactly
+	// what a real NNTP substrate does.
+	poster := &postingFetcherPoster{fetcher: fetcher}
+	reaper := &cleanupAgentReaper{errForOnce: map[string]error{}}
+	events := make(chan BrokerEvent, 4)
+
+	agent, err := NewMergeCleanupAgent(
+		NewObserver(4), store, fetcher, reaper,
+		func(e BrokerEvent) { events <- e },
+		"honeycomb",
+		// No ticket closer: Phase 1 is pre-completed so the closer
+		// would never be called, but leaving it nil also proves the
+		// retry cycle does not spuriously re-enter Phase 1.
+		WithMergeCleanupPoster(poster),
+		// Aggressive retry so the test finishes in milliseconds. The
+		// first tick fails the state write; the second (or a later)
+		// tick must advance through the idempotency-guarded post to
+		// Complete without a second Post.
+		WithMergeCleanupRetryInterval(10*time.Millisecond),
+	)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = agent.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case e := <-events:
+		assert.Equal(t, EventRunComplete, e.Type,
+			"retry must reach EventRunComplete despite first state write failing")
+		assert.Equal(t, runID, e.TaskID)
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry did not recover from Phase 2 state-write failure")
+	}
+
+	// The critical assertion: the poster was invoked exactly once
+	// across both the failing first cycle and the successful retry.
+	// A second Post under a fresh Message-ID is the duplicate-post
+	// bug the idempotency guard exists to prevent.
+	poster.mu.Lock()
+	postCount := len(poster.posts)
+	poster.mu.Unlock()
+	assert.Equal(t, 1, postCount,
+		"poster must be invoked exactly once across the failing cycle and retry; a second post is the duplicate-post regression")
+
+	// The first SetMergeCleanupState(KnowledgePersisted) attempt
+	// failed; the retry's attempt succeeded, then Complete landed.
+	// setCalls therefore records the attempted-but-failed write, the
+	// succeeded retry, and the terminal Complete.
+	inner.mu.Lock()
+	calls := append([]setCleanupCall(nil), inner.setCalls...)
+	inner.mu.Unlock()
+	require.GreaterOrEqual(t, len(calls), 3,
+		"expected at least 3 set-state calls (failed KnowledgePersisted, succeeded KnowledgePersisted, Complete); got %d", len(calls))
+	// The first KnowledgePersisted call is the one that failed.
+	assert.Equal(t, CleanupStateKnowledgePersisted, calls[0].state,
+		"first set-state attempt must target KnowledgePersisted")
+	// Somewhere later, KnowledgePersisted is attempted again and
+	// succeeds; Complete lands after it.
+	var sawSuccessfulPersisted, sawComplete bool
+	for _, c := range calls[1:] {
+		switch c.state {
+		case CleanupStateKnowledgePersisted:
+			sawSuccessfulPersisted = true
+		case CleanupStateComplete:
+			sawComplete = true
+		}
+	}
+	assert.True(t, sawSuccessfulPersisted,
+		"retry must re-attempt the KnowledgePersisted state write")
+	assert.True(t, sawComplete,
+		"retry must advance all the way to CleanupStateComplete")
+
+	// Final persisted state is Complete.
+	got, err := inner.Get(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, CleanupStateComplete, got.MergeCleanupState)
+
+	// The reposted article must carry the deterministic Message-ID.
+	// This pins the contract: the ID is not a UUID, it's derivable
+	// from (runID, origMsgID), which is why the retry's existence
+	// probe works at all.
+	fetcher.mu.Lock()
+	repostMsgID := knowledgeRepostMessageID(runID, compoundMsgID)
+	_, exists := fetcher.articles[repostMsgID]
+	fetcher.mu.Unlock()
+	assert.True(t, exists,
+		"poster must have seeded the fetcher with the deterministic repost Message-ID %q", repostMsgID)
+
+	cancel()
+	<-done
+}
+
+// TestKnowledgeRepostMessageID covers the deterministic-Message-ID
+// helper directly: identical inputs must produce identical output,
+// different inputs must diverge, and an empty runID or origMsgID must
+// return an empty string rather than a wildcard that could poison the
+// knowledge newsgroup.
+func TestKnowledgeRepostMessageID(t *testing.T) {
+	cases := []struct {
+		name       string
+		runID      string
+		origMsgID  string
+		wantEmpty  bool
+		wantPrefix string
+	}{
+		{
+			name:       "stable for same inputs",
+			runID:      "run-abc",
+			origMsgID:  "<compound-abc@honeycomb.local>",
+			wantPrefix: "<knowledge-repost-",
+		},
+		{
+			name:       "different runID diverges",
+			runID:      "run-xyz",
+			origMsgID:  "<compound-abc@honeycomb.local>",
+			wantPrefix: "<knowledge-repost-",
+		},
+		{
+			name:       "different origMsgID diverges",
+			runID:      "run-abc",
+			origMsgID:  "<compound-other@honeycomb.local>",
+			wantPrefix: "<knowledge-repost-",
+		},
+		{
+			name:      "empty runID returns empty",
+			runID:     "",
+			origMsgID: "<compound-abc@honeycomb.local>",
+			wantEmpty: true,
+		},
+		{
+			name:      "empty origMsgID returns empty",
+			runID:     "run-abc",
+			origMsgID: "",
+			wantEmpty: true,
+		},
+		{
+			name:      "whitespace-only inputs return empty",
+			runID:     "  ",
+			origMsgID: "  ",
+			wantEmpty: true,
+		},
+	}
+	// Collect IDs from the non-empty cases to assert pairwise
+	// divergence in a single pass.
+	seen := map[string]string{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := knowledgeRepostMessageID(tc.runID, tc.origMsgID)
+			if tc.wantEmpty {
+				assert.Empty(t, got)
+				return
+			}
+			assert.True(t, strings.HasPrefix(got, tc.wantPrefix),
+				"got %q should have prefix %q", got, tc.wantPrefix)
+			// Stable: calling again yields the same output.
+			got2 := knowledgeRepostMessageID(tc.runID, tc.origMsgID)
+			assert.Equal(t, got, got2, "helper must be deterministic")
+			// Diverges from every other non-empty case.
+			key := tc.runID + "\x00" + tc.origMsgID
+			for prevKey, prevGot := range seen {
+				if prevKey != key {
+					assert.NotEqual(t, prevGot, got,
+						"different (runID, origMsgID) must not collide on Message-ID")
+				}
+			}
+			seen[key] = got
+		})
+	}
 }
 
 func TestTreatAsRemoved(t *testing.T) {
