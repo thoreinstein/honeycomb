@@ -35,14 +35,20 @@ type DeferTriager struct {
 func (t *DeferTriager) Triage(_ context.Context, req TriageRequest) (TriageVerdict, error) {
 	title := t.Title
 	if strings.TrimSpace(title) == "" {
+		// Trim CommentPath before branching on "empty" so a
+		// whitespace-only path doesn't slip through and produce a
+		// title like "comment at   " with dangling spaces. Matches
+		// the normalisation replyInReplyToFor already applies, so
+		// anchor handling stays consistent across the agent.
+		commentPath := strings.TrimSpace(req.CommentPath)
 		switch {
-		case req.CommentPath != "" && req.CommentLine > 0:
-			title = fmt.Sprintf("Follow up on PR #%d comment at %s:%d", req.PRNumber, req.CommentPath, req.CommentLine)
-		case req.CommentPath != "":
+		case commentPath != "" && req.CommentLine > 0:
+			title = fmt.Sprintf("Follow up on PR #%d comment at %s:%d", req.PRNumber, commentPath, req.CommentLine)
+		case commentPath != "":
 			// Inline comments without a line number (e.g. file-level
 			// review comments) shouldn't emit `path:0` — drop the
 			// colon-line suffix so the title reads cleanly.
-			title = fmt.Sprintf("Follow up on PR #%d comment at %s", req.PRNumber, req.CommentPath)
+			title = fmt.Sprintf("Follow up on PR #%d comment at %s", req.PRNumber, commentPath)
 		default:
 			title = fmt.Sprintf("Follow up on PR #%d review feedback", req.PRNumber)
 		}

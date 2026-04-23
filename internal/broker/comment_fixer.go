@@ -109,10 +109,18 @@ func WithSubagentRemote(remote string) SubagentCodeFixerOption {
 	}
 }
 
-// WithSubagentTimeout caps the total wall-clock runtime of a single
-// Fix invocation. Values below 1s are coerced to 1s to avoid a
+// WithSubagentTimeout caps the **total** wall-clock runtime of a
+// single Fix invocation — the subagent run plus the commit and push
+// that follow. Values below 1s are coerced to 1s to avoid a
 // configuration typo disabling the cap entirely. Default 15m — an
 // LLM-driven edit + commit + push should finish well inside that.
+//
+// Each of the three phases additionally carries a per-step ceiling
+// (60s for commit and push; the full `d` budget for the subagent
+// call) so a wedged git/commit can't burn the whole remaining
+// budget on its own. All per-step contexts are derived from the
+// total-budget context, so the total cap is the binding constraint
+// whenever it fires first.
 func WithSubagentTimeout(d time.Duration) SubagentCodeFixerOption {
 	return func(f *SubagentCodeFixer) {
 		if d < time.Second {
@@ -169,11 +177,16 @@ func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFi
 		return CodeFixResult{}, fmt.Errorf("subagent fixer: worktree path empty for branch %q", req.Branch)
 	}
 
-	fixCtx, cancel := context.WithTimeout(ctx, f.timeout)
-	defer cancel()
+	// Single total-budget context governs the whole Fix invocation
+	// end-to-end. Per-step contexts derive from it so commit and
+	// push inherit the remaining budget when the total is close to
+	// expiry — previously they each got a fresh 60s from the parent
+	// ctx, so Fix could run ~15m + 60s + 60s before returning.
+	totalCtx, totalCancel := context.WithTimeout(ctx, f.timeout)
+	defer totalCancel()
 
 	logger.InfoContext(ctx, "subagent fixer: running", "dir", dir)
-	err := f.runner(fixCtx, CodeFixRunnerArgs{
+	err := f.runner(totalCtx, CodeFixRunnerArgs{
 		Dir:         dir,
 		Prompt:      req.Prompt,
 		CommentPath: req.CommentPath,
@@ -190,7 +203,7 @@ func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFi
 	// message echoes a truncated prompt so `git log` reads naturally;
 	// a longer body goes into the PR reply rather than the commit.
 	message := commitMessageFor(req.Prompt, req.CommentPath, req.CommentLine)
-	commitCtx, commitCancel := context.WithTimeout(ctx, 60*time.Second)
+	commitCtx, commitCancel := context.WithTimeout(totalCtx, 60*time.Second)
 	cr, err := f.commit(commitCtx, dir, message)
 	commitCancel()
 	if err != nil {
@@ -203,7 +216,7 @@ func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFi
 
 	// Push. setUpstream is false — the branch already has a remote-
 	// tracking ref from PRAutoOpener's initial push.
-	pushCtx, pushCancel := context.WithTimeout(ctx, 60*time.Second)
+	pushCtx, pushCancel := context.WithTimeout(totalCtx, 60*time.Second)
 	err = f.git.Push(pushCtx, req.Branch, f.remote, false)
 	pushCancel()
 	if err != nil {

@@ -232,8 +232,7 @@ type PRCommentsAgent struct {
 	tickets  TicketCreator
 	fixer    CodeFixer
 
-	repo   string
-	remote string
+	repo string
 
 	// maxIterations is the per-thread ceiling on automated responses.
 	// Defaults to defaultMaxCommentIterations.
@@ -261,16 +260,6 @@ func WithPRCommentsMaxIterations(n int) PRCommentsAgentOption {
 			n = 1
 		}
 		a.maxIterations = n
-	}
-}
-
-// WithPRCommentsRemote overrides the git remote name used for the
-// per-thread branch. Default is "origin".
-func WithPRCommentsRemote(remote string) PRCommentsAgentOption {
-	return func(a *PRCommentsAgent) {
-		if strings.TrimSpace(remote) != "" {
-			a.remote = remote
-		}
 	}
 }
 
@@ -317,7 +306,6 @@ func NewPRCommentsAgent(
 		tickets:       tickets,
 		fixer:         fixer,
 		repo:          repo,
-		remote:        "origin",
 		maxIterations: defaultMaxCommentIterations,
 		processed:     make(map[string]bool),
 	}
@@ -757,15 +745,21 @@ func deferBodyFromVerdict(req TriageRequest, v TriageVerdict) string {
 	var sb strings.Builder
 	sb.WriteString("## Context\n\n")
 	fmt.Fprintf(&sb, "Discovered via PR #%d on ticket `%s`.\n\n", req.PRNumber, req.TicketID)
-	if req.CommentPath != "" {
+	// TrimSpace before the "empty" branch so a whitespace-only path
+	// doesn't render as `Anchor: \`   \`` in the ticket body —
+	// replyInReplyToFor normalises the same way, and DeferTriager's
+	// title formatter applies the same trim, so anchor rendering
+	// stays consistent across the agent.
+	commentPath := strings.TrimSpace(req.CommentPath)
+	if commentPath != "" {
 		// Drop the `:%d` suffix when the line is zero — file-level
 		// review comments or non-inline cases legitimately carry
 		// CommentPath without a line anchor, and `file.go:0` reads
 		// as a bug in the follow-up ticket body.
 		if req.CommentLine > 0 {
-			fmt.Fprintf(&sb, "Anchor: `%s:%d`\n\n", req.CommentPath, req.CommentLine)
+			fmt.Fprintf(&sb, "Anchor: `%s:%d`\n\n", commentPath, req.CommentLine)
 		} else {
-			fmt.Fprintf(&sb, "Anchor: `%s`\n\n", req.CommentPath)
+			fmt.Fprintf(&sb, "Anchor: `%s`\n\n", commentPath)
 		}
 	}
 	if strings.TrimSpace(v.Reason) != "" {

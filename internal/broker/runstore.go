@@ -41,16 +41,20 @@ var ErrVerdictNotFound = errors.New("verdict not found")
 // so a fresh terminal conclusion fires the event again.
 //
 // CommentIterations counts how many automated responses the PR
-// Comments Agent has already issued for a given comment-thread root
-// ID. The thread root is either the top-level comment ID (for inline
-// review threads) or the comment ID itself (for issue-style comments
-// which don't nest). Used as the loop guard: once a thread hits the
-// configured ceiling, further comments on that same thread are
-// ignored so a bot replying to our fixes can't run the agent in
-// circles. Keys are stringified int64 comment IDs so JSON round-trips
-// keep the zero-count-absent invariant (a map[int64]int would marshal
-// keys as strings anyway, but stringifying here keeps the on-disk
-// shape explicit and diffable).
+// Comments Agent has already issued for a given thread-root ID. The
+// thread root is picked by threadRootFor(e):
+//   - inline review-comment reply → the top-level comment ID
+//     (PRCommentInReplyTo) of the thread the reply lives in;
+//   - top-level inline or issue-style comment → the comment's own ID;
+//   - formal review (EventPRReviewed) → the review ID (PRReviewID).
+//
+// Used as the loop guard: once a thread hits the configured ceiling,
+// further comments on that same thread are ignored so a bot replying
+// to our fixes can't run the agent in circles. Keys are stringified
+// int64 thread-root IDs — comment IDs or review IDs; JSON renders
+// map keys as strings anyway, but stringifying here keeps the
+// on-disk shape explicit and diffable, and preserves the
+// zero-count-absent invariant.
 type PRState struct {
 	PRNumber            int            `json:"pr_number,omitempty"`
 	LastState           string         `json:"last_state,omitempty"`

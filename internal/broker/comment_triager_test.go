@@ -48,6 +48,26 @@ func TestDeferTriager_PathWithoutLine(t *testing.T) {
 		"zero line number must not leak into the title as `path:0`")
 }
 
+// TestDeferTriager_WhitespaceCommentPath pins the Copilot nit on the
+// whitespace normalisation: a CommentPath that's just spaces or tabs
+// must be treated as no anchor at all, not as an anchor with
+// invisible content. Pre-fix the switch keyed on `!= ""` so a
+// whitespace-only path slipped through and produced a title ending
+// in stray spaces.
+func TestDeferTriager_WhitespaceCommentPath(t *testing.T) {
+	tr := &DeferTriager{}
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		PRNumber:    42,
+		CommentPath: "   ",
+		CommentLine: 0,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, got.DeferTitle, "PR #42 review feedback",
+		"whitespace-only CommentPath must fall through to the no-anchor title shape")
+	assert.NotContains(t, got.DeferTitle, "comment at",
+		"whitespace-only path must not produce a dangling `comment at   ` anchor")
+}
+
 func TestTriageJSONParser_Apply(t *testing.T) {
 	raw := `{
 		"action": "APPLY",

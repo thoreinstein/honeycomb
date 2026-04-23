@@ -942,3 +942,23 @@ func TestDeferBodyFromVerdict_PathWithoutLine(t *testing.T) {
 	assert.NotContains(t, body, ":0`",
 		"zero line number must not leak into the body as `path:0`")
 }
+
+// TestDeferBodyFromVerdict_WhitespaceCommentPath pins the Copilot nit
+// on whitespace normalisation: a CommentPath that's just spaces or
+// tabs must be treated as no anchor at all. Pre-fix the guard was
+// a bare non-empty check, so a whitespace-only path produced a
+// dangling Anchor line wrapping invisible whitespace in the
+// follow-up ticket body.
+func TestDeferBodyFromVerdict_WhitespaceCommentPath(t *testing.T) {
+	body := deferBodyFromVerdict(
+		TriageRequest{
+			PRNumber:    42,
+			TicketID:    "hc-x",
+			CommentPath: "   ",
+			CommentLine: 0,
+		},
+		TriageVerdict{Action: TriageDefer, Reason: "out of scope"},
+	)
+	assert.NotContains(t, body, "Anchor:",
+		"whitespace-only CommentPath must suppress the Anchor line entirely")
+}
