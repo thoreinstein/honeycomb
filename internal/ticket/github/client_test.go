@@ -313,6 +313,42 @@ func TestSetStatus_Error(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found")
 }
 
+func TestClose(t *testing.T) {
+	t.Run("invokes gh issue close with repo", func(t *testing.T) {
+		runner, calls := captureRunner("")
+		c := NewClient("owner/repo", WithRunner(runner))
+
+		err := c.Close(t.Context(), "42")
+		require.NoError(t, err)
+
+		require.Len(t, *calls, 1)
+		assert.Equal(t, []string{"gh", "issue", "close", "42", "--repo", "owner/repo"}, (*calls)[0])
+	})
+
+	t.Run("already-closed error treated as success", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(errorRunner("exit status 1: issue has already been closed")))
+		err := c.Close(t.Context(), "42")
+		assert.NoError(t, err)
+	})
+
+	t.Run("other errors surface", func(t *testing.T) {
+		c := NewClient("owner/repo", WithRunner(errorRunner("authentication required")))
+		err := c.Close(t.Context(), "42")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "authentication required")
+	})
+
+	t.Run("empty id rejected without shelling out", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			t.Fatal("should not invoke runner on empty id")
+			return nil, nil
+		}
+		c := NewClient("owner/repo", WithRunner(runner))
+		err := c.Close(t.Context(), "  ")
+		require.Error(t, err)
+	})
+}
+
 func TestListPRs(t *testing.T) {
 	openPR := `{"number":42,"state":"OPEN","title":"Add feature","body":"Body text","headRefName":"honeycomb/run-abc","author":{"login":"alice"},"url":"https://github.com/owner/repo/pull/42","isDraft":false,"updatedAt":"2026-04-22T10:00:00Z","createdAt":"2026-04-22T09:00:00Z","mergedAt":null,"closedAt":null,"comments":[],"reviews":[]}`
 	mergedPR := `{"number":43,"state":"MERGED","title":"Merge me","body":"","headRefName":"honeycomb/run-def","author":{"login":"bob"},"url":"https://github.com/owner/repo/pull/43","isDraft":false,"updatedAt":"2026-04-22T11:00:00Z","createdAt":"2026-04-22T09:30:00Z","mergedAt":"2026-04-22T11:00:00Z","closedAt":"2026-04-22T11:00:00Z","comments":[],"reviews":[]}`

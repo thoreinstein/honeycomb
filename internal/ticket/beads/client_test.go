@@ -149,3 +149,45 @@ func TestClient_Create(t *testing.T) {
 		assert.Contains(t, err.Error(), "empty id")
 	})
 }
+
+func TestClient_Close(t *testing.T) {
+	t.Run("success invokes bd close with id", func(t *testing.T) {
+		var captured []string
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			captured = append([]string{name}, args...)
+			return []byte(""), nil
+		}
+		c := NewClient(runner)
+		err := c.Close(context.Background(), "bd-7")
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"bd", "close", "--", "bd-7"}, captured)
+	})
+
+	t.Run("already-closed error treated as success", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return nil, fmt.Errorf("exit status 1: ticket already closed")
+		}
+		c := NewClient(runner)
+		assert.NoError(t, c.Close(context.Background(), "bd-7"))
+	})
+
+	t.Run("other errors surface", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return nil, fmt.Errorf("bd blew up")
+		}
+		c := NewClient(runner)
+		err := c.Close(context.Background(), "bd-7")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "bd blew up")
+	})
+
+	t.Run("empty id rejected", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			t.Fatal("should not invoke runner on empty id")
+			return nil, nil
+		}
+		c := NewClient(runner)
+		err := c.Close(context.Background(), "   ")
+		assert.Error(t, err)
+	})
+}

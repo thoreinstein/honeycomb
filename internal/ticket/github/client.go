@@ -14,6 +14,12 @@ import (
 )
 
 // Client interacts with GitHub Issues via the gh CLI.
+//
+// The compile-time guard that Client satisfies broker.TicketCloser
+// lives in cmd/hc/pipeline.go (alongside the PRAutoOpener contract
+// guards) rather than here: the broker package imports this one, so
+// importing broker from github would close a dependency cycle. Every
+// other github→broker contract is pinned the same way.
 type Client struct {
 	repo   string
 	runner CommandRunner
@@ -160,6 +166,44 @@ func (c *Client) Get(ctx context.Context, number string) (Issue, error) {
 	}
 
 	return raw.toIssue(), nil
+}
+
+// Close closes a GitHub issue via `gh issue close <number>`. The
+// method is idempotent: closing an already-closed issue is treated
+// as a success (gh returns a non-zero exit with "already closed" in
+// its stderr), matching the broker.TicketCloser contract. Other
+// failures (issue missing, gh missing, auth error) surface as
+// errors.
+//
+// The empty-id guard fires before shelling out to gh because gh
+// prints a less-helpful error on an empty argument and the broker's
+// ticket IDs are always expected to be non-empty when Close is
+// called — flagging the caller bug at the boundary keeps the log
+// clean.
+func (c *Client) Close(ctx context.Context, ticketID string) error {
+	if strings.TrimSpace(ticketID) == "" {
+		return fmt.Errorf("github close: ticket id is required")
+	}
+	if _, err := c.runner(ctx, "gh", "issue", "close", ticketID, "--repo", c.repo); err != nil {
+		if isGHAlreadyClosedErr(err) {
+			return nil
+		}
+		return fmt.Errorf("github close issue %s: %w", ticketID, err)
+	}
+	return nil
+}
+
+// isGHAlreadyClosedErr reports whether a gh CLI error indicates the
+// issue was already in a closed state. gh emits "issue has already
+// been closed" (case may drift between releases) to stderr and exits
+// non-zero; matching on the lowercased "already been closed"
+// substring catches every released variant we've observed without
+// swallowing unrelated exit-1 errors.
+func isGHAlreadyClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "already been closed")
 }
 
 // Assign adds a user as an assignee on the issue.

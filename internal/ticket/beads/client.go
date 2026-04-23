@@ -30,10 +30,19 @@ func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, er
 	return out, nil
 }
 
-// Client implements broker.TicketFetcher using the bd CLI.
+// Client implements broker.TicketFetcher and broker.TicketCloser
+// using the bd CLI.
 type Client struct {
 	runner CommandRunner
 }
+
+// Compile-time assertions that *Client satisfies the broker's ticket
+// contracts. Catches interface drift at build time so the broker can
+// wire this in without a runtime type-switch.
+var (
+	_ broker.TicketFetcher = (*Client)(nil)
+	_ broker.TicketCloser  = (*Client)(nil)
+)
 
 // NewClient creates a new beads client.
 func NewClient(runner CommandRunner) *Client {
@@ -105,6 +114,45 @@ func (c *Client) Create(ctx context.Context, req CreateRequest) (string, error) 
 		return "", fmt.Errorf("beads create: bd returned empty id")
 	}
 	return id, nil
+}
+
+// Close marks a ticket as done via `bd close <id>`. The method is
+// idempotent: closing an already-closed ticket surfaces bd's
+// "already closed" / "already done" stderr as a success, matching
+// the broker.TicketCloser contract. Other failures (unknown ticket,
+// bd missing, network / auth error) surface as errors.
+//
+// bd's CLI does not emit a machine-readable "already closed" code;
+// the shape we match is the lowercased substring "already" in
+// combination with a CLI exit code. A stricter match would risk
+// breaking when bd rephrases the message in a later release. If bd
+// ever changes the phrase this helper may require adjustment —
+// better a brittle string match than a silent swallow of the real
+// error class.
+func (c *Client) Close(ctx context.Context, ticketID string) error {
+	if strings.TrimSpace(ticketID) == "" {
+		return fmt.Errorf("beads close: ticket id is required")
+	}
+	if _, err := c.runner(ctx, "bd", "close", "--", ticketID); err != nil {
+		if isAlreadyClosedErr(err) {
+			return nil
+		}
+		return fmt.Errorf("beads close ticket %s: %w", ticketID, err)
+	}
+	return nil
+}
+
+// isAlreadyClosedErr reports whether a bd CLI error indicates the
+// ticket was already in a closed / done state. Matching on the
+// lowercased "already" substring is deliberately narrow — bd's
+// "already closed" and "already done" messages both contain it, and
+// no other bd error class we want to surface does. Centralising the
+// check means a phrasing change in bd only updates one place.
+func isAlreadyClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "already")
 }
 
 // Fetch retrieves a ticket by its ID using the bd CLI.

@@ -542,6 +542,15 @@ var _ broker.PRAutoOpenerGitClient = (*worktree.Manager)(nil)
 // exact shape broker.PRAutoOpenerGithubClient declares.
 var _ broker.PRAutoOpenerGithubClient = (*github.Client)(nil)
 
+// ticketCloserGuardGH pins the broker.TicketCloser contract on the
+// production github.Client used by MergeCleanupAgent (hc-4ni.5). The
+// guard lives here rather than in internal/ticket/github/ because
+// the broker package already imports github, so importing broker
+// back into github would close a dependency cycle. An interface
+// drift (parameter rename, signature change) fails the build here
+// before wiring time.
+var _ broker.TicketCloser = (*github.Client)(nil)
+
 // buildPRPoller attempts to construct a broker.PRPoller for the
 // current repo. Returns (nil, "") when polling should be disabled —
 // for example if gh is missing, the checkout has no GitHub remote,
