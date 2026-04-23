@@ -485,7 +485,7 @@ func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
 // merge-cleanup work to fire a second time for an already-settled run.
 //
 // Expectations:
-//   - Upsert runs exactly once (mirrors the open-PR test).
+//   - SetPRState runs exactly once (mirrors the open-PR test).
 //   - The persisted LastState is "merged" — verbatim from the snapshot,
 //     NOT "open".
 //   - PRNumber still lands on the record so the poller's PRNumber>0

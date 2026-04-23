@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -33,7 +34,7 @@ import (
 // contention is nowhere near that busy.
 const doltSerializationRetries = 5
 
-// isDoltSerializationFailure reports whether err is a retryable Dolt
+// IsDoltSerializationFailure reports whether err is a retryable Dolt
 // serialization failure. Dolt surfaces optimistic-commit conflicts as
 // MySQL error 1213 with SQLSTATE 40001 — the same envelope MySQL's
 // InnoDB engine uses for deadlock retries, so the driver's
@@ -42,7 +43,12 @@ const doltSerializationRetries = 5
 // Dolt versions ("serialization failure:", "transaction conflicts
 // with a committed transaction", …) and errors.As keeps the check
 // forward-compatible.
-func isDoltSerializationFailure(err error) bool {
+//
+// Exported so the external-package concurrency integration test in
+// doltstore_test.go (package broker_test) can classify store errors
+// the same way production does rather than re-implementing a
+// string-fragment check that would drift across Dolt versions.
+func IsDoltSerializationFailure(err error) bool {
 	var me *mysql.MySQLError
 	if !errors.As(err, &me) {
 		return false
@@ -255,19 +261,24 @@ WHERE run_id = ?`
 	// other keys. Context cancellation is honoured between attempts so
 	// a shutdown doesn't stretch the retry into a hang.
 	//
-	// A tiny backoff between retries keeps two goroutines that
+	// A jittered backoff between retries keeps two goroutines that
 	// serialisation-failed on each other from re-colliding in lockstep
-	// on the very next attempt. The growth is bounded (10ms doubling
-	// up to 80ms) so the whole retry budget clears in well under a
-	// second even at the cap — acceptable for a write that only fires
-	// at PR-open time.
+	// on the very next attempt — a fixed-schedule backoff would have
+	// each losing writer sleep the same duration and retry at the
+	// same instant. The ceiling doubles per attempt (10ms, 20ms, 40ms,
+	// 80ms) and the actual sleep is a uniform random draw in
+	// [0, ceiling) so two retrying goroutines almost always pick
+	// different wake-up points. Whole retry budget still clears in
+	// well under a second even at the cap — acceptable for a write
+	// that only fires at PR-open time.
 	var lastErr error
 	for attempt := range doltSerializationRetries {
 		if ctx.Err() != nil {
 			return fmt.Errorf("doltstore set pr_state %s: %w", runID, ctx.Err())
 		}
 		if attempt > 0 {
-			backoff := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			backoff := time.Duration(rand.Int64N(int64(ceiling)))
 			select {
 			case <-ctx.Done():
 				return fmt.Errorf("doltstore set pr_state %s: %w", runID, ctx.Err())
@@ -277,7 +288,7 @@ WHERE run_id = ?`
 		args[tsIdx] = time.Now()
 		res, err := s.db.ExecContext(ctx, query, args...)
 		if err != nil {
-			if isDoltSerializationFailure(err) {
+			if IsDoltSerializationFailure(err) {
 				lastErr = err
 				continue
 			}
@@ -305,7 +316,7 @@ WHERE run_id = ?`
 		}
 		return nil
 	}
-	return fmt.Errorf("doltstore set pr_state %s: serialization failure after %d retries: %w",
+	return fmt.Errorf("doltstore set pr_state %s: serialization failure after %d attempts: %w",
 		runID, doltSerializationRetries, lastErr)
 }
 

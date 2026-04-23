@@ -5,7 +5,6 @@ package broker_test
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -989,26 +988,14 @@ func TestDoltStore_SetPRState_ConcurrentWithUpsert(t *testing.T) {
 		CreatedAt: now, UpdatedAt: now,
 	}))
 
-	// isSerializationFailure matches Dolt's optimistic-commit abort.
-	// The go-sql-driver/mysql package exposes the structured error, but
-	// this test file is the only place that needs to recognise it —
-	// rather than add a second import chain we match on the stable
-	// error-message fragment Dolt emits. A string match is acceptable
-	// here because (a) a misclassification only costs us a test retry
-	// on a different error class (the test already fails loudly on
-	// wrong-error cases via the final assertions), and (b) the package
-	// under test owns the authoritative helper via
-	// isDoltSerializationFailure in doltstore.go — this test-local
-	// fallback only covers what the store surfaces back to its
-	// callers.
-	isSerializationFailure := func(err error) bool {
-		if err == nil {
-			return false
-		}
-		// Dolt 1.84's wording. Matches "serialization failure" within
-		// the error path the store wraps.
-		return strings.Contains(err.Error(), "serialization failure")
-	}
+	// isSerializationFailure delegates to the store's authoritative
+	// classifier (*mysql.MySQLError Error 1213 / SQLSTATE 40001) so
+	// the test and production agree on what counts as a retryable
+	// Dolt conflict. The earlier string-fragment match on
+	// "serialization failure" was brittle across Dolt versions and
+	// did not match production semantics; errors.As on the structured
+	// MySQL error inside broker.IsDoltSerializationFailure is stable.
+	isSerializationFailure := broker.IsDoltSerializationFailure
 
 	// Contention levels chosen to stress-test the race while staying
 	// in the realistic neighbourhood of what production sees. In
