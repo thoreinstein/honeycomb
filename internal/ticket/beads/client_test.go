@@ -75,3 +75,77 @@ func TestClient_Fetch(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_Create(t *testing.T) {
+	t.Run("success minimal", func(t *testing.T) {
+		var captured []string
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			captured = append([]string{name}, args...)
+			return []byte("bd-123\n"), nil
+		}
+		c := NewClient(runner)
+		id, err := c.Create(context.Background(), CreateRequest{Title: "Follow up"})
+		assert.NoError(t, err)
+		assert.Equal(t, "bd-123", id)
+		assert.Contains(t, captured, "bd")
+		assert.Contains(t, captured, "create")
+		assert.Contains(t, captured, "--silent")
+		assert.Contains(t, captured, "--title")
+		assert.Contains(t, captured, "Follow up")
+	})
+
+	t.Run("with labels and parent", func(t *testing.T) {
+		var captured []string
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			captured = append([]string{name}, args...)
+			return []byte("bd-9"), nil
+		}
+		c := NewClient(runner)
+		id, err := c.Create(context.Background(), CreateRequest{
+			Title:    "T",
+			Body:     "Description here",
+			Labels:   []string{"enhancement", "followup"},
+			ParentID: "bd-parent",
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, "bd-9", id)
+		// Labels joined with comma.
+		joined := ""
+		for _, a := range captured {
+			joined += a + " "
+		}
+		assert.Contains(t, joined, "--labels enhancement,followup")
+		assert.Contains(t, joined, "--deps discovered-from:bd-parent")
+		assert.Contains(t, joined, "--description Description here")
+	})
+
+	t.Run("empty title rejected", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			t.Fatal("should not invoke runner on empty title")
+			return nil, nil
+		}
+		c := NewClient(runner)
+		_, err := c.Create(context.Background(), CreateRequest{Title: "   "})
+		assert.Error(t, err)
+	})
+
+	t.Run("bd error surfaces", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return nil, fmt.Errorf("bd blew up")
+		}
+		c := NewClient(runner)
+		_, err := c.Create(context.Background(), CreateRequest{Title: "x"})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "bd blew up")
+	})
+
+	t.Run("empty output returns error", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte("   \n"), nil
+		}
+		c := NewClient(runner)
+		_, err := c.Create(context.Background(), CreateRequest{Title: "x"})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "empty id")
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/theappiary/honeycomb/internal/broker"
 )
@@ -50,6 +51,60 @@ type beadsTicket struct {
 	AcceptanceCriteria string   `json:"acceptance_criteria"`
 	Context            string   `json:"context"`
 	Labels             []string `json:"labels"`
+}
+
+// CreateRequest captures the fields Create passes to `bd create`.
+// Only Title is required; an empty Title produces a validation error
+// rather than a surprising bd-level rejection.
+//
+// ParentID, when non-empty, is recorded as a `discovered-from:<id>`
+// dependency so the parent ticket's tree view shows the follow-up.
+// Using `discovered-from` (rather than `blocks` or `child-of`) is the
+// right semantic for PR-surfaced out-of-scope work: the new ticket
+// is neither a blocker nor a child, it's a referent the operator
+// found while reviewing.
+type CreateRequest struct {
+	Title    string
+	Body     string
+	Labels   []string
+	ParentID string
+}
+
+// Create opens a new ticket and returns its ID. Uses `bd create
+// --silent` so only the issue ID appears on stdout; the trailing
+// newline is stripped before returning. An empty Title is rejected
+// before shelling out — bd returns a less helpful error and tests
+// get a clearer failure mode when the guard lives here.
+func (c *Client) Create(ctx context.Context, req CreateRequest) (string, error) {
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return "", fmt.Errorf("beads create: title is required")
+	}
+
+	args := []string{"create", "--silent", "--title", title}
+	if strings.TrimSpace(req.Body) != "" {
+		args = append(args, "--description", req.Body)
+	}
+	if len(req.Labels) > 0 {
+		// bd accepts a comma-separated -l/--labels list. Joining
+		// here keeps the shell invocation simple; escaping per
+		// label isn't needed because exec.Command doesn't go
+		// through a shell.
+		args = append(args, "--labels", strings.Join(req.Labels, ","))
+	}
+	if strings.TrimSpace(req.ParentID) != "" {
+		args = append(args, "--deps", "discovered-from:"+strings.TrimSpace(req.ParentID))
+	}
+
+	out, err := c.runner(ctx, "bd", args...)
+	if err != nil {
+		return "", fmt.Errorf("beads create: %w", err)
+	}
+	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return "", fmt.Errorf("beads create: bd returned empty id")
+	}
+	return id, nil
 }
 
 // Fetch retrieves a ticket by its ID using the bd CLI.

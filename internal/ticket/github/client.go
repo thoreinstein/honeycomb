@@ -684,6 +684,54 @@ func parseCreatePROutput(out []byte) (string, int, error) {
 	return lastURL, lastNum, nil
 }
 
+// AddReply posts a reply to a PR. When inReplyToID is non-zero, the
+// reply is attached as a threaded response to the referenced inline
+// review-comment ID via the GitHub REST API (`POST /repos/{owner}/
+// {repo}/pulls/{num}/comments` with `in_reply_to`). A zero
+// inReplyToID falls back to `gh pr comment` so the reply surfaces as
+// a top-level PR comment — the common shape for issue-style comments
+// that don't participate in a file-anchored thread.
+//
+// Trims the body's trailing whitespace so gh / the REST API don't
+// reject the payload when the Triager leaves a trailing newline; an
+// empty body (post-trim) is an error because GitHub would reject it
+// server-side and the error message is clearer when raised here.
+func (c *Client) AddReply(ctx context.Context, number int, inReplyToID int64, body string) error {
+	if number <= 0 {
+		return fmt.Errorf("github add reply: pr number must be positive, got %d", number)
+	}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return fmt.Errorf("github add reply: body is empty")
+	}
+
+	if inReplyToID == 0 {
+		// Top-level PR comment: `gh pr comment <number> --body <text>`.
+		_, err := c.runner(ctx, "gh", "pr", "comment", strconv.Itoa(number),
+			"--repo", c.repo, "--body", trimmed,
+		)
+		if err != nil {
+			return fmt.Errorf("github add pr comment %d: %w", number, err)
+		}
+		return nil
+	}
+
+	// Inline-thread reply: POST to the pulls/{num}/comments endpoint
+	// with the in_reply_to field. gh's REST pass-through encodes the
+	// JSON body via `-f` / `-F` pairs; using `-F in_reply_to=<id>:int`
+	// forces the integer type so the API doesn't reject a string.
+	path := fmt.Sprintf("repos/%s/pulls/%d/comments", c.repo, number)
+	_, err := c.runner(ctx, "gh", "api", path,
+		"-X", "POST",
+		"-f", "body="+trimmed,
+		"-F", fmt.Sprintf("in_reply_to=%d", inReplyToID),
+	)
+	if err != nil {
+		return fmt.Errorf("github add review reply to comment %d on pr %d: %w", inReplyToID, number, err)
+	}
+	return nil
+}
+
 // List returns issues matching the given status. For StatusInProgress,
 // filters by the "in-progress" label. For StatusOpen, excludes issues
 // with the "in-progress" label so each status is a disjoint set.

@@ -990,3 +990,57 @@ func TestCreatePR_StripsTrailingFragment(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 123, got.Number)
 }
+
+// AddReply's two code paths — top-level issue comment vs threaded
+// inline reply — each shell out to a distinct gh invocation. The
+// tests capture the argv so a regression (e.g. wrong endpoint,
+// wrong typed-field marker) surfaces immediately.
+func TestAddReply_TopLevelIssueComment(t *testing.T) {
+	runner, calls := captureRunner("")
+	c := NewClient("owner/repo", WithRunner(runner))
+
+	require.NoError(t, c.AddReply(t.Context(), 42, 0, "Looks good"))
+
+	require.Len(t, *calls, 1)
+	argv := strings.Join((*calls)[0], " ")
+	assert.Contains(t, argv, "gh pr comment 42")
+	assert.Contains(t, argv, "--repo owner/repo")
+	assert.Contains(t, argv, "--body Looks good")
+	assert.NotContains(t, argv, "api", "top-level comments must use `gh pr comment`, not REST")
+}
+
+func TestAddReply_InlineThreadedReply(t *testing.T) {
+	runner, calls := captureRunner("")
+	c := NewClient("owner/repo", WithRunner(runner))
+
+	require.NoError(t, c.AddReply(t.Context(), 42, 777, "Good catch"))
+
+	require.Len(t, *calls, 1)
+	argv := strings.Join((*calls)[0], " ")
+	assert.Contains(t, argv, "gh api repos/owner/repo/pulls/42/comments")
+	assert.Contains(t, argv, "-X POST")
+	assert.Contains(t, argv, "body=Good catch")
+	assert.Contains(t, argv, "in_reply_to=777")
+}
+
+func TestAddReply_RejectsInvalidInputs(t *testing.T) {
+	c := NewClient("owner/repo", WithRunner(stubRunner("")))
+
+	t.Run("non-positive number", func(t *testing.T) {
+		err := c.AddReply(t.Context(), 0, 0, "x")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pr number")
+	})
+	t.Run("empty body", func(t *testing.T) {
+		err := c.AddReply(t.Context(), 1, 0, "   \n")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "body is empty")
+	})
+}
+
+func TestAddReply_PropagatesGhError(t *testing.T) {
+	c := NewClient("owner/repo", WithRunner(errorRunner("gh fell over")))
+	err := c.AddReply(t.Context(), 42, 0, "hello")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gh fell over")
+}
