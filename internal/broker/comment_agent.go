@@ -758,7 +758,15 @@ func deferBodyFromVerdict(req TriageRequest, v TriageVerdict) string {
 	sb.WriteString("## Context\n\n")
 	fmt.Fprintf(&sb, "Discovered via PR #%d on ticket `%s`.\n\n", req.PRNumber, req.TicketID)
 	if req.CommentPath != "" {
-		fmt.Fprintf(&sb, "Anchor: `%s:%d`\n\n", req.CommentPath, req.CommentLine)
+		// Drop the `:%d` suffix when the line is zero — file-level
+		// review comments or non-inline cases legitimately carry
+		// CommentPath without a line anchor, and `file.go:0` reads
+		// as a bug in the follow-up ticket body.
+		if req.CommentLine > 0 {
+			fmt.Fprintf(&sb, "Anchor: `%s:%d`\n\n", req.CommentPath, req.CommentLine)
+		} else {
+			fmt.Fprintf(&sb, "Anchor: `%s`\n\n", req.CommentPath)
+		}
 	}
 	if strings.TrimSpace(v.Reason) != "" {
 		sb.WriteString("## Rationale\n\n")

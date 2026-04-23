@@ -29,6 +29,25 @@ func TestDeferTriager_NoAnchor(t *testing.T) {
 	assert.Contains(t, got.DeferTitle, "PR #7")
 }
 
+// TestDeferTriager_PathWithoutLine pins the Copilot nit on the title
+// format: file-level review comments carry a CommentPath but no line
+// number (CommentLine == 0). Rendering "pkg/foo.go:0" reads as a bug
+// in the follow-up ticket title; the format must drop the suffix
+// entirely when line is zero so the title stays clean.
+func TestDeferTriager_PathWithoutLine(t *testing.T) {
+	tr := &DeferTriager{}
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		PRNumber:    42,
+		CommentPath: "pkg/foo.go",
+		// CommentLine intentionally zero — the file-level review case.
+	})
+	require.NoError(t, err)
+	assert.Contains(t, got.DeferTitle, "pkg/foo.go",
+		"file-level comments must still include the path in the title")
+	assert.NotContains(t, got.DeferTitle, ":0",
+		"zero line number must not leak into the title as `path:0`")
+}
+
 func TestTriageJSONParser_Apply(t *testing.T) {
 	raw := `{
 		"action": "APPLY",

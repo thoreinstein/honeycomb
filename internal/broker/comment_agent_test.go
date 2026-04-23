@@ -921,3 +921,24 @@ func TestAssembleContext_ReviewEventCarriesReviewID(t *testing.T) {
 	assert.Equal(t, int64(900), fx.triager.requests[0].CommentID,
 		"EventPRReviewed must carry PRReviewID into TriageRequest.CommentID — the pre-fix code used e.PRCommentID which is 0 on review events")
 }
+
+// TestDeferBodyFromVerdict_PathWithoutLine pins the Copilot nit on
+// the anchor format in the follow-up ticket body: a file-level review
+// comment carries CommentPath but not a line number, and rendering
+// "Anchor: `pkg/foo.go:0`" reads as a bug rather than a line-less
+// anchor. The fix drops the `:%d` suffix when the line is zero.
+func TestDeferBodyFromVerdict_PathWithoutLine(t *testing.T) {
+	body := deferBodyFromVerdict(
+		TriageRequest{
+			PRNumber:    42,
+			TicketID:    "hc-x",
+			CommentPath: "pkg/foo.go",
+			// CommentLine intentionally zero — file-level review.
+		},
+		TriageVerdict{Action: TriageDefer, Reason: "out of scope"},
+	)
+	assert.Contains(t, body, "Anchor: `pkg/foo.go`",
+		"file-level comments must still carry the path anchor in the body")
+	assert.NotContains(t, body, ":0`",
+		"zero line number must not leak into the body as `path:0`")
+}

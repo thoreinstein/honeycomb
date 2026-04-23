@@ -270,11 +270,15 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 
 	cleanup := func() {
 		// Stop background goroutines cleanly so their "stopped" log
-		// lines fire in order and no stray events remain in flight.
-		// Cancel the auto-opener first: its observer channel feeds
-		// the comments agent's, and tearing the opener down first
-		// means no new events arrive while the comments agent is
-		// still draining.
+		// lines fire in order and shutdown stays predictable. Each
+		// agent owns its own Observer — the broker fans events out
+		// independently, so neither channel feeds the other — but
+		// cancelling the auto-opener first still reduces the window
+		// in which new compound-completion events could land while
+		// the comments agent is shutting down. Each cancel is
+		// followed by a blocking receive on the goroutine's done
+		// channel so the function returns only after every
+		// auto-opener / comments-agent invocation has finished.
 		if prAutoCancel != nil {
 			prAutoCancel()
 			<-prAutoDone
@@ -371,11 +375,17 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // The CodeFixer runs a stub subagent command for now — running a
 // real LLM-backed editor subprocess requires assembly of an NNTP
 // assignment article and is out of scope for this change. The
-// current wiring produces a safe "no-op with confirmation" fix
-// path: the runner is a logger-only placeholder, the commit runner
-// is DefaultCommitRunner. Since the Triager defaults to DEFER the
-// APPLY path is never actually taken in production until both the
-// Triager and the code-fix subagent are upgraded.
+// current wiring is **fail-closed**, not a no-op confirmation path:
+// placeholderCodeFixRunner returns an error so SubagentCodeFixer
+// aborts before commit+push (see its doc-comment for the reason
+// dirty-worktree auto-commit is the failure mode to prevent).
+// Since the Triager defaults to DEFER the APPLY path is never
+// actually taken in production today; once an LLM-backed Triager
+// ships, the companion subagent runner must also land or else
+// APPLY verdicts will fail-and-retry on every poller tick with no
+// reviewer reply. A future follow-up could degrade APPLY → REPLY
+// when a real runner isn't wired, but that's a behavioural change
+// worth considering separately.
 func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string) (*broker.PRCommentsAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 

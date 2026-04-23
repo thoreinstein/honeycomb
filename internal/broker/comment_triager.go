@@ -20,8 +20,11 @@ import (
 // triage must wire a GenkitTriager (or equivalent) explicitly.
 type DeferTriager struct {
 	// Title is the fixed follow-up-ticket title used for every
-	// comment. Callers can override via WithDeferTitle; the default
-	// mentions the PR number at render time.
+	// comment. Callers can override by setting this field directly
+	// before passing the Triager to the agent — there's no builder
+	// helper because the wiring is a one-liner and there's nothing
+	// else to configure together. Leaving it empty causes Triage to
+	// synthesise a per-request default at render time (see below).
 	Title string
 	// Labels attach to every defer ticket the fallback opens.
 	Labels []string
@@ -32,9 +35,15 @@ type DeferTriager struct {
 func (t *DeferTriager) Triage(_ context.Context, req TriageRequest) (TriageVerdict, error) {
 	title := t.Title
 	if strings.TrimSpace(title) == "" {
-		if req.CommentPath != "" {
+		switch {
+		case req.CommentPath != "" && req.CommentLine > 0:
 			title = fmt.Sprintf("Follow up on PR #%d comment at %s:%d", req.PRNumber, req.CommentPath, req.CommentLine)
-		} else {
+		case req.CommentPath != "":
+			// Inline comments without a line number (e.g. file-level
+			// review comments) shouldn't emit `path:0` — drop the
+			// colon-line suffix so the title reads cleanly.
+			title = fmt.Sprintf("Follow up on PR #%d comment at %s", req.PRNumber, req.CommentPath)
+		default:
 			title = fmt.Sprintf("Follow up on PR #%d review feedback", req.PRNumber)
 		}
 	}
