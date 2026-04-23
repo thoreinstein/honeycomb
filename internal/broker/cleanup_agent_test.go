@@ -1216,6 +1216,142 @@ func TestMergeCleanupAgent_Integration_RetryTickSkipsUnmergedRuns(t *testing.T) 
 	<-done
 }
 
+// TestMergeCleanupAgent_ActiveRunMerge_SkipsCleanup is a regression
+// guard for the correctness defect flagged by the previous review: a
+// PR that merges while the run is still in a non-terminal task state
+// must NOT trigger cleanup. EventPRMerged fires on every OPEN->MERGED
+// transition regardless of run state; phases 1-3 (ticket close,
+// knowledge repost, worktree reap) would destroy the in-flight
+// pipeline's working directory if they ran under a StateRunning /
+// StateGated / StateQueued / StateRouting run.
+//
+// The agent's only correct response to a premature merge is to log
+// and defer — the retry ticker re-evaluates every persisted-merged
+// run on each period, so the cleanup fires naturally once the
+// pipeline reaches a terminal state. The table covers every
+// non-terminal state the task state machine can enter so we catch
+// future additions (e.g. a new StateReviewing) at test time.
+func TestMergeCleanupAgent_ActiveRunMerge_SkipsCleanup(t *testing.T) {
+	cases := []struct {
+		name  string
+		state task.State
+	}{
+		{"queued", task.StateQueued},
+		{"running", task.StateRunning},
+		{"gated", task.StateGated},
+		{"routing", task.StateRouting},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAgentFixture(t)
+			runID := "run-active-" + string(tc.state)
+			ticketID := "bd-active-" + string(tc.state)
+			f.store.setRecord(RunRecord{
+				RunID: runID, TicketID: ticketID,
+				State: tc.state, Stage: protocol.StageImplement,
+			})
+
+			stop := f.runAgent()
+			defer stop()
+
+			f.observer.ch <- BrokerEvent{
+				Type:      EventPRMerged,
+				TaskID:    runID,
+				TicketID:  ticketID,
+				Stage:     protocol.StageImplement,
+				State:     tc.state,
+				Timestamp: time.Now(),
+			}
+
+			// No EventRunComplete must fire — waiting a short slice
+			// proves silence rather than timeout.
+			select {
+			case e := <-f.events:
+				t.Fatalf("unexpected event for active-run merge: %+v", e)
+			case <-time.After(200 * time.Millisecond):
+			}
+			assert.Empty(t, f.closer.closed,
+				"ticket must not be closed while run is %s", tc.state)
+			assert.Empty(t, f.reaper.removed,
+				"worktree must not be reaped while run is %s", tc.state)
+			assert.Empty(t, f.store.setCalls,
+				"cleanup state must not advance while run is %s", tc.state)
+
+			got, err := f.store.Get(context.Background(), runID)
+			require.NoError(t, err)
+			assert.Equal(t, CleanupStatePending, got.MergeCleanupState,
+				"cleanup state must stay Pending while run is %s", tc.state)
+		})
+	}
+}
+
+// TestMergeCleanupAgent_RetryTickSkipsActiveRunMerge complements the
+// observer-driven guard above by proving the retry ticker path is
+// also safe: a run whose PRState is persisted as MERGED but whose
+// task State is still non-terminal must stay untouched by the ticker.
+// reprocessStuck synthesises EventPRMerged from persisted state
+// alone, so without the terminal-state gate in handleMerge, the
+// ticker would re-drive cleanup every period against an active
+// pipeline — a compounding failure, not a one-shot one.
+func TestMergeCleanupAgent_RetryTickSkipsActiveRunMerge(t *testing.T) {
+	store := newIntegrationRunStore()
+	store.setRecord(RunRecord{
+		RunID: "run-active-merged", TicketID: "bd-active-merged",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		// Persisted PR is MERGED so reprocessStuck will synthesise
+		// an EventPRMerged on every tick. The terminal-state gate
+		// in handleMerge must block the cleanup from running while
+		// State is still non-terminal.
+		PRState: PRState{
+			PRNumber:  55,
+			LastState: string(github.PRStateMerged),
+		},
+	})
+
+	observer := NewObserver(4)
+	fetcher := &cleanupAgentFetcher{articles: map[string]protocol.Article{}}
+	closer := &cleanupAgentCloser{}
+	reaper := &cleanupAgentReaper{errForOnce: map[string]error{}}
+	events := make(chan BrokerEvent, 4)
+
+	agent, err := NewMergeCleanupAgent(
+		observer, store, fetcher, reaper,
+		func(e BrokerEvent) { events <- e },
+		"honeycomb",
+		WithMergeCleanupTicketCloser(closer),
+		WithMergeCleanupRetryInterval(10*time.Millisecond),
+	)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = agent.Run(ctx)
+		close(done)
+	}()
+
+	// Let the ticker fire a handful of times. Any activity (event,
+	// close, reap) means the terminal-state gate leaked.
+	select {
+	case e := <-events:
+		t.Fatalf("retry tick produced unexpected event for active run: %+v", e)
+	case <-time.After(150 * time.Millisecond):
+	}
+	assert.Empty(t, closer.closed,
+		"retry tick must not close tickets while run is non-terminal")
+	assert.Empty(t, reaper.removed,
+		"retry tick must not reap worktrees while run is non-terminal")
+
+	got, err := store.Get(context.Background(), "run-active-merged")
+	require.NoError(t, err)
+	assert.Equal(t, CleanupStatePending, got.MergeCleanupState,
+		"cleanup state must stay Pending across retry ticks while run is non-terminal")
+
+	cancel()
+	<-done
+}
+
 func TestTreatAsRemoved(t *testing.T) {
 	cases := []struct {
 		err     error

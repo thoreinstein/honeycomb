@@ -383,6 +383,27 @@ func (a *MergeCleanupAgent) handleMerge(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
+	// Terminal-state gate. The cleanup contract only applies once the
+	// pipeline has reached a terminal task state (Completed / Failed /
+	// Cancelled). A PR can merge while the run is still active — an
+	// operator can merge a Review-opened PR before Compound finishes,
+	// or the poller can observe OPEN -> MERGED in the same tick the
+	// engine is still dispatching — and tearing down the worktree +
+	// closing the ticket under an in-flight pipeline would destroy
+	// the active stage agent's working directory.
+	//
+	// Skipping here is safe: the retry ticker re-evaluates every run
+	// whose PR is persisted-MERGED on each period (see reprocessStuck),
+	// so the cleanup fires naturally once the pipeline eventually
+	// reaches a terminal state. No state mutation, no emit — the
+	// in-flight guard releases via the deferred delete above and the
+	// next tick's invocation picks the run up for free.
+	if !isTerminalState(record.State) {
+		logger.DebugContext(ctx, "merge cleanup agent: run not terminal yet, deferring cleanup",
+			"task_state", string(record.State))
+		return
+	}
+
 	// Phase 1 — ticket closure.
 	if record.MergeCleanupState == CleanupStatePending {
 		if err := a.closeTicket(ctx, record.TicketID); err != nil {
@@ -607,7 +628,14 @@ func (a *MergeCleanupAgent) reapWorktree(ctx context.Context, runID string) erro
 		if treatAsRemoved(err) {
 			return nil
 		}
-		return err
+		// Wrap with the branch and run being reaped so the operator
+		// can triage which cleanup target failed from the WARN log
+		// alone (handleMerge logs errors without additional context,
+		// and the retry-tick log shape mirrors it). The raw reaper
+		// error typically already names the branch but not the
+		// broker's run id, which is what the operator needs to
+		// correlate with the pipeline state.
+		return fmt.Errorf("reap worktree %s (run %s): %w", branch, runID, err)
 	}
 	return nil
 }
