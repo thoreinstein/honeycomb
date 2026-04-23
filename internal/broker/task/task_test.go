@@ -386,6 +386,23 @@ func TestTransition_Cancel(t *testing.T) {
 			},
 			fromState: StateRouting,
 		},
+		{
+			// Shutdown while a task sits in pending_merge must cancel
+			// the task cleanly — otherwise the broker's ctx.Done()
+			// branch would skip it, emit() would drop the late
+			// EventRunComplete via the doneCh guard, and the task
+			// would be unreachable. See state.go for the full
+			// rationale.
+			name: "cancel from pending_merge",
+			initState: func(tk *Task) {
+				for range defaultStages {
+					require.NoError(t, tk.Transition(EventStageStarted))
+					require.NoError(t, tk.Transition(EventStageComplete))
+					require.NoError(t, tk.Transition(EventGateApproved))
+				}
+			},
+			fromState: StatePendingMerge,
+		},
 	}
 
 	for _, tt := range tests {

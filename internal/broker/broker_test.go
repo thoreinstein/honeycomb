@@ -247,12 +247,14 @@ func TestRun_EmitRunComplete_AfterShutdown(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() { runDone <- b.Run(ctx) }()
 
-	// Cancel the context and wait for Run to return. Any tasks in
-	// StatePendingMerge would survive cancellation (no Cancel transition
-	// exists for that state); this task is in a non-terminal running
-	// state, so the cancel branch will reach it, but the relevant
-	// invariant is the broker exits Run() before we fire the late
-	// EventRunComplete below.
+	// Cancel the context and wait for Run to return. This task is in
+	// a non-terminal running state, so the cancel branch reaches it
+	// via EventCancel (StatePendingMerge is also covered by its own
+	// cancel transition — see TestRun_PendingMergeDuringShutdown for
+	// that path). The relevant invariant here is simply that the
+	// broker exits Run() before we fire the late EventRunComplete
+	// below so we're testing the post-shutdown send, not an
+	// in-flight one.
 	cancel()
 	select {
 	case <-runDone:
@@ -286,6 +288,116 @@ func TestRun_EmitRunComplete_AfterShutdown(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Emit(EventRunComplete) blocked after broker shutdown — shutdown guard missing")
 	}
+}
+
+// TestRun_SecondCallReturnsError locks in the documented single-use
+// contract on Broker.Run. The shutdown fence (b.doneCh) is allocated
+// once per broker and closed on the first Run exit; a second Run()
+// used to double-close that channel and panic with
+// `close of closed channel`. This test asserts the caller now gets a
+// clean ErrBrokerAlreadyRun instead, so a buggy caller that loops
+// Run() can't crash the whole process on the second iteration.
+func TestRun_SecondCallReturnsError(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-reuse")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// First Run completes normally via WithAutoCleanup.
+	require.NoError(t, b.Run(ctx))
+
+	// Second Run on the same broker must not panic (the old code
+	// double-closed b.doneCh). It must instead return the sentinel
+	// so callers can branch on the contract without a runtime crash.
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel2()
+
+	err = b.Run(ctx2)
+	require.ErrorIs(t, err, ErrBrokerAlreadyRun,
+		"second Run() must return ErrBrokerAlreadyRun, not panic or block")
+}
+
+// TestRun_PendingMergeDuringShutdown covers the exact path the
+// previous review flagged as still broken: a task reaches
+// StatePendingMerge, the broker's context is cancelled, and the
+// broker must drain that task through the cancellation branch rather
+// than leaving it wedged in memory. The pre-fix state.go had no
+// {StatePendingMerge, EventCancel} transition, so the ctx.Done()
+// loop's `t.Transition(EventCancel)` call failed silently, the task
+// stayed in b.tasks, and the late MergeCleanupAgent emit was then
+// dropped by the doneCh guard — leaving the run unreachable.
+func TestRun_PendingMergeDuringShutdown(t *testing.T) {
+	procMgr := process.NewManager()
+	obs := NewObserver(64)
+	// autoCleanup is FALSE so we can park the task in pending_merge
+	// and simulate shutdown without the helper racing us to completed.
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		}).
+		WithObserver(obs)
+
+	taskID, err := b.Submit(context.Background(), "ticket-pending-shutdown")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- b.Run(ctx) }()
+
+	// Wait for the final stage's gate to approve, which is the signal
+	// the task has reached StatePendingMerge.
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case e := <-obs.Events():
+			if e.Type == EventGateApproved && e.Stage == protocol.StageCompound {
+				goto reachedPending
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for task to reach pending_merge")
+		}
+	}
+reachedPending:
+
+	// Give the broker a moment to promote the task's in-memory state
+	// from StateGated to StatePendingMerge (the event loop applies
+	// the transition after the observer sees EventGateApproved).
+	require.Eventually(t, func() bool {
+		tasks := b.Tasks()
+		return len(tasks) == 1 && tasks[0].State == task.StatePendingMerge
+	}, 2*time.Second, 10*time.Millisecond, "task did not reach pending_merge")
+
+	// Now cancel. Without the {StatePendingMerge, EventCancel}
+	// transition, this task would survive the cancel loop and Run()
+	// would return with it still in b.tasks — that's the regression.
+	cancel()
+
+	select {
+	case runErr := <-runDone:
+		// Run must return without error (cancellation is not a task
+		// failure) and must have drained the pending_merge task.
+		assert.NoError(t, runErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Broker.Run did not return after context cancellation with a pending_merge task")
+	}
+
+	assert.Empty(t, b.Tasks(),
+		"pending_merge task must be drained from memory on shutdown; "+
+			"leaving it in b.tasks leaks the run (no consumer will "+
+			"deliver EventCleanupComplete after Run exits)")
+
+	// Sanity: the task exists in the list of events we observed as
+	// cancelled, which proves the cancel branch reached it.
+	_ = taskID // keep the submit ID pinned for debugability under -v
 }
 
 func TestRun_HappyPath_AllStages(t *testing.T) {

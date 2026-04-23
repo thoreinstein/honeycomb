@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -21,6 +22,15 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/worktree"
 )
+
+// ErrBrokerAlreadyRun is returned from Broker.Run when the caller
+// attempts to start a second event loop on the same Broker instance.
+// The Broker's shutdown fence (doneCh) is allocated once per instance
+// and closed on Run exit so late emit() senders unblock deterministically
+// rather than leaking; that design intentionally makes Run single-use.
+// Callers that want to run another pipeline must construct a fresh
+// Broker via NewBroker.
+var ErrBrokerAlreadyRun = errors.New("broker: Run may only be called once per Broker instance")
 
 // NNTPPoster posts articles to the NNTP substrate.
 // Returns the message-ID on success.
@@ -170,6 +180,7 @@ type Broker struct {
 	internalEvents          chan BrokerEvent                     // internal loop signal for EventRunComplete
 	autoCleanup             bool                                 // if true, auto-emit EventRunComplete on final stage approval (for tests)
 	doneCh                  chan struct{}                        // closed when Run() returns; unblocks internalEvents senders after shutdown
+	runStarted              atomic.Bool                          // guards against a second Run() call; see ErrBrokerAlreadyRun
 }
 
 // PRRateLimitProbe surfaces the broker-visible portion of GitHub's
@@ -791,7 +802,18 @@ func (b *Broker) Tasks() []TaskStatus {
 
 // Run is the main event loop. Blocks until all tasks reach terminal state
 // or ctx is cancelled. Returns an error if any task failed.
+//
+// Run is single-use per Broker instance. The shutdown fence (b.doneCh)
+// is allocated once in NewBroker and closed on the first Run exit; a
+// second invocation would double-close that channel and panic. To make
+// the single-use contract explicit rather than a latent runtime panic,
+// the second caller receives ErrBrokerAlreadyRun. Callers that need to
+// drive another pipeline must construct a fresh Broker.
 func (b *Broker) Run(ctx context.Context) error {
+	if !b.runStarted.CompareAndSwap(false, true) {
+		return ErrBrokerAlreadyRun
+	}
+
 	b.mu.Lock()
 	b.failed = 0
 	b.mu.Unlock()

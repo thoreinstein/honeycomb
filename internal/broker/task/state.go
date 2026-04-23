@@ -58,11 +58,21 @@ var transitions = map[transitionKey]State{
 	{StateRouting, EventStageFailed}:          StateFailed, // rollback if routing fails
 	{StatePendingMerge, EventCleanupComplete}: StateCompleted,
 
-	// Cancellation transitions from any non-terminal state
-	{StateQueued, EventCancel}:  StateCancelled,
-	{StateRunning, EventCancel}: StateCancelled,
-	{StateGated, EventCancel}:   StateCancelled,
-	{StateRouting, EventCancel}: StateCancelled,
+	// Cancellation transitions from any non-terminal state.
+	// StatePendingMerge is included because a broker shutdown must not
+	// leave a post-pipeline task wedged in memory waiting for a cleanup
+	// signal nobody will deliver: once Run() returns, emit() drops
+	// EventRunComplete via the doneCh guard, so without a cancel path
+	// here the task would be unreachable until the next Broker instance
+	// (and even then, a fresh Broker won't know about it). The detached
+	// MergeCleanupAgent goroutine may still finish in the background;
+	// its RunStore writes are idempotent so the eventually-consistent
+	// cleanup_state column still reflects the truth.
+	{StateQueued, EventCancel}:       StateCancelled,
+	{StateRunning, EventCancel}:      StateCancelled,
+	{StateGated, EventCancel}:        StateCancelled,
+	{StateRouting, EventCancel}:      StateCancelled,
+	{StatePendingMerge, EventCancel}: StateCancelled,
 }
 
 // Transition records a state change in the task history.
