@@ -261,15 +261,24 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
+	// Each external call runs on its own bounded context that is
+	// detached from the Run ctx (context.WithoutCancel + WithTimeout)
+	// so the pipeline's Cleanup — which cancels the Run ctx as soon
+	// as the broker's main loop exits — cannot SIGKILL a `gh` or
+	// `git` subprocess that's in the middle of running. Without the
+	// shield, a compound-completion event that fired microseconds
+	// before Cleanup would have its ListPRs/Push/CreatePR subprocess
+	// killed, leaving the PR unopened even on the happy path. The
+	// per-op timeouts (30s / 60s / 30s) still bound each call, so a
+	// genuinely wedged network or gh invocation can't stall forever.
+	// The Run loop's select on ctx.Done still exits the event loop
+	// promptly — it just won't preempt an in-flight handleCompound.
+	//
 	// Idempotency: if a PR for this branch already exists (e.g. a
 	// prior compound run opened one, or a human did), don't open
 	// another. List returns both open and closed PRs — matching on
 	// the head branch alone is the correct filter.
-	//
-	// Each external call runs on its own bounded context so a wedged
-	// gh/git invocation can't stall the event loop. Failure paths
-	// emit EventPRCreationFailed so operators see the diagnostic.
-	listCtx, cancelList := context.WithTimeout(ctx, prAutoListTimeout)
+	listCtx, cancelList := context.WithTimeout(context.WithoutCancel(ctx), prAutoListTimeout)
 	existing, err := p.gh.ListPRs(listCtx, branch)
 	cancelList()
 	if err != nil {
@@ -299,7 +308,9 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 	title, body := buildPRContent(e.TicketID, p.ticketURLPrefix, branch, implBody, reviewBody)
 
 	// Push first. If push fails, the PR can't open regardless.
-	pushCtx, cancelPush := context.WithTimeout(ctx, prAutoPushTimeout)
+	// Context detached from Run ctx for the same reason as ListPRs —
+	// see the shield rationale above.
+	pushCtx, cancelPush := context.WithTimeout(context.WithoutCancel(ctx), prAutoPushTimeout)
 	pushErr := p.git.Push(pushCtx, branch, p.remote, true)
 	cancelPush()
 	if pushErr != nil {
@@ -309,7 +320,9 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
-	createCtx, cancelCreate := context.WithTimeout(ctx, prAutoCreateTimeout)
+	// Context detached from Run ctx for the same reason as ListPRs —
+	// see the shield rationale above.
+	createCtx, cancelCreate := context.WithTimeout(context.WithoutCancel(ctx), prAutoCreateTimeout)
 	result, err := p.gh.CreatePR(createCtx, github.CreatePRRequest{
 		Title: title,
 		Body:  body,

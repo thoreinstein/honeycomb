@@ -705,3 +705,89 @@ func TestPRAutoOpener_PushTimeoutFails(t *testing.T) {
 	assert.Contains(t, e.PRFailureReason, "deadline exceeded",
 		"failure reason must include the underlying timeout error")
 }
+
+// TestPRAutoOpener_CleanupMidCallDoesNotKillExternalOps pins the
+// Cleanup-races-with-handler bug that hc-4ni.4's run surfaced: the
+// pipeline's broker.Run() returns microseconds after compound emits
+// EventStageCompleted (all tasks terminal), the TUI's runPipelineCmd
+// defer fires Cleanup, Cleanup cancels the opener's Run ctx — and
+// the in-flight handleCompound's ListPRs/Push/CreatePR subprocesses
+// get SIGKILLed because their contexts derive from the Run ctx.
+// Symptoms in the wild: "signal: killed" on ListPRs, "context
+// canceled" on Push, zero PRs opened, and the operator has to open
+// every PR by hand (defeating the whole auto-opener feature).
+//
+// The fix shields per-op contexts via context.WithoutCancel(Run ctx)
+// so Cleanup cancelling Run cannot propagate into the external
+// calls. The per-op timeouts (30s / 60s / 30s) still bound each
+// call. The Run loop still exits promptly on ctx.Done — it just
+// doesn't preempt an in-flight handleCompound.
+//
+// Drives that scenario exactly: a Push hook blocks until the outer
+// Run ctx is cancelled, then checks the per-call ctx to confirm it
+// WASN'T cancelled along with it. Before the fix, the per-call ctx
+// WAS cancelled because it derived from the Run ctx.
+func TestPRAutoOpener_CleanupMidCallDoesNotKillExternalOps(t *testing.T) {
+	opener, observer, _, _, git, gh, events := setup(t)
+
+	// Gate the test on two signals:
+	//   pushStarted — the handler has reached Push and is running
+	//   pushReleased — the test has cancelled Run and lets Push return
+	pushStarted := make(chan struct{})
+	pushReleased := make(chan struct{})
+	var pushCtxCancelled bool
+
+	git.pushHook = func(ctx context.Context) error {
+		close(pushStarted)
+		<-pushReleased
+		// After Run's outer context is cancelled, assert the per-call
+		// ctx is still live — this is the shield the fix provides.
+		if ctx.Err() != nil {
+			pushCtxCancelled = true
+		}
+		return nil
+	}
+
+	// Configure a PR coordinate for the follow-up CreatePR so the
+	// happy-path EventPROpened fires on success.
+	gh.createResult = github.CreatePRResult{
+		URL:    "https://github.com/owner/repo/pull/99",
+		Number: 99,
+	}
+
+	runCtx, runCancel := context.WithCancel(t.Context())
+	runDone := make(chan error, 1)
+	go func() { runDone <- opener.Run(runCtx) }()
+
+	observer.ch <- compoundEvent("run-cleanup-race", "hc-race")
+
+	// Wait for the handler to enter Push — it's now mid-flight, same
+	// as the hc-4ni.4 scenario.
+	<-pushStarted
+
+	// Simulate the pipeline's Cleanup: cancel the Run ctx while Push
+	// is still running. Pre-fix, this would kill Push's subprocess
+	// because pushCtx derived from the Run ctx.
+	runCancel()
+
+	// Release Push. With the shield, pushCtx is still alive so the
+	// handler proceeds and emits EventPROpened.
+	close(pushReleased)
+
+	e := waitForEvent(t, events)
+	assert.Equal(t, EventPROpened, e.Type,
+		"Run ctx cancel mid-handler must not kill the in-flight op — pre-fix this yielded EventPRCreationFailed")
+	assert.False(t, pushCtxCancelled,
+		"per-call ctx must not have been cancelled when Run ctx was cancelled — the WithoutCancel shield is what makes this work")
+
+	// Run loop must exit cleanly once the handler returns and the
+	// next select iteration picks up ctx.Done. Single consumer on
+	// runDone so there's no race with a t.Cleanup that would also
+	// try to drain the channel.
+	select {
+	case err := <-runDone:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run should exit after cancel once handler returns")
+	}
+}
