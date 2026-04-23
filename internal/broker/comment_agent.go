@@ -69,6 +69,22 @@ type TriageRequest struct {
 	// comment ID, for issue comments it's the comment's own ID.
 	// Used as the loop-guard key.
 	ThreadRoot int64
+	// ReplyInReplyToID is the value the agent hands to
+	// PRCommentReplier.AddReply as `inReplyToID`. It is distinct
+	// from ThreadRoot because the set of IDs that can legally
+	// appear in GitHub's `in_reply_to` field is narrower than the
+	// set of IDs that identify a thread for loop-guard purposes:
+	//
+	//   - For inline review comments (PRCommentPath != ""), the
+	//     ID is the review-comment ID to thread the reply under
+	//     (PRCommentInReplyTo when set, else PRCommentID).
+	//   - For issue-style PR comments (PRCommentPath == "") and
+	//     formal PR reviews (EventPRReviewed), this is zero so
+	//     AddReply posts a top-level PR comment via
+	//     `gh pr comment`. Review IDs and issue-comment IDs are
+	//     NOT valid `in_reply_to` values for the review-comments
+	//     REST endpoint, so passing them would 422 the call.
+	ReplyInReplyToID int64
 	// Branch is the run's git branch so the Triager can reference
 	// the worktree path if it needs to read files directly.
 	Branch string
@@ -413,6 +429,7 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		return
 	}
 	req.ThreadRoot = threadRoot
+	req.ReplyInReplyToID = replyInReplyToFor(e)
 
 	verdict, err := a.triager.Triage(ctx, req)
 	if err != nil {
@@ -485,7 +502,7 @@ func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v 
 	}
 
 	body := applyReplyBody(v, result)
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ThreadRoot, body); err != nil {
+	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToID, body); err != nil {
 		return fmt.Errorf("apply: post confirmation: %w", err)
 	}
 	return nil
@@ -496,7 +513,7 @@ func (a *PRCommentsAgent) handleReply(ctx context.Context, req TriageRequest, v 
 	if strings.TrimSpace(v.ReplyBody) == "" {
 		return errors.New("reply: body is empty")
 	}
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ThreadRoot, v.ReplyBody); err != nil {
+	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToID, v.ReplyBody); err != nil {
 		return fmt.Errorf("reply: %w", err)
 	}
 	return nil
@@ -526,7 +543,7 @@ func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v 
 	if strings.TrimSpace(ticketID) != "" {
 		body = strings.TrimRight(body, "\n") + fmt.Sprintf("\n\nTracking as %s.", ticketID)
 	}
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ThreadRoot, body); err != nil {
+	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToID, body); err != nil {
 		return fmt.Errorf("defer: post reply: %w", err)
 	}
 	return nil
@@ -655,6 +672,35 @@ func threadRootFor(e BrokerEvent) int64 {
 		return e.PRCommentInReplyTo
 	}
 	return eventIDFor(e)
+}
+
+// replyInReplyToFor returns the value the agent passes to
+// PRCommentReplier.AddReply as `inReplyToID`. GitHub's review-
+// comments REST endpoint (`POST /repos/{o}/{r}/pulls/{n}/comments`
+// with `in_reply_to`) only accepts inline review-comment IDs;
+// passing a review ID or an issue-style comment ID 422s the call.
+// So the ID space is narrower than threadRootFor's:
+//
+//   - EventPRCommented with a file anchor (PRCommentPath != "")
+//     is an inline review comment. Thread the reply under its
+//     parent (PRCommentInReplyTo) when set, otherwise under the
+//     comment itself.
+//   - EventPRCommented without a file anchor is an issue-style
+//     PR comment. Return 0 so AddReply falls back to
+//     `gh pr comment` — the review-comments endpoint does not
+//     accept issue-comment IDs as `in_reply_to`.
+//   - EventPRReviewed carries a review ID, not a review-comment
+//     ID. Return 0 so the reply surfaces as a top-level PR
+//     comment. Threading a response under the review itself is
+//     not supported by the REST API the agent uses.
+func replyInReplyToFor(e BrokerEvent) int64 {
+	if e.Type == EventPRCommented && strings.TrimSpace(e.PRCommentPath) != "" {
+		if e.PRCommentInReplyTo != 0 {
+			return e.PRCommentInReplyTo
+		}
+		return e.PRCommentID
+	}
+	return 0
 }
 
 // dedupKey combines runID + eventID into the in-memory dedup key.
