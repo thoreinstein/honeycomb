@@ -169,10 +169,18 @@ func TestRun_LifetimeExtension_PendingMerge(t *testing.T) {
 	procMgr := process.NewManager()
 	obs := NewObserver(64)
 	// autoCleanup is FALSE by default, which is what we want to test.
+	// Wire a non-Noop store and a stub PRPoller so Run's auto-enable
+	// safety net (added for the Copilot nit on wedged PendingMerge
+	// runs) doesn't trip. The safety net only kicks in when cleanup
+	// signalling is impossible (NoopRunStore or nil prPoller); this
+	// test is specifically exercising the "external signal arrives"
+	// path, so it must look like a properly-wired deployment.
 	b := NewBroker(procMgr, defaultStages).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
+		WithRunStore(&mockRunStore{}).
+		WithPRPoller(&stubPRPoller{}).
 		WithObserver(obs)
 
 	taskID, err := b.Submit(context.Background(), "ticket-lifetime")
@@ -227,6 +235,47 @@ reachedPending:
 	}
 
 	assert.Empty(t, b.Tasks(), "task should be pruned after completion")
+}
+
+// TestRun_AutoCleanupSafetyNet_WhenCleanupUnwired pins the nit fix:
+// when no cleanup signalling can possibly fire (NoopRunStore or no
+// PRPoller), Run() must auto-enable autoCleanup at startup so a
+// successful run still terminates. Without the safety net, Run would
+// block forever on the first StatePendingMerge task waiting for an
+// EventRunComplete that nobody is going to send — the exact wedge
+// the Copilot review flagged for the NoopRunStore / no-poller
+// fallback configurations.
+//
+// The scenario is the degenerate case that pipeline.go falls back to
+// when Dolt is unavailable: default NoopRunStore, no PRPoller wired,
+// no explicit WithAutoCleanup. Run must complete on its own.
+func TestRun_AutoCleanupSafetyNet_WhenCleanupUnwired(t *testing.T) {
+	procMgr := process.NewManager()
+	// Intentionally: default NoopRunStore, no PRPoller, no WithAutoCleanup.
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-safety-net")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- b.Run(ctx) }()
+
+	select {
+	case runErr := <-runDone:
+		assert.NoError(t, runErr,
+			"Run must complete cleanly when the safety net fires")
+	case <-time.After(3 * time.Second):
+		t.Fatal("Broker.Run wedged on PendingMerge despite no cleanup chain; safety net did not fire")
+	}
+
+	assert.Empty(t, b.Tasks(),
+		"task must be pruned after auto-cleanup completion")
 }
 
 // TestRun_EmitRunComplete_AfterShutdown guards against the shutdown
@@ -346,10 +395,15 @@ func TestRun_PendingMergeDuringShutdown(t *testing.T) {
 	obs := NewObserver(64)
 	// autoCleanup is FALSE so we can park the task in pending_merge
 	// and simulate shutdown without the helper racing us to completed.
+	// Wire a non-Noop store + stub PRPoller so Run's auto-enable
+	// safety net doesn't trip and promote the task before we cancel;
+	// see TestRun_LifetimeExtension_PendingMerge for the same dance.
 	b := NewBroker(procMgr, defaultStages).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
+		WithRunStore(&mockRunStore{}).
+		WithPRPoller(&stubPRPoller{}).
 		WithObserver(obs)
 
 	taskID, err := b.Submit(context.Background(), "ticket-pending-shutdown")

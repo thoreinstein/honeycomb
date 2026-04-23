@@ -607,9 +607,24 @@ func (b *Broker) WithObserver(o *Observer) *Broker {
 
 // WithAutoCleanup enables automated post-merge cleanup signaling.
 // When enabled, the broker automatically emits EventRunComplete
-// upon final stage approval, causing the task to transition to
-// StateCompleted and be pruned from memory. Intended for use in
-// tests where a real MergeCleanupAgent is not present.
+// upon final stage approval (detected via the post-transition
+// StatePendingMerge), causing the task to transition to
+// StateCompleted and be pruned from memory.
+//
+// Use this option when a real MergeCleanupAgent isn't going to be
+// wired — tests are the common case, but also legitimate deployments
+// that don't track PRs (dry-run pipelines, offline mode, workflows
+// that never produce a PR at all). Without it AND without a real
+// MergeCleanupAgent, Broker.Run would block forever on the first
+// PendingMerge task waiting for a cleanup signal nobody is going to
+// deliver.
+//
+// Run() also auto-enables this guard at startup when the RunStore is
+// NoopRunStore or no PRPoller is wired, both of which mean the
+// cleanup chain can't function; explicit use of this option is still
+// needed when both are wired but you want to bypass the real cleanup
+// agent anyway (e.g., integration tests that drive the event loop
+// directly).
 func (b *Broker) WithAutoCleanup() *Broker {
 	b.autoCleanup = true
 	return b
@@ -831,6 +846,31 @@ func (b *Broker) Run(ctx context.Context) error {
 	// context and can genuinely emit EventRunComplete after Run
 	// returns.
 	defer close(b.doneCh)
+
+	// Safety net for degenerate configurations. StatePendingMerge is
+	// drained by EventRunComplete, which in production is emitted by
+	// MergeCleanupAgent — but that agent requires a real RunStore for
+	// its state machine and a PRPoller for its OPEN→MERGED trigger.
+	// If either is missing, no completion signal will ever arrive and
+	// Run would block forever on a PendingMerge task.
+	//
+	// NoopRunStore is the Dolt-unavailable fallback from SetupPipeline
+	// (pipeline.go line ~45) and makes the cleanup agent's writes
+	// no-ops; a nil prPoller means no PR events at all. In either case
+	// we flip autoCleanup so the emit() path fires EventRunComplete
+	// itself on final-stage approval, matching the test helper's
+	// behaviour. An operator who explicitly wired WithAutoCleanup
+	// already gets this, so the check only triggers when they haven't.
+	if !b.autoCleanup {
+		_, storeIsNoop := b.store.(*NoopRunStore)
+		if storeIsNoop || b.prPoller == nil {
+			hclog.FromContext(ctx).WarnContext(ctx,
+				"broker: cleanup signalling not wired; auto-completing on final-stage approval so PendingMerge runs don't wedge Run()",
+				"store_is_noop", storeIsNoop,
+				"pr_poller_wired", b.prPoller != nil)
+			b.autoCleanup = true
+		}
+	}
 
 	b.dispatchQueued(ctx)
 
