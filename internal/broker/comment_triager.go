@@ -1,12 +1,34 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"text/template"
+	"time"
+
+	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/genkit"
+
+	"github.com/theappiary/honeycomb/internal/defaults"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 )
+
+// embeddedTriagePromptPath is the path inside defaults.FS that holds
+// the built-in triage prompt used when no on-disk override exists or
+// the override is missing. Pinned here so the embedded fallback is a
+// one-liner at the call site and changes to the embed layout surface
+// at compile time.
+const embeddedTriagePromptPath = "prompts/pr-comment.md"
+
+// defaultTriageTimeout is used when a GenkitTriager is constructed
+// without an explicit Timeout. Matches the coordinator default so
+// triage calls do not outlive routing decisions on the same model.
+const defaultTriageTimeout = 30 * time.Second
 
 // DeferTriager is a conservative fallback Triager that classifies
 // every incoming comment as DEFER — it opens a follow-up ticket
@@ -157,6 +179,308 @@ func stripJSONFence(s string) string {
 	}
 	return strings.TrimSpace(body[:end])
 }
+
+// GenkitTriager is an LLM-backed Triager that classifies PR comments
+// using Firebase Genkit. It loads a prompt template (prefering an
+// on-disk override at `.honeycomb/prompts/pr-comment.md` when present,
+// falling back to the embedded default), renders it with request
+// context, invokes the configured model with a timeout, and parses
+// the response via TriageJSONParser.
+//
+// The Triager is fail-conservative: any error encountered along the
+// way — prompt load, template render, LLM generate, JSON parse —
+// causes a delegation to Fallback (defaulting to a DeferTriager) so a
+// comment is never silently dropped. Callers who want the raw error
+// can set Fallback to nil on a clone, but the pipeline builder always
+// wires a non-nil fallback so an operator losing an API key mid-run
+// does not lose the PR Comments Agent along with it.
+type GenkitTriager struct {
+	// Genkit is the initialised Genkit instance. Must be non-nil.
+	Genkit *genkit.Genkit
+	// Model is the fully qualified model identifier Genkit resolves
+	// (e.g. "openai/gpt-4o-mini"). Must be non-empty.
+	Model string
+	// Timeout bounds a single Generate call. Zero picks a sensible
+	// default (defaultTriageTimeout) so a half-configured Triager
+	// still behaves.
+	Timeout time.Duration
+	// PromptPath is the on-disk override path (typically
+	// `<repo_root>/.honeycomb/prompts/pr-comment.md`). Empty means
+	// "always use the embedded default". A non-empty path that does
+	// not exist on disk transparently falls back to the embedded
+	// default so operators can add/remove overrides without
+	// restarting the pipeline.
+	PromptPath string
+	// Fallback is delegated to when the LLM path fails. Nil is
+	// treated as a zero-value &DeferTriager{} so a misconfigured
+	// Triager still produces a safe verdict — callers can set this
+	// to any Triager (e.g. a fake in tests) to observe the fallback
+	// path.
+	Fallback Triager
+}
+
+// TriagePromptData is the struct handed to text/template when
+// rendering the triage prompt. Operators who customise
+// `.honeycomb/prompts/pr-comment.md` can reference these fields via
+// `{{.FieldName}}`; the built-in prompt currently does not, but the
+// same data is also appended as a deterministic "Request Context"
+// block so the LLM always sees the request regardless of whether the
+// operator embeds the template variables themselves.
+type TriagePromptData struct {
+	RunID         string
+	TicketID      string
+	PRNumber      int
+	CommentAuthor string
+	CommentBody   string
+	CommentPath   string
+	CommentLine   int
+	Branch        string
+	// Articles carries the Refine / Analyze / Implement / Review
+	// stage outputs the agent assembled so the LLM can ground its
+	// response in the actual implementation. Each entry's Body is
+	// the article's markdown content.
+	Articles []TriagePromptArticle
+}
+
+// TriagePromptArticle is the flattened, template-friendly view of a
+// protocol.Article used by TriagePromptData. The separation keeps the
+// template surface narrow and avoids exposing the full Article type
+// (with all its NNTP headers) to operator-authored prompts.
+type TriagePromptArticle struct {
+	Stage   string
+	Subject string
+	From    string
+	Body    string
+}
+
+// Triage delegates to the LLM and, on any error, to Fallback. The
+// wrapper swallows the underlying error so the PRCommentsAgent's
+// dispatch path is not aborted — the agent still marks the comment
+// as processed and posts the conservative DEFER reply, which matches
+// the pre-LLM behaviour operators are already deployed against. The
+// error is logged at WARN so the failure is visible in telemetry.
+func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
+	verdict, err := t.triage(ctx, req)
+	if err == nil {
+		return verdict, nil
+	}
+	hclog.FromContext(ctx).WarnContext(ctx,
+		"pr comments: genkit triage failed, falling back to DeferTriager",
+		hclog.KeyError, err,
+		hclog.KeyRunID, req.RunID,
+		hclog.KeyTicketID, req.TicketID,
+		"pr_number", req.PRNumber,
+	)
+	fb := t.fallback()
+	return fb.Triage(ctx, req)
+}
+
+// fallback returns the configured Fallback or a default DeferTriager
+// when none is set. Centralised so the nil check is in one place and
+// a future change (e.g. honouring Labels on the default) is a
+// one-line edit.
+func (t *GenkitTriager) fallback() Triager {
+	if t.Fallback != nil {
+		return t.Fallback
+	}
+	return &DeferTriager{}
+}
+
+// triage is the error-returning core. Separated from Triage so the
+// fallback wrapper is a pure error-handling layer — all the real work
+// lives here and is straightforward to unit-test.
+func (t *GenkitTriager) triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
+	if t.Genkit == nil {
+		return TriageVerdict{}, errors.New("triage: genkit instance is nil")
+	}
+	if strings.TrimSpace(t.Model) == "" {
+		return TriageVerdict{}, errors.New("triage: model is empty")
+	}
+
+	prompt, err := t.buildPrompt(req)
+	if err != nil {
+		return TriageVerdict{}, err
+	}
+
+	timeout := t.Timeout
+	if timeout <= 0 {
+		timeout = defaultTriageTimeout
+	}
+	genCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Use WithPromptFn to keep percent-sign safety (matching
+	// GenkitCoordinator). The prompt may contain quoted JSON with
+	// `%` sequences and WithPrompt runs fmt.Sprintf on its input.
+	resp, err := genkit.Generate(genCtx, t.Genkit,
+		ai.WithPromptFn(func(_ context.Context, _ any) (string, error) {
+			return prompt, nil
+		}),
+		ai.WithModelName(t.Model),
+	)
+	if err != nil {
+		return TriageVerdict{}, fmt.Errorf("triage generate: %w", err)
+	}
+
+	verdict, err := TriageJSONParser(resp.Text())
+	if err != nil {
+		return TriageVerdict{}, fmt.Errorf("triage parse: %w", err)
+	}
+	return verdict, nil
+}
+
+// buildPrompt loads the prompt template (override or embedded),
+// renders it as a text/template with TriagePromptData, and appends a
+// deterministic Request Context block so the LLM always sees the
+// request fields — even when the operator's override has no template
+// directives.
+func (t *GenkitTriager) buildPrompt(req TriageRequest) (string, error) {
+	tmplText, err := t.loadPromptText()
+	if err != nil {
+		return "", fmt.Errorf("load prompt: %w", err)
+	}
+	data := triagePromptData(req)
+	rendered, err := renderTriageTemplate(tmplText, data)
+	if err != nil {
+		return "", fmt.Errorf("render prompt: %w", err)
+	}
+	return appendTriageContext(rendered, data), nil
+}
+
+// loadPromptText reads the on-disk override first, falling back to
+// the embedded default when the override is missing. A non-NotExist
+// error on the override is surfaced so the operator notices a real
+// permissions / filesystem problem instead of silently getting the
+// default — the same posture as engine.resolvePrompt.
+func (t *GenkitTriager) loadPromptText() (string, error) {
+	if strings.TrimSpace(t.PromptPath) != "" {
+		data, err := os.ReadFile(t.PromptPath)
+		if err == nil {
+			return string(data), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("read override %s: %w", t.PromptPath, err)
+		}
+		// Missing override falls through to the embedded default.
+	}
+	data, err := defaults.FS.ReadFile(embeddedTriagePromptPath)
+	if err != nil {
+		return "", fmt.Errorf("read embedded default: %w", err)
+	}
+	return string(data), nil
+}
+
+// renderTriageTemplate parses and executes the prompt text as a
+// text/template. Uses `missingkey=zero` rather than `missingkey=error`
+// because operator-authored overrides may reference fields we have
+// not yet added to TriagePromptData — a missing field rendering as
+// empty is strictly better than failing the entire triage over a
+// template refactor mismatch.
+func renderTriageTemplate(tmplText string, data TriagePromptData) (string, error) {
+	tmpl, err := template.New("pr-comment").Option("missingkey=zero").Parse(tmplText)
+	if err != nil {
+		return "", fmt.Errorf("parse: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, data); err != nil {
+		return "", fmt.Errorf("execute: %w", err)
+	}
+	return buf.String(), nil
+}
+
+// triagePromptData flattens a TriageRequest into the template-facing
+// TriagePromptData view. Extracted so the conversion from
+// protocol.Article (rich, header-laden) to TriagePromptArticle
+// (prompt-friendly) is a single, testable step.
+func triagePromptData(req TriageRequest) TriagePromptData {
+	articles := make([]TriagePromptArticle, 0, len(req.Articles))
+	for _, a := range req.Articles {
+		articles = append(articles, TriagePromptArticle{
+			Stage:   string(a.Stage),
+			Subject: a.Subject,
+			From:    a.From,
+			Body:    a.Body,
+		})
+	}
+	return TriagePromptData{
+		RunID:         req.RunID,
+		TicketID:      req.TicketID,
+		PRNumber:      req.PRNumber,
+		CommentAuthor: req.CommentAuthor,
+		CommentBody:   req.CommentBody,
+		CommentPath:   req.CommentPath,
+		CommentLine:   req.CommentLine,
+		Branch:        req.Branch,
+		Articles:      articles,
+	}
+}
+
+// appendTriageContext writes a deterministic "Request Context" block
+// to the end of the rendered prompt. Having a canonical context block
+// in the Go code (not the prompt file) means an operator override
+// that forgets to include `{{.CommentBody}}` does not leave the LLM
+// guessing about what to triage.
+//
+// Anchor handling mirrors DeferTriager's title logic: a whitespace-
+// only CommentPath is treated as no anchor, and a zero CommentLine
+// drops the `:0` suffix so file-level review comments render cleanly.
+func appendTriageContext(rendered string, data TriagePromptData) string {
+	var sb strings.Builder
+	sb.WriteString(strings.TrimRight(rendered, "\n"))
+	sb.WriteString("\n\n---\n\n## Request Context\n\n")
+	fmt.Fprintf(&sb, "- Run ID: `%s`\n", data.RunID)
+	fmt.Fprintf(&sb, "- Ticket ID: `%s`\n", data.TicketID)
+	fmt.Fprintf(&sb, "- PR #%d\n", data.PRNumber)
+	if strings.TrimSpace(data.Branch) != "" {
+		fmt.Fprintf(&sb, "- Branch: `%s`\n", data.Branch)
+	}
+	if strings.TrimSpace(data.CommentAuthor) != "" {
+		fmt.Fprintf(&sb, "- Comment author: `%s`\n", data.CommentAuthor)
+	}
+	commentPath := strings.TrimSpace(data.CommentPath)
+	switch {
+	case commentPath != "" && data.CommentLine > 0:
+		fmt.Fprintf(&sb, "- Anchor: `%s:%d`\n", commentPath, data.CommentLine)
+	case commentPath != "":
+		fmt.Fprintf(&sb, "- Anchor: `%s`\n", commentPath)
+	}
+
+	sb.WriteString("\n### Comment body\n\n")
+	if strings.TrimSpace(data.CommentBody) == "" {
+		sb.WriteString("_(no body)_\n")
+	} else {
+		// Fence the body so the LLM can distinguish it from the
+		// surrounding instructions. Escape any embedded triple-
+		// backticks by switching to a ~~~ fence — this mirrors the
+		// defensive fencing used elsewhere in the knowledge pipeline.
+		fence := "```"
+		if strings.Contains(data.CommentBody, "```") {
+			fence = "~~~"
+		}
+		sb.WriteString(fence + "\n")
+		sb.WriteString(strings.TrimRight(data.CommentBody, "\n"))
+		sb.WriteString("\n" + fence + "\n")
+	}
+
+	if len(data.Articles) > 0 {
+		sb.WriteString("\n### Pipeline articles\n\n")
+		sb.WriteString("The most recent successful output per stage, newest-first by stage recency.\n\n")
+		for _, a := range data.Articles {
+			fmt.Fprintf(&sb, "#### %s — %s\n\n", strings.ToUpper(a.Stage), a.Subject)
+			if strings.TrimSpace(a.From) != "" {
+				fmt.Fprintf(&sb, "_From: %s_\n\n", a.From)
+			}
+			sb.WriteString(strings.TrimRight(a.Body, "\n"))
+			sb.WriteString("\n\n")
+		}
+	}
+	return sb.String()
+}
+
+// guardGenkitTriagerSatisfiesTriager is a compile-time assertion that
+// *GenkitTriager satisfies the Triager contract. Catches any future
+// signature drift on the interface before the pipeline wiring does.
+var _ Triager = (*GenkitTriager)(nil)
 
 // matchingBraceEnd returns the index (exclusive) of the closing
 // brace that matches the first opening brace in s, or 0 if none
