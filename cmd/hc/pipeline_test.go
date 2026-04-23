@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/firebase/genkit/go/genkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -245,6 +248,7 @@ func TestBuildPRCommentsAgent_NoopStore_Disabled(t *testing.T) {
 		pipelineFakeFetcher{},
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		nil,
 	)
 	assert.Nil(t, agent, "NoopRunStore must disable the comments agent")
 	assert.Nil(t, observer)
@@ -259,6 +263,7 @@ func TestBuildPRCommentsAgent_NilStore_Disabled(t *testing.T) {
 		pipelineFakeFetcher{},
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		nil,
 	)
 	assert.Nil(t, agent)
 	assert.Nil(t, observer)
@@ -273,6 +278,7 @@ func TestBuildPRCommentsAgent_NilFetcher_Disabled(t *testing.T) {
 		nil,
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		nil,
 	)
 	assert.Nil(t, agent)
 	assert.Nil(t, observer)
@@ -287,6 +293,7 @@ func TestBuildPRCommentsAgent_NilWtMgr_Disabled(t *testing.T) {
 		pipelineFakeFetcher{},
 		nil,
 		"testrepo",
+		nil,
 	)
 	assert.Nil(t, agent)
 	assert.Nil(t, observer)
@@ -351,6 +358,7 @@ func TestBuildPRCommentsAgent_BDMissing_Disabled(t *testing.T) {
 		pipelineFakeFetcher{},
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		nil,
 	)
 	assert.Nil(t, agent, "agent must not wire when bd is missing")
 	assert.Nil(t, observer)
@@ -366,6 +374,89 @@ func TestPRCommentsAgentGuards_SatisfiedByConcreteTypes(t *testing.T) {
 	var _ broker.PRCommentReplier = github.NewClient("owner/repo")
 	var _ broker.CodeFixGitClient = worktree.NewManager(t.TempDir())
 	var _ broker.TicketCreator = &beadsTicketCreator{}
+}
+
+// TestBuildCommentTriager_UsesGenkitWhenModelConfigured is the
+// primary regression guard for the GenkitTriager wiring: when the
+// outer pipeline has a Genkit instance and a non-empty model, the
+// comment-agent builder must pick the LLM-backed triager. Anything
+// else — including a stale DeferTriager fallback — silently disables
+// the intelligent triage path for every deployment that actually
+// configured a coordinator.
+func TestBuildCommentTriager_UsesGenkitWhenModelConfigured(t *testing.T) {
+	g := genkit.Init(context.Background())
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o-mini", 10*time.Second)
+	gt, ok := got.(*broker.GenkitTriager)
+	require.True(t, ok, "GenkitTriager must be selected when a model is configured; got %T", got)
+	assert.Same(t, g, gt.Genkit,
+		"triager must reuse the same Genkit instance as the coordinator so the plugin is initialised exactly once")
+	assert.Equal(t, "openai/gpt-4o-mini", gt.Model,
+		"triager must carry the provider-prefixed model name end-to-end")
+	assert.Equal(t, 10*time.Second, gt.Timeout)
+	assert.NotNil(t, gt.Fallback,
+		"GenkitTriager must always ship with a fallback so LLM failures never drop comments")
+	_, ok = gt.Fallback.(*broker.DeferTriager)
+	assert.True(t, ok, "default Fallback must be a DeferTriager (conservative default)")
+}
+
+// TestBuildCommentTriager_UsesDeferWhenNoModel covers the absent-
+// model case: without an API key the coordinator isn't constructed
+// (see SetupPipelineWithDeps), so the comments agent must stay on
+// the conservative DeferTriager. Regression guard for a future
+// refactor that accidentally returns a GenkitTriager with nil
+// Genkit — the triager would fall back on every event, wasting
+// every poller tick on a pointless LLM attempt.
+func TestBuildCommentTriager_UsesDeferWhenNoModel(t *testing.T) {
+	got := buildCommentTriager(context.Background(), &config.Config{}, nil, "", 0)
+	_, ok := got.(*broker.DeferTriager)
+	assert.True(t, ok, "DeferTriager must be selected when no coordinator model is configured; got %T", got)
+}
+
+// TestBuildCommentTriager_UsesDeferWhenModelEmpty — even with a
+// Genkit instance, a missing model name can't produce useful LLM
+// calls. Avoiding GenkitTriager here keeps every operator unclear
+// about whether the field was intentional from seeing confusing
+// WARN log spam.
+func TestBuildCommentTriager_UsesDeferWhenModelEmpty(t *testing.T) {
+	g := genkit.Init(context.Background())
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "   ", time.Second)
+	_, ok := got.(*broker.DeferTriager)
+	assert.True(t, ok, "whitespace-only model name must be treated as unconfigured")
+}
+
+// TestBuildCommentTriager_UsesRepoRootForPromptOverride pins the
+// override-path resolution. Operators drop a customised prompt into
+// `<repo_root>/.honeycomb/prompts/pr-comment.md` and the triager must
+// discover it by cfg.RepoRoot, not by walking the filesystem at
+// triage time. This test asserts the path composition; the actual
+// load behaviour (override wins / missing falls back to embedded) is
+// already covered in comment_triager_test.go.
+func TestBuildCommentTriager_UsesRepoRootForPromptOverride(t *testing.T) {
+	g := genkit.Init(context.Background())
+	repoRoot := t.TempDir()
+	cfg := &config.Config{RepoRoot: repoRoot}
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", 5*time.Second)
+	gt, ok := got.(*broker.GenkitTriager)
+	require.True(t, ok)
+	wantPath := filepath.Join(repoRoot, ".honeycomb", "prompts", "pr-comment.md")
+	assert.Equal(t, wantPath, gt.PromptPath,
+		"prompt override path must be rooted at cfg.RepoRoot so .honeycomb/prompts/pr-comment.md is picked up")
+}
+
+// TestBuildCommentTriager_EmptyRepoRootLeavesPromptPathEmpty —
+// greenfield invocations (no config file discovered, tests that
+// don't set RepoRoot) leave cfg.RepoRoot as "". The triager must
+// then fall back to the embedded default unconditionally rather
+// than constructing a path rooted at the current working dir —
+// otherwise a binary launched from /tmp would end up probing
+// `/tmp/.honeycomb/prompts/pr-comment.md` every triage call.
+func TestBuildCommentTriager_EmptyRepoRootLeavesPromptPathEmpty(t *testing.T) {
+	g := genkit.Init(context.Background())
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o", time.Second)
+	gt, ok := got.(*broker.GenkitTriager)
+	require.True(t, ok)
+	assert.Empty(t, gt.PromptPath,
+		"empty RepoRoot must leave PromptPath empty so the triager uses the embedded default")
 }
 
 // fetcherWithoutCloser satisfies broker.TicketFetcher but NOT

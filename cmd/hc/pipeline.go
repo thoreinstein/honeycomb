@@ -178,6 +178,19 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		hclog.FromContext(ctx).InfoContext(ctx, "pr poller enabled", "repo", prPollerDesc)
 	}
 
+	// Genkit state shared between the coordinator (stage-routing
+	// fallback) and the PR comments agent (LLM-backed triage). Both
+	// features key on cfg.Coordinator.Model today — a single init
+	// serves both so we don't pay for a second plugin registration or
+	// drift on the provider-prefixed model name. When the model is
+	// unset these stay zero, and the comments agent quietly uses the
+	// conservative DeferTriager.
+	var (
+		genkitInstance *genkit.Genkit
+		genkitModel    string
+		genkitTimeout  time.Duration
+	)
+
 	// Initialize coordinator if configured.
 	if cfg.Coordinator.Model != "" {
 		apiKey := cfg.Coordinator.APIKey
@@ -213,6 +226,10 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		timeout := time.Duration(timeoutSec) * time.Second
 		coord := coordinator.NewGenkitCoordinator(g, modelName, timeout, cfg.Coordinator.SystemPromptPath)
 		b = b.WithCoordinator(coord)
+
+		genkitInstance = g
+		genkitModel = modelName
+		genkitTimeout = timeout
 
 		hclog.FromContext(ctx).InfoContext(ctx, "coordinator enabled",
 			"model", cfg.Coordinator.Model)
@@ -250,13 +267,15 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	// observer to the broker, run the agent on a ctx that outlives
 	// the setup ctx's cancellation, and stop it from Cleanup.
 	//
-	// The Triager ships as a conservative DeferTriager — every
-	// incoming comment is tracked as a follow-up ticket with a short
-	// acknowledging reply. An LLM-backed Triager can be wired in a
-	// follow-up PR without touching the rest of the plumbing.
+	// Triager selection: when a coordinator model is configured the
+	// builder wires a GenkitTriager (LLM-backed, fail-conservative
+	// with a DeferTriager fallback); otherwise it stays on the plain
+	// DeferTriager so operators without an API key still get the
+	// follow-up-ticket behaviour and idempotent event handling.
+	triager := buildCommentTriager(ctx, cfg, genkitInstance, genkitModel, genkitTimeout)
 	var prCommentsCancel context.CancelFunc
 	var prCommentsDone chan struct{}
-	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo); agent != nil {
+	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager); agent != nil {
 		b = b.WithObserver(observer)
 		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		prCommentsCancel = cancel
@@ -398,10 +417,11 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // the startup log. Callers should not interpret it for anything
 // else.
 //
-// The Triager is the conservative DeferTriager — every incoming
-// comment is tracked as a follow-up ticket. Operators who want
-// LLM-driven triage will swap this for a GenkitTriager (or similar)
-// in a follow-up PR without touching the rest of the wiring.
+// `triager` is the Triager selected by the outer wiring (typically
+// buildCommentTriager): a GenkitTriager when a coordinator model is
+// configured, a DeferTriager otherwise. A nil triager falls back to
+// DeferTriager so this helper can still be called from tests that
+// don't care about triage behaviour.
 //
 // The CodeFixer runs a stub subagent command for now — running a
 // real LLM-backed editor subprocess requires assembly of an NNTP
@@ -410,14 +430,11 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // placeholderCodeFixRunner returns an error so SubagentCodeFixer
 // aborts before commit+push (see its doc-comment for the reason
 // dirty-worktree auto-commit is the failure mode to prevent).
-// Since the Triager defaults to DEFER the APPLY path is never
-// actually taken in production today; once an LLM-backed Triager
-// ships, the companion subagent runner must also land or else
-// APPLY verdicts will fail-and-retry on every poller tick with no
-// reviewer reply. A future follow-up could degrade APPLY → REPLY
-// when a real runner isn't wired, but that's a behavioural change
-// worth considering separately.
-func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string) (*broker.PRCommentsAgent, *broker.Observer, string) {
+// When triage lands on APPLY (only possible with the GenkitTriager
+// wired in) the runner aborts before any commit, so APPLY remains
+// a no-op reviewer path today; once a real subagent runner lands,
+// APPLY verdicts will actually modify the worktree.
+func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager) (*broker.PRCommentsAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
@@ -474,7 +491,14 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 
 	ghClient := github.NewClient(ghRepo)
 	tickets := &beadsTicketCreator{inner: beads.NewClient(nil)}
-	triager := &broker.DeferTriager{}
+	// Fall back to DeferTriager when the outer wiring didn't select
+	// an LLM-backed triager (e.g. no coordinator model, or a test that
+	// explicitly omits one). Keeps the constructor's nil-guard at bay
+	// and matches the pre-LLM behaviour operators are already
+	// deployed against.
+	if triager == nil {
+		triager = &broker.DeferTriager{}
+	}
 
 	observer := broker.NewObserver(64)
 	agent, err := broker.NewPRCommentsAgent(
@@ -494,6 +518,46 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	}
 	_ = cfg // reserved: future per-repo max-iterations / labels wiring
 	return agent, observer, ghRepo
+}
+
+// buildCommentTriager picks the Triager implementation for the PR
+// Comments Agent based on whether the outer wiring produced a usable
+// Genkit instance + model. Extracted so the selection is directly
+// unit-testable without constructing a full pipeline.
+//
+// Selection rules:
+//
+//   - g != nil AND model != "" → GenkitTriager (LLM-backed) with a
+//     DeferTriager fallback. The prompt path points at
+//     `<repo_root>/.honeycomb/prompts/pr-comment.md` when cfg.RepoRoot
+//     is set; when it isn't (greenfield invocation, tests), the path
+//     stays empty and the triager reads the embedded default.
+//   - Otherwise → DeferTriager. Matches the pre-LLM behaviour so an
+//     operator without an API key still gets follow-up-ticket tracking
+//     and idempotent event handling.
+//
+// The timeout arg is consumed as-is; callers are responsible for
+// choosing a sensible default (SetupPipelineWithDeps mirrors the
+// coordinator's 30s when the config doesn't override it).
+func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genkit, model string, timeout time.Duration) broker.Triager {
+	logger := hclog.FromContext(ctx)
+	if g == nil || strings.TrimSpace(model) == "" {
+		logger.InfoContext(ctx, "pr comments: using DeferTriager (no coordinator model configured)")
+		return &broker.DeferTriager{}
+	}
+	var promptPath string
+	if root := strings.TrimSpace(cfg.RepoRoot); root != "" {
+		promptPath = filepath.Join(root, ".honeycomb", "prompts", "pr-comment.md")
+	}
+	logger.InfoContext(ctx, "pr comments: using GenkitTriager",
+		"model", model, "prompt_override", promptPath)
+	return &broker.GenkitTriager{
+		Genkit:     g,
+		Model:      model,
+		Timeout:    timeout,
+		PromptPath: promptPath,
+		Fallback:   &broker.DeferTriager{},
+	}
 }
 
 // buildMergeCleanupAgent assembles a broker.MergeCleanupAgent plus its
