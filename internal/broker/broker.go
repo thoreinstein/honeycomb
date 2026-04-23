@@ -169,6 +169,7 @@ type Broker struct {
 	prPollRand              *rand.Rand                           // deterministic-in-test source for jitter; lazy-initialised
 	internalEvents          chan BrokerEvent                     // internal loop signal for EventRunComplete
 	autoCleanup             bool                                 // if true, auto-emit EventRunComplete on final stage approval (for tests)
+	doneCh                  chan struct{}                        // closed when Run() returns; unblocks internalEvents senders after shutdown
 }
 
 // PRRateLimitProbe surfaces the broker-visible portion of GitHub's
@@ -262,6 +263,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		stageStartedAt: make(map[string]time.Time),
 		stageInputIDs:  make(map[string]map[protocol.Stage]string),
 		internalEvents: make(chan BrokerEvent, 128),
+		doneCh:         make(chan struct{}),
 	}
 }
 
@@ -623,9 +625,24 @@ func (b *Broker) WithAutoCleanup() *Broker {
 // The Run loop drains b.internalEvents as a first-class select case,
 // so a blocked sender is unblocked as soon as Run releases b.mu from
 // whatever handler it's currently executing.
+//
+// Shutdown safety: the send is additionally guarded by <-b.doneCh,
+// which Run() closes on exit. Without this guard, a detached
+// MergeCleanupAgent goroutine (running under context.WithoutCancel)
+// that completes AFTER Run has returned would either wedge forever
+// (once the 128-slot buffer fills) or silently park the event in a
+// buffer nobody ever drains. Once doneCh is closed the broker is no
+// longer managing the run's lifecycle, so dropping the signal is the
+// correct behavior rather than a lost-signal bug.
 func (b *Broker) emit(e BrokerEvent) {
 	if e.Type == EventRunComplete && b.internalEvents != nil {
-		b.internalEvents <- e
+		select {
+		case b.internalEvents <- e:
+		case <-b.doneCh:
+			// Broker's Run loop has exited; dropping is correct —
+			// there is no consumer left to advance the state machine,
+			// and blocking here would leak the sender goroutine.
+		}
 	}
 
 	// Auto-cleanup for tests: when enabled, automatically signal
@@ -778,6 +795,16 @@ func (b *Broker) Run(ctx context.Context) error {
 	b.mu.Lock()
 	b.failed = 0
 	b.mu.Unlock()
+
+	// Signal shutdown to internalEvents senders on exit. Any emit()
+	// goroutine that is blocked on b.internalEvents (or that races
+	// the shutdown branch after Run returns) unblocks via the
+	// select over <-b.doneCh in emit(). See emit() for the full
+	// rationale on why this guard is required and not just a
+	// defence in depth — MergeCleanupAgent runs on a detached
+	// context and can genuinely emit EventRunComplete after Run
+	// returns.
+	defer close(b.doneCh)
 
 	b.dispatchQueued(ctx)
 

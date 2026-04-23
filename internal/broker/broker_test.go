@@ -221,6 +221,73 @@ reachedPending:
 	assert.Empty(t, b.Tasks(), "task should be pruned after completion")
 }
 
+// TestRun_EmitRunComplete_AfterShutdown guards against the shutdown
+// deadlock / goroutine-leak path that the review stage flagged: the
+// MergeCleanupAgent runs on a detached context (context.WithoutCancel)
+// so it can legitimately finish and emit EventRunComplete AFTER the
+// broker's Run loop has returned. Before the doneCh guard in emit(),
+// that send either wedged a sender goroutine forever (once the 128
+// buffer filled) or silently parked the event in a buffer nobody
+// would ever drain. This test simulates that race directly: start
+// Run(), cancel its context, wait for Run to return, THEN emit
+// EventRunComplete from the caller goroutine and require that the
+// call returns promptly rather than blocking.
+func TestRun_EmitRunComplete_AfterShutdown(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-shutdown-emit")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- b.Run(ctx) }()
+
+	// Cancel the context and wait for Run to return. Any tasks in
+	// StatePendingMerge would survive cancellation (no Cancel transition
+	// exists for that state); this task is in a non-terminal running
+	// state, so the cancel branch will reach it, but the relevant
+	// invariant is the broker exits Run() before we fire the late
+	// EventRunComplete below.
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Broker.Run did not return after context cancellation")
+	}
+
+	// Now emit EventRunComplete from a goroutine we can observe.
+	// Without the doneCh guard in emit(), this send could block
+	// indefinitely once the 128-slot buffer fills; with the guard,
+	// it must return immediately because doneCh is already closed.
+	emitDone := make(chan struct{})
+	go func() {
+		defer close(emitDone)
+		// Fire enough events to overflow the 128-slot internal
+		// buffer. Any send beyond capacity would block forever
+		// without the shutdown guard.
+		for i := range 256 {
+			b.Emit(BrokerEvent{
+				Type:      EventRunComplete,
+				TaskID:    fmt.Sprintf("ghost-%d", i),
+				Timestamp: time.Now(),
+			})
+		}
+	}()
+
+	select {
+	case <-emitDone:
+		// Good: every post-shutdown emit returned promptly via the
+		// doneCh branch of the select in emit().
+	case <-time.After(2 * time.Second):
+		t.Fatal("Emit(EventRunComplete) blocked after broker shutdown — shutdown guard missing")
+	}
+}
+
 func TestRun_HappyPath_AllStages(t *testing.T) {
 	procMgr := process.NewManager()
 	// WithAutoCleanup drives EventRunComplete itself when the final
