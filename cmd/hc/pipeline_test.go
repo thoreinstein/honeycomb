@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
@@ -286,6 +287,49 @@ func TestBuildPRCommentsAgent_NilWtMgr_Disabled(t *testing.T) {
 		"testrepo",
 	)
 	assert.Nil(t, agent)
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+// TestPlaceholderCodeFixRunner_FailsClosed pins the Copilot nit on
+// the placeholder code-fix runner: returning nil from the runner
+// would report "success without edits" to SubagentCodeFixer, and
+// because the runner is paired with DefaultCommitRunner any pre-
+// existing dirty worktree state would get swept into a commit and
+// pushed under the placeholder's name. The placeholder must fail
+// closed so APPLY can never be reached, even if an LLM-backed
+// Triager is swapped in before a real subagent runner lands.
+func TestPlaceholderCodeFixRunner_FailsClosed(t *testing.T) {
+	err := placeholderCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
+		Prompt:      "fix this",
+		CommentPath: "foo.go",
+		CommentLine: 42,
+	})
+	require.Error(t, err,
+		"placeholder runner must return an error so SubagentCodeFixer skips the commit+push sequence")
+	assert.Contains(t, err.Error(), "placeholder",
+		"error must identify the failure cause so diagnostics name it clearly")
+}
+
+// TestBuildPRCommentsAgent_BDMissing_Disabled pins the Copilot nit on
+// the bd binary guard. The shipping DeferTriager creates a follow-up
+// ticket for every handled comment, so a missing `bd` binary would
+// fail every dispatch and the same event would retry on every poller
+// tick. The builder must probe PATH at wiring time and disable the
+// agent silently when bd isn't available, matching the fail-open
+// posture of the other guards. Point PATH at an empty temp dir so
+// exec.LookPath can't resolve any binary.
+func TestBuildPRCommentsAgent_BDMissing_Disabled(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	agent, observer, repo := buildPRCommentsAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		pipelineFakeFetcher{},
+		worktree.NewManager(t.TempDir()),
+		"testrepo",
+	)
+	assert.Nil(t, agent, "agent must not wire when bd is missing")
 	assert.Nil(t, observer)
 	assert.Empty(t, repo)
 }

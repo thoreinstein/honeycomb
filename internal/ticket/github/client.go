@@ -718,8 +718,13 @@ func (c *Client) AddReply(ctx context.Context, number int, inReplyToID int64, bo
 
 	// Inline-thread reply: POST to the pulls/{num}/comments endpoint
 	// with the in_reply_to field. gh's REST pass-through encodes the
-	// JSON body via `-f` / `-F` pairs; using `-F in_reply_to=<id>:int`
-	// forces the integer type so the API doesn't reject a string.
+	// JSON body via `-f` (always-string) and `-F` (auto-typed from
+	// the value — purely digits decode as a JSON number). We use
+	// `-F in_reply_to=<id>` here so gh emits `"in_reply_to": <int>`
+	// in the JSON body rather than a stringified ID, which is what
+	// GitHub's API requires. No `:int` type suffix is needed because
+	// `-F` already infers from the value — the suffix form is for
+	// cases where the inferred type would be wrong.
 	path := fmt.Sprintf("repos/%s/pulls/%d/comments", c.repo, number)
 	_, err := c.runner(ctx, "gh", "api", path,
 		"-X", "POST",

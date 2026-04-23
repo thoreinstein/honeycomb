@@ -213,12 +213,16 @@ type CodeFixResult struct {
 // is skipped, and a thread that has hit the iteration ceiling is
 // also skipped with an audit-log entry.
 //
-// Failure mode mirrors PRAutoOpener: any handler error emits a
-// diagnostic log and the event is considered "processed" for dedup
-// purposes, but no event is emitted onto the broker observer stream
-// — the agent is read-only from the broker's event perspective.
-// A follow-up design could add an EventPRCommentHandled event, but
-// the initial pass keeps the surface minimal.
+// Failure mode: any handler error emits a diagnostic log, and the
+// event is NOT marked processed for dedup purposes — so the next
+// poller tick picks up the same event and retries naturally. This
+// is the symmetric complement of the "mark processed on success"
+// rule in handleEvent; together they guarantee at-least-once
+// dispatch semantics without a persistent queue. No event is
+// emitted onto the broker observer stream — the agent is read-only
+// from the broker's event perspective. A follow-up design could add
+// an EventPRCommentHandled event, but the initial pass keeps the
+// surface minimal.
 type PRCommentsAgent struct {
 	observer *Observer
 	store    RunStore
@@ -579,10 +583,16 @@ func (a *PRCommentsAgent) assembleContext(ctx context.Context, record RunRecord,
 	logger := hclog.FromContext(ctx)
 
 	req := TriageRequest{
-		RunID:         record.RunID,
-		TicketID:      record.TicketID,
-		PRNumber:      e.PRNumber,
-		CommentID:     e.PRCommentID,
+		RunID:    record.RunID,
+		TicketID: record.TicketID,
+		PRNumber: e.PRNumber,
+		// CommentID carries the GitHub activity ID regardless of
+		// whether the event is an issue-style comment or a formal
+		// review. e.PRCommentID is zero on EventPRReviewed (the
+		// review ID lives in e.PRReviewID), so using it directly
+		// would lose the stable identifier for every review event.
+		// eventIDFor picks the right field for the event type.
+		CommentID:     eventIDFor(e),
 		CommentAuthor: commentAuthorFor(e),
 		CommentBody:   commentBodyFor(e),
 		CommentPath:   e.PRCommentPath,

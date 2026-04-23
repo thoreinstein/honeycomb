@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -391,6 +392,22 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		return nil, nil, ""
 	}
 
+	// The shipping DeferTriager creates a follow-up ticket for every
+	// handled comment, so a missing or broken `bd` binary would fail
+	// every dispatch and the same event would retry on every poller
+	// tick — a steady stream of WARN lines with no reviewer reply.
+	// Probe once at wiring time and disable the agent silently when
+	// bd isn't on PATH. Same fail-open posture as the other builder
+	// guards; operators who don't use beads simply never see the
+	// agent boot. A follow-up could degrade DEFER → REPLY here
+	// instead of disabling entirely, but that's a behavioural change
+	// to think about separately.
+	if _, err := exec.LookPath("bd"); err != nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: bd binary not found on PATH",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
 	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	ghRepo, err := github.DetectRepo(detectCtx)
@@ -400,19 +417,14 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		return nil, nil, ""
 	}
 
-	// Construct the code fixer with a placeholder runner and the
-	// default exec-based commit runner. The placeholder runner only
-	// logs the invocation — it does not actually edit files. A
-	// real implementation will be wired in a follow-up PR once the
-	// subagent assignment-article contract is in place.
-	placeholderRunner := func(ctx context.Context, args broker.CodeFixRunnerArgs) error {
-		hclog.FromContext(ctx).WarnContext(ctx,
-			"pr comments agent: code fix requested but subagent runner is a placeholder; no files edited",
-			"prompt", args.Prompt, "path", args.CommentPath, "line", args.CommentLine,
-		)
-		return nil
-	}
-	fixer, err := broker.NewSubagentCodeFixer(wtMgr, placeholderRunner, broker.DefaultCommitRunner())
+	// Construct the code fixer with a placeholder runner (see
+	// placeholderCodeFixRunner for the fail-closed rationale) and
+	// the default exec-based commit runner. Since the shipping
+	// Triager is DeferTriager, the APPLY path is never reached in
+	// production today — the runner exists to keep the invariant
+	// holding for the moment an LLM-backed Triager swaps in before
+	// the real runner lands.
+	fixer, err := broker.NewSubagentCodeFixer(wtMgr, placeholderCodeFixRunner, broker.DefaultCommitRunner())
 	if err != nil {
 		logger.InfoContext(ctx, "pr comments agent disabled: fixer construction failed",
 			hclog.KeyError, err)
@@ -469,6 +481,29 @@ var (
 	_ broker.CodeFixGitClient = (*worktree.Manager)(nil)
 	_ broker.TicketCreator    = (*beadsTicketCreator)(nil)
 )
+
+// placeholderCodeFixRunner is the production CodeFixRunner wired into
+// PRCommentsAgent until a real subagent-driven implementation lands.
+// It MUST fail closed: returning nil would report "success without
+// edits" to SubagentCodeFixer, and because the runner is paired with
+// DefaultCommitRunner any pre-existing dirty worktree state — left
+// behind by a stage retry, an earlier compound run, or a human poking
+// at the branch — would get swept into a commit and pushed under the
+// placeholder's name. That would be both surprising and incorrect.
+// The explicit error keeps APPLY safe today (the Triager ships as
+// DeferTriager so APPLY is never reached), and keeps it safe for the
+// moment an LLM-backed Triager gets swapped in before the real runner
+// lands.
+//
+// Extracted to a package-level function so a test can assert the
+// fail-closed contract without spinning up the full pipeline.
+func placeholderCodeFixRunner(ctx context.Context, args broker.CodeFixRunnerArgs) error {
+	hclog.FromContext(ctx).WarnContext(ctx,
+		"pr comments agent: code fix requested but subagent runner is a placeholder; apply is disabled",
+		"prompt", args.Prompt, "path", args.CommentPath, "line", args.CommentLine,
+	)
+	return fmt.Errorf("pr comments agent code-fix runner is a placeholder; refusing to apply changes")
+}
 
 // prAutoOpenerGuard is a compile-time assertion that *worktree.Manager
 // satisfies the narrow Push contract broker.PRAutoOpener depends on.

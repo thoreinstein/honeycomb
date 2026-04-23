@@ -877,3 +877,47 @@ func TestApplyReplyBody(t *testing.T) {
 		})
 	}
 }
+
+// TestAssembleContext_ReviewEventCarriesReviewID pins the Copilot nit
+// on TriageRequest.CommentID: before the fix, assembleContext always
+// set CommentID from e.PRCommentID, which is zero on EventPRReviewed.
+// That stripped the stable GitHub activity ID from every review event
+// before it reached the Triager, making per-review diagnostics and
+// any future verdict-by-review-ID mapping impossible. Fix reads
+// CommentID from eventIDFor(e), which picks PRCommentID on comment
+// events and PRReviewID on review events.
+func TestAssembleContext_ReviewEventCarriesReviewID(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-rev", "hc-rev")
+
+	// Capture the TriageRequest the agent assembles by letting the
+	// triager record it. REPLY is the simplest verdict to drive —
+	// no ticket creation, no code fix, just a reply so the agent
+	// reaches the full dispatch without extra fixtures.
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "noted"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- BrokerEvent{
+		Type:          EventPRReviewed,
+		TaskID:        "run-rev",
+		TicketID:      "hc-rev",
+		PRNumber:      42,
+		PRReviewID:    900,
+		PRReviewState: "COMMENTED",
+		Timestamp:     time.Now(),
+	}
+
+	waitFor(t, func() bool {
+		fx.triager.mu.Lock()
+		defer fx.triager.mu.Unlock()
+		return len(fx.triager.requests) == 1
+	})
+
+	fx.triager.mu.Lock()
+	defer fx.triager.mu.Unlock()
+	require.Len(t, fx.triager.requests, 1)
+	assert.Equal(t, int64(900), fx.triager.requests[0].CommentID,
+		"EventPRReviewed must carry PRReviewID into TriageRequest.CommentID — the pre-fix code used e.PRCommentID which is 0 on review events")
+}
