@@ -101,6 +101,62 @@ func TestSubmit_MultipleTasks(t *testing.T) {
 	assert.Len(t, b.Tasks(), 2)
 }
 
+// TestRun_AutoCleanup_EmitsRunCompleteOnFinalGate isolates the
+// WithAutoCleanup() helper: no external emit, no observer loop, just
+// the broker's auto-fan-out of EventRunComplete when the final stage's
+// gate approves. Without the helper the task would wedge in
+// StatePendingMerge (see TestRun_LifetimeExtension_PendingMerge); the
+// helper alone must drain it to StateCompleted and let Run exit.
+func TestRun_AutoCleanup_EmitsRunCompleteOnFinalGate(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	_, err := b.Submit(context.Background(), "ticket-auto")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// If WithAutoCleanup() doesn't emit EventRunComplete, Run blocks
+	// forever in StatePendingMerge and the context timeout surfaces
+	// via a ctx.Done()-driven early return.
+	err = b.Run(ctx)
+	require.NoError(t, err)
+	require.NoError(t, ctx.Err(), "Run returned via context timeout, auto-cleanup did not fire")
+	assert.Empty(t, b.Tasks(), "task should be pruned after auto-cleanup")
+}
+
+// TestRun_AutoCleanup_DoesNotFireOnNonFinalGate guards against the
+// helper being over-eager: only the final stage's gate should trigger
+// the auto-emission. An intermediate-stage approval must leave the
+// task in its normal mid-pipeline state, not short-circuit to
+// StatePendingMerge.
+func TestRun_AutoCleanup_DoesNotFireOnNonFinalGate(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup()
+
+	b.emit(BrokerEvent{
+		Type:     EventGateApproved,
+		TaskID:   "run-irrelevant",
+		TicketID: "ticket-irrelevant",
+		Stage:    protocol.StageRefine, // not the final stage
+	})
+
+	// Give any spawned goroutine a moment to (incorrectly) post to the
+	// internal channel. A correct implementation posts nothing.
+	time.Sleep(20 * time.Millisecond)
+
+	select {
+	case e := <-b.internalEvents:
+		t.Fatalf("auto-cleanup fired on a non-final gate: %+v", e)
+	default:
+		// Good — no stray EventRunComplete emitted.
+	}
+}
+
 func TestRun_LifetimeExtension_PendingMerge(t *testing.T) {
 	procMgr := process.NewManager()
 	obs := NewObserver(64)
@@ -167,32 +223,18 @@ reachedPending:
 
 func TestRun_HappyPath_AllStages(t *testing.T) {
 	procMgr := process.NewManager()
-	obs := NewObserver(64)
+	// WithAutoCleanup drives EventRunComplete itself when the final
+	// stage's gate approves — no external observer/emit loop needed.
 	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
-		}).
-		WithObserver(obs)
+		})
 
-	taskID, err := b.Submit(context.Background(), "ticket-42")
+	_, err := b.Submit(context.Background(), "ticket-42")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-
-	// Simulate post-merge cleanup completion once the pipeline finishes.
-	go func() {
-		for e := range obs.Events() {
-			if e.Type == EventGateApproved && e.Stage == protocol.StageCompound {
-				// Task reached StatePendingMerge.
-				b.Emit(BrokerEvent{
-					Type:   EventRunComplete,
-					TaskID: taskID,
-				})
-				return
-			}
-		}
-	}()
 
 	// Run returns on its own when all tasks complete.
 	err = b.Run(ctx)
@@ -221,12 +263,14 @@ func TestRun_FailedStage(t *testing.T) {
 
 func TestRun_MultipleTasks(t *testing.T) {
 	procMgr := process.NewManager()
-	obs := NewObserver(64)
+	// WithAutoCleanup fans EventRunComplete automatically for each task
+	// that completes its final gate, so both submitted tasks drain
+	// through StatePendingMerge → StateCompleted without an external
+	// observer loop.
 	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
-		}).
-		WithObserver(obs)
+		})
 
 	_, err := b.Submit(context.Background(), "ticket-1")
 	require.NoError(t, err)
@@ -235,18 +279,6 @@ func TestRun_MultipleTasks(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-
-	// Simulate post-merge cleanup for all tasks.
-	go func() {
-		for e := range obs.Events() {
-			if e.Type == EventGateApproved && e.Stage == protocol.StageCompound {
-				b.Emit(BrokerEvent{
-					Type:   EventRunComplete,
-					TaskID: e.TaskID,
-				})
-			}
-		}
-	}()
 
 	err = b.Run(ctx)
 	assert.NoError(t, err)

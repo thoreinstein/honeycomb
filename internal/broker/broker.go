@@ -602,19 +602,39 @@ func (b *Broker) WithAutoCleanup() *Broker {
 	return b
 }
 
-// emit sends an event to all registered observers. Non-blocking — if an
-// observer's channel is full, the event is dropped.
+// emit sends an event to all registered observers. Observer fan-out is
+// non-blocking — slow observers miss events by design (see Observer).
+//
+// EventRunComplete additionally routes into the broker's internal
+// event loop so the Run select can advance a task from
+// StatePendingMerge to StateCompleted. That path uses a blocking send
+// on purpose: losing the completion signal would wedge a run in
+// pending_merge forever, which is exactly the failure mode a
+// non-blocking drop reintroduces under load. Gating on EventRunComplete
+// means only one rare event type can ever occupy the internal channel,
+// so the send cannot be crowded out by ordinary stage/gate traffic.
+//
+// Blocking here is safe because every call site that emits
+// EventRunComplete runs on a goroutine that does NOT hold b.mu:
+//   - the auto-cleanup fan-out below spawns a fresh goroutine;
+//   - external callers (MergeCleanupAgent, PR poller) invoke b.Emit
+//     from their own goroutines outside the broker's event loop.
+//
+// The Run loop drains b.internalEvents as a first-class select case,
+// so a blocked sender is unblocked as soon as Run releases b.mu from
+// whatever handler it's currently executing.
 func (b *Broker) emit(e BrokerEvent) {
-	if b.internalEvents != nil {
-		select {
-		case b.internalEvents <- e:
-		default:
-		}
+	if e.Type == EventRunComplete && b.internalEvents != nil {
+		b.internalEvents <- e
 	}
 
 	// Auto-cleanup for tests: when enabled, automatically signal
 	// EventRunComplete when the final stage is approved so the task
 	// can transition to StateCompleted and be pruned from memory.
+	// Spawned in a goroutine because this code path may be reached
+	// while b.mu is held (via handleProcessExit) and the EventRunComplete
+	// send above is blocking; a direct call would deadlock against the
+	// Run loop that needs b.mu to drain the internal channel.
 	if b.autoCleanup && e.Type == EventGateApproved {
 		isFinal := len(b.stages) > 0 && e.Stage == b.stages[len(b.stages)-1]
 		if isFinal {
