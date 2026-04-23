@@ -167,6 +167,8 @@ type Broker struct {
 	prPollRateLimitLogEvery int                                  // log rate-limit headroom every N successful ticks; 0 disables
 	prPollTickCount         int                                  // number of ticks fired since broker start (for log cadence)
 	prPollRand              *rand.Rand                           // deterministic-in-test source for jitter; lazy-initialised
+	internalEvents          chan BrokerEvent                     // internal loop signal for EventRunComplete
+	autoCleanup             bool                                 // if true, auto-emit EventRunComplete on final stage approval (for tests)
 }
 
 // PRRateLimitProbe surfaces the broker-visible portion of GitHub's
@@ -259,6 +261,7 @@ func NewBroker(procMgr *process.Manager, stages []protocol.Stage) *Broker {
 		stageVerbose:   func(protocol.Stage) bool { return false },
 		stageStartedAt: make(map[string]time.Time),
 		stageInputIDs:  make(map[string]map[protocol.Stage]string),
+		internalEvents: make(chan BrokerEvent, 128),
 	}
 }
 
@@ -589,9 +592,41 @@ func (b *Broker) WithObserver(o *Observer) *Broker {
 	return b
 }
 
+// WithAutoCleanup enables automated post-merge cleanup signaling.
+// When enabled, the broker automatically emits EventRunComplete
+// upon final stage approval, causing the task to transition to
+// StateCompleted and be pruned from memory. Intended for use in
+// tests where a real MergeCleanupAgent is not present.
+func (b *Broker) WithAutoCleanup() *Broker {
+	b.autoCleanup = true
+	return b
+}
+
 // emit sends an event to all registered observers. Non-blocking — if an
 // observer's channel is full, the event is dropped.
 func (b *Broker) emit(e BrokerEvent) {
+	if b.internalEvents != nil {
+		select {
+		case b.internalEvents <- e:
+		default:
+		}
+	}
+
+	// Auto-cleanup for tests: when enabled, automatically signal
+	// EventRunComplete when the final stage is approved so the task
+	// can transition to StateCompleted and be pruned from memory.
+	if b.autoCleanup && e.Type == EventGateApproved {
+		isFinal := len(b.stages) > 0 && e.Stage == b.stages[len(b.stages)-1]
+		if isFinal {
+			go b.Emit(BrokerEvent{
+				Type:      EventRunComplete,
+				TaskID:    e.TaskID,
+				TicketID:  e.TicketID,
+				Timestamp: time.Now(),
+			})
+		}
+	}
+
 	for _, o := range b.observers {
 		select {
 		case o.ch <- e:
@@ -782,6 +817,8 @@ func (b *Broker) Run(ctx context.Context) error {
 		select {
 		case event := <-b.procMgr.Events():
 			b.handleProcessExit(ctx, event)
+		case e := <-b.internalEvents:
+			b.handleInternalEvent(ctx, e)
 		case <-b.submitCh:
 			b.dispatchQueued(ctx)
 		case <-reaperTick:
@@ -1850,6 +1887,36 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 	for id := range b.tasks {
 		b.pruneTask(ctx, id)
 	}
+}
+
+// handleInternalEvent processes internal broker events, specifically
+// EventRunComplete from the post-merge cleanup agent. When cleanup
+// is finished for a run awaiting merge (StatePendingMerge), the
+// task is finally promoted to StateCompleted and pruned.
+func (b *Broker) handleInternalEvent(ctx context.Context, e BrokerEvent) {
+	if e.Type != EventRunComplete {
+		return
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	t, ok := b.tasks[e.TaskID]
+	if !ok {
+		return
+	}
+
+	if t.State != task.StatePendingMerge {
+		return
+	}
+
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
+	if err := t.Transition(task.EventCleanupComplete); err != nil {
+		logger.ErrorContext(ctx, "failed to transition task to completed after cleanup", hclog.KeyError, err)
+		return
+	}
+
+	b.pruneTask(ctx, t.ID)
 }
 
 // handleProcessExit processes a single exit event from the process manager.

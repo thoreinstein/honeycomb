@@ -267,7 +267,7 @@ func fromPollerState(p github.PRPersistedState) PRState {
 // or scheduled for removal.
 func isTerminalState(s task.State) bool {
 	switch s {
-	case task.StateCompleted, task.StateFailed, task.StateCancelled:
+	case task.StateCompleted, task.StateFailed, task.StateCancelled, task.StatePendingMerge:
 		return true
 	default:
 		return false
