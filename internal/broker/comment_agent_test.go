@@ -1,0 +1,661 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/theappiary/honeycomb/internal/broker/task"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+// fakeTriager returns canned verdicts keyed by comment ID, falling
+// back to a default verdict when the id is unknown. Invocations are
+// captured for assertion.
+type fakeTriager struct {
+	mu         sync.Mutex
+	verdicts   map[int64]TriageVerdict
+	defaultV   TriageVerdict
+	err        error
+	requests   []TriageRequest
+	triageHook func(req TriageRequest) (TriageVerdict, error)
+}
+
+func (f *fakeTriager) Triage(_ context.Context, req TriageRequest) (TriageVerdict, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
+	if f.triageHook != nil {
+		return f.triageHook(req)
+	}
+	if f.err != nil {
+		return TriageVerdict{}, f.err
+	}
+	if v, ok := f.verdicts[req.CommentID]; ok {
+		return v, nil
+	}
+	return f.defaultV, nil
+}
+
+// fakeReplier records AddReply invocations.
+type fakeReplier struct {
+	mu    sync.Mutex
+	calls []fakeReplyCall
+	err   error
+}
+
+type fakeReplyCall struct {
+	Number      int
+	InReplyToID int64
+	Body        string
+}
+
+func (f *fakeReplier) AddReply(_ context.Context, number int, inReplyToID int64, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeReplyCall{Number: number, InReplyToID: inReplyToID, Body: body})
+	return f.err
+}
+
+// fakeTicketCreator records Create invocations and returns a
+// fabricated ID.
+type fakeTicketCreator struct {
+	mu       sync.Mutex
+	calls    []TicketCreateRequest
+	err      error
+	returnID string
+}
+
+func (f *fakeTicketCreator) Create(_ context.Context, req TicketCreateRequest) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, req)
+	if f.err != nil {
+		return "", f.err
+	}
+	id := f.returnID
+	if id == "" {
+		id = "bd-new-1"
+	}
+	return id, nil
+}
+
+// fakeFixer records Fix invocations.
+type fakeFixer struct {
+	mu     sync.Mutex
+	calls  []CodeFixRequest
+	result CodeFixResult
+	err    error
+}
+
+func (f *fakeFixer) Fix(_ context.Context, req CodeFixRequest) (CodeFixResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, req)
+	return f.result, f.err
+}
+
+// commentAgentRunStore extends fakeRunStore with a RunRecord map
+// keyed by runID so Get/Upsert round-trip PRState, which the loop
+// guard depends on.
+type commentAgentRunStore struct {
+	fakeRunStore
+	mu      sync.Mutex
+	records map[string]RunRecord
+}
+
+func newCommentAgentRunStore() *commentAgentRunStore {
+	return &commentAgentRunStore{
+		fakeRunStore: fakeRunStore{history: make(map[string][]StageRecord)},
+		records:      make(map[string]RunRecord),
+	}
+}
+
+func (s *commentAgentRunStore) Get(_ context.Context, runID string) (RunRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.records[runID]
+	if !ok {
+		return RunRecord{}, ErrRunNotFound
+	}
+	return r, nil
+}
+
+func (s *commentAgentRunStore) Upsert(_ context.Context, record RunRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records[record.RunID] = record
+	return nil
+}
+
+// setupCommentAgent wires up the agent + fakes; the returned
+// channels/fakes are what tests assert on.
+type commentAgentFixture struct {
+	agent    *PRCommentsAgent
+	observer *Observer
+	store    *commentAgentRunStore
+	fetcher  *fakeFetcher
+	triager  *fakeTriager
+	replier  *fakeReplier
+	tickets  *fakeTicketCreator
+	fixer    *fakeFixer
+}
+
+func setupCommentAgent(t *testing.T, opts ...PRCommentsAgentOption) *commentAgentFixture {
+	t.Helper()
+	observer := NewObserver(16)
+	store := newCommentAgentRunStore()
+	fetcher := &fakeFetcher{articles: make(map[string]protocol.Article)}
+	triager := &fakeTriager{verdicts: make(map[int64]TriageVerdict)}
+	replier := &fakeReplier{}
+	tickets := &fakeTicketCreator{}
+	fixer := &fakeFixer{}
+
+	agent, err := NewPRCommentsAgent(observer, store, fetcher, triager, replier, tickets, fixer, "honeycomb", opts...)
+	require.NoError(t, err)
+	return &commentAgentFixture{
+		agent:    agent,
+		observer: observer,
+		store:    store,
+		fetcher:  fetcher,
+		triager:  triager,
+		replier:  replier,
+		tickets:  tickets,
+		fixer:    fixer,
+	}
+}
+
+func (f *commentAgentFixture) seedRun(runID, ticketID string) {
+	f.store.records[runID] = RunRecord{
+		RunID:    runID,
+		TicketID: ticketID,
+		State:    task.StateRunning,
+		Stage:    protocol.StageImplement,
+	}
+}
+
+func cmtEvent(runID string, commentID int64) BrokerEvent {
+	return BrokerEvent{
+		Type:        EventPRCommented,
+		TaskID:      runID,
+		TicketID:    "hc-1",
+		Stage:       protocol.StageImplement,
+		State:       task.StateRunning,
+		PRNumber:    42,
+		PRCommentID: commentID,
+		Timestamp:   time.Now(),
+	}
+}
+
+func newInlineCmtEvent(runID string, commentID, inReplyTo int64, path string, line int) BrokerEvent {
+	e := cmtEvent(runID, commentID)
+	e.PRCommentInReplyTo = inReplyTo
+	e.PRCommentPath = path
+	e.PRCommentLine = line
+	return e
+}
+
+func runCommentAgent(t *testing.T, agent *PRCommentsAgent) context.CancelFunc {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan struct{})
+	go func() {
+		_ = agent.Run(ctx)
+		close(done)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// waitFor polls cond() until it returns true or the timeout fires.
+// Keeps tests from racing the agent goroutine.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition never met")
+}
+
+func TestNewPRCommentsAgent_Validation(t *testing.T) {
+	validArgs := func() (*Observer, RunStore, NNTPFetcher, Triager, PRCommentReplier, TicketCreator, CodeFixer, string) {
+		return NewObserver(1),
+			newCommentAgentRunStore(),
+			&fakeFetcher{},
+			&fakeTriager{},
+			&fakeReplier{},
+			&fakeTicketCreator{},
+			&fakeFixer{},
+			"honeycomb"
+	}
+
+	t.Run("nil observer", func(t *testing.T) {
+		_, s, f, tr, r, tk, fx, repo := validArgs()
+		_, err := NewPRCommentsAgent(nil, s, f, tr, r, tk, fx, repo)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "observer")
+	})
+	t.Run("nil store", func(t *testing.T) {
+		o, _, f, tr, r, tk, fx, repo := validArgs()
+		_, err := NewPRCommentsAgent(o, nil, f, tr, r, tk, fx, repo)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "store")
+	})
+	t.Run("nil triager", func(t *testing.T) {
+		o, s, f, _, r, tk, fx, repo := validArgs()
+		_, err := NewPRCommentsAgent(o, s, f, nil, r, tk, fx, repo)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "triager")
+	})
+	t.Run("nil replier", func(t *testing.T) {
+		o, s, f, tr, _, tk, fx, repo := validArgs()
+		_, err := NewPRCommentsAgent(o, s, f, tr, nil, tk, fx, repo)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "replier")
+	})
+	t.Run("empty repo", func(t *testing.T) {
+		o, s, f, tr, r, tk, fx, _ := validArgs()
+		_, err := NewPRCommentsAgent(o, s, f, tr, r, tk, fx, "  ")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "repo")
+	})
+}
+
+func TestPRCommentsAgent_FiltersIrrelevantEvents(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-filter", "hc-1")
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// Wrong type.
+	fx.observer.ch <- BrokerEvent{Type: EventPROpened, TaskID: "run-filter"}
+	// Empty TaskID.
+	fx.observer.ch <- BrokerEvent{Type: EventPRCommented, TaskID: "", PRCommentID: 7}
+	// Zero comment ID.
+	fx.observer.ch <- BrokerEvent{Type: EventPRCommented, TaskID: "run-filter", PRCommentID: 0}
+	// Dismissed review.
+	fx.observer.ch <- BrokerEvent{
+		Type: EventPRReviewed, TaskID: "run-filter",
+		PRReviewID: 99, PRReviewState: "DISMISSED",
+	}
+
+	time.Sleep(150 * time.Millisecond)
+
+	fx.triager.mu.Lock()
+	defer fx.triager.mu.Unlock()
+	assert.Empty(t, fx.triager.requests, "filtered events must never reach the triager")
+}
+
+func TestPRCommentsAgent_ReplyAction(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-reply", "hc-42")
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		Reason:    "explanation needed",
+		ReplyBody: "The abstraction lives in X because Y.",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-reply", 101)
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	fx.replier.mu.Lock()
+	defer fx.replier.mu.Unlock()
+	require.Len(t, fx.replier.calls, 1)
+	assert.Equal(t, 42, fx.replier.calls[0].Number)
+	assert.Equal(t, int64(101), fx.replier.calls[0].InReplyToID)
+	assert.Contains(t, fx.replier.calls[0].Body, "abstraction lives in X")
+
+	fx.fixer.mu.Lock()
+	assert.Empty(t, fx.fixer.calls, "REPLY must not invoke the fixer")
+	fx.fixer.mu.Unlock()
+
+	fx.tickets.mu.Lock()
+	assert.Empty(t, fx.tickets.calls, "REPLY must not open a ticket")
+	fx.tickets.mu.Unlock()
+}
+
+func TestPRCommentsAgent_ApplyAction(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-apply", "hc-apply")
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageApply,
+		Reason:    "fix this typo",
+		FixPrompt: "Rename ConfigurAtion to Configuration in foo.go",
+	}
+	fx.fixer.result = CodeFixResult{CommitSHA: "abcdef1234567890"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-apply", 202, 0, "foo.go", 10)
+
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+
+	fx.fixer.mu.Lock()
+	require.Len(t, fx.fixer.calls, 1)
+	call := fx.fixer.calls[0]
+	fx.fixer.mu.Unlock()
+	assert.Equal(t, "run-apply", call.RunID)
+	assert.Equal(t, "honeycomb/run-apply", call.Branch)
+	assert.Equal(t, "foo.go", call.CommentPath)
+	assert.Equal(t, 10, call.CommentLine)
+	assert.Contains(t, call.Prompt, "Rename Configur")
+
+	// Confirmation reply fires after the fix.
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+	fx.replier.mu.Lock()
+	defer fx.replier.mu.Unlock()
+	assert.Contains(t, fx.replier.calls[0].Body, "abcdef1",
+		"confirmation reply must reference the commit SHA")
+}
+
+func TestPRCommentsAgent_DeferAction(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-defer", "hc-defer")
+	fx.triager.defaultV = TriageVerdict{
+		Action:      TriageDefer,
+		Reason:      "out of scope for this PR",
+		DeferTitle:  "Consider adopting feature Y in a follow-up",
+		DeferLabels: []string{"enhancement", "followup"},
+		ReplyBody:   "Good idea, but out of scope.",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-defer", 303)
+
+	waitFor(t, func() bool {
+		fx.tickets.mu.Lock()
+		defer fx.tickets.mu.Unlock()
+		return len(fx.tickets.calls) == 1
+	})
+	fx.tickets.mu.Lock()
+	require.Len(t, fx.tickets.calls, 1)
+	tc := fx.tickets.calls[0]
+	fx.tickets.mu.Unlock()
+	assert.Equal(t, "Consider adopting feature Y in a follow-up", tc.Title)
+	assert.Equal(t, "hc-defer", tc.ParentID)
+	assert.Contains(t, tc.Labels, "enhancement")
+	assert.Contains(t, tc.Body, "Discovered via PR #42")
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+	fx.replier.mu.Lock()
+	defer fx.replier.mu.Unlock()
+	assert.Contains(t, fx.replier.calls[0].Body, "bd-new-1",
+		"reply must mention the created ticket id")
+}
+
+func TestPRCommentsAgent_LoopGuardSkipsBeyondCeiling(t *testing.T) {
+	fx := setupCommentAgent(t, WithPRCommentsMaxIterations(1))
+	fx.seedRun("run-loop", "hc-loop")
+	// Pre-populate the iteration counter as if we've already replied
+	// once to thread root 500.
+	fx.store.records["run-loop"] = RunRecord{
+		RunID:    "run-loop",
+		TicketID: "hc-loop",
+		State:    task.StateRunning,
+		Stage:    protocol.StageImplement,
+		PRState: PRState{
+			CommentIterations: map[string]int{
+				strconv.FormatInt(500, 10): 1,
+			},
+		},
+	}
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "hello"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// Incoming comment on the SAME thread root — should be skipped.
+	fx.observer.ch <- newInlineCmtEvent("run-loop", 501, 500, "x.go", 1)
+	time.Sleep(150 * time.Millisecond)
+
+	fx.triager.mu.Lock()
+	assert.Empty(t, fx.triager.requests, "triager must not fire for a thread past the ceiling")
+	fx.triager.mu.Unlock()
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls)
+	fx.replier.mu.Unlock()
+}
+
+func TestPRCommentsAgent_LoopGuardBumpsCounter(t *testing.T) {
+	fx := setupCommentAgent(t, WithPRCommentsMaxIterations(2))
+	fx.seedRun("run-bump", "hc-bump")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ack"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-bump", 600)
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+	// After one handled event, CommentIterations[600]=1.
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		rec := fx.store.records["run-bump"]
+		return rec.PRState.CommentIterations["600"] == 1
+	})
+}
+
+func TestPRCommentsAgent_DedupSkipsRepeatedEventID(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-dedup", "hc-dedup")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ok"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-dedup", 700)
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	// Same (runID, commentID) again should not re-invoke.
+	fx.observer.ch <- cmtEvent("run-dedup", 700)
+	time.Sleep(150 * time.Millisecond)
+	fx.replier.mu.Lock()
+	defer fx.replier.mu.Unlock()
+	assert.Len(t, fx.replier.calls, 1)
+}
+
+func TestPRCommentsAgent_TriagerErrorSkipsDispatch(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-terr", "hc-terr")
+	fx.triager.err = errors.New("llm down")
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-terr", 800)
+	time.Sleep(150 * time.Millisecond)
+
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls, "triager errors must not produce a reply")
+	fx.replier.mu.Unlock()
+
+	// The comment MUST NOT be marked processed so the poller can
+	// retry on the next tick.
+	fx.agent.mu.Lock()
+	defer fx.agent.mu.Unlock()
+	assert.Empty(t, fx.agent.processed, "failed events must remain undeduped so retry works")
+}
+
+func TestPRCommentsAgent_AssemblesArticles(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-ctx", "hc-ctx")
+
+	const implMsg = "<impl@honeycomb.local>"
+	const analyzeMsg = "<analyze@honeycomb.local>"
+	fx.fetcher.articles[implMsg] = protocol.Article{
+		MessageID: implMsg, Stage: protocol.StageImplement, Body: "impl body",
+	}
+	fx.fetcher.articles[analyzeMsg] = protocol.Article{
+		MessageID: analyzeMsg, Stage: protocol.StageAnalyze, Body: "analyze body",
+	}
+	fx.store.history["run-ctx"] = []StageRecord{
+		{RunID: "run-ctx", Stage: protocol.StageImplement, ExitCode: 0, ResultMessageID: implMsg},
+		{RunID: "run-ctx", Stage: protocol.StageAnalyze, ExitCode: 0, ResultMessageID: analyzeMsg},
+	}
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ok"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-ctx", 900)
+	waitFor(t, func() bool {
+		fx.triager.mu.Lock()
+		defer fx.triager.mu.Unlock()
+		return len(fx.triager.requests) == 1
+	})
+
+	fx.triager.mu.Lock()
+	defer fx.triager.mu.Unlock()
+	require.Len(t, fx.triager.requests, 1)
+	req := fx.triager.requests[0]
+	assert.Equal(t, "run-ctx", req.RunID)
+	assert.Equal(t, "honeycomb/run-ctx", req.Branch)
+	// Two stages seeded, two articles present.
+	assert.Len(t, req.Articles, 2)
+	bodies := make([]string, 0, len(req.Articles))
+	for _, a := range req.Articles {
+		bodies = append(bodies, a.Body)
+	}
+	assert.ElementsMatch(t, []string{"impl body", "analyze body"}, bodies)
+}
+
+func TestThreadRootFor(t *testing.T) {
+	cases := []struct {
+		name string
+		e    BrokerEvent
+		want int64
+	}{
+		{"comment without reply", BrokerEvent{Type: EventPRCommented, PRCommentID: 10}, 10},
+		{"comment with reply", BrokerEvent{Type: EventPRCommented, PRCommentID: 11, PRCommentInReplyTo: 10}, 10},
+		{"review always its own id", BrokerEvent{Type: EventPRReviewed, PRReviewID: 99}, 99},
+		{"other event type returns 0", BrokerEvent{Type: EventPROpened}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, threadRootFor(tc.e))
+		})
+	}
+}
+
+// sanity check: running context can be cancelled cleanly.
+func TestPRCommentsAgent_CancelCleanly(t *testing.T) {
+	fx := setupCommentAgent(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- fx.agent.Run(ctx) }()
+	cancel()
+	select {
+	case err := <-done:
+		assert.True(t, errors.Is(err, context.Canceled), "unexpected error: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+// ensure unknown action surfaces as a dispatch error without firing
+// any side-effect handler — guards against silent no-ops if the
+// Triager returns a typo.
+func TestPRCommentsAgent_UnknownActionNoSideEffects(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-unk", "hc-unk")
+	fx.triager.defaultV = TriageVerdict{Action: TriageAction("BOGUS"), ReplyBody: "x"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-unk", 1000)
+	time.Sleep(150 * time.Millisecond)
+
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls)
+	fx.replier.mu.Unlock()
+	fx.tickets.mu.Lock()
+	assert.Empty(t, fx.tickets.calls)
+	fx.tickets.mu.Unlock()
+	fx.fixer.mu.Lock()
+	assert.Empty(t, fx.fixer.calls)
+	fx.fixer.mu.Unlock()
+}
+
+func TestApplyReplyBody(t *testing.T) {
+	cases := []struct {
+		name   string
+		v      TriageVerdict
+		result CodeFixResult
+		want   string
+	}{
+		{
+			name:   "fixer override wins",
+			v:      TriageVerdict{ReplyBody: "verdict body"},
+			result: CodeFixResult{ReplyBody: "fixer says hi"},
+			want:   "fixer says hi",
+		},
+		{
+			name:   "verdict body wins over default",
+			v:      TriageVerdict{ReplyBody: "verdict body"},
+			result: CodeFixResult{CommitSHA: "abcdef0"},
+			want:   "verdict body",
+		},
+		{
+			name:   "no-change returns dedicated phrasing",
+			v:      TriageVerdict{},
+			result: CodeFixResult{NoChange: true},
+			want:   "Reviewed; no changes needed — the request is already satisfied on this branch.",
+		},
+		{
+			name:   "commit sha shortened",
+			v:      TriageVerdict{},
+			result: CodeFixResult{CommitSHA: "abcdef1234567890"},
+			want:   fmt.Sprintf("Applied in %s.", "abcdef1"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, applyReplyBody(tc.v, tc.result))
+		})
+	}
+}
