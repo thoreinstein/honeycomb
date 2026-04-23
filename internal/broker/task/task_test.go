@@ -91,6 +91,10 @@ func TestTransition_GateApproved_FinalStage_Completes(t *testing.T) {
 	err := task.Transition(EventGateApproved)
 	require.NoError(t, err)
 
+	assert.Equal(t, StatePendingMerge, task.State)
+
+	// Transition to completed via cleanup completion
+	require.NoError(t, task.Transition(EventCleanupComplete))
 	assert.Equal(t, StateCompleted, task.State)
 }
 
@@ -274,7 +278,7 @@ func TestTransition_MultiGate_FinalStageCompletes(t *testing.T) {
 	assert.Equal(t, StateGated, tk.State, "first of two gates on final stage, still gated")
 
 	require.NoError(t, tk.Transition(EventGateApproved, WithTotalGates(2)))
-	assert.Equal(t, StateCompleted, tk.State, "final gate on final stage completes the task")
+	assert.Equal(t, StatePendingMerge, tk.State, "final gate on final stage moves task to pending_merge")
 }
 
 // TestTransition_MultiGate_RoutingResetsIndex verifies that a routing
@@ -301,6 +305,8 @@ func TestTransition_InvalidFromCompleted(t *testing.T) {
 	require.NoError(t, task.Transition(EventStageStarted))
 	require.NoError(t, task.Transition(EventStageComplete))
 	require.NoError(t, task.Transition(EventGateApproved))
+	assert.Equal(t, StatePendingMerge, task.State)
+	require.NoError(t, task.Transition(EventCleanupComplete))
 	assert.Equal(t, StateCompleted, task.State)
 
 	err := task.Transition(EventStageStarted)
@@ -339,8 +345,10 @@ func TestTransition_HappyPath_FullPipeline(t *testing.T) {
 		require.NoError(t, task.Transition(EventGateApproved))
 	}
 
+	assert.Equal(t, StatePendingMerge, task.State)
+	require.NoError(t, task.Transition(EventCleanupComplete))
 	assert.Equal(t, StateCompleted, task.State)
-	assert.Len(t, task.History, 15) // 3 transitions x 5 stages
+	assert.Len(t, task.History, 16) // 3 transitions x 5 stages + 1 cleanup completion
 }
 
 func TestTransition_Cancel(t *testing.T) {

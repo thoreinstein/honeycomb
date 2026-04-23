@@ -122,10 +122,10 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 		next = StateGated
 	}
 
-	// Special case: gate_approved on final stage -> COMPLETED. Only applies
+	// Special case: gate_approved on final stage -> PENDING_MERGE. Only applies
 	// when all gates in the sequence have approved (or there's only one).
 	if event == EventGateApproved && !multiGatePending && t.isFinalStage() {
-		next = StateCompleted
+		next = StatePendingMerge
 	}
 
 	// Validate preconditions before mutating state.
@@ -152,7 +152,7 @@ func (t *Task) Transition(event Event, opts ...TransitionOption) error {
 	case event == EventGateApproved && next == StateQueued:
 		t.advanceStage()
 		t.GateIndex = 0
-	case event == EventGateApproved && next == StateCompleted:
+	case event == EventGateApproved && next == StatePendingMerge:
 		t.GateIndex = 0
 	case t.State == StateRouting && next == StateQueued:
 		t.RetryCount++
