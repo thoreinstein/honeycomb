@@ -181,7 +181,7 @@ func stripJSONFence(s string) string {
 }
 
 // GenkitTriager is an LLM-backed Triager that classifies PR comments
-// using Firebase Genkit. It loads a prompt template (prefering an
+// using Firebase Genkit. It loads a prompt template (preferring an
 // on-disk override at `.honeycomb/prompts/pr-comment.md` when present,
 // falling back to the embedded default), renders it with request
 // context, invokes the configured model with a timeout, and parses
@@ -190,10 +190,13 @@ func stripJSONFence(s string) string {
 // The Triager is fail-conservative: any error encountered along the
 // way — prompt load, template render, LLM generate, JSON parse —
 // causes a delegation to Fallback (defaulting to a DeferTriager) so a
-// comment is never silently dropped. Callers who want the raw error
-// can set Fallback to nil on a clone, but the pipeline builder always
-// wires a non-nil fallback so an operator losing an API key mid-run
-// does not lose the PR Comments Agent along with it.
+// comment is never silently dropped. A nil Fallback is treated the
+// same as an unset one and resolves to DeferTriager via the fallback()
+// helper — there is no opt-out path for the error. The pipeline
+// builder therefore wires a fallback so an operator losing an API key
+// mid-run does not lose the PR Comments Agent along with it; tests
+// that need to inspect the raw error should call the unexported
+// triage() directly rather than Triage.
 type GenkitTriager struct {
 	// Genkit is the initialised Genkit instance. Must be non-nil.
 	Genkit *genkit.Genkit
@@ -264,14 +267,20 @@ func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVe
 	if err == nil {
 		return verdict, nil
 	}
+	// Resolve the fallback before logging so the WARN line carries
+	// the concrete type. Callers that override Fallback (tests use
+	// recordingFallback; production may wire something custom in
+	// future) otherwise read a misleading "falling back to
+	// DeferTriager" message that doesn't match the actual delegate.
+	fb := t.fallback()
 	hclog.FromContext(ctx).WarnContext(ctx,
-		"pr comments: genkit triage failed, falling back to DeferTriager",
+		"pr comments: genkit triage failed, falling back to configured triager",
 		hclog.KeyError, err,
 		hclog.KeyRunID, req.RunID,
 		hclog.KeyTicketID, req.TicketID,
 		"pr_number", req.PRNumber,
+		"fallback_triager", fmt.Sprintf("%T", fb),
 	)
-	fb := t.fallback()
 	return fb.Triage(ctx, req)
 }
 
