@@ -323,11 +323,22 @@ func recordApplied(ctx context.Context, db *sql.DB, version int, name string) er
 // partial state, either via native `IF NOT EXISTS` or via
 // applyMigration's narrow tolerance for duplicate-artifact errors.
 //
-// Every new migration must extend this function to recognize the
-// *complete* set of its artifacts. Missing any one of them (e.g.
-// checking only a marker column and not the sibling tables it
-// introduced) will cause partially-applied crashes to be misrecorded
-// as fully-applied, leaving orphaned schema forever.
+// Every new migration that introduces schema artifacts must extend
+// this function to recognize the *complete* set of its artifacts.
+// Missing any one of them (e.g. checking only a marker column and
+// not the sibling tables it introduced) will cause partially-applied
+// crashes to be misrecorded as fully-applied, leaving orphaned
+// schema forever.
+//
+// Data-only migrations (no new DDL artifact) deliberately do NOT
+// extend the ladder. 0006 is an example: it only backfills the
+// merge_cleanup_state column introduced by 0005 and leaves no
+// observable schema marker. The detector correctly caps at 5 for
+// both pre-0006 and post-0006 deployments — schema_migrations is
+// the sole record of whether the UPDATE ran. The migration is
+// idempotent (the WHERE clause requires NULL, so a replay against
+// already-backfilled rows matches zero rows), which keeps the
+// normal apply loop safe for interrupted-upgrade replay.
 func detectBootstrapVersion(ctx context.Context, db *sql.DB) (int, error) {
 	hasTable, err := tableExists(ctx, db, "pipeline_runs")
 	if err != nil {
