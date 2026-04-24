@@ -80,6 +80,17 @@ func controlConnFromClient(c *nntp.Client) ControlConn {
 // are skipped. That is the correct behaviour: a stale RUN_REQUEST
 // whose requester has long since given up is not a request the daemon
 // should silently resurrect. The client re-issues on retry.
+//
+// Submit failure semantics: when Broker.Submit returns an error, the
+// poller intentionally does NOT advance the high-water mark past the
+// failed article. The walk for the current tick stops at the failure
+// and the next tick re-fetches the same article and retries Submit.
+// This preserves at-least-once delivery across transient Dolt / NNTP /
+// poster errors. A persistently failing article will block all
+// requests posted after it; that's tolerable because the operator can
+// see the failure in the WARN log and intervene, whereas a silently
+// dropped RUN_REQUEST is invisible until somebody notices the work
+// never started.
 type ControlPoller struct {
 	submitter ControlSubmitter
 	dialer    ControlDialer
@@ -90,6 +101,7 @@ type ControlPoller struct {
 	mu        sync.Mutex
 	highWater int             // last article number processed
 	seen      map[string]bool // Message-IDs already submitted this process lifetime
+	seeded    bool            // true once SeedHighWater has run (success or failure); guards Run from re-seeding when the daemon seeded externally
 }
 
 // ControlPollerOption configures a ControlPoller.
@@ -145,6 +157,13 @@ func NewNNTPControlDialer(addr string) ControlDialer {
 // returns ctx.Err() on normal shutdown; transient tick failures log at
 // WARN and keep polling. Run is single-use per poller instance — the
 // high-water bookkeeping assumes one sequential caller.
+//
+// Run will seed the high-water mark on first call unless SeedHighWater
+// has already been invoked externally. The daemon (cmdUp) calls
+// SeedHighWater synchronously BEFORE marking the daemon ready so the
+// boot window between lock acquisition and "first tick" cannot lose a
+// just-posted RUN_REQUEST; in that wiring Run finds p.seeded == true
+// and skips the redundant seed.
 func (p *ControlPoller) Run(ctx context.Context) error {
 	logger := hclog.FromContext(ctx).With("component", "control-poller", "group", p.group)
 	logger.InfoContext(ctx, "control poller starting", "interval", p.effectiveInterval())
@@ -152,10 +171,18 @@ func (p *ControlPoller) Run(ctx context.Context) error {
 
 	// Seed the high-water on startup so the very first tick doesn't
 	// re-process every article already in the group. A dial failure
-	// here is non-fatal — the tick loop retries.
-	if err := p.seedHighWater(ctx); err != nil {
-		logger.WarnContext(ctx, "control poller: initial seed failed; will retry on first tick",
-			hclog.KeyError, err)
+	// here is non-fatal — the tick loop retries. Skipped when the
+	// caller already invoked SeedHighWater (the daemon does this so
+	// the lock-and-ready ordering can keep clients from posting before
+	// the seed completes).
+	p.mu.Lock()
+	alreadySeeded := p.seeded
+	p.mu.Unlock()
+	if !alreadySeeded {
+		if err := p.SeedHighWater(ctx); err != nil {
+			logger.WarnContext(ctx, "control poller: initial seed failed; will retry on first tick",
+				hclog.KeyError, err)
+		}
 	}
 
 	ticker := time.NewTicker(p.effectiveInterval())
@@ -189,12 +216,31 @@ func (p *ControlPoller) effectiveInterval() time.Duration {
 	return d
 }
 
-// seedHighWater selects the group once and records its current `last`
+// SeedHighWater selects the group once and records its current `last`
 // as the starting high-water mark. Articles posted before daemon
 // startup are intentionally skipped — see the type doc-comment.
-func (p *ControlPoller) seedHighWater(ctx context.Context) error {
+//
+// Called either by Run (the default — seed on first tick) or by the
+// daemon (cmdUp) before marking the daemon ready. The latter wiring
+// closes the boot-window race: a client cannot read "daemon ready"
+// and then post an article that the seed walks past, because the
+// "ready" signal is gated on this method completing.
+//
+// Seed is idempotent — calling it twice clamps the high-water mark to
+// the latest server-reported value but never moves it backwards (a
+// concurrent successful Submit may have already advanced it past
+// last). The seeded flag stays true once set so Run will not re-seed
+// even if a follow-up SeedHighWater fails; the tick loop's natural
+// drift handling covers transient NNTP issues.
+func (p *ControlPoller) SeedHighWater(ctx context.Context) error {
 	conn, err := p.dialer(ctx)
 	if err != nil {
+		// Mark as seed-attempted even on failure so Run does not
+		// double-seed when the daemon called SeedHighWater externally.
+		// Run's tick loop is the recovery path.
+		p.mu.Lock()
+		p.seeded = true
+		p.mu.Unlock()
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close() //nolint:errcheck
@@ -208,10 +254,16 @@ func (p *ControlPoller) seedHighWater(ctx context.Context) error {
 		// The group may not exist yet — the daemon provisions it at
 		// startup, but that happens in parallel. Treat as "nothing to
 		// seed" and let the next tick retry.
+		p.mu.Lock()
+		p.seeded = true
+		p.mu.Unlock()
 		return fmt.Errorf("group: %w", err)
 	}
 	p.mu.Lock()
-	p.highWater = last
+	// Don't move high-water backwards — a concurrent tick may have
+	// already advanced it.
+	p.highWater = max(p.highWater, last)
+	p.seeded = true
 	p.mu.Unlock()
 	return nil
 }
@@ -222,6 +274,14 @@ func (p *ControlPoller) seedHighWater(ctx context.Context) error {
 // ControlKind=ControlKindRunRequest; anything else is logged and
 // skipped so stray traffic in the control group (e.g. a future kind
 // the daemon doesn't recognise) cannot wedge the loop.
+//
+// Submit failures stop the walk WITHOUT advancing the high-water
+// mark, so the next tick re-fetches the failed article and retries.
+// This preserves at-least-once delivery for transient broker errors
+// (Dolt write hiccup, poster outage). Articles posted after the
+// failed one stay queued until the failure clears — a tradeoff in
+// favour of in-order processing and observability over throughput on
+// a degraded broker.
 func (p *ControlPoller) tick(ctx context.Context) error {
 	logger := hclog.FromContext(ctx).With("component", "control-poller", "group", p.group)
 
@@ -282,7 +342,15 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 			continue
 		}
 
-		p.handleRunRequest(ctx, art, num)
+		if err := p.handleRunRequest(ctx, art, num); err != nil {
+			// Submit failed: leave high-water put so the next tick
+			// retries this same article. Stop the walk so we don't
+			// reorder requests by skipping ahead — re-attempting in
+			// order keeps the operator's mental model intact and
+			// matches the at-least-once contract documented on the
+			// type. The error is already logged inside handleRunRequest.
+			return nil
+		}
 		p.advanceHighWater(num)
 	}
 	return nil
@@ -309,7 +377,13 @@ func (p *ControlPoller) qualifies(a protocol.Article) bool {
 // broker. Duplicates (same Message-ID submitted twice) are dropped at
 // the seen-map; an empty TicketID is rejected with a WARN since the
 // thin client is expected to validate before posting.
-func (p *ControlPoller) handleRunRequest(ctx context.Context, art protocol.Article, num int) {
+//
+// Returns nil for both success and "skip without retry" outcomes
+// (duplicate Message-ID, empty ticket id) — both are terminal for
+// this article and the caller should advance the high-water mark.
+// Returns the Submit error for transient broker failures so the caller
+// can hold the high-water mark in place and retry on the next tick.
+func (p *ControlPoller) handleRunRequest(ctx context.Context, art protocol.Article, num int) error {
 	logger := hclog.FromContext(ctx).With(
 		"component", "control-poller",
 		"article_num", num,
@@ -319,14 +393,14 @@ func (p *ControlPoller) handleRunRequest(ctx context.Context, art protocol.Artic
 	ticketID := strings.TrimSpace(art.TicketID)
 	if ticketID == "" {
 		logger.WarnContext(ctx, "control poller: run_request missing ticket id; dropping")
-		return
+		return nil
 	}
 
 	p.mu.Lock()
 	if p.seen[art.MessageID] {
 		p.mu.Unlock()
 		logger.DebugContext(ctx, "control poller: duplicate run_request message-id; skipping")
-		return
+		return nil
 	}
 	p.seen[art.MessageID] = true
 	p.mu.Unlock()
@@ -340,17 +414,21 @@ func (p *ControlPoller) handleRunRequest(ctx context.Context, art protocol.Artic
 		// real; we WARN rather than panic so operators can see the
 		// cause. The thin client's monitor will eventually surface
 		// the missing task to the user.
-		logger.WarnContext(ctx, "control poller: broker submit failed",
+		logger.WarnContext(ctx, "control poller: broker submit failed; will retry next tick",
 			hclog.KeyTicketID, ticketID, hclog.KeyError, err)
-		// Re-open the de-dup slot so a retry can succeed once the
-		// underlying error is resolved.
+		// Re-open the de-dup slot so the retry can pass the seen-map
+		// guard. The caller (tick) will see the error and hold the
+		// high-water mark steady so the next pass re-fetches this
+		// article. Without both halves of this contract, a transient
+		// failure would silently drop the request.
 		p.mu.Lock()
 		delete(p.seen, art.MessageID)
 		p.mu.Unlock()
-		return
+		return err
 	}
 	logger.InfoContext(ctx, "control poller: run_request accepted",
 		hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID)
+	return nil
 }
 
 // advanceHighWater moves the high-water mark forward monotonically.

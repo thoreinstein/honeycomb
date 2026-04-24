@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -136,7 +137,7 @@ func TestControlPoller_SubmitsNewRunRequest(t *testing.T) {
 	p := newTestControlPoller(t, conn, submitter)
 
 	// Seed high-water at 0 (empty group).
-	require.NoError(t, p.seedHighWater(t.Context()))
+	require.NoError(t, p.SeedHighWater(t.Context()))
 
 	// Post a new article at num=1.
 	conn.mu.Lock()
@@ -158,7 +159,7 @@ func TestControlPoller_SkipsArticlesBelowHighWater(t *testing.T) {
 	submitter := &fakeSubmitter{}
 	p := newTestControlPoller(t, conn, submitter)
 
-	require.NoError(t, p.seedHighWater(t.Context()))
+	require.NoError(t, p.SeedHighWater(t.Context()))
 	assert.Equal(t, 2, p.HighWater(), "seed should skip past existing articles")
 
 	// Tick with no new articles — no submit.
@@ -181,7 +182,7 @@ func TestControlPoller_DedupsRepeatedMessageID(t *testing.T) {
 	}}
 	submitter := &fakeSubmitter{}
 	p := newTestControlPoller(t, conn, submitter)
-	require.NoError(t, p.seedHighWater(t.Context()))
+	require.NoError(t, p.SeedHighWater(t.Context()))
 
 	// Reset high-water to 0 so the poller scans article 1 despite
 	// having seeded past it. This simulates a server restart that
@@ -296,26 +297,204 @@ func bytesIndex(haystack, needle string) int {
 	return -1
 }
 
-func TestControlPoller_SubmitFailureReleasesDedup(t *testing.T) {
+// TestControlPoller_SubmitFailureRetriesOnNextTick is the
+// production-fidelity regression for the at-least-once contract: a
+// transient broker.Submit error must NOT advance the high-water mark,
+// so the very next tick re-fetches the same article and retries. The
+// previous version of this test reset highWater by hand — that dodged
+// the actual production code path (nothing rewinds highWater in the
+// daemon) and let the lost-request bug slip through.
+func TestControlPoller_SubmitFailureRetriesOnNextTick(t *testing.T) {
 	conn := &fakeControlConn{articles: map[int]string{
 		1: controlArticle(t, "<retry@test>", "hc-retry"),
 	}}
+	// fakeSubmitter.fail fires once via CompareAndSwap; the second call
+	// succeeds. This models a transient Dolt outage that recovers by
+	// the next tick.
 	submitter := &fakeSubmitter{fail: errors.New("dolt down")}
 	p := newTestControlPoller(t, conn, submitter)
 
-	// First tick: submit fails, seen map is cleared.
+	// First tick: submit fails. The high-water mark must stay at 0
+	// (i.e. NOT advance past article 1) so the poller will revisit
+	// article 1 on the next tick. The seen-map slot for the
+	// Message-ID must also be cleared so the dedup guard does not
+	// short-circuit the retry.
 	require.NoError(t, p.tick(t.Context()))
 	assert.Empty(t, submitter.Calls(), "failed submit must not record a call")
-
-	// Reset high-water so the poller revisits the same article; second
-	// tick's Submit should succeed because the transient fault cleared.
+	assert.Equal(t, 0, p.HighWater(),
+		"high-water must NOT advance past a failed Submit")
 	p.mu.Lock()
-	p.highWater = 0
+	_, dedupHeld := p.seen[controlArticleMessageID(t, conn.articles[1])]
 	p.mu.Unlock()
+	assert.False(t, dedupHeld,
+		"seen-map slot must be released after a Submit failure to allow retry")
 
+	// Second tick: production behaviour — no manual state mucking.
+	// The poller naturally re-fetches article 1 because highWater
+	// stayed at 0. Submit now succeeds and the request goes through.
 	require.NoError(t, p.tick(t.Context()))
 	assert.Equal(t, []string{"hc-retry"}, submitter.Calls(),
-		"retry must go through after failure clears")
+		"retry must go through on the next tick after failure clears")
+	assert.Equal(t, 1, p.HighWater(),
+		"successful retry must finally advance the high-water mark")
+}
+
+// TestControlPoller_SubmitFailureBlocksLaterArticles documents a
+// deliberate tradeoff: while a Submit is failing, articles posted
+// AFTER the failed one stay queued. The walk stops at the failure so
+// requests are not reordered. This is observable behaviour the
+// operator should know about — the daemon's WARN log surfaces the
+// failing article and operators can intervene.
+func TestControlPoller_SubmitFailureBlocksLaterArticles(t *testing.T) {
+	conn := &fakeControlConn{articles: map[int]string{
+		1: controlArticle(t, "<first@test>", "hc-first"),
+		2: controlArticle(t, "<second@test>", "hc-second"),
+	}}
+	// Submitter fails the first call only; if the test reaches the
+	// second article during the same tick, it would succeed. The
+	// assertion below proves we did NOT skip ahead.
+	submitter := &fakeSubmitter{fail: errors.New("dolt down")}
+	p := newTestControlPoller(t, conn, submitter)
+
+	require.NoError(t, p.tick(t.Context()))
+	assert.Empty(t, submitter.Calls(),
+		"failed submit must short-circuit the walk; later articles wait")
+	assert.Equal(t, 0, p.HighWater(),
+		"high-water must NOT advance past the failed article into the next one")
+
+	// Next tick recovers — both articles flow through in order.
+	require.NoError(t, p.tick(t.Context()))
+	assert.Equal(t, []string{"hc-first", "hc-second"}, submitter.Calls(),
+		"recovery tick must process queued articles in the original order")
+	assert.Equal(t, 2, p.HighWater())
+}
+
+// TestControlPoller_BootWindowRace_NewArticleProcessed pins down the
+// boot-window contract: when the daemon seeds the high-water mark and
+// then a client posts a new RUN_REQUEST, the poller's first tick must
+// pick it up. The seed records `last`; the client's article gets
+// `last+1`; the next tick's walk runs from `seed+1` and finds it.
+//
+// The cmdUp wiring guarantees this ordering by calling SeedHighWater
+// BEFORE marking the daemon ready. This test exercises the in-memory
+// half of that contract; the cmd/hc tests exercise the
+// lock-and-ready half.
+func TestControlPoller_BootWindowRace_NewArticleProcessed(t *testing.T) {
+	// Group has 2 pre-existing articles that must NOT be replayed —
+	// these represent stale RUN_REQUESTs from a prior daemon
+	// lifetime. The seed advances past them.
+	conn := &fakeControlConn{articles: map[int]string{
+		1: controlArticle(t, "<stale1@test>", "hc-stale1"),
+		2: controlArticle(t, "<stale2@test>", "hc-stale2"),
+	}}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+
+	// Daemon-style boot: seed BEFORE the client could possibly post.
+	// In production this happens before the daemon-ready file is
+	// written, so a client checking isDaemonReady can only post after
+	// this returns.
+	require.NoError(t, p.SeedHighWater(t.Context()))
+	assert.Equal(t, 2, p.HighWater(), "seed must skip past pre-boot articles")
+
+	// Client posts a RUN_REQUEST AFTER seed completes. This is the
+	// case the previous test suite did not cover: the client only
+	// posts because the daemon already declared itself ready.
+	conn.mu.Lock()
+	conn.articles[3] = controlArticle(t, "<live@test>", "hc-live")
+	conn.mu.Unlock()
+
+	// First tick must pick it up. Without seed-before-ready ordering,
+	// production would lose this article — that's the bug this test
+	// guards.
+	require.NoError(t, p.tick(t.Context()))
+	assert.Equal(t, []string{"hc-live"}, submitter.Calls(),
+		"client request posted after seed must be processed by first tick")
+	assert.Equal(t, 3, p.HighWater())
+}
+
+// TestControlPoller_RunSkipsExternalSeed proves the daemon's
+// pre-seed-then-Run wiring does not double-seed. SeedHighWater sets
+// the seeded flag; Run sees it set and skips its internal seed call.
+// Without this, Run could re-issue Group() against the embedded NNTP
+// server during the boot path's lock-then-ready window, racing with
+// the client's first post.
+func TestControlPoller_RunSkipsExternalSeed(t *testing.T) {
+	conn := &fakeControlConn{articles: map[int]string{
+		1: controlArticle(t, "<pre@test>", "hc-pre"),
+	}}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+
+	// Externally seed (simulating cmdUp).
+	require.NoError(t, p.SeedHighWater(t.Context()))
+	require.Equal(t, 1, p.HighWater())
+
+	// Add a second article AFTER seed, then break Group() so any
+	// re-seed inside Run would surface as an obvious failure (zeroed
+	// highWater would replay the pre-existing article).
+	conn.mu.Lock()
+	conn.articles[2] = controlArticle(t, "<post@test>", "hc-post")
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(ctx) }()
+
+	// Wait for the first tick to land. The poller was constructed
+	// with WithControlPollInterval(500ms); 1.5s gives a generous
+	// window without slowing CI noticeably.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(submitter.Calls()) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-runDone
+
+	// Pre-existing "stale" article (num 1) must NOT have been
+	// resubmitted; only the post-seed article (num 2) is delivered.
+	assert.Equal(t, []string{"hc-post"}, submitter.Calls(),
+		"Run must not re-seed past the externally-set high-water mark")
+}
+
+// controlArticleMessageID extracts the Message-ID header from a
+// control-article string formatted by controlArticle. Used by the
+// retry test to assert seen-map state by Message-ID — peeking at the
+// internal map is intentional; the retry contract is internal
+// bookkeeping that the public interface does not expose.
+func controlArticleMessageID(t *testing.T, raw string) string {
+	t.Helper()
+	const header = "Message-ID:"
+	for _, line := range splitLines(raw) {
+		if len(line) >= len(header) && line[:len(header)] == header {
+			return strings.TrimSpace(line[len(header):])
+		}
+	}
+	t.Fatalf("controlArticle output missing Message-ID header")
+	return ""
+}
+
+// splitLines splits on CRLF (NNTP line ending). Kept local to the
+// test to avoid importing strings just for this; controlArticle uses
+// CRLF via FormatArticle.
+func splitLines(s string) []string {
+	out := []string{}
+	start := 0
+	for i := 0; i < len(s)-1; i++ {
+		if s[i] == '\r' && s[i+1] == '\n' {
+			out = append(out, s[start:i])
+			start = i + 2
+			i++
+		}
+	}
+	if start < len(s) {
+		out = append(out, s[start:])
+	}
+	return out
 }
 
 func TestControlPoller_ValidatesRequiredFields(t *testing.T) {
