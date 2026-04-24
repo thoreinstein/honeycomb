@@ -195,6 +195,17 @@ func cmdUp(ctx context.Context) error {
 	}
 	defer lockFile.Close() //nolint:errcheck
 
+	// Clear any stale ready marker BEFORE we proceed any further. A
+	// previous daemon that crashed without running its defer chain
+	// could have left honeycomb.ready behind; if it did, isDaemonReady
+	// would observe (lock held by us + ready file from prior daemon) =
+	// "ready" during the startup window between here and SeedHighWater,
+	// re-opening the boot-window race a client could exploit to post a
+	// RUN_REQUEST that gets walked past by the seed. The lock we just
+	// acquired is exclusive, so any ready file we see now is provably
+	// stale — the prior holder is gone — and clearing it is safe.
+	clearDaemonReady(cfg)
+
 	// Wire signal handling before starting services so Ctrl-C during
 	// startup cancels cleanly instead of being ignored.
 	sigCh := make(chan os.Signal, 1)
@@ -234,13 +245,6 @@ func cmdUp(ctx context.Context) error {
 		return fmt.Errorf("pipeline setup: %w", err)
 	}
 	setup.Broker = setup.Broker.WithDaemonMode()
-
-	// Boot-time rehydration: catch PRs that merged while the daemon
-	// was offline so the MergeCleanupAgent's retry loop can advance
-	// them. Runs on a bounded context so a wedged gh cannot block
-	// startup. Errors are advisory — we log and continue so the
-	// daemon boot is not gated on GitHub reachability.
-	rehydrateDaemon(ctx, cfg, setup)
 
 	// Build the control poller. It watches honeycomb.<repo>.control
 	// and forwards every RUN_REQUEST to Broker.Submit. The poller is
@@ -297,6 +301,23 @@ func cmdUp(ctx context.Context) error {
 		_ = ctrlPoller.Run(pollerCtx)
 	}()
 
+	// Boot-time PR-state rehydration: catch PRs that merged while the
+	// daemon was offline so the MergeCleanupAgent's retry loop can
+	// advance them. This is advisory — the cleanup agent's own ticker
+	// will eventually catch the same merges if rehydration is skipped or
+	// fails. We deliberately do NOT block daemon readiness on this:
+	// `gh` and the GitHub API can be slow or flaky, and the bounded
+	// 2-minute timeout in rehydrateDaemon would otherwise stall every
+	// `hc run` waiting for `isDaemonReady` to flip true. Run it as a
+	// background goroutine alongside the broker; the shutdown sequence
+	// waits for it to drain so we don't leak `gh` subprocesses.
+	rehydrateCtx, cancelRehydrate := context.WithCancel(context.WithoutCancel(ctx))
+	rehydrateDone := make(chan struct{})
+	go func() {
+		defer close(rehydrateDone)
+		rehydrateDaemon(rehydrateCtx, cfg, setup)
+	}()
+
 	// Drive the broker's event loop in a goroutine so the main
 	// goroutine can pivot to lifecycle management (signal, shutdown).
 	// The broker is in daemon mode — Run blocks until ctx cancels.
@@ -315,14 +336,19 @@ func cmdUp(ctx context.Context) error {
 	//   1. Clear the ready marker so any client checking isDaemonReady
 	//      backs off promptly — even before the lock releases.
 	//   2. Stop the control poller so no new RUN_REQUESTs land.
-	//   3. Wait for the broker's Run goroutine to return (its own
+	//   3. Cancel and drain the rehydration goroutine so an in-flight
+	//      `gh` invocation gets its context cancelled and we don't leak
+	//      the subprocess past daemon exit.
+	//   4. Wait for the broker's Run goroutine to return (its own
 	//      ctx.Done handler drains stage processes and cancelled
 	//      tasks).
-	//   4. Call setup.Cleanup to stop the background agents.
-	//   5. Tear down the substrate.
+	//   5. Call setup.Cleanup to stop the background agents.
+	//   6. Tear down the substrate.
 	clearDaemonReady(cfg)
 	cancelPoller()
 	<-pollerDone
+	cancelRehydrate()
+	<-rehydrateDone
 	runErr := <-runDone
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "broker run error: %v\n", runErr)

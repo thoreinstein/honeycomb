@@ -2,6 +2,7 @@ package nntp
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -429,4 +430,120 @@ func TestPost_DotStuffing(t *testing.T) {
 	assert.NoError(t, serverErr, "server-side dot stuffing check failed")
 
 	_ = c.Close()
+}
+
+// TestArticleByNumber_NoSuchArticleSentinel pins the contract callers
+// rely on to distinguish a confirmed gap in the spool from a transport
+// failure: when the server returns 423, the resulting error MUST wrap
+// ErrNoSuchArticle so errors.Is detects it. The control poller uses
+// this exact check to decide whether it's safe to advance the
+// high-water mark — if the wire confirms the article doesn't exist,
+// advance; otherwise treat as transient and retry.
+func TestArticleByNumber_NoSuchArticleSentinel(t *testing.T) {
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		_, _ = readLineFrom(rw) // ARTICLE 42
+		return sendLine(rw, "423 no such article in group")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	_, err = c.ArticleByNumber(42)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrNoSuchArticle,
+		"a 423 response must wrap ErrNoSuchArticle so callers can errors.Is past confirmed gaps")
+	assert.Contains(t, err.Error(), "423",
+		"the wire status must remain visible for diagnostics")
+
+	_ = c.Close()
+	<-errCh
+}
+
+// TestArticleByID_NoSuchArticleSentinel mirrors the byNumber test for
+// the Message-ID form — 430 is the corresponding "not found" code.
+// The sentinel is shared so callers don't need to know which form
+// produced the miss.
+func TestArticleByID_NoSuchArticleSentinel(t *testing.T) {
+	conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+		if err := sendLine(rw, "200 ready"); err != nil {
+			return err
+		}
+		_, _ = readLineFrom(rw) // ARTICLE <missing@x>
+		return sendLine(rw, "430 no such article")
+	})
+
+	c, err := NewClient(conn)
+	require.NoError(t, err)
+
+	_, err = c.ArticleByID("<missing@x>")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrNoSuchArticle,
+		"a 430 response must wrap ErrNoSuchArticle")
+
+	_ = c.Close()
+	<-errCh
+}
+
+// TestArticleByNumber_TransportFailureNotSentinel guards the OTHER
+// half of the contract: a non-gap failure (transport error, garbled
+// status, server 5xx) MUST NOT wrap ErrNoSuchArticle. If it did, the
+// control poller would treat it as a confirmed gap and advance past a
+// real RUN_REQUEST that's still inbound — silently dropping the work.
+//
+// We exercise three distinct failure shapes (server 5xx, 412 "no
+// newsgroup", and a hard read failure mid-status) so the assertion
+// generalises beyond a single response code.
+func TestArticleByNumber_TransportFailureNotSentinel(t *testing.T) {
+	cases := []struct {
+		name    string
+		respond func(rw *bufio.ReadWriter) error
+	}{
+		{
+			name: "server_5xx_internal",
+			respond: func(rw *bufio.ReadWriter) error {
+				return sendLine(rw, "503 internal error")
+			},
+		},
+		{
+			name: "no_group_selected_412",
+			respond: func(rw *bufio.ReadWriter) error {
+				return sendLine(rw, "412 no newsgroup selected")
+			},
+		},
+		{
+			name: "server_drops_connection",
+			// Closing the pipe without writing a status forces the
+			// reader's ReadString to return EOF — modelling a TCP
+			// reset or half-open socket.
+			respond: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, errCh := serveOnce(t, func(rw *bufio.ReadWriter) error {
+				if err := sendLine(rw, "200 ready"); err != nil {
+					return err
+				}
+				_, _ = readLineFrom(rw) // ARTICLE 7
+				if tc.respond != nil {
+					return tc.respond(rw)
+				}
+				return nil // server hangs up
+			})
+
+			c, err := NewClient(conn)
+			require.NoError(t, err)
+
+			_, err = c.ArticleByNumber(7)
+			require.Error(t, err)
+			assert.False(t, errors.Is(err, ErrNoSuchArticle),
+				"transport / non-gap failure must NOT wrap ErrNoSuchArticle (got %v)", err)
+
+			_ = c.Close()
+			<-errCh
+		})
+	}
 }

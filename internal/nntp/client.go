@@ -3,12 +3,28 @@ package nntp
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// ErrNoSuchArticle is returned by ArticleByID and ArticleByNumber when
+// the server reports that the requested article does not exist:
+//   - 423 "no such article in group"  (numeric form, missing seq)
+//   - 430 "no such article"           (Message-ID form, unknown id)
+//
+// Callers that walk article ranges (notably the broker's control
+// poller) need to distinguish a legitimate gap in the spool — which
+// they must skip past to make progress — from a transport failure or
+// timeout, where skipping past would silently drop a real article
+// that's still inbound. The sentinel is the contract: if
+// errors.Is(err, nntp.ErrNoSuchArticle) is true, the article is
+// confirmed absent and advancing is safe; any other error means the
+// caller should NOT advance and should retry on a fresh connection.
+var ErrNoSuchArticle = errors.New("nntp: no such article")
 
 // Client is a minimal NNTP client for reading and posting articles.
 type Client struct {
@@ -102,10 +118,18 @@ func (c *Client) Group(name string) (count, first, last int, err error) {
 // ArticleByID retrieves an article by Message-ID.
 // Returns raw article text (headers + blank line + body).
 // The server response must start with "220"; the body is dot-terminated.
+//
+// A 430 "no such article" response is wrapped through ErrNoSuchArticle
+// so callers can use errors.Is to distinguish a confirmed-missing
+// article from a transport / parse failure. Any other unexpected
+// status is reported verbatim.
 func (c *Client) ArticleByID(msgID string) (string, error) {
 	resp, err := c.command("ARTICLE %s", msgID)
 	if err != nil {
 		return "", fmt.Errorf("nntp ARTICLE %s: %w", msgID, err)
+	}
+	if isNoSuchArticleResp(resp) {
+		return "", fmt.Errorf("nntp ARTICLE %s: %w: %s", msgID, ErrNoSuchArticle, resp)
 	}
 	if !strings.HasPrefix(resp, "220") {
 		return "", fmt.Errorf("nntp ARTICLE %s: unexpected response: %q", msgID, resp)
@@ -126,10 +150,22 @@ func (c *Client) ArticleByID(msgID string) (string, error) {
 // Added to support walking a range of recent articles (e.g. the
 // knowledge fetcher's reverse-chronological scan) without the extra
 // round trip of resolving each article number back to a Message-ID.
+//
+// A 423 "no such article in group" response is wrapped through
+// ErrNoSuchArticle. Walks over a known range (control poller, knowledge
+// fetcher) need to advance past confirmed gaps but must NOT advance
+// past a transport failure or timeout — those are transient and will
+// re-resolve on the next dial. The sentinel is the only mechanism that
+// safely splits those cases. Any other unexpected status (404 group
+// gone mid-walk, 411, etc.) is reported verbatim so the caller can
+// surface it.
 func (c *Client) ArticleByNumber(num int) (string, error) {
 	resp, err := c.command("ARTICLE %d", num)
 	if err != nil {
 		return "", fmt.Errorf("nntp ARTICLE %d: %w", num, err)
+	}
+	if isNoSuchArticleResp(resp) {
+		return "", fmt.Errorf("nntp ARTICLE %d: %w: %s", num, ErrNoSuchArticle, resp)
 	}
 	if !strings.HasPrefix(resp, "220") {
 		return "", fmt.Errorf("nntp ARTICLE %d: unexpected response: %q", num, resp)
@@ -139,6 +175,19 @@ func (c *Client) ArticleByNumber(num int) (string, error) {
 		return "", fmt.Errorf("nntp ARTICLE %d body: %w", num, err)
 	}
 	return body, nil
+}
+
+// isNoSuchArticleResp reports whether resp is one of the wire codes
+// the spec dedicates to "this article does not exist": 423 (numeric
+// form, missing sequence number) and 430 (Message-ID form, unknown
+// id). Both 420 ("no current article", which only fires on no-arg
+// ARTICLE without a current pointer) and any 5xx server error are
+// deliberately excluded — those describe a session-state or transport
+// fault, not a confirmed-missing article, and treating them as
+// "skip past" would drop real work.
+func isNoSuchArticleResp(resp string) bool {
+	return strings.HasPrefix(resp, "423 ") || resp == "423" ||
+		strings.HasPrefix(resp, "430 ") || resp == "430"
 }
 
 // XHDREntry is a single article-number + header-value pair returned by

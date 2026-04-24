@@ -328,13 +328,26 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 		}
 		raw, err := conn.ArticleByNumber(num)
 		if err != nil {
-			// Individual-article miss is advisory — the spool may
-			// have skipped a number (rare but legal in NNTP). Advance
-			// past it so we don't refetch it every tick.
-			logger.DebugContext(ctx, "control poller: skip missing article",
-				"article_num", num, hclog.KeyError, err)
-			p.advanceHighWater(num)
-			continue
+			// The spool genuinely skips numbers in NNTP (an article
+			// can be cancelled or expire mid-range), and the embedded
+			// server returns 423 when that happens. That kind of
+			// "confirmed gap" is the only case where it's safe to
+			// advance past the article — the wire told us it's not
+			// coming. Anything else (TCP reset, deadline-exceeded
+			// read, garbled response, server 5xx) is transient and
+			// MUST NOT advance the high-water mark, because the next
+			// dial may succeed and the article we're staring at may
+			// be a real RUN_REQUEST. Without the split, a brief NNTP
+			// hiccup silently drops the work. Stop the walk on
+			// non-gap errors so the next tick re-fetches; the error
+			// surfaces at WARN via Run's tick-error handler.
+			if errors.Is(err, nntp.ErrNoSuchArticle) {
+				logger.DebugContext(ctx, "control poller: skip confirmed-missing article",
+					"article_num", num, hclog.KeyError, err)
+				p.advanceHighWater(num)
+				continue
+			}
+			return fmt.Errorf("article %d: %w", num, err)
 		}
 		art, err := protocol.ParseArticle(raw)
 		if err != nil {

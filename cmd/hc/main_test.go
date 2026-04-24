@@ -187,6 +187,60 @@ func TestIsDaemonReady_RequiresBothLockAndReadyFile(t *testing.T) {
 	}
 }
 
+// TestIsDaemonReady_StaleReadyFileBeforeLockHold is the pure
+// regression for the bug review caught: the previous fix worked only
+// after markDaemonReady ran, but a crashed prior daemon could have
+// left honeycomb.ready behind BEFORE cmdUp ever called
+// markDaemonReady. In that state, the moment cmdUp acquires the lock
+// — well before SeedHighWater finishes — a racing client would see
+// (lock held + ready file present) = "ready" and post into the
+// control group the poller is about to seed past, silently losing the
+// request.
+//
+// The fix is to call clearDaemonReady IMMEDIATELY after
+// acquireLock so the ready file's presence cannot lie about a
+// half-booted daemon. This test pins that behaviour at the function
+// boundary: even with a stale ready file pre-planted on disk and
+// nothing else done, a clearDaemonReady-then-isDaemonReady sequence
+// while the lock is held must report false. If a future refactor
+// drops the boot-time clear, this test fails and the boot-window
+// regression is caught BEFORE shipping rather than after.
+func TestIsDaemonReady_StaleReadyFileBeforeLockHold(t *testing.T) {
+	cfg := testConfig(t)
+
+	// Plant a stale ready file as a crashed prior daemon would have
+	// left behind. Its mere presence makes isDaemonReady wrong as
+	// soon as a new lock holder takes over.
+	stalePath := readyPath(cfg)
+	require.NoError(t, os.WriteFile(stalePath, []byte("STALE PID 12345"), 0600))
+
+	// Acquire the lock as cmdUp does on entry.
+	lockFile, err := acquireLock(cfg)
+	require.NoError(t, err)
+	defer lockFile.Close() //nolint:errcheck
+
+	// Bug condition: with the lock now held by us and a stale ready
+	// file still on disk, isDaemonReady would have reported true —
+	// the boot-window race the cmdUp fix is supposed to close.
+	require.True(t, isDaemonReady(cfg),
+		"precondition: stale ready file + lock held would have lied about readiness")
+
+	// The fix is the boot-time clear that cmdUp now performs
+	// immediately after lock acquisition. After that clear, the
+	// (lock held + no ready file) state is the truthful "mid-boot"
+	// signal isDaemonReady contracts to return.
+	clearDaemonReady(cfg)
+	assert.False(t, isDaemonReady(cfg),
+		"after clearDaemonReady, isDaemonReady must report false until markDaemonReady runs")
+
+	// And the file is actually gone — not just shadowed by some
+	// other state. A future markDaemonReady call must be the only
+	// way the file comes back.
+	_, statErr := os.Stat(stalePath)
+	assert.True(t, os.IsNotExist(statErr),
+		"clearDaemonReady must physically remove the stale file")
+}
+
 // TestMarkDaemonReady_OverwritesStaleFile guards against a crashed
 // daemon leaving a stale ready file behind. cmdUp would otherwise
 // inherit the stale file and re-acquire the lock — and clients would

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
@@ -700,6 +701,133 @@ func TestControlPoller_ValidatesRequiredFields(t *testing.T) {
 	require.Error(t, err)
 	_, err = NewControlPoller(&fakeSubmitter{}, func(context.Context) (ControlConn, error) { return nil, nil }, "   ")
 	require.Error(t, err)
+}
+
+// TestControlPoller_AdvancesPastConfirmedGap pins the safe half of
+// the ArticleByNumber error contract: when the wire confirms an
+// article number is genuinely missing (423-class response wrapped
+// through nntp.ErrNoSuchArticle), the poller MUST advance past it.
+// Without this, a single legal gap in the spool would block every
+// later article forever.
+//
+// Spool gaps are normal NNTP behaviour — articles can be cancelled,
+// expire, or be skipped during reindex. The test models an article
+// at slot 1 that the embedded server has forgotten about, and a real
+// RUN_REQUEST at slot 2 that must still flow through.
+func TestControlPoller_AdvancesPastConfirmedGap(t *testing.T) {
+	conn := &fakeControlConn{articles: map[int]string{}}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	// Slot 1 is a confirmed gap — the server returned 423. Slot 2 is
+	// a real article. Group's last is 2.
+	conn.mu.Lock()
+	conn.articles[2] = controlArticle(t, "<post-gap@test>", "hc-after-gap")
+	conn.fetchErr = map[int]error{
+		1: fmt.Errorf("nntp ARTICLE 1: %w: 423 no such article in group", nntp.ErrNoSuchArticle),
+	}
+	conn.mu.Unlock()
+
+	require.NoError(t, p.tick(t.Context()))
+	assert.Equal(t, []string{"hc-after-gap"}, submitter.Calls(),
+		"a confirmed gap at slot 1 must not block slot 2")
+	assert.Equal(t, 2, p.HighWater(),
+		"high-water must advance through the gap to the latest processed slot")
+}
+
+// TestControlPoller_HoldsHighWaterOnTransportFailure is the
+// regression for the bug review caught: an ArticleByNumber transport
+// failure (TCP reset, deadline exceeded mid-read, server 5xx) must
+// NOT advance the high-water mark. The previous implementation
+// advanced past ANY error, which silently dropped real RUN_REQUESTs
+// whenever NNTP had a transient hiccup.
+//
+// The test plants a real article at slot 1 and a fetch error at the
+// same slot that does NOT wrap nntp.ErrNoSuchArticle. The poller
+// must surface the error from tick (so Run logs at WARN), leave
+// HighWater at 0 so the next tick re-fetches, and not call Submit.
+// Then on the second tick the fetch error is removed and the article
+// flows through — proving the at-least-once delivery contract holds
+// across transient failures.
+func TestControlPoller_HoldsHighWaterOnTransportFailure(t *testing.T) {
+	conn := &fakeControlConn{articles: map[int]string{}}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	// Plant the real article at slot 1, but inject a transport-style
+	// failure for slot 1 that does NOT wrap ErrNoSuchArticle. This
+	// models the wire shape produced by a 5xx server response or a
+	// connection reset mid-read.
+	transientErr := errors.New("nntp ARTICLE 1: read tcp: connection reset by peer")
+	conn.mu.Lock()
+	conn.articles[1] = controlArticle(t, "<live@test>", "hc-live")
+	conn.fetchErr = map[int]error{1: transientErr}
+	conn.mu.Unlock()
+
+	// First tick: tick MUST return the transient error (not nil) so
+	// Run's WARN logger sees it. HighWater stays at 0 so the next
+	// tick redrives the same article.
+	err := p.tick(t.Context())
+	require.Error(t, err, "transport failures must surface as tick errors so operators see them")
+	assert.False(t, errors.Is(err, nntp.ErrNoSuchArticle),
+		"a transport failure must not be confused with a confirmed gap")
+	assert.Empty(t, submitter.Calls(),
+		"transport failure must not have submitted anything")
+	assert.Equal(t, 0, p.HighWater(),
+		"high-water MUST NOT advance past a transient failure — that's the bug guard")
+
+	// Recovery tick: clear the fetch error. The same article (at the
+	// same slot) flows through because we left high-water put.
+	conn.mu.Lock()
+	delete(conn.fetchErr, 1)
+	conn.mu.Unlock()
+
+	require.NoError(t, p.tick(t.Context()))
+	assert.Equal(t, []string{"hc-live"}, submitter.Calls(),
+		"recovery tick must process the article we held back during the failure")
+	assert.Equal(t, 1, p.HighWater(),
+		"successful recovery must finally advance the high-water mark")
+}
+
+// TestControlPoller_TransportFailureBlocksLaterArticles documents the
+// in-order delivery tradeoff that follows from the high-water hold:
+// while the failing article is stuck, articles posted at LATER slots
+// are not processed either. The poller will not skip ahead — that
+// would reorder requests and lose the failure signal. Operators see
+// the WARN log and can intervene.
+func TestControlPoller_TransportFailureBlocksLaterArticles(t *testing.T) {
+	conn := &fakeControlConn{articles: map[int]string{}}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	// Slot 1 fails transient; slot 2 is a real article. Both exist in
+	// the spool — the failure is at the FETCH layer, not the spool.
+	transientErr := errors.New("i/o timeout on slot 1")
+	conn.mu.Lock()
+	conn.articles[1] = controlArticle(t, "<first@test>", "hc-first")
+	conn.articles[2] = controlArticle(t, "<second@test>", "hc-second")
+	conn.fetchErr = map[int]error{1: transientErr}
+	conn.mu.Unlock()
+
+	err := p.tick(t.Context())
+	require.Error(t, err, "transport failure must surface")
+	assert.Empty(t, submitter.Calls(),
+		"walk must stop at the failed article rather than skipping ahead")
+	assert.Equal(t, 0, p.HighWater(),
+		"high-water must remain pinned behind the failed slot")
+
+	// Clear the failure and re-tick — both flow through in order.
+	conn.mu.Lock()
+	delete(conn.fetchErr, 1)
+	conn.mu.Unlock()
+
+	require.NoError(t, p.tick(t.Context()))
+	assert.Equal(t, []string{"hc-first", "hc-second"}, submitter.Calls(),
+		"recovery must process both queued articles in original order")
+	assert.Equal(t, 2, p.HighWater())
 }
 
 func TestControlPoller_EffectiveIntervalClamps(t *testing.T) {
