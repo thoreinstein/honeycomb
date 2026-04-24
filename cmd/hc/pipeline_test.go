@@ -48,6 +48,7 @@ func TestPipelineNewsgroups_IncludesVerboseForOptedInStages(t *testing.T) {
 		"honeycomb.testrepo.pipeline.verbose.analyze",
 		"honeycomb.testrepo.pipeline.implement",
 		"honeycomb.testrepo.knowledge",
+		"honeycomb.testrepo.control",
 	}
 	assert.Equal(t, want, got,
 		"verbose newsgroups must be registered for opted-in stages so leafnode accepts POSTs")
@@ -67,6 +68,7 @@ func TestPipelineNewsgroups_AllVerbose(t *testing.T) {
 		"honeycomb.repo.pipeline.review",
 		"honeycomb.repo.pipeline.verbose.review",
 		"honeycomb.repo.knowledge",
+		"honeycomb.repo.control",
 	}
 	assert.Equal(t, want, got)
 }
@@ -84,6 +86,7 @@ func TestPipelineNewsgroups_NoVerbose(t *testing.T) {
 		"honeycomb.repo.pipeline.refine",
 		"honeycomb.repo.pipeline.analyze",
 		"honeycomb.repo.knowledge",
+		"honeycomb.repo.control",
 	}
 	assert.Equal(t, want, got)
 	for _, g := range got {
@@ -102,6 +105,7 @@ func TestPipelineNewsgroups_NilVerboseFunc(t *testing.T) {
 	want := []string{
 		"honeycomb.repo.pipeline.refine",
 		"honeycomb.repo.knowledge",
+		"honeycomb.repo.control",
 	}
 	assert.Equal(t, want, got)
 }

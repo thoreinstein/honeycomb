@@ -35,7 +35,12 @@ type PipelineSetup struct {
 	Broker   *broker.Broker
 	Config   *engine.PipelineConfig
 	NNTPAddr string
-	Cleanup  func() // closes Dolt DB connection and stops background goroutines
+	// Store is the RunStore wired into the Broker. Exposed separately
+	// so the daemon can reach the persistence layer directly for
+	// boot-time tasks (e.g. rehydration) without calling back through
+	// the broker.
+	Store   broker.RunStore
+	Cleanup func() // closes Dolt DB connection and stops background goroutines
 }
 
 // SetupPipeline resolves the pipeline config, connects to Dolt, creates the
@@ -348,6 +353,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		Broker:   b,
 		Config:   pc,
 		NNTPAddr: nntpAddr,
+		Store:    store,
 		Cleanup:  cleanup,
 	}, nil
 }
@@ -941,18 +947,24 @@ func buildPRPoller(ctx context.Context, cfg *config.Config, store broker.RunStor
 
 // pipelineNewsgroups returns the full set of newsgroups the broker and agents
 // may post to during a pipeline run: one primary group per stage, the shared
-// knowledge group, and an additional verbose group for every stage that opts
-// into verbose capture. Leafnode refuses POSTs to unprovisioned groups, so
-// any stage with verbose=true whose verbose newsgroup is missing from this
-// list will silently fail to persist its deliberation artifact.
+// knowledge group, the daemon-control group, and an additional verbose group
+// for every stage that opts into verbose capture. Leafnode refuses POSTs to
+// unprovisioned groups, so any stage with verbose=true whose verbose newsgroup
+// is missing from this list will silently fail to persist its deliberation
+// artifact.
+//
+// The control group (protocol.ControlNewsgroup) is provisioned unconditionally
+// so `hc run` (thin client) can post RUN_REQUEST articles without racing the
+// daemon's startup sequence — the group must exist before the first client
+// POST, and the daemon's EnsureNewsgroups runs once at startup.
 //
 // verboseFor resolves the verbose flag for a stage; it is typically the
 // result of engine.StageVerbose(pc) but is parameterised so tests can
 // exercise this function without constructing an Engine.
 func pipelineNewsgroups(repo string, stages []protocol.Stage, verboseFor func(protocol.Stage) bool) []string {
 	// Worst case: every stage emits both a primary and a verbose group,
-	// plus the shared knowledge group.
-	groups := make([]string, 0, 2*len(stages)+1)
+	// plus the shared knowledge group and the daemon-control group.
+	groups := make([]string, 0, 2*len(stages)+2)
 	for _, stage := range stages {
 		groups = append(groups, protocol.Newsgroup(repo, stage))
 		if verboseFor != nil && verboseFor(stage) {
@@ -960,5 +972,6 @@ func pipelineNewsgroups(repo string, stages []protocol.Stage, verboseFor func(pr
 		}
 	}
 	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
+	groups = append(groups, protocol.ControlNewsgroup(repo))
 	return groups
 }

@@ -1,0 +1,371 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	hclog "github.com/theappiary/honeycomb/internal/log"
+	"github.com/theappiary/honeycomb/internal/nntp"
+	"github.com/theappiary/honeycomb/internal/protocol"
+)
+
+// controlPollDefaultInterval is the tick cadence used when
+// WithControlPollInterval is not set. 2 seconds balances "hc run feels
+// interactive" against wasted NNTP round trips on an idle daemon: most
+// requests turn into a single GROUP call that advertises the same
+// high-water mark the poller already saw, and the server acks in
+// milliseconds.
+const controlPollDefaultInterval = 2 * time.Second
+
+// controlPollMinInterval floors the tick cadence so a misconfigured
+// operator can't turn the poller into a tight loop. 200ms is the lower
+// bound the embedded NNTP server comfortably absorbs with a dozen
+// concurrent clients; below it, the GROUP+ARTICLE round trips start
+// stacking up.
+const controlPollMinInterval = 200 * time.Millisecond
+
+// controlArticleFetchTimeout bounds each ARTICLE fetch the poller
+// issues while walking newly-arrived articles. The poller is a
+// background goroutine; a wedged article must not stall the whole
+// loop. The dial ceiling is set separately in Run.
+const controlArticleFetchTimeout = 5 * time.Second
+
+// ControlSubmitter is the narrow slice of Broker the ControlPoller
+// uses. Defined consumer-side so the poller is directly unit-testable
+// against a recorder instead of a full broker wiring.
+type ControlSubmitter interface {
+	Submit(ctx context.Context, ticketID string) (string, error)
+}
+
+// ControlDialer returns a connected NNTP client (or an error). The
+// default production implementation wraps nntp.DialContext against the
+// daemon's NNTP address. Tests inject a fake that hands back a
+// net.Pipe-backed client so the poller can be exercised without
+// binding a TCP socket.
+type ControlDialer func(ctx context.Context) (ControlConn, error)
+
+// ControlConn is the minimal NNTP connection surface the ControlPoller
+// needs: select a group, walk new articles by number, close. Extracted
+// so tests can substitute a fake without depending on *nntp.Client
+// internals.
+type ControlConn interface {
+	Group(name string) (count, first, last int, err error)
+	ArticleByNumber(num int) (string, error)
+	Close() error
+	SetDeadline(t time.Time) error
+}
+
+// controlConnFromClient bridges a real *nntp.Client to the
+// ControlConn interface. Split out so the NewControlPoller path can
+// reference nntp.DialContext without breaking testability.
+func controlConnFromClient(c *nntp.Client) ControlConn {
+	return c
+}
+
+// ControlPoller watches the daemon-control newsgroup for RUN_REQUEST
+// articles and hands each one to the broker's Submit. A high-water
+// mark persisted across ticks prevents the poller from double-
+// submitting the same request when a GROUP response includes articles
+// it already processed. Duplicate-submit protection is defence in
+// depth: the broker's Submit path is idempotent per-Message-ID via the
+// seen map below; the high-water mark is the fast path.
+//
+// The poller is intentionally minimal — it does not persist its own
+// state to Dolt. On daemon restart the high-water is reset to the
+// current group last, so articles posted while the daemon was offline
+// are skipped. That is the correct behaviour: a stale RUN_REQUEST
+// whose requester has long since given up is not a request the daemon
+// should silently resurrect. The client re-issues on retry.
+type ControlPoller struct {
+	submitter ControlSubmitter
+	dialer    ControlDialer
+	repo      string
+	group     string
+	interval  time.Duration
+
+	mu        sync.Mutex
+	highWater int             // last article number processed
+	seen      map[string]bool // Message-IDs already submitted this process lifetime
+}
+
+// ControlPollerOption configures a ControlPoller.
+type ControlPollerOption func(*ControlPoller)
+
+// WithControlPollInterval overrides the poll cadence. Values below
+// controlPollMinInterval are clamped up in Run. Zero (the default)
+// inherits controlPollDefaultInterval.
+func WithControlPollInterval(d time.Duration) ControlPollerOption {
+	return func(p *ControlPoller) { p.interval = d }
+}
+
+// NewControlPoller constructs a poller. submitter, dialer, and repo
+// are required; returns a validation error when any is missing so the
+// daemon fails fast at wiring rather than producing a zombie goroutine.
+func NewControlPoller(submitter ControlSubmitter, dialer ControlDialer, repo string, opts ...ControlPollerOption) (*ControlPoller, error) {
+	switch {
+	case submitter == nil:
+		return nil, errors.New("controlpoller: submitter is required")
+	case dialer == nil:
+		return nil, errors.New("controlpoller: dialer is required")
+	case strings.TrimSpace(repo) == "":
+		return nil, errors.New("controlpoller: repo is required")
+	}
+	p := &ControlPoller{
+		submitter: submitter,
+		dialer:    dialer,
+		repo:      repo,
+		group:     protocol.ControlNewsgroup(repo),
+		seen:      make(map[string]bool),
+	}
+	for _, o := range opts {
+		o(p)
+	}
+	return p, nil
+}
+
+// NewNNTPControlDialer returns a ControlDialer backed by the real
+// embedded NNTP server. Each call opens a fresh connection — the
+// poller uses short-lived connections rather than a long-lived one so
+// a stuck GROUP on one tick cannot wedge every subsequent tick.
+func NewNNTPControlDialer(addr string) ControlDialer {
+	return func(ctx context.Context) (ControlConn, error) {
+		c, err := nntp.DialContext(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		return controlConnFromClient(c), nil
+	}
+}
+
+// Run starts the poll loop and blocks until ctx is cancelled. It
+// returns ctx.Err() on normal shutdown; transient tick failures log at
+// WARN and keep polling. Run is single-use per poller instance — the
+// high-water bookkeeping assumes one sequential caller.
+func (p *ControlPoller) Run(ctx context.Context) error {
+	logger := hclog.FromContext(ctx).With("component", "control-poller", "group", p.group)
+	logger.InfoContext(ctx, "control poller starting", "interval", p.effectiveInterval())
+	defer logger.InfoContext(ctx, "control poller stopped")
+
+	// Seed the high-water on startup so the very first tick doesn't
+	// re-process every article already in the group. A dial failure
+	// here is non-fatal — the tick loop retries.
+	if err := p.seedHighWater(ctx); err != nil {
+		logger.WarnContext(ctx, "control poller: initial seed failed; will retry on first tick",
+			hclog.KeyError, err)
+	}
+
+	ticker := time.NewTicker(p.effectiveInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if err := p.tick(ctx); err != nil {
+				// Don't escalate transient NNTP errors — the loop
+				// retries on the next tick. Log at WARN so operators
+				// can diagnose a wedged substrate.
+				logger.WarnContext(ctx, "control poller: tick failed; will retry",
+					hclog.KeyError, err)
+			}
+		}
+	}
+}
+
+// effectiveInterval clamps the configured interval to the minimum.
+func (p *ControlPoller) effectiveInterval() time.Duration {
+	d := p.interval
+	if d <= 0 {
+		d = controlPollDefaultInterval
+	}
+	if d < controlPollMinInterval {
+		d = controlPollMinInterval
+	}
+	return d
+}
+
+// seedHighWater selects the group once and records its current `last`
+// as the starting high-water mark. Articles posted before daemon
+// startup are intentionally skipped — see the type doc-comment.
+func (p *ControlPoller) seedHighWater(ctx context.Context) error {
+	conn, err := p.dialer(ctx)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close() //nolint:errcheck
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	_, _, last, err := conn.Group(p.group)
+	if err != nil {
+		// The group may not exist yet — the daemon provisions it at
+		// startup, but that happens in parallel. Treat as "nothing to
+		// seed" and let the next tick retry.
+		return fmt.Errorf("group: %w", err)
+	}
+	p.mu.Lock()
+	p.highWater = last
+	p.mu.Unlock()
+	return nil
+}
+
+// tick performs a single poll pass: select the group, walk any
+// articles with number > highWater, parse each, and submit qualifying
+// RUN_REQUESTs. A qualifying article has Stage=StageControl and
+// ControlKind=ControlKindRunRequest; anything else is logged and
+// skipped so stray traffic in the control group (e.g. a future kind
+// the daemon doesn't recognise) cannot wedge the loop.
+func (p *ControlPoller) tick(ctx context.Context) error {
+	logger := hclog.FromContext(ctx).With("component", "control-poller", "group", p.group)
+
+	dialCtx, cancel := context.WithTimeout(ctx, controlArticleFetchTimeout)
+	defer cancel()
+	conn, err := p.dialer(dialCtx)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close() //nolint:errcheck
+	if deadline, ok := dialCtx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	_, first, last, err := conn.Group(p.group)
+	if err != nil {
+		return fmt.Errorf("group: %w", err)
+	}
+
+	p.mu.Lock()
+	// If the group was rebuilt or truncated, high-water could predate
+	// the current article range — clamp up to first-1 so we don't
+	// rescan articles the server has since forgotten.
+	hw := max(p.highWater, first-1)
+	p.mu.Unlock()
+
+	if last <= hw {
+		return nil
+	}
+
+	for num := hw + 1; num <= last; num++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		raw, err := conn.ArticleByNumber(num)
+		if err != nil {
+			// Individual-article miss is advisory — the spool may
+			// have skipped a number (rare but legal in NNTP). Advance
+			// past it so we don't refetch it every tick.
+			logger.DebugContext(ctx, "control poller: skip missing article",
+				"article_num", num, hclog.KeyError, err)
+			p.advanceHighWater(num)
+			continue
+		}
+		art, err := protocol.ParseArticle(raw)
+		if err != nil {
+			logger.WarnContext(ctx, "control poller: unparseable article; skipping",
+				"article_num", num, hclog.KeyError, err)
+			p.advanceHighWater(num)
+			continue
+		}
+
+		if !p.qualifies(art) {
+			logger.DebugContext(ctx, "control poller: skip non-run-request article",
+				"article_num", num, "stage", string(art.Stage),
+				"control_kind", art.ControlKind)
+			p.advanceHighWater(num)
+			continue
+		}
+
+		p.handleRunRequest(ctx, art, num)
+		p.advanceHighWater(num)
+	}
+	return nil
+}
+
+// qualifies reports whether an article is a RUN_REQUEST the poller
+// should submit. The stage + kind + status triple is the contract the
+// thin client promises; anything else is filtered so the poller stays
+// forward-compatible with future control-kinds.
+func (p *ControlPoller) qualifies(a protocol.Article) bool {
+	if a.Stage != protocol.StageControl {
+		return false
+	}
+	if a.ControlKind != protocol.ControlKindRunRequest {
+		return false
+	}
+	if a.Status != protocol.StatusSubmitted {
+		return false
+	}
+	return true
+}
+
+// handleRunRequest dispatches a single qualifying article to the
+// broker. Duplicates (same Message-ID submitted twice) are dropped at
+// the seen-map; an empty TicketID is rejected with a WARN since the
+// thin client is expected to validate before posting.
+func (p *ControlPoller) handleRunRequest(ctx context.Context, art protocol.Article, num int) {
+	logger := hclog.FromContext(ctx).With(
+		"component", "control-poller",
+		"article_num", num,
+		"article_msg_id", art.MessageID,
+	)
+
+	ticketID := strings.TrimSpace(art.TicketID)
+	if ticketID == "" {
+		logger.WarnContext(ctx, "control poller: run_request missing ticket id; dropping")
+		return
+	}
+
+	p.mu.Lock()
+	if p.seen[art.MessageID] {
+		p.mu.Unlock()
+		logger.DebugContext(ctx, "control poller: duplicate run_request message-id; skipping")
+		return
+	}
+	p.seen[art.MessageID] = true
+	p.mu.Unlock()
+
+	logger.InfoContext(ctx, "control poller: submitting run_request",
+		hclog.KeyTicketID, ticketID)
+
+	taskID, err := p.submitter.Submit(ctx, ticketID)
+	if err != nil {
+		// Submit failures are rare (Dolt write, poster post) but
+		// real; we WARN rather than panic so operators can see the
+		// cause. The thin client's monitor will eventually surface
+		// the missing task to the user.
+		logger.WarnContext(ctx, "control poller: broker submit failed",
+			hclog.KeyTicketID, ticketID, hclog.KeyError, err)
+		// Re-open the de-dup slot so a retry can succeed once the
+		// underlying error is resolved.
+		p.mu.Lock()
+		delete(p.seen, art.MessageID)
+		p.mu.Unlock()
+		return
+	}
+	logger.InfoContext(ctx, "control poller: run_request accepted",
+		hclog.KeyRunID, taskID, hclog.KeyTicketID, ticketID)
+}
+
+// advanceHighWater moves the high-water mark forward monotonically.
+// Ticks that iterate out-of-order (which should not happen but are
+// defended against here) cannot move the mark backwards.
+func (p *ControlPoller) advanceHighWater(num int) {
+	p.mu.Lock()
+	p.highWater = max(p.highWater, num)
+	p.mu.Unlock()
+}
+
+// HighWater reports the poller's current high-water mark. Exposed for
+// tests; production callers should not read it.
+func (p *ControlPoller) HighWater() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.highWater
+}

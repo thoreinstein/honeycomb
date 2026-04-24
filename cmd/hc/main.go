@@ -18,9 +18,11 @@ import (
 
 	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/nntp"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
+	"github.com/theappiary/honeycomb/internal/ticket/github"
 )
 
 func main() {
@@ -119,17 +121,155 @@ func cmdUp(ctx context.Context) error {
 		return err
 	}
 
+	// Set up the full pipeline wiring inside the daemon: Dolt store,
+	// NNTP poster/fetcher, Broker with all background agents. The
+	// broker is flipped into daemon mode so Run() does not exit when
+	// the task map empties — the ControlPoller feeds it fresh RUN_REQUEST
+	// articles over time. If any of this wiring fails, tear the
+	// substrate back down before returning so the operator isn't left
+	// with a half-up state.
+	setup, err := SetupPipeline(ctx, cfg, mgr, nil)
+	if err != nil {
+		downErr := mgr.Down(ctx)
+		if downErr != nil {
+			return fmt.Errorf("pipeline setup: %w (substrate shutdown also failed: %v)", err, downErr)
+		}
+		return fmt.Errorf("pipeline setup: %w", err)
+	}
+	setup.Broker = setup.Broker.WithDaemonMode()
+
+	// Boot-time rehydration: catch PRs that merged while the daemon
+	// was offline so the MergeCleanupAgent's retry loop can advance
+	// them. Runs on a bounded context so a wedged gh cannot block
+	// startup. Errors are advisory — we log and continue so the
+	// daemon boot is not gated on GitHub reachability.
+	rehydrateDaemon(ctx, cfg, setup)
+
+	// Start the control poller: watches honeycomb.<repo>.control and
+	// forwards every RUN_REQUEST to Broker.Submit. Spawned on a
+	// detached context so the shutdown sequence can stop it before
+	// cancelling the broker's Run (see the defer chain below).
+	repoName := filepath.Base(cfg.RepoRoot)
+	if repoName == "" || repoName == "." {
+		workDir, werr := os.Getwd()
+		if werr == nil {
+			repoName = filepath.Base(workDir)
+		}
+	}
+
+	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
+	controlDialer := broker.NewNNTPControlDialer(nntpAddr)
+	ctrlPoller, err := broker.NewControlPoller(setup.Broker, controlDialer, repoName)
+	if err != nil {
+		setup.Cleanup()
+		downErr := mgr.Down(ctx)
+		if downErr != nil {
+			return fmt.Errorf("control poller setup: %w (substrate shutdown also failed: %v)", err, downErr)
+		}
+		return fmt.Errorf("control poller setup: %w", err)
+	}
+
+	pollerCtx, cancelPoller := context.WithCancel(context.WithoutCancel(ctx))
+	pollerDone := make(chan struct{})
+	go func() {
+		defer close(pollerDone)
+		_ = ctrlPoller.Run(pollerCtx)
+	}()
+
+	// Drive the broker's event loop in a goroutine so the main
+	// goroutine can pivot to lifecycle management (signal, shutdown).
+	// The broker is in daemon mode — Run blocks until ctx cancels.
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- setup.Broker.Run(ctx)
+	}()
+
 	fmt.Println("substrate up — Ctrl-C to stop")
+	fmt.Printf("daemon listening on control group %s\n", protocol.ControlNewsgroup(repoName))
 
 	// Block until context is canceled (via signal).
 	<-ctx.Done()
 
-	if err := mgr.Down(ctx); err != nil {
+	// Graceful shutdown sequence:
+	//   1. Stop the control poller so no new RUN_REQUESTs land.
+	//   2. Wait for the broker's Run goroutine to return (its own
+	//      ctx.Done handler drains stage processes and cancelled
+	//      tasks).
+	//   3. Call setup.Cleanup to stop the background agents.
+	//   4. Tear down the substrate.
+	cancelPoller()
+	<-pollerDone
+	runErr := <-runDone
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		fmt.Fprintf(os.Stderr, "broker run error: %v\n", runErr)
+	}
+	setup.Cleanup()
+
+	// Substrate shutdown runs on a fresh context so a cancelled parent
+	// context doesn't force an immediate SIGKILL — the shutdown is
+	// allowed to take its normal drain time.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelShutdown()
+	if err := mgr.Down(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 
 	fmt.Println("substrate down")
 	return nil
+}
+
+// rehydrateDaemon runs a single-pass PR-state rehydration at daemon
+// startup so runs whose PRs merged while the daemon was offline are
+// discoverable by the MergeCleanupAgent's retry ticker. The viewer
+// comes from `gh` when a GitHub repo is detectable; a non-GitHub
+// deployment (or a repo without gh on PATH) silently skips. Errors
+// from the rehydration itself are logged and swallowed — the daemon
+// must boot either way.
+func rehydrateDaemon(ctx context.Context, cfg *config.Config, setup *PipelineSetup) {
+	logger := hclog.FromContext(ctx)
+
+	store := setup.Store
+	if store == nil {
+		logger.InfoContext(ctx, "daemon rehydration skipped: no run store")
+		return
+	}
+	if _, noop := store.(*broker.NoopRunStore); noop {
+		logger.InfoContext(ctx, "daemon rehydration skipped: noop run store")
+		return
+	}
+
+	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ghRepo, err := github.DetectRepo(detectCtx)
+	if err != nil {
+		logger.InfoContext(ctx, "daemon rehydration skipped: repo not detected",
+			hclog.KeyError, err)
+		return
+	}
+
+	client := github.NewClient(ghRepo)
+	repoName := filepath.Base(cfg.RepoRoot)
+	if repoName == "" || repoName == "." {
+		if workDir, werr := os.Getwd(); werr == nil {
+			repoName = filepath.Base(workDir)
+		}
+	}
+
+	rehydrateCtx, rhCancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer rhCancel()
+	res, err := broker.Rehydrate(rehydrateCtx, broker.RehydrateOptions{
+		Repo:   repoName,
+		Store:  store,
+		Viewer: client,
+	})
+	if err != nil {
+		logger.WarnContext(ctx, "daemon rehydration failed; continuing boot", hclog.KeyError, err)
+		return
+	}
+	logger.InfoContext(ctx, "daemon rehydration complete",
+		"inspected", res.Inspected,
+		"promoted", res.Promoted,
+		"errored", res.Errored)
 }
 
 // cmdDown doesn't need the context — SIGTERM delivery is synchronous —

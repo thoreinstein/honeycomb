@@ -181,6 +181,7 @@ type Broker struct {
 	autoCleanup             bool                                 // if true, auto-emit EventRunComplete on final stage approval (for tests)
 	doneCh                  chan struct{}                        // closed when Run() returns; unblocks internalEvents senders after shutdown
 	runStarted              atomic.Bool                          // guards against a second Run() call; see ErrBrokerAlreadyRun
+	daemon                  bool                                 // if true, Run() does not exit when the task map empties — it waits for more Submit calls
 }
 
 // PRRateLimitProbe surfaces the broker-visible portion of GitHub's
@@ -630,6 +631,26 @@ func (b *Broker) WithAutoCleanup() *Broker {
 	return b
 }
 
+// WithDaemonMode tells Run() to stay alive even when the task map
+// empties, waiting for further Submit calls instead of exiting. This
+// is the mode the `hc up` daemon runs in: the ControlPoller accepts
+// RUN_REQUEST articles over time and submits tasks as they arrive, so
+// the event loop must persist between requests rather than returning
+// after the first run completes.
+//
+// In daemon mode, Run() returns only when ctx is cancelled. The final
+// task-failure accounting is still surfaced via the returned error
+// only when ctx cancellation finds `failed > 0`; a steady-state drain
+// to zero tasks is not an exit condition.
+//
+// Foreground `hc run <ticket>` invocations leave this flag unset and
+// retain the legacy exit-on-drain contract so scripts can treat the
+// command's return code as a pipeline outcome.
+func (b *Broker) WithDaemonMode() *Broker {
+	b.daemon = true
+	return b
+}
+
 // emit sends an event to all registered observers. Observer fan-out is
 // non-blocking — slow observers miss events by design (see Observer).
 //
@@ -920,7 +941,14 @@ func (b *Broker) Run(ctx context.Context) error {
 		empty := len(b.tasks) == 0
 		failed := b.failed
 		b.mu.RUnlock()
-		if empty {
+		// In daemon mode the broker persists between runs: an empty
+		// task map is the steady state when no RUN_REQUEST is in
+		// flight, and exiting here would tear down the substrate
+		// seconds after startup. Only ctx cancellation (from SIGTERM
+		// via `hc down`) returns from Run in daemon mode. Failure
+		// accounting still flows out on the ctx.Done branch below so
+		// operators get the count reflected in `hc up`'s exit code.
+		if empty && !b.daemon {
 			if failed > 0 {
 				return fmt.Errorf("%d task(s) failed", failed)
 			}
