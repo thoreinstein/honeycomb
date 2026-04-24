@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -811,9 +812,28 @@ func requireCleanWorktree(ctx context.Context, dir string) error {
 		return fmt.Errorf("claude code fix runner: git status: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	if len(bytes.TrimSpace(out)) > 0 {
-		return fmt.Errorf("claude code fix runner: worktree %s has uncommitted changes; refusing to invoke subagent:\n%s", dir, string(out))
+		return fmt.Errorf("claude code fix runner: worktree %s has uncommitted changes; refusing to invoke subagent:\n%s",
+			dir, summarizePorcelain(out))
 	}
 	return nil
+}
+
+// summarizePorcelain bounds `git status --porcelain` output before it
+// lands in an error string. A very dirty worktree can produce
+// thousands of entries — dumping the whole payload into a returned
+// error pressures memory and log sinks downstream. Report the entry
+// count and show only the first maxPorcelainLines so operators still
+// have enough context to diagnose which files are in the way.
+func summarizePorcelain(out []byte) string {
+	const maxPorcelainLines = 20
+	trimmed := strings.TrimRight(string(out), "\n")
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) <= maxPorcelainLines {
+		return fmt.Sprintf("(%d entries)\n%s", len(lines), trimmed)
+	}
+	shown := strings.Join(lines[:maxPorcelainLines], "\n")
+	return fmt.Sprintf("(%d entries, showing first %d)\n%s\n... %d more",
+		len(lines), maxPorcelainLines, shown, len(lines)-maxPorcelainLines)
 }
 
 // runClaudeFix shells out to the real `claude` binary. Held as a
@@ -839,9 +859,15 @@ func defaultRunClaudeFix(ctx context.Context, dir, prompt string) error {
 		prompt,
 	)
 	cmd.Dir = dir
+	// Discard stdout instead of buffering it with cmd.Output(). The
+	// subagent can stream a large transcript (tool calls, edit
+	// summaries, etc.) and we have no consumer for it — holding the
+	// full body in memory just to throw it away pressures the broker
+	// for no gain. Keep stderr captured so error context survives.
+	cmd.Stdout = io.Discard
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if _, err := cmd.Output(); err != nil {
+	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("claude: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil

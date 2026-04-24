@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -382,6 +383,44 @@ func TestRequireCleanWorktree_MissingDirectory(t *testing.T) {
 	require.Error(t, err, "git status against a missing directory must surface as an error")
 	assert.Contains(t, err.Error(), "git status",
 		"error must name the failed command so the diagnostic is unambiguous")
+}
+
+// TestSummarizePorcelain_BoundsVeryDirtyOutput is the regression
+// cover for the log-payload bound: a worktree with many pending
+// entries must produce a small, fixed-size error string with a count,
+// not a body that grows with the dirty set. Guards the memory /
+// log-sink pressure Copilot called out on PR #129.
+func TestSummarizePorcelain_BoundsVeryDirtyOutput(t *testing.T) {
+	var b strings.Builder
+	const n = 100
+	for i := range n {
+		fmt.Fprintf(&b, " M file-%03d.txt\n", i)
+	}
+
+	summary := summarizePorcelain([]byte(b.String()))
+
+	assert.Contains(t, summary, "100 entries",
+		"summary must name the total count so operators see scale even after truncation")
+	assert.Contains(t, summary, "showing first 20",
+		"summary must disclose the truncation ceiling so the body isn't misread as exhaustive")
+	assert.Contains(t, summary, "80 more",
+		"summary must name the hidden-entry count so nothing is silently dropped")
+	assert.NotContains(t, summary, "file-050.txt",
+		"entries past the 20-line ceiling must not appear in the summary body")
+}
+
+// TestSummarizePorcelain_SmallOutputNotTruncated verifies the bound
+// is a ceiling, not a floor: a short dirty list flows through
+// verbatim (with a count) so no context is lost in common cases.
+func TestSummarizePorcelain_SmallOutputNotTruncated(t *testing.T) {
+	body := " M a.txt\n M b.txt\n"
+	summary := summarizePorcelain([]byte(body))
+	assert.Contains(t, summary, "2 entries",
+		"short dirty lists still include the count for consistency")
+	assert.Contains(t, summary, "a.txt")
+	assert.Contains(t, summary, "b.txt")
+	assert.NotContains(t, summary, "showing first",
+		"no truncation marker when the full body fits under the ceiling")
 }
 
 // TestClaudeCodeFixRunner_DirtyWorktreeAborts is the end-to-end
