@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -300,45 +302,230 @@ func TestBuildPRCommentsAgent_NilWtMgr_Disabled(t *testing.T) {
 	assert.Empty(t, repo)
 }
 
-// TestPlaceholderCodeFixRunner_FailsClosed pins the Copilot nit on
-// the placeholder code-fix runner: returning nil from the runner
-// would report "success without edits" to SubagentCodeFixer, and
-// because the runner is paired with DefaultCommitRunner any pre-
-// existing dirty worktree state would get swept into a commit and
-// pushed under the placeholder's name. The placeholder must fail
-// closed so APPLY can never be reached, even if an LLM-backed
-// Triager is swapped in before a real subagent runner lands.
-func TestPlaceholderCodeFixRunner_FailsClosed(t *testing.T) {
-	err := placeholderCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
-		Prompt:      "fix this",
-		CommentPath: "foo.go",
-		CommentLine: 42,
-	})
-	require.Error(t, err,
-		"placeholder runner must return an error so SubagentCodeFixer skips the commit+push sequence")
-	assert.Contains(t, err.Error(), "placeholder",
-		"error must identify the failure cause so diagnostics name it clearly")
+// TestBuildClaudeFixPrompt_ScopesByPathAndLine pins the prompt
+// composition that focuses the subagent on the comment's edit site.
+// When both a path and a positive line number are supplied, the
+// prompt MUST name them so the subagent doesn't have to grep the
+// repo to find where to apply the fix. Path-only and bare prompts
+// fall back to softer phrasings.
+func TestBuildClaudeFixPrompt_ScopesByPathAndLine(t *testing.T) {
+	cases := []struct {
+		name string
+		args broker.CodeFixRunnerArgs
+		want string
+	}{
+		{
+			name: "path and line",
+			args: broker.CodeFixRunnerArgs{Prompt: "Rename Foo to Bar", CommentPath: "pkg/foo.go", CommentLine: 42},
+			want: "Fix the issue in pkg/foo.go at line 42: Rename Foo to Bar",
+		},
+		{
+			name: "path without line",
+			args: broker.CodeFixRunnerArgs{Prompt: "Inline this helper", CommentPath: "pkg/foo.go"},
+			want: "Fix the issue in pkg/foo.go: Inline this helper",
+		},
+		{
+			name: "path with zero line falls back to path-only",
+			args: broker.CodeFixRunnerArgs{Prompt: "Inline this helper", CommentPath: "pkg/foo.go", CommentLine: 0},
+			want: "Fix the issue in pkg/foo.go: Inline this helper",
+		},
+		{
+			name: "no path returns the prompt verbatim",
+			args: broker.CodeFixRunnerArgs{Prompt: "  Add a regression test  "},
+			want: "Add a regression test",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, buildClaudeFixPrompt(tc.args))
+		})
+	}
 }
 
-// TestPlaceholderPromptPreview_TruncatesLongPrompts pins the Copilot
-// nit on the placeholder runner's prompt logging: reviewer-provided
-// text can be long and occasionally carries code snippets operators
-// haven't chosen to publish, so the runner must log a bounded
-// preview rather than the full body. The prefix is preserved
-// verbatim up to the cap; past the cap an ellipsis marks the cut.
-func TestPlaceholderPromptPreview_TruncatesLongPrompts(t *testing.T) {
-	short := "small prompt"
-	assert.Equal(t, short, placeholderPromptPreview(short),
-		"prompts shorter than the cap must be logged verbatim")
+// TestRequireCleanWorktree_CleanRepo verifies that the invariant
+// check returns nil when the target directory is a git checkout with
+// no pending changes. Spins up a real temporary git repo with one
+// committed file so the test exercises the actual `git status
+// --porcelain` codepath.
+func TestRequireCleanWorktree_CleanRepo(t *testing.T) {
+	dir := newGitRepoForTest(t)
+	require.NoError(t, requireCleanWorktree(context.Background(), dir),
+		"a freshly committed worktree must satisfy the clean-worktree invariant")
+}
 
-	long := strings.Repeat("x", 500)
-	preview := placeholderPromptPreview(long)
-	assert.Len(t, preview, 200+len("…"),
-		"long prompts must be truncated to the cap plus an ellipsis marker")
-	assert.True(t, strings.HasSuffix(preview, "…"),
-		"truncated preview must end with an ellipsis so readers can tell the body was cut")
-	assert.True(t, strings.HasPrefix(preview, strings.Repeat("x", 200)),
-		"first 200 runes must be preserved verbatim")
+// TestRequireCleanWorktree_DirtyRepo is the primary safety guard for
+// claudeCodeFixRunner: SubagentCodeFixer's blind `git add -A` would
+// sweep any pre-existing dirty state into the auto-commit, so the
+// runner refuses to invoke the subagent when the worktree isn't
+// clean. The error must mention the directory so operators can tell
+// which worktree triggered the abort.
+func TestRequireCleanWorktree_DirtyRepo(t *testing.T) {
+	dir := newGitRepoForTest(t)
+	// Modify the tracked file so `git status --porcelain` reports it.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("dirty content\n"), 0o644))
+
+	err := requireCleanWorktree(context.Background(), dir)
+	require.Error(t, err, "a dirty worktree must fail the invariant check")
+	assert.Contains(t, err.Error(), "uncommitted changes",
+		"error must name the failure mode so operators recognise it in logs")
+	assert.Contains(t, err.Error(), dir,
+		"error must include the worktree path so the right repo is identified")
+}
+
+// TestRequireCleanWorktree_MissingDirectory covers the error path
+// when args.Dir does not exist. We get here when the broker hands
+// the runner a stale worktree path — better to fail loudly than to
+// silently succeed and skip the subagent.
+func TestRequireCleanWorktree_MissingDirectory(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	err := requireCleanWorktree(context.Background(), missing)
+	require.Error(t, err, "git status against a missing directory must surface as an error")
+	assert.Contains(t, err.Error(), "git status",
+		"error must name the failed command so the diagnostic is unambiguous")
+}
+
+// TestClaudeCodeFixRunner_DirtyWorktreeAborts is the end-to-end
+// regression cover for the clean-worktree invariant: even when the
+// stub claude exec would succeed, the runner MUST abort before
+// invoking the subagent if the worktree is dirty. Otherwise
+// SubagentCodeFixer would commit unrelated edits under the PR
+// reply's name.
+func TestClaudeCodeFixRunner_DirtyWorktreeAborts(t *testing.T) {
+	dir := newGitRepoForTest(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("dirty\n"), 0o644))
+
+	// Stub the exec layer to record whether the subagent was reached.
+	var invoked bool
+	withClaudeExecStub(t, func(context.Context, string, string) error {
+		invoked = true
+		return nil
+	})
+
+	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
+		Dir:    dir,
+		Prompt: "fix it",
+	})
+	require.Error(t, err, "dirty worktree must abort before the subagent runs")
+	assert.False(t, invoked, "claude must NOT be invoked when the worktree is dirty")
+	assert.Contains(t, err.Error(), "uncommitted changes")
+}
+
+// TestClaudeCodeFixRunner_SubagentErrorPropagates pins the failure-
+// surface contract: when the `claude` CLI exits non-zero, the runner
+// must return a wrapped error so SubagentCodeFixer skips the
+// commit+push sequence (and PRCommentsAgent leaves the comment
+// unprocessed for the next poller tick to retry).
+func TestClaudeCodeFixRunner_SubagentErrorPropagates(t *testing.T) {
+	dir := newGitRepoForTest(t)
+	withClaudeExecStub(t, func(context.Context, string, string) error {
+		return fmt.Errorf("claude exited with status 1: synthetic test failure")
+	})
+
+	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
+		Dir:    dir,
+		Prompt: "rename Foo",
+	})
+	require.Error(t, err, "subagent failures must surface to the caller")
+	assert.Contains(t, err.Error(), "claude code fix runner",
+		"wrapped error must identify the runner so the failure source is unambiguous")
+	assert.Contains(t, err.Error(), "synthetic test failure",
+		"wrapped error must preserve the underlying cause")
+}
+
+// TestClaudeCodeFixRunner_PassesScopedPromptToExec verifies the
+// happy path: a clean worktree plus a successful subagent invocation
+// returns nil, and the exec layer receives the scoped prompt that
+// includes the comment's path and line so the LLM can find the edit
+// site without searching the repo.
+func TestClaudeCodeFixRunner_PassesScopedPromptToExec(t *testing.T) {
+	dir := newGitRepoForTest(t)
+	var gotDir, gotPrompt string
+	withClaudeExecStub(t, func(_ context.Context, d, p string) error {
+		gotDir = d
+		gotPrompt = p
+		return nil
+	})
+
+	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
+		Dir:         dir,
+		Prompt:      "Rename Foo to Bar",
+		CommentPath: "pkg/foo.go",
+		CommentLine: 42,
+	})
+	require.NoError(t, err, "happy path must succeed when worktree is clean and exec returns nil")
+	assert.Equal(t, dir, gotDir,
+		"exec must run with cwd == args.Dir so claude edits the right worktree")
+	assert.Equal(t, "Fix the issue in pkg/foo.go at line 42: Rename Foo to Bar", gotPrompt,
+		"exec must receive the scoped prompt so the subagent doesn't re-derive the edit site")
+}
+
+// TestClaudeCodeFixRunner_EmptyDirRejected guards the explicit
+// dir-required precondition. The broker should always supply a
+// non-empty directory, but a nil/empty value flowing through must
+// fail loudly rather than landing on `git status --porcelain` with
+// the test's CWD.
+func TestClaudeCodeFixRunner_EmptyDirRejected(t *testing.T) {
+	withClaudeExecStub(t, func(context.Context, string, string) error { return nil })
+	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{Prompt: "x"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dir is required")
+}
+
+// TestClaudeCodeFixRunner_CancelledContextAborts verifies that an
+// already-cancelled context terminates the runner before any
+// subagent invocation. Models the pipeline-shutdown case where the
+// SubagentCodeFixer's total-budget context is cancelled mid-Fix.
+func TestClaudeCodeFixRunner_CancelledContextAborts(t *testing.T) {
+	dir := newGitRepoForTest(t)
+	var invoked bool
+	withClaudeExecStub(t, func(context.Context, string, string) error {
+		invoked = true
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel before invoking
+
+	err := claudeCodeFixRunner(ctx, broker.CodeFixRunnerArgs{Dir: dir, Prompt: "x"})
+	require.Error(t, err, "a cancelled context must surface as an error from the runner")
+	assert.False(t, invoked, "the subagent must not run when the context is already cancelled")
+}
+
+// withClaudeExecStub swaps runClaudeFix for the duration of a test
+// and restores the production default in cleanup. Centralised so the
+// production var is touched in exactly one place across the suite.
+func withClaudeExecStub(t *testing.T, stub func(ctx context.Context, dir, prompt string) error) {
+	t.Helper()
+	prev := runClaudeFix
+	runClaudeFix = stub
+	t.Cleanup(func() { runClaudeFix = prev })
+}
+
+// newGitRepoForTest initialises a hermetic git repository with a
+// single committed file so the clean-worktree invariant can be
+// exercised against the real `git status --porcelain` codepath.
+// Configures user.email / user.name locally so the commit succeeds
+// even on machines without global git identity.
+func newGitRepoForTest(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "--quiet")
+	mustGit(t, dir, "config", "user.email", "test@example.com")
+	mustGit(t, dir, "config", "user.name", "Honeycomb Test")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("seed\n"), 0o644))
+	mustGit(t, dir, "add", "tracked.txt")
+	mustGit(t, dir, "commit", "--quiet", "-m", "seed")
+	return dir
+}
+
+// mustGit runs a git subcommand against dir and fails the test on
+// any non-zero exit. Stderr is captured so a CI failure reports the
+// exact reason git rejected the operation.
+func mustGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "git %v failed: %s", args, string(out))
 }
 
 // TestBuildPRCommentsAgent_BDMissing_Disabled pins the Copilot nit on

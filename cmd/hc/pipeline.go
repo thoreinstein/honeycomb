@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -423,17 +424,19 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // DeferTriager so this helper can still be called from tests that
 // don't care about triage behaviour.
 //
-// The CodeFixer runs a stub subagent command for now — running a
-// real LLM-backed editor subprocess requires assembly of an NNTP
-// assignment article and is out of scope for this change. The
-// current wiring is **fail-closed**, not a no-op confirmation path:
-// placeholderCodeFixRunner returns an error so SubagentCodeFixer
-// aborts before commit+push (see its doc-comment for the reason
-// dirty-worktree auto-commit is the failure mode to prevent).
-// When triage lands on APPLY (only possible with the GenkitTriager
-// wired in) the runner aborts before any commit, so APPLY remains
-// a no-op reviewer path today; once a real subagent runner lands,
-// APPLY verdicts will actually modify the worktree.
+// The CodeFixer wires claudeCodeFixRunner — a production
+// CodeFixRunner that shells out to the `claude` CLI with `-p
+// --dangerously-skip-permissions --bare` and requires a clean
+// worktree before spawning the subagent. See the runner's doc-
+// comment for the clean-worktree invariant and how the scoped
+// prompt is built from the PR comment's file/line context.
+//
+// The DisableApplyTriager wrapper applied by buildCommentTriager
+// still demotes APPLY to DEFER in production today, so
+// claudeCodeFixRunner is never invoked on a real PR. It IS wired
+// through the pipeline end-to-end so the moment that wrapper is
+// removed, APPLY verdicts will actually modify the worktree via
+// the runner — no additional wiring step required.
 func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager) (*broker.PRCommentsAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
@@ -475,14 +478,14 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		return nil, nil, ""
 	}
 
-	// Construct the code fixer with a placeholder runner (see
-	// placeholderCodeFixRunner for the fail-closed rationale) and
-	// the default exec-based commit runner. Since the shipping
-	// Triager is DeferTriager, the APPLY path is never reached in
-	// production today — the runner exists to keep the invariant
-	// holding for the moment an LLM-backed Triager swaps in before
-	// the real runner lands.
-	fixer, err := broker.NewSubagentCodeFixer(wtMgr, placeholderCodeFixRunner, broker.DefaultCommitRunner())
+	// Construct the code fixer with the production runner (see
+	// claudeCodeFixRunner for the clean-worktree invariant and the
+	// scoped-prompt format) and the default exec-based commit
+	// runner. The DisableApplyTriager clamp in buildCommentTriager
+	// still demotes every APPLY to DEFER in production, so the
+	// runner is dormant today — but the wiring is ready for the
+	// moment the clamp is lifted.
+	fixer, err := broker.NewSubagentCodeFixer(wtMgr, claudeCodeFixRunner, broker.DefaultCommitRunner())
 	if err != nil {
 		logger.InfoContext(ctx, "pr comments agent disabled: fixer construction failed",
 			hclog.KeyError, err)
@@ -529,9 +532,8 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 //
 //   - g != nil AND model != "" → GenkitTriager (LLM-backed) with a
 //     DeferTriager fallback, wrapped in a DisableApplyTriager so any
-//     APPLY verdict is demoted to DEFER until the CodeFixer is out
-//     of placeholder mode (see buildPRCommentsAgent for the fixer
-//     rationale). The prompt path points at
+//     APPLY verdict is demoted to DEFER while the claudeCodeFixRunner
+//     rollout is unproven in production. The prompt path points at
 //     `<repo_root>/.honeycomb/prompts/pr-comment.md` when cfg.RepoRoot
 //     is set; when it isn't (greenfield invocation, tests), the path
 //     stays empty and the triager reads the embedded default.
@@ -540,14 +542,12 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 //     and idempotent event handling. No clamp needed since
 //     DeferTriager never emits APPLY.
 //
-// The APPLY-demotion wrapper is applied uniformly around every
-// LLM-backed triager to keep the agent's dispatch path safe: a
-// successful APPLY would hit `placeholderCodeFixRunner`, which always
-// errors, and PRCommentsAgent.handleEvent treats dispatch errors as
-// "retry on the next poller tick" without marking the comment
-// processed — a deterministic retry storm. The clamp keeps the
-// idempotency contract intact without changing the Triager interface
-// or the agent's loop logic.
+// The APPLY-demotion wrapper is retained as a conservative default:
+// claudeCodeFixRunner is wired end-to-end and invokes the real
+// `claude` CLI, but we're holding APPLY back until the runner has
+// been exercised against real PRs in a controlled rollout. Removing
+// the wrapper is a deliberate, separate change — not an incidental
+// side-effect of the runner swap.
 //
 // The timeout arg is consumed as-is; callers are responsible for
 // choosing a sensible default (SetupPipelineWithDeps mirrors the
@@ -573,8 +573,10 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 	}
 	// Wrap in DisableApplyTriager so an LLM-proposed APPLY gets
 	// demoted to DEFER before it reaches the agent's dispatch loop.
-	// Remove this wrapper when placeholderCodeFixRunner is replaced
-	// with a production-grade subagent runner.
+	// claudeCodeFixRunner is wired and ready, but APPLY is held back
+	// as a conservative default until the runner is exercised against
+	// real PRs. Removing this wrapper is the explicit signal to enable
+	// auto-fix end-to-end.
 	return &broker.DisableApplyTriager{
 		Inner: genkitTriager,
 	}
@@ -706,43 +708,143 @@ var (
 	_ broker.TicketCreator    = (*beadsTicketCreator)(nil)
 )
 
-// placeholderCodeFixRunner is the production CodeFixRunner wired into
-// PRCommentsAgent until a real subagent-driven implementation lands.
-// It MUST fail closed: returning nil would report "success without
-// edits" to SubagentCodeFixer, and because the runner is paired with
-// DefaultCommitRunner any pre-existing dirty worktree state — left
-// behind by a stage retry, an earlier compound run, or a human poking
-// at the branch — would get swept into a commit and pushed under the
-// placeholder's name. That would be both surprising and incorrect.
-// The explicit error keeps APPLY safe today (the Triager ships as
-// DeferTriager so APPLY is never reached), and keeps it safe for the
-// moment an LLM-backed Triager gets swapped in before the real runner
-// lands.
+// claudeCodeFixRunner is the production CodeFixRunner wired into
+// PRCommentsAgent. It invokes the `claude` CLI against the run's
+// worktree to apply an LLM-driven fix for a single PR comment.
 //
-// Extracted to a package-level function so a test can assert the
-// fail-closed contract without spinning up the full pipeline.
-func placeholderCodeFixRunner(ctx context.Context, args broker.CodeFixRunnerArgs) error {
-	hclog.FromContext(ctx).WarnContext(ctx,
-		"pr comments agent: code fix requested but subagent runner is a placeholder; apply is disabled",
-		"prompt_preview", placeholderPromptPreview(args.Prompt),
-		"prompt_length", len(args.Prompt),
-		"path", args.CommentPath, "line", args.CommentLine,
+// Before spawning the subagent the runner enforces a clean-worktree
+// invariant: if `git status --porcelain` reports any pending changes
+// in args.Dir, the runner aborts with an error. SubagentCodeFixer's
+// post-run step is a blind `git add -A && git commit`, so any dirty
+// state left behind by a stage retry, an earlier compound run, or a
+// human poking at the branch would otherwise be swept into the fix
+// commit and pushed under the subagent's name — attributing
+// unrelated edits to a PR reply is both surprising and incorrect.
+//
+// The subagent is invoked non-interactively via `-p` (print mode),
+// with `--dangerously-skip-permissions` (required for headless use
+// inside the pipeline, where there is no operator to click through
+// permission prompts) and `--bare` to skip hooks, LSP, plugin sync,
+// and CLAUDE.md auto-discovery that would otherwise run on every
+// invocation and add seconds of startup cost per comment.
+//
+// The prompt is scoped to the comment's file + line when available
+// so the subagent does not have to search the repo for the edit
+// site — see buildClaudeFixPrompt for the format.
+//
+// A non-zero exit from the claude binary, a timeout, or a missing
+// binary on PATH are each surfaced as wrapped errors so
+// SubagentCodeFixer's caller (PRCommentsAgent.handleApply) skips
+// the commit+push sequence and leaves the event un-processed for
+// the next poller tick to retry.
+func claudeCodeFixRunner(ctx context.Context, args broker.CodeFixRunnerArgs) error {
+	logger := hclog.FromContext(ctx).With(
+		hclog.KeyRunID, args.RunID,
+		hclog.KeyTicketID, args.TicketID,
+		"branch", args.Branch,
 	)
-	return fmt.Errorf("pr comments agent code-fix runner is a placeholder; refusing to apply changes")
+
+	if strings.TrimSpace(args.Dir) == "" {
+		return fmt.Errorf("claude code fix runner: dir is required")
+	}
+
+	// Invariant check MUST come before any edit attempt. Otherwise the
+	// blind `git add -A` in DefaultCommitRunner sweeps pre-existing
+	// dirty files into the auto-commit — see the doc-comment above.
+	if err := requireCleanWorktree(ctx, args.Dir); err != nil {
+		return err
+	}
+
+	prompt := buildClaudeFixPrompt(args)
+	logger.InfoContext(ctx, "claude code fix runner: invoking subagent",
+		"dir", args.Dir,
+		"path", args.CommentPath,
+		"line", args.CommentLine,
+	)
+	// Prompts can carry reviewer-supplied code snippets operators
+	// haven't chosen to publish. Keep the body at DEBUG while the
+	// INFO line above only names the location.
+	logger.DebugContext(ctx, "claude code fix runner: prompt body",
+		"prompt", args.Prompt,
+		"scoped_prompt", prompt,
+	)
+
+	if err := runClaudeFix(ctx, args.Dir, prompt); err != nil {
+		return fmt.Errorf("claude code fix runner: %w", err)
+	}
+	return nil
 }
 
-// placeholderPromptPreview returns a short leading slice of the fix
-// prompt for log context. The full prompt is reviewer-provided text
-// that can be long and occasionally contains snippets operators
-// haven't chosen to publish — logging only a preview plus the length
-// keeps the "something arrived here" signal without dumping the body
-// verbatim into structured logs.
-func placeholderPromptPreview(prompt string) string {
-	const maxPreview = 200
-	if len(prompt) <= maxPreview {
-		return prompt
+// buildClaudeFixPrompt composes the prompt passed to the `claude`
+// CLI. When the PR comment identifies a file (and optionally a
+// line), the prompt names them explicitly so the subagent does not
+// have to search the repo to find the edit site. When neither is
+// available the reviewer prompt flows through verbatim.
+func buildClaudeFixPrompt(args broker.CodeFixRunnerArgs) string {
+	body := strings.TrimSpace(args.Prompt)
+	path := strings.TrimSpace(args.CommentPath)
+	switch {
+	case path != "" && args.CommentLine > 0:
+		return fmt.Sprintf("Fix the issue in %s at line %d: %s", path, args.CommentLine, body)
+	case path != "":
+		return fmt.Sprintf("Fix the issue in %s: %s", path, body)
+	default:
+		return body
 	}
-	return prompt[:maxPreview] + "…"
+}
+
+// requireCleanWorktree runs `git -C <dir> status --porcelain` and
+// returns an error if the output is non-empty. Extracted so the
+// clean-worktree invariant is directly unit-testable against a real
+// temporary git repo without spinning up the full pipeline wiring.
+//
+// A 10s ceiling guards against a wedged git process blocking the
+// whole Fix budget on the pre-check alone.
+func requireCleanWorktree(ctx context.Context, dir string) error {
+	statusCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(statusCtx, "git", "-C", dir, "status", "--porcelain")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("claude code fix runner: git status: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if len(bytes.TrimSpace(out)) > 0 {
+		return fmt.Errorf("claude code fix runner: worktree %s has uncommitted changes; refusing to invoke subagent:\n%s", dir, string(out))
+	}
+	return nil
+}
+
+// runClaudeFix shells out to the real `claude` binary. Held as a
+// package-level var so tests can substitute a stub that asserts the
+// arguments without spawning the real subagent — the exec layer is
+// the only piece of claudeCodeFixRunner that cannot be exercised in
+// a unit test against a hermetic git repo.
+var runClaudeFix = defaultRunClaudeFix
+
+// defaultRunClaudeFix is the production implementation of
+// runClaudeFix. Probes PATH for the claude binary up-front so a
+// missing deployment prerequisite surfaces as a named error rather
+// than the opaque `exec: "claude": executable file not found` that
+// exec.CommandContext would otherwise return.
+func defaultRunClaudeFix(ctx context.Context, dir, prompt string) error {
+	if _, err := exec.LookPath("claude"); err != nil {
+		return fmt.Errorf("claude binary not on PATH: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, "claude",
+		"-p",
+		"--dangerously-skip-permissions",
+		"--bare",
+		prompt,
+	)
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if _, err := cmd.Output(); err != nil {
+		return fmt.Errorf("claude: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // prAutoOpenerGuard is a compile-time assertion that *worktree.Manager
