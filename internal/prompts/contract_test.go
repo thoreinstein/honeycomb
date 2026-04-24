@@ -14,6 +14,7 @@
 package prompts
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -112,18 +113,12 @@ var registry = []PromptPair{
 			{Token: "decisions", CaseInsensitive: true},
 		},
 	},
-	{
-		Name:     "implement-pr",
-		Producer: "implement.md",
-		Enforcer: "implement.md", // Self-test for the output contract
-		Sentinels: []Sentinel{
-			// The implement prompt must start its output with ### Summary
-			// and forbid pre-amble headers to ensure clean PR titles.
-			{Token: "### Summary"},
-			{Token: "no pre-amble"},
-			{Token: "PR title"},
-		},
-	},
+	// Note: the implement.md output contract (### Summary first, no
+	// pre-amble) cannot be expressed as a producer/enforcer sentinel pair
+	// — loadPrompt always prefers the local override when present, so a
+	// self-pair would silently load the same file twice. See
+	// TestImplementOutputContract and TestImplementPromptParity below for
+	// the real enforcement.
 }
 
 // loadPrompt reads the named prompt, preferring the repository's
@@ -233,6 +228,153 @@ func TestPromptSentinels(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// firstHeadingInOutput returns the first H3 heading (a line beginning
+// with "### ") that appears inside the "## Output" section of a markdown
+// document. The Output section starts at the line "## Output" and ends at
+// the next H2 heading or end-of-file. Returns the heading text (including
+// the leading "### ") and true on success; ("", false) when no Output
+// section exists or it contains no H3 headings.
+//
+// This is the structural primitive the implement.md tests rely on:
+// substring presence is not enough, because a future edit could keep the
+// "### Summary" string in the file while moving it below another section.
+// Identifying the FIRST H3 inside the Output section catches that drift.
+func firstHeadingInOutput(content string) (string, bool) {
+	inOutput := false
+	for _, line := range strings.Split(content, "\n") {
+		// Don't trim the line itself — we want to recognise H2/H3
+		// markers anchored at the start of the line, the way markdown
+		// renderers do.
+		switch {
+		case line == "## Output":
+			inOutput = true
+		case inOutput && strings.HasPrefix(line, "## "):
+			// Hit the next H2 — Output section is over without an H3.
+			return "", false
+		case inOutput && strings.HasPrefix(line, "### "):
+			return line, true
+		}
+	}
+	return "", false
+}
+
+// loadImplementSources reads both implementations of the implement prompt
+// — the embedded default and the in-repo override — without going through
+// loadPrompt (which always prefers the local override and would mask
+// divergence). Both must exist; this is honeycomb's own repo, where the
+// invariant is that the local override mirrors the default it ships.
+func loadImplementSources(t *testing.T) map[string][]byte {
+	t.Helper()
+
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("locate repo root: %v", err)
+	}
+
+	localPath := filepath.Join(repoRoot, ".honeycomb", "prompts", "implement.md")
+	local, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatalf("read local override %s: %v", localPath, err)
+	}
+
+	embedded, err := defaults.FS.ReadFile("prompts/implement.md")
+	if err != nil {
+		t.Fatalf("read embedded default prompts/implement.md: %v", err)
+	}
+
+	return map[string][]byte{
+		"local override (.honeycomb/prompts/implement.md)":          local,
+		"embedded default (internal/defaults/prompts/implement.md)": embedded,
+	}
+}
+
+// TestImplementOutputContract enforces the structural invariants of the
+// Implement stage's output contract on BOTH the in-repo override and the
+// embedded default. The contract:
+//
+//  1. The first H3 heading inside the "## Output" section must be
+//     "### Summary". The implement stage's first prose line is used as
+//     the PR title by the auto-opener; pushing Summary below another
+//     section silently degrades PR titles.
+//  2. The "no pre-amble" guideline (with its "PR title" rationale) must
+//     be present somewhere in the file. This is what tells the agent not
+//     to emit "**Command:**" / "**Action:**" headers above the structured
+//     output.
+//
+// The test runs against both files independently — drift in either is a
+// failure on its own, even if the two files happen to agree.
+func TestImplementOutputContract(t *testing.T) {
+	const wantFirstHeading = "### Summary"
+	requiredTokens := []string{
+		"### Summary",
+		"no pre-amble",
+		"PR title",
+	}
+
+	for label, content := range loadImplementSources(t) {
+		t.Run(label, func(t *testing.T) {
+			text := string(content)
+
+			heading, ok := firstHeadingInOutput(text)
+			if !ok {
+				t.Fatalf("%s: no H3 heading found inside the '## Output' section "+
+					"— the structured output contract is missing or malformed.",
+					label)
+			}
+			if heading != wantFirstHeading {
+				t.Errorf("%s: first H3 inside '## Output' = %q, want %q. "+
+					"The PR auto-opener uses the first prose line as the PR "+
+					"title; '%s' must remain the leading section.",
+					label, heading, wantFirstHeading, wantFirstHeading)
+			}
+
+			for _, tok := range requiredTokens {
+				if !strings.Contains(text, tok) {
+					t.Errorf("%s: missing required token %q. The no-preamble "+
+						"guideline that protects PR titles must stay in the "+
+						"prompt.", label, tok)
+				}
+			}
+		})
+	}
+}
+
+// TestImplementPromptParity verifies that the in-repo override and the
+// embedded default for implement.md are byte-identical. Without this
+// check, divergence between the two slips past TestImplementOutputContract
+// (which scores each source independently) and past TestPromptSentinels
+// (which loadPrompt routes to the local override only). Honeycomb's own
+// repo runs this prompt through both code paths — they must agree.
+//
+// If a deliberate divergence is ever needed, this test should be replaced
+// with a more granular structural comparison rather than silently relaxed.
+func TestImplementPromptParity(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("locate repo root: %v", err)
+	}
+
+	localPath := filepath.Join(repoRoot, ".honeycomb", "prompts", "implement.md")
+	local, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", localPath, err)
+	}
+
+	embedded, err := defaults.FS.ReadFile("prompts/implement.md")
+	if err != nil {
+		t.Fatalf("read embedded prompts/implement.md: %v", err)
+	}
+
+	if !bytes.Equal(local, embedded) {
+		t.Fatalf("implement.md drift: %s differs from the embedded default "+
+			"at internal/defaults/prompts/implement.md (sizes: local=%d, "+
+			"embedded=%d). Re-sync the two files; honeycomb's own pipeline "+
+			"loads the local override while shipped binaries use the "+
+			"embedded copy, and they must stay in lockstep.",
+			localPath, len(local), len(embedded))
 	}
 }
 
