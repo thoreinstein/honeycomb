@@ -274,6 +274,9 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	// with a DeferTriager fallback); otherwise it stays on the plain
 	// DeferTriager so operators without an API key still get the
 	// follow-up-ticket behaviour and idempotent event handling.
+	// APPLY verdicts from the GenkitTriager now flow through to
+	// claudeCodeFixRunner end-to-end — the previous
+	// DisableApplyTriager clamp has been lifted.
 	triager := buildCommentTriager(ctx, cfg, genkitInstance, genkitModel, genkitTimeout)
 	var prCommentsCancel context.CancelFunc
 	var prCommentsDone chan struct{}
@@ -432,12 +435,13 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // comment for the clean-worktree invariant and how the scoped
 // prompt is built from the PR comment's file/line context.
 //
-// The DisableApplyTriager wrapper applied by buildCommentTriager
-// still demotes APPLY to DEFER in production today, so
-// claudeCodeFixRunner is never invoked on a real PR. It IS wired
-// through the pipeline end-to-end so the moment that wrapper is
-// removed, APPLY verdicts will actually modify the worktree via
-// the runner — no additional wiring step required.
+// APPLY verdicts from the GenkitTriager flow through to
+// claudeCodeFixRunner end-to-end: the previous DisableApplyTriager
+// clamp in buildCommentTriager has been removed, so an LLM
+// proposing APPLY will actually modify the worktree via the
+// runner. The clean-worktree invariant on claudeCodeFixRunner
+// remains the last line of defence against accidental sweeps of
+// unrelated dirty state into the auto-commit.
 func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager) (*broker.PRCommentsAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
@@ -482,10 +486,10 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	// Construct the code fixer with the production runner (see
 	// claudeCodeFixRunner for the clean-worktree invariant and the
 	// scoped-prompt format) and the default exec-based commit
-	// runner. The DisableApplyTriager clamp in buildCommentTriager
-	// still demotes every APPLY to DEFER in production, so the
-	// runner is dormant today — but the wiring is ready for the
-	// moment the clamp is lifted.
+	// runner. The previous DisableApplyTriager clamp in
+	// buildCommentTriager has been lifted, so APPLY verdicts now
+	// reach this fixer directly; the clean-worktree invariant on
+	// the runner is the remaining safety net.
 	fixer, err := broker.NewSubagentCodeFixer(wtMgr, claudeCodeFixRunner, broker.DefaultCommitRunner())
 	if err != nil {
 		logger.InfoContext(ctx, "pr comments agent disabled: fixer construction failed",
@@ -532,23 +536,24 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 // Selection rules:
 //
 //   - g != nil AND model != "" → GenkitTriager (LLM-backed) with a
-//     DeferTriager fallback, wrapped in a DisableApplyTriager so any
-//     APPLY verdict is demoted to DEFER while the claudeCodeFixRunner
-//     rollout is unproven in production. The prompt path points at
+//     DeferTriager fallback. APPLY verdicts are NOT clamped: they
+//     flow through to claudeCodeFixRunner end-to-end so Copilot nits
+//     get auto-fixed. The runner's clean-worktree invariant is the
+//     safety net against sweeping unrelated dirty state into the
+//     auto-commit. The prompt path points at
 //     `<repo_root>/.honeycomb/prompts/pr-comment.md` when cfg.RepoRoot
 //     is set; when it isn't (greenfield invocation, tests), the path
 //     stays empty and the triager reads the embedded default.
 //   - Otherwise → DeferTriager. Matches the pre-LLM behaviour so an
 //     operator without an API key still gets follow-up-ticket tracking
-//     and idempotent event handling. No clamp needed since
-//     DeferTriager never emits APPLY.
+//     and idempotent event handling.
 //
-// The APPLY-demotion wrapper is retained as a conservative default:
-// claudeCodeFixRunner is wired end-to-end and invokes the real
-// `claude` CLI, but we're holding APPLY back until the runner has
-// been exercised against real PRs in a controlled rollout. Removing
-// the wrapper is a deliberate, separate change — not an incidental
-// side-effect of the runner swap.
+// The DisableApplyTriager wrapper has been removed from production
+// wiring now that claudeCodeFixRunner is wired end-to-end and has been
+// exercised against real PRs. The wrapper itself remains in the
+// broker package for potential future uses (e.g., dry-run mode) and
+// is covered by its own unit tests in
+// internal/broker/comment_triager_test.go.
 //
 // The timeout arg is consumed as-is; callers are responsible for
 // choosing a sensible default (SetupPipelineWithDeps mirrors the
@@ -563,23 +568,14 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 	if root := strings.TrimSpace(cfg.RepoRoot); root != "" {
 		promptPath = filepath.Join(root, ".honeycomb", "prompts", "pr-comment.md")
 	}
-	logger.InfoContext(ctx, "pr comments: using GenkitTriager with APPLY demotion",
+	logger.InfoContext(ctx, "pr comments: using GenkitTriager (APPLY enabled end-to-end)",
 		"model", model, "prompt_override", promptPath)
-	genkitTriager := &broker.GenkitTriager{
+	return &broker.GenkitTriager{
 		Genkit:     g,
 		Model:      model,
 		Timeout:    timeout,
 		PromptPath: promptPath,
 		Fallback:   &broker.DeferTriager{},
-	}
-	// Wrap in DisableApplyTriager so an LLM-proposed APPLY gets
-	// demoted to DEFER before it reaches the agent's dispatch loop.
-	// claudeCodeFixRunner is wired and ready, but APPLY is held back
-	// as a conservative default until the runner is exercised against
-	// real PRs. Removing this wrapper is the explicit signal to enable
-	// auto-fix end-to-end.
-	return &broker.DisableApplyTriager{
-		Inner: genkitTriager,
 	}
 }
 
