@@ -24,6 +24,9 @@ Your input may be prefixed with a `# Prior art` section that enumerates compound
 
 When complete, output a structured summary:
 
+### Summary
+1–3 sentences of plain declarative prose stating what this change does for a reviewer who has not read the plan. No bold labels, no command markers, no code fences. This section is what the reader sees first on the resulting PR.
+
 ### Files Changed
 A table of every file you created or modified:
 
@@ -52,6 +55,7 @@ Any unresolved issues, blockers, or concerns for the reviewer. If none, say "Non
 ## Guidelines
 
 - **Follow the plan.** The plan is the spec. Don't add features, refactor unrelated code, or "improve" things that aren't in the plan.
+- **Do not emit any pre-amble above the `### Summary` section.** No `**Command:**`, `**Action:**`, `**Plan:**`, or similar bold headers before the structured output — the first prose line of your output is used as the PR title. This no pre-amble constraint is mandatory.
 - **Prioritize curated lists.** Curated lists (bulleted or numbered) in the ticket body or input specification take absolute precedence over generic project conventions (like `CLAUDE.md`) found in memory.
   - Reproduce items from these lists verbatim or spirit-identically in the implementation, tests, and documentation.
   - Do NOT silently substitute or paraphrase curated items with generic advice or patterns from other sources.
