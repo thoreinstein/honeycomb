@@ -616,9 +616,19 @@ func TestIntegration_Migrate_0006_Backfill(t *testing.T) {
 	)
 
 	// Seed rows covering every intersection of (lifecycle state,
-	// cleanup state) that matters:
+	// cleanup state, pr_state.last_state) that matters:
 	//
-	//   - Terminal + NULL cleanup: the three rows 0006 targets.
+	//   - Terminal + NULL cleanup + no pr_state: pre-0005 terminal
+	//     rows, the three rows 0006 targets.
+	//   - Terminal + NULL cleanup + pr_state 'merged': a merged PR
+	//     whose MergeCleanupAgent cycle hasn't finished. MUST stay
+	//     NULL — marking it 'complete' would hide the run from
+	//     RunsNeedingCleanup and silently drop ticket/knowledge/
+	//     worktree cleanup. This is the specific regression Copilot
+	//     flagged on the first cut of 0006.
+	//   - Terminal + NULL cleanup + pr_state 'open'/'closed': the
+	//     PR never merged, so the cleanup agent never fires. These
+	//     get bumped to 'complete' the same as pr_state-absent rows.
 	//   - Terminal + in-flight cleanup (ticket_closed,
 	//     knowledge_persisted): must NOT be overwritten — the agent
 	//     may already have advanced these mid-run.
@@ -632,24 +642,29 @@ func TestIntegration_Migrate_0006_Backfill(t *testing.T) {
 	cases := []struct {
 		runID   string
 		state   string
+		prState sql.NullString // pr_state JSON blob, or invalid for SQL NULL
 		cleanup sql.NullString
 		want    sql.NullString
 	}{
-		{"run-terminal-null-completed", "completed", sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
-		{"run-terminal-null-failed", "failed", sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
-		{"run-terminal-null-cancelled", "cancelled", sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
+		{"run-terminal-null-completed", "completed", sql.NullString{}, sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
+		{"run-terminal-null-failed", "failed", sql.NullString{}, sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
+		{"run-terminal-null-cancelled", "cancelled", sql.NullString{}, sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
 
-		{"run-terminal-tc-failed", "failed", sql.NullString{String: "ticket_closed", Valid: true}, sql.NullString{String: "ticket_closed", Valid: true}},
-		{"run-terminal-kp-completed", "completed", sql.NullString{String: "knowledge_persisted", Valid: true}, sql.NullString{String: "knowledge_persisted", Valid: true}},
-		{"run-terminal-done-completed", "completed", sql.NullString{String: "complete", Valid: true}, sql.NullString{String: "complete", Valid: true}},
+		{"run-terminal-merged-pending", "completed", sql.NullString{String: `{"last_state":"merged"}`, Valid: true}, sql.NullString{}, sql.NullString{}},
+		{"run-terminal-open-null", "completed", sql.NullString{String: `{"last_state":"open"}`, Valid: true}, sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
+		{"run-terminal-closed-null", "failed", sql.NullString{String: `{"last_state":"closed"}`, Valid: true}, sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
 
-		{"run-active-null-queued", "queued", sql.NullString{}, sql.NullString{}},
-		{"run-active-null-running", "running", sql.NullString{}, sql.NullString{}},
-		{"run-active-null-gated", "gated", sql.NullString{}, sql.NullString{}},
-		{"run-active-null-routing", "routing", sql.NullString{}, sql.NullString{}},
-		{"run-active-null-pending-merge", "pending_merge", sql.NullString{}, sql.NullString{}},
+		{"run-terminal-tc-failed", "failed", sql.NullString{}, sql.NullString{String: "ticket_closed", Valid: true}, sql.NullString{String: "ticket_closed", Valid: true}},
+		{"run-terminal-kp-completed", "completed", sql.NullString{}, sql.NullString{String: "knowledge_persisted", Valid: true}, sql.NullString{String: "knowledge_persisted", Valid: true}},
+		{"run-terminal-done-completed", "completed", sql.NullString{}, sql.NullString{String: "complete", Valid: true}, sql.NullString{String: "complete", Valid: true}},
 
-		{"run-active-kp-running", "running", sql.NullString{String: "knowledge_persisted", Valid: true}, sql.NullString{String: "knowledge_persisted", Valid: true}},
+		{"run-active-null-queued", "queued", sql.NullString{}, sql.NullString{}, sql.NullString{}},
+		{"run-active-null-running", "running", sql.NullString{}, sql.NullString{}, sql.NullString{}},
+		{"run-active-null-gated", "gated", sql.NullString{}, sql.NullString{}, sql.NullString{}},
+		{"run-active-null-routing", "routing", sql.NullString{}, sql.NullString{}, sql.NullString{}},
+		{"run-active-null-pending-merge", "pending_merge", sql.NullString{}, sql.NullString{}, sql.NullString{}},
+
+		{"run-active-kp-running", "running", sql.NullString{}, sql.NullString{String: "knowledge_persisted", Valid: true}, sql.NullString{String: "knowledge_persisted", Valid: true}},
 	}
 
 	now := time.Now().UTC()
@@ -658,8 +673,8 @@ func TestIntegration_Migrate_0006_Backfill(t *testing.T) {
 			`INSERT INTO pipeline_runs (run_id, ticket_id, state, stage, gate_index,
 				retry_count, current_stage_result_id, current_gate_result_id,
 				pr_state, merge_cleanup_state, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, ?, ?)`,
-			c.runID, "ticket-0006", c.state, "implement", c.cleanup, now, now,
+			VALUES (?, ?, ?, ?, 0, 0, NULL, NULL, ?, ?, ?, ?)`,
+			c.runID, "ticket-0006", c.state, "implement", c.prState, c.cleanup, now, now,
 		)
 		require.NoError(t, err, "seed %s", c.runID)
 	}

@@ -31,6 +31,18 @@
 --     non-pending state the agent may have persisted mid-run
 --     (ticket_closed/knowledge_persisted) for a run that happens
 --     to be transitioning right as the migration runs.
+--   - `JSON_UNQUOTE(JSON_EXTRACT(pr_state, '$.last_state')) <>
+--     'merged'` protects the MergeCleanupAgent retry loop. A
+--     merged PR whose cleanup phases have not yet run encodes
+--     `merge_cleanup_state` as NULL (CleanupStatePending via
+--     sql.NullString). RunsNeedingCleanup re-drives those on every
+--     tick; marking them 'complete' here would silently skip
+--     ticket/knowledge/worktree cleanup for every pre-existing
+--     merged run. Runs with `pr_state` NULL, no last_state key,
+--     or last_state in ('open','closed') never fired EventPRMerged
+--     and so don't need the cleanup pipeline — the COALESCE to ''
+--     means those rows pass this predicate. Only 'merged' is
+--     excluded.
 --
 -- Idempotency: the UPDATE is idempotent. A replay hits zero rows
 -- because every matching row has already been bumped to 'complete',
@@ -44,4 +56,5 @@
 UPDATE pipeline_runs
 SET merge_cleanup_state = 'complete'
 WHERE state IN ('completed', 'failed', 'cancelled')
-  AND merge_cleanup_state IS NULL;
+  AND merge_cleanup_state IS NULL
+  AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(pr_state, '$.last_state')), '') <> 'merged';
