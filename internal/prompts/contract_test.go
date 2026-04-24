@@ -349,11 +349,21 @@ func TestImplementOutputContract(t *testing.T) {
 }
 
 // TestImplementPromptParity verifies that the in-repo override and the
-// embedded default for implement.md are byte-identical. Without this
-// check, divergence between the two slips past TestImplementOutputContract
-// (which scores each source independently) and past TestPromptSentinels
-// (which loadPrompt routes to the local override only). Honeycomb's own
-// repo runs this prompt through both code paths — they must agree.
+// embedded default for implement.md carry identical content. Without
+// this check, divergence between the two slips past
+// TestImplementOutputContract (which scores each source independently)
+// and past TestPromptSentinels (which loadPrompt routes to the local
+// override only). Honeycomb's own repo runs this prompt through both
+// code paths — they must agree.
+//
+// Parity is line-ending-insensitive: CRLF and LF are collapsed to LF
+// on both sides before the comparison. A Windows checkout with
+// core.autocrlf=true rewrites text files to CRLF in the working tree
+// while `go:embed` preserves whatever the committed bytes were, so a
+// raw bytes.Equal would report drift on Windows even when the prompts
+// are semantically identical. Normalising here keeps the invariant
+// local and stable without reaching for a repo-wide .gitattributes
+// until that's actually needed for other files.
 //
 // If a deliberate divergence is ever needed, this test should be replaced
 // with a more granular structural comparison rather than silently relaxed.
@@ -374,13 +384,16 @@ func TestImplementPromptParity(t *testing.T) {
 		t.Fatalf("read embedded prompts/implement.md: %v", err)
 	}
 
-	if !bytes.Equal(local, embedded) {
+	localNorm := bytes.ReplaceAll(local, []byte("\r\n"), []byte("\n"))
+	embeddedNorm := bytes.ReplaceAll(embedded, []byte("\r\n"), []byte("\n"))
+
+	if !bytes.Equal(localNorm, embeddedNorm) {
 		t.Fatalf("implement.md drift: %s differs from the embedded default "+
-			"at internal/defaults/prompts/implement.md (sizes: local=%d, "+
-			"embedded=%d). Re-sync the two files; honeycomb's own pipeline "+
-			"loads the local override while shipped binaries use the "+
-			"embedded copy, and they must stay in lockstep.",
-			localPath, len(local), len(embedded))
+			"at internal/defaults/prompts/implement.md (LF-normalised sizes: "+
+			"local=%d, embedded=%d). Re-sync the two files; honeycomb's own "+
+			"pipeline loads the local override while shipped binaries use "+
+			"the embedded copy, and they must stay in lockstep.",
+			localPath, len(localNorm), len(embeddedNorm))
 	}
 }
 
