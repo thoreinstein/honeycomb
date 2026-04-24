@@ -232,6 +232,29 @@ func TestParseArticle_RoundTrip(t *testing.T) {
 			},
 		},
 		{
+			// Daemon-control articles carry the dedicated StageControl
+			// stage and a ControlKind header so the ControlPoller can
+			// dispatch on shape without parsing the body. Round-tripping
+			// here pins that contract: if either the header or the field
+			// goes missing, the thin client's RUN_REQUEST never reaches
+			// the broker.
+			name: "control run_request article",
+			article: Article{
+				From:        "hc@honeycomb.local",
+				Newsgroups:  "honeycomb.myapp.control",
+				Subject:     "run_request: hc-8vk",
+				MessageID:   "<ctrl@honeycomb.local>",
+				Date:        "Wed, 26 Mar 2026 14:30:00 -0500",
+				Stage:       StageControl,
+				RunID:       "client-req-12345",
+				TicketID:    "hc-8vk",
+				Status:      StatusSubmitted,
+				Repo:        "myapp",
+				ControlKind: ControlKindRunRequest,
+				Body:        "Requested-By: hc run\nTicket: hc-8vk\n",
+			},
+		},
+		{
 			name: "failed article",
 			article: Article{
 				From:       "implement@honeycomb.local",

@@ -101,6 +101,9 @@ func FormatArticle(a Article) (string, error) {
 	if strings.TrimSpace(a.KnowledgeType) != "" {
 		writeHeader(&b, HeaderKnowledgeType, a.KnowledgeType)
 	}
+	if strings.TrimSpace(a.ControlKind) != "" {
+		writeHeader(&b, HeaderControlKind, a.ControlKind)
+	}
 	writeHeader(&b, HeaderRepo, a.Repo)
 
 	// Blank line separates headers from body.
@@ -241,6 +244,7 @@ func ParseArticle(raw string) (Article, error) {
 		Feedback:      h(HeaderFeedback),
 		Verbose:       h(HeaderVerbose) == "true",
 		KnowledgeType: h(HeaderKnowledgeType),
+		ControlKind:   h(HeaderControlKind),
 		// Reverse CRLF canonicalization so callers get clean LF markdown.
 		Body: strings.ReplaceAll(body, "\r\n", "\n"),
 	}, nil

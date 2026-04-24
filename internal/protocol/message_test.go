@@ -47,6 +47,18 @@ func TestKnowledgeNewsgroup(t *testing.T) {
 	assert.Equal(t, "honeycomb.myapp.knowledge", KnowledgeNewsgroup("myapp"))
 }
 
+func TestControlNewsgroup(t *testing.T) {
+	assert.Equal(t, "honeycomb.myapp.control", ControlNewsgroup("myapp"))
+}
+
+func TestStageControl_IsValid(t *testing.T) {
+	// StageControl must round-trip through the validation table so
+	// FormatArticle / ParseArticle can emit and parse daemon-control
+	// articles without tripping the unknown-stage guard.
+	_, ok := validStages[string(StageControl)]
+	assert.True(t, ok, "StageControl must be a recognised stage")
+}
+
 func TestNewMessageID(t *testing.T) {
 	id := NewMessageID()
 	assert.True(t, strings.HasPrefix(id, "<"))

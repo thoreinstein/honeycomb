@@ -16,6 +16,15 @@ const (
 	StageImplement Stage = "implement"
 	StageReview    Stage = "review"
 	StageCompound  Stage = "compound"
+	// StageControl is the sentinel stage carried on daemon-control
+	// articles (currently just RUN_REQUEST). It is NOT a pipeline stage
+	// in the engine's DAG sense — control articles never feed a worker
+	// agent — but FormatArticle/ParseArticle both require a Stage
+	// header, so the control plane uses this dedicated value rather
+	// than overloading a real pipeline stage. The ControlPoller filters
+	// on Stage == StageControl + Status == StatusSubmitted to pick up
+	// new run requests and ignores everything else.
+	StageControl Stage = "control"
 )
 
 // validStages maps stage strings to their typed constant for validation.
@@ -25,6 +34,7 @@ var validStages = map[string]Stage{
 	string(StageImplement): StageImplement,
 	string(StageReview):    StageReview,
 	string(StageCompound):  StageCompound,
+	string(StageControl):   StageControl,
 }
 
 // Status represents the lifecycle state of a task or stage article.
@@ -108,6 +118,12 @@ type Article struct {
 	// broker's knowledge fetcher) can select articles by type without
 	// parsing the body. Optional and only emitted when non-empty.
 	KnowledgeType string
+
+	// ControlKind classifies daemon-control articles (Stage == StageControl)
+	// so the ControlPoller can dispatch without parsing the body. Only
+	// "run_request" is defined today; the field stays empty on every
+	// non-control article so existing producers/consumers are unaffected.
+	ControlKind string
 
 	// Standard RFC 5322 threading headers. Optional; emitted only when set.
 	// Threading via these headers gives NNTP readers (and any downstream
@@ -266,6 +282,28 @@ func VerboseNewsgroup(repo string, stage Stage) string {
 func KnowledgeNewsgroup(repo string) string {
 	return fmt.Sprintf("honeycomb.%s.knowledge", repo)
 }
+
+// ControlNewsgroup returns the daemon-control newsgroup for a repo.
+// The daemon's ControlPoller watches this group for submitted RUN_REQUEST
+// articles posted by thin-client `hc run` invocations. Kept at the same
+// namespace level as pipeline groups so the hive-peering model (if any)
+// can choose to federate or skip control traffic explicitly without
+// name-pattern guesswork.
+func ControlNewsgroup(repo string) string {
+	return fmt.Sprintf("honeycomb.%s.control", repo)
+}
+
+// HeaderControlKind classifies daemon-control articles so the
+// ControlPoller can dispatch on shape without parsing the body.
+// Currently only one kind is defined ("run_request"); kept as a header
+// rather than overloading Subject so body-only consumers (e.g. the TUI)
+// can still filter cheaply via XHDR.
+const HeaderControlKind = "X-Honeycomb-Control-Kind"
+
+// ControlKindRunRequest is the only control-article kind defined so
+// far. It carries a ticket id in the body and is posted by
+// `hc run <ticket>` when running as a daemon client.
+const ControlKindRunRequest = "run_request"
 
 // NewMessageID generates a unique NNTP Message-ID.
 func NewMessageID() string {
