@@ -78,7 +78,7 @@ func TestIntegration_Migrate_Idempotent(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM schema_migrations`,
 	).Scan(&count))
-	assert.Equal(t, 5, count, "schema_migrations should contain exactly the five embedded versions")
+	assert.Equal(t, 6, count, "schema_migrations should contain exactly the six embedded versions")
 }
 
 // TestIntegration_Migrate_DriftRepair simulates a legacy deployment:
@@ -537,6 +537,170 @@ func TestIntegration_Migrate_InterruptedUpgrade_0004_Partial(t *testing.T) {
 		"pr_state must be added by 0004")
 	versions := appliedVersionSet(t, ctx, db)
 	assert.Contains(t, versions, 4, "0004 must be recorded")
+}
+
+// TestIntegration_Migrate_0006_Backfill verifies that the data-only
+// 0006 migration marks pre-existing terminal runs as
+// CleanupStateComplete while leaving active runs and runs with
+// in-flight cleanup progress untouched.
+//
+// The scenario mirrors an upgrade from a deployment that applied
+// 0005 (the column is present) but never ran 0006 (every row that
+// predates the MergeCleanupAgent still reads as NULL). Without the
+// backfill, RunsNeedingCleanup — whose filter is
+// `IS NULL OR <> 'complete'` — would surface every pre-0005
+// terminal run on every poll, making the cleanup retry loop's
+// working set grow unboundedly with the run history.
+//
+// A second ApplyMigrations call at the end verifies idempotency:
+// the UPDATE's `WHERE merge_cleanup_state IS NULL` clause matches
+// zero rows on replay because the previous run bumped every
+// qualifying row to 'complete'.
+func TestIntegration_Migrate_0006_Backfill(t *testing.T) {
+	db := dolttest.DoltDBBare(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Post-0005 schema: pipeline_runs including merge_cleanup_state,
+	// plus the 0003 sibling tables so detectBootstrapVersion
+	// recognizes the schema as fully at version 5 and only 0006 is
+	// pending.
+	_, err := db.ExecContext(ctx, `CREATE TABLE pipeline_runs (
+		run_id                  VARCHAR(36) PRIMARY KEY,
+		ticket_id               VARCHAR(255) NOT NULL,
+		state                   VARCHAR(20) NOT NULL,
+		stage                   VARCHAR(50) NOT NULL,
+		gate_index              INT NOT NULL DEFAULT 0,
+		retry_count             INT NOT NULL DEFAULT 0,
+		current_stage_result_id VARCHAR(255) NULL,
+		current_gate_result_id  VARCHAR(255) NULL,
+		pr_state                JSON NULL,
+		merge_cleanup_state     VARCHAR(32) NULL,
+		created_at              TIMESTAMP NOT NULL,
+		updated_at              TIMESTAMP NOT NULL
+	)`)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE pipeline_stages (
+		run_id            VARCHAR(36)  NOT NULL,
+		stage             VARCHAR(50)  NOT NULL,
+		gate_index        INT          NOT NULL DEFAULT 0,
+		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
+		exit_code         INT          NOT NULL DEFAULT -1,
+		started_at        DATETIME(6)  NOT NULL,
+		ended_at          DATETIME(6)  NULL,
+		PRIMARY KEY (run_id, stage, started_at)
+	)`)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE gate_verdicts (
+		run_id            VARCHAR(36)  NOT NULL,
+		stage             VARCHAR(50)  NOT NULL,
+		gate_index        INT          NOT NULL DEFAULT 0,
+		result_message_id VARCHAR(255) NOT NULL DEFAULT '',
+		result            VARCHAR(16)  NOT NULL DEFAULT '',
+		rationale         TEXT         NOT NULL,
+		recorded_at       DATETIME(6)  NOT NULL,
+		PRIMARY KEY (run_id, stage, gate_index, recorded_at)
+	)`)
+	require.NoError(t, err)
+
+	// Record 1..5 so the apply loop only has 0006 to do.
+	seedSchemaMigrations(t, ctx, db,
+		migrationRow{1, "0001_initial"},
+		migrationRow{2, "0002_add_gate_index"},
+		migrationRow{3, "0003_runstore_extensions"},
+		migrationRow{4, "0004_add_pr_state"},
+		migrationRow{5, "0005_add_cleanup_state"},
+	)
+
+	// Seed rows covering every intersection of (lifecycle state,
+	// cleanup state) that matters:
+	//
+	//   - Terminal + NULL cleanup: the three rows 0006 targets.
+	//   - Terminal + in-flight cleanup (ticket_closed,
+	//     knowledge_persisted): must NOT be overwritten — the agent
+	//     may already have advanced these mid-run.
+	//   - Terminal + already 'complete': must remain 'complete'.
+	//   - Active (queued/running/gated/pending_merge) + NULL: active
+	//     runs keep NULL so the agent can drive any eventual PR
+	//     through the normal cleanup pipeline.
+	//   - Active + in-flight cleanup: same untouched semantics, just
+	//     verifying the WHERE clause doesn't collapse "active" with
+	//     "cleanup not yet persisted".
+	cases := []struct {
+		runID   string
+		state   string
+		cleanup sql.NullString
+		want    sql.NullString
+	}{
+		{"run-terminal-null-completed", "completed", sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
+		{"run-terminal-null-failed", "failed", sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
+		{"run-terminal-null-cancelled", "cancelled", sql.NullString{}, sql.NullString{String: "complete", Valid: true}},
+
+		{"run-terminal-tc-failed", "failed", sql.NullString{String: "ticket_closed", Valid: true}, sql.NullString{String: "ticket_closed", Valid: true}},
+		{"run-terminal-kp-completed", "completed", sql.NullString{String: "knowledge_persisted", Valid: true}, sql.NullString{String: "knowledge_persisted", Valid: true}},
+		{"run-terminal-done-completed", "completed", sql.NullString{String: "complete", Valid: true}, sql.NullString{String: "complete", Valid: true}},
+
+		{"run-active-null-queued", "queued", sql.NullString{}, sql.NullString{}},
+		{"run-active-null-running", "running", sql.NullString{}, sql.NullString{}},
+		{"run-active-null-gated", "gated", sql.NullString{}, sql.NullString{}},
+		{"run-active-null-routing", "routing", sql.NullString{}, sql.NullString{}},
+		{"run-active-null-pending-merge", "pending_merge", sql.NullString{}, sql.NullString{}},
+
+		{"run-active-kp-running", "running", sql.NullString{String: "knowledge_persisted", Valid: true}, sql.NullString{String: "knowledge_persisted", Valid: true}},
+	}
+
+	now := time.Now().UTC()
+	for _, c := range cases {
+		_, err := db.ExecContext(ctx,
+			`INSERT INTO pipeline_runs (run_id, ticket_id, state, stage, gate_index,
+				retry_count, current_stage_result_id, current_gate_result_id,
+				pr_state, merge_cleanup_state, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, ?, ?)`,
+			c.runID, "ticket-0006", c.state, "implement", c.cleanup, now, now,
+		)
+		require.NoError(t, err, "seed %s", c.runID)
+	}
+
+	// Apply 0006.
+	require.NoError(t, substrate.ApplyMigrations(ctx, db))
+
+	// Every case must match its expected cleanup_state.
+	for _, c := range cases {
+		got := readCleanupState(t, ctx, db, c.runID)
+		assert.Equal(t, c.want, got, "post-migration cleanup_state for %s", c.runID)
+	}
+
+	// 0006 must be recorded in schema_migrations.
+	versions := appliedVersionSet(t, ctx, db)
+	assert.Contains(t, versions, 6, "0006 must be recorded after it runs")
+
+	// Idempotency: re-running ApplyMigrations must not touch any row.
+	// schema_migrations already contains version 6, so the apply loop
+	// skips the UPDATE entirely. Even if it did re-run, the WHERE
+	// clause would match zero rows because every terminal run is now
+	// 'complete'.
+	require.NoError(t, substrate.ApplyMigrations(ctx, db))
+	for _, c := range cases {
+		got := readCleanupState(t, ctx, db, c.runID)
+		assert.Equal(t, c.want, got, "idempotent replay cleanup_state for %s", c.runID)
+	}
+}
+
+// readCleanupState returns the merge_cleanup_state for a given run.
+// Used by the 0006 backfill test to assert post-migration values.
+// Returns an invalid NullString when the column is SQL NULL.
+func readCleanupState(t *testing.T, ctx context.Context, db *sql.DB, runID string) sql.NullString {
+	t.Helper()
+	var got sql.NullString
+	err := db.QueryRowContext(ctx,
+		`SELECT merge_cleanup_state FROM pipeline_runs WHERE run_id = ?`,
+		runID,
+	).Scan(&got)
+	require.NoError(t, err, "read cleanup_state for %s", runID)
+	return got
 }
 
 // migrationRow is a tiny helper struct used by seedSchemaMigrations to
