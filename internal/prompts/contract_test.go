@@ -114,7 +114,7 @@ var registry = []PromptPair{
 		},
 	},
 	// Note: the implement.md output contract (### Summary first, no
-	// pre-amble) cannot be expressed as a producer/enforcer sentinel pair
+	// preamble) cannot be expressed as a producer/enforcer sentinel pair
 	// — loadPrompt always prefers the local override when present, so a
 	// self-pair would silently load the same file twice. See
 	// TestImplementOutputContract and TestImplementPromptParity below for
@@ -243,6 +243,12 @@ func TestPromptSentinels(t *testing.T) {
 // "### Summary" string in the file while moving it below another section.
 // Identifying the FIRST H3 inside the Output section catches that drift.
 func firstHeadingInOutput(content string) (string, bool) {
+	// Normalise CRLF → LF up front so the heading checks below see
+	// clean line text on Windows checkouts. Without this, splitting on
+	// "\n" leaves a trailing "\r" on every line and `line == "## Output"`
+	// / `strings.HasPrefix(line, "### ")` silently miss the section.
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+
 	inOutput := false
 	for _, line := range strings.Split(content, "\n") {
 		// Don't trim the line itself — we want to recognise H2/H3
@@ -299,7 +305,7 @@ func loadImplementSources(t *testing.T) map[string][]byte {
 //     "### Summary". The implement stage's first prose line is used as
 //     the PR title by the auto-opener; pushing Summary below another
 //     section silently degrades PR titles.
-//  2. The "no pre-amble" guideline (with its "PR title" rationale) must
+//  2. The "no preamble" guideline (with its "PR title" rationale) must
 //     be present somewhere in the file. This is what tells the agent not
 //     to emit "**Command:**" / "**Action:**" headers above the structured
 //     output.
@@ -310,7 +316,7 @@ func TestImplementOutputContract(t *testing.T) {
 	const wantFirstHeading = "### Summary"
 	requiredTokens := []string{
 		"### Summary",
-		"no pre-amble",
+		"no preamble",
 		"PR title",
 	}
 

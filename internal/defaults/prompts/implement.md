@@ -55,7 +55,7 @@ Any unresolved issues, blockers, or concerns for the reviewer. If none, say "Non
 ## Guidelines
 
 - **Follow the plan.** The plan is the spec. Don't add features, refactor unrelated code, or "improve" things that aren't in the plan.
-- **Do not emit any pre-amble above the `### Summary` section.** No `**Command:**`, `**Action:**`, `**Plan:**`, or similar bold headers before the structured output — the first prose line of your output is used as the PR title. This no pre-amble constraint is mandatory.
+- **Do not emit any preamble above the `### Summary` section.** No `**Command:**`, `**Action:**`, `**Plan:**`, or similar bold headers before the structured output — the first prose line of your output is used as the PR title. This no preamble constraint is mandatory.
 - **Prioritize curated lists.** Curated lists (bulleted or numbered) in the ticket body or input specification take absolute precedence over generic project conventions (like `CLAUDE.md`) found in memory.
   - Reproduce items from these lists verbatim or spirit-identically in the implementation, tests, and documentation.
   - Do NOT silently substitute or paraphrase curated items with generic advice or patterns from other sources.
