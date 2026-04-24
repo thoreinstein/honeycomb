@@ -319,9 +319,50 @@ func cmdDown(_ context.Context) error {
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		return fmt.Errorf("send SIGTERM to %d: %w", pid, err)
 	}
-
 	fmt.Printf("sent SIGTERM to hc (PID %d)\n", pid)
+
+	// Wait for the daemon to actually exit so operators get a
+	// deterministic prompt return rather than a "sent SIGTERM" that
+	// leaves them guessing whether the next `hc up` will trip the
+	// lock. The daemon's orderly shutdown now includes draining the
+	// broker (all stages, gates, observers) and the background
+	// agents before releasing the flock — waiting for the lock to
+	// clear is the least-intrusive completion signal and works for
+	// any daemon revision.
+	//
+	// The ceiling matches the substrate shutdown budget in cmdUp
+	// (30s). If the lock is still held after that, surface a warning
+	// so the operator knows the daemon hasn't finished its drain —
+	// possible causes include a long-running stage subprocess or a
+	// wedged Dolt write.
+	const daemonShutdownWaitCap = 30 * time.Second
+	if !waitForSubstrateExit(cfg, daemonShutdownWaitCap) {
+		fmt.Fprintf(os.Stderr,
+			"warning: daemon still running after %s; it may be mid-shutdown (check logs at %s/tui.log)\n",
+			daemonShutdownWaitCap, cfg.DataDir)
+		return nil
+	}
+	fmt.Println("hc daemon stopped")
 	return nil
+}
+
+// waitForSubstrateExit polls isSubstrateRunning until the lock
+// releases or the budget elapses. Returns true if the daemon exited
+// cleanly within the budget. 100ms is a deliberate middle-ground
+// cadence: fast enough that a 1-second drain feels instant, slow
+// enough that a 30-second max doesn't hammer the filesystem.
+func waitForSubstrateExit(cfg *config.Config, budget time.Duration) bool {
+	deadline := time.Now().Add(budget)
+	const pollInterval = 100 * time.Millisecond
+	for {
+		if !isSubstrateRunning(cfg) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(pollInterval)
+	}
 }
 
 type brokerPoster struct {
