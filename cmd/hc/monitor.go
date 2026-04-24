@@ -41,12 +41,21 @@ func cmdRunClient(ctx context.Context, ticketID string) error {
 // cmdRunClientWithConfig is the testable core of cmdRunClient: takes
 // an already-resolved Config so tests can point DataDir at a temp
 // directory without shelling out through the env-var layer. The
-// daemon-running check and the NNTP post live here; cmdRunClient is
+// daemon-readiness check and the NNTP post live here; cmdRunClient is
 // the thin config-resolution wrapper.
+//
+// The readiness check uses isDaemonReady (lock held AND ready file
+// present), not isSubstrateRunning (lock alone). The lock is acquired
+// by cmdUp before the substrate is even up, so a client that races
+// against `hc up` would see "running" while the control poller had
+// not yet seeded its high-water mark — its RUN_REQUEST would post,
+// the seed would advance past it, and the daemon would never see it.
+// The ready file is only written AFTER seed completes, closing that
+// window.
 func cmdRunClientWithConfig(ctx context.Context, cfg *config.Config, ticketID string) error {
-	if !isSubstrateRunning(cfg) {
+	if !isDaemonReady(cfg) {
 		return fmt.Errorf(
-			"honeycomb daemon is not running; start it with `hc up` or run this ticket in-process with `hc run --foreground %s`",
+			"honeycomb daemon is not ready; start it with `hc up` (or wait for it to finish booting) or run this ticket in-process with `hc run --foreground %s`",
 			ticketID)
 	}
 

@@ -12,17 +12,17 @@ import (
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
-// TestCmdRunClient_DaemonNotRunning pins the operator-friendly error
-// shape when `hc run` is invoked without `hc up` first. The message
-// must name the alternate path so an operator doesn't have to
-// guess — the daemon-not-running failure is the most common first-
-// run pitfall in the client/server split, and a generic "not
-// running" error would send them digging through source.
+// TestCmdRunClient_DaemonNotReady pins the operator-friendly error
+// shape when `hc run` is invoked without a fully-booted daemon. The
+// message must name the alternate path so an operator doesn't have
+// to guess — the daemon-not-ready failure is the most common first-
+// run pitfall in the client/server split, and a generic "not ready"
+// error would send them digging through source.
 //
 // Exercises the testable core (cmdRunClientWithConfig) directly so
 // the test can pin the DataDir at a hermetic temp directory without
 // relying on env-var plumbing into config.Resolve.
-func TestCmdRunClient_DaemonNotRunning(t *testing.T) {
+func TestCmdRunClient_DaemonNotReady(t *testing.T) {
 	cfg := &config.Config{
 		DataDir:  t.TempDir(),
 		NNTPPort: 11900,
@@ -31,12 +31,50 @@ func TestCmdRunClient_DaemonNotRunning(t *testing.T) {
 	err := cmdRunClientWithConfig(t.Context(), cfg, "hc-123")
 	require.Error(t, err, "missing daemon must surface as an error")
 	msg := err.Error()
-	assert.Contains(t, msg, "daemon is not running",
+	assert.Contains(t, msg, "daemon is not ready",
 		"error must name the daemon so operators know what to start")
 	assert.Contains(t, msg, "hc up",
 		"error must tell the operator how to start the daemon")
 	assert.Contains(t, msg, "--foreground",
 		"error must point operators at the legacy in-process path")
+}
+
+// TestCmdRunClient_RejectsLockHeldButNotReady is the boot-window race
+// regression: cmdUp acquires the lock immediately (so two `hc up`
+// invocations can't race), then takes seconds to bring up the
+// substrate, broker, and control poller. Before the fix, a client
+// checking isSubstrateRunning during that window saw "yes" and
+// posted a RUN_REQUEST that the not-yet-seeded poller then walked
+// past — a silent loss.
+//
+// The fix: the client checks isDaemonReady, which requires both lock
+// AND ready file. cmdUp writes the ready file ONLY after the
+// poller's SeedHighWater completes. This test simulates the boot
+// window directly by holding the lock without writing the ready
+// file, and asserts the client refuses to post.
+func TestCmdRunClient_RejectsLockHeldButNotReady(t *testing.T) {
+	cfg := &config.Config{
+		DataDir:  t.TempDir(),
+		NNTPPort: 11900,
+	}
+
+	// Simulate cmdUp's boot window: lock acquired, but the daemon
+	// has not yet finished seeding the control poller. No ready file.
+	lockFile, err := acquireLock(cfg)
+	require.NoError(t, err)
+	defer lockFile.Close() //nolint:errcheck
+	require.True(t, isSubstrateRunning(cfg),
+		"precondition: lock held → isSubstrateRunning true")
+	require.False(t, isDaemonReady(cfg),
+		"precondition: lock without ready file → isDaemonReady false")
+
+	// The client must refuse rather than post a RUN_REQUEST. This is
+	// the regression guard for the silent-loss bug.
+	err = cmdRunClientWithConfig(t.Context(), cfg, "hc-boot-race")
+	require.Error(t, err,
+		"client must refuse during the boot window (lock held, ready file absent)")
+	assert.Contains(t, err.Error(), "daemon is not ready",
+		"error must name 'not ready' so the operator knows to wait")
 }
 
 // TestBuildRunRequestBody pins the wire format of the request body.

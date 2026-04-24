@@ -37,6 +37,74 @@ func lockPath(cfg *config.Config) string {
 	return filepath.Join(cfg.DataDir, "honeycomb.lock")
 }
 
+// readyPath returns the path to the daemon-ready indicator file. The
+// daemon writes this AFTER the control poller has seeded its
+// high-water mark — by that point a client posting a RUN_REQUEST is
+// guaranteed to land at a higher article number than the seed and
+// will be picked up by the next tick. Existence of the file plus a
+// held lock is the contract clients use to decide whether to post.
+//
+// The lock alone is insufficient: cmdUp acquires it before the
+// substrate is even up, so a client that races on the lock during
+// boot would see "daemon is running" and post into a control group
+// the poller is about to seed past, silently losing the request.
+func readyPath(cfg *config.Config) string {
+	return filepath.Join(cfg.DataDir, "honeycomb.ready")
+}
+
+// markDaemonReady writes the ready indicator. Called from cmdUp after
+// SeedHighWater succeeds so a client checking isDaemonReady gets a
+// truthful answer — the daemon will see anything posted after this
+// returns. The file is created empty; presence is the signal.
+//
+// A pre-existing file from a prior crashed daemon is overwritten
+// (O_TRUNC) rather than left in place — when the daemon process
+// crashed, isDaemonReady would have been wrong because the lock
+// would have released. The defensive overwrite is mostly belt-and-
+// braces; the lock check is what gates the answer.
+func markDaemonReady(cfg *config.Config) error {
+	path := readyPath(cfg)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return fmt.Errorf("open ready file %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close ready file %s: %w", path, err)
+	}
+	return nil
+}
+
+// clearDaemonReady removes the ready indicator. Called from cmdUp's
+// shutdown sequence so a subsequent isDaemonReady call (e.g. an `hc
+// run` invocation moments after `hc down`) reports the daemon as not
+// ready even before the lock release propagates. Best-effort: a
+// missing file is fine, any other error is logged but not fatal.
+func clearDaemonReady(cfg *config.Config) {
+	path := readyPath(cfg)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "warning: failed to remove %s: %v\n", path, err)
+	}
+}
+
+// isDaemonReady reports whether the daemon is fully booted and
+// accepting RUN_REQUESTs. Both halves matter:
+//   - lock held: a daemon process exists at all (vs. crashed).
+//   - ready file present: the daemon has finished its boot sequence,
+//     including SeedHighWater. Without this gate, a client racing
+//     against `hc up` could post a RUN_REQUEST into the control group
+//     BEFORE the poller seeded, and the seed would advance past it.
+//
+// cmdDown intentionally does NOT use this — it wants to know whether
+// any process holds the lock so it can signal SIGTERM, even when the
+// daemon is mid-boot.
+func isDaemonReady(cfg *config.Config) bool {
+	if !isSubstrateRunning(cfg) {
+		return false
+	}
+	_, err := os.Stat(readyPath(cfg))
+	return err == nil
+}
+
 // acquireLock takes an exclusive flock on honeycomb.lock and returns the
 // open file. The lock is held for the lifetime of the file descriptor —
 // closing it (or process exit) releases it automatically.
@@ -145,10 +213,11 @@ func cmdUp(ctx context.Context) error {
 	// daemon boot is not gated on GitHub reachability.
 	rehydrateDaemon(ctx, cfg, setup)
 
-	// Start the control poller: watches honeycomb.<repo>.control and
-	// forwards every RUN_REQUEST to Broker.Submit. Spawned on a
-	// detached context so the shutdown sequence can stop it before
-	// cancelling the broker's Run (see the defer chain below).
+	// Build the control poller. It watches honeycomb.<repo>.control
+	// and forwards every RUN_REQUEST to Broker.Submit. The poller is
+	// constructed and *seeded* before we mark the daemon ready so a
+	// client cannot post into the control group during the boot
+	// window between lock acquisition and seed completion.
 	repoName := filepath.Base(cfg.RepoRoot)
 	if repoName == "" || repoName == "." {
 		workDir, werr := os.Getwd()
@@ -168,6 +237,37 @@ func cmdUp(ctx context.Context) error {
 		}
 		return fmt.Errorf("control poller setup: %w", err)
 	}
+
+	// Synchronously seed the high-water mark. Bounded context so a
+	// wedged NNTP server can't hang boot indefinitely; on failure we
+	// log and continue — the in-poller `seeded` flag was set inside
+	// SeedHighWater regardless, so Run will not double-seed, and the
+	// tick loop's natural retry covers transient NNTP issues.
+	//
+	// This MUST happen before markDaemonReady so the lock-and-ready
+	// gate seen by `hc run` clients only flips true once the poller
+	// is ready to observe their posts.
+	seedCtx, cancelSeed := context.WithTimeout(ctx, 30*time.Second)
+	if err := ctrlPoller.SeedHighWater(seedCtx); err != nil {
+		hclog.FromContext(ctx).WarnContext(ctx,
+			"control poller: seed failed during boot; tick loop will recover",
+			hclog.KeyError, err)
+	}
+	cancelSeed()
+
+	// Mark ready. From this point, `hc run` clients see
+	// isDaemonReady() == true and will post into the control group.
+	// The poller's high-water mark is fixed at the pre-post `last`,
+	// so any post lands at last+1 and gets walked by the next tick.
+	if err := markDaemonReady(cfg); err != nil {
+		setup.Cleanup()
+		downErr := mgr.Down(ctx)
+		if downErr != nil {
+			return fmt.Errorf("mark ready: %w (substrate shutdown also failed: %v)", err, downErr)
+		}
+		return fmt.Errorf("mark ready: %w", err)
+	}
+	defer clearDaemonReady(cfg)
 
 	pollerCtx, cancelPoller := context.WithCancel(context.WithoutCancel(ctx))
 	pollerDone := make(chan struct{})
@@ -191,12 +291,15 @@ func cmdUp(ctx context.Context) error {
 	<-ctx.Done()
 
 	// Graceful shutdown sequence:
-	//   1. Stop the control poller so no new RUN_REQUESTs land.
-	//   2. Wait for the broker's Run goroutine to return (its own
+	//   1. Clear the ready marker so any client checking isDaemonReady
+	//      backs off promptly — even before the lock releases.
+	//   2. Stop the control poller so no new RUN_REQUESTs land.
+	//   3. Wait for the broker's Run goroutine to return (its own
 	//      ctx.Done handler drains stage processes and cancelled
 	//      tasks).
-	//   3. Call setup.Cleanup to stop the background agents.
-	//   4. Tear down the substrate.
+	//   4. Call setup.Cleanup to stop the background agents.
+	//   5. Tear down the substrate.
+	clearDaemonReady(cfg)
 	cancelPoller()
 	<-pollerDone
 	runErr := <-runDone
