@@ -221,22 +221,36 @@ func TestControlPoller_SkipsNonControlArticles(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	conn := &fakeControlConn{articles: map[int]string{1: raw}}
+	// Seed against an empty group, then post the stray article — this
+	// matches the production wiring where the daemon seeds before
+	// clients post. Without the empty-then-post sequence, an unseeded
+	// tick correctly establishes baseline at last and skips inspection.
+	conn := &fakeControlConn{articles: map[int]string{}}
 	submitter := &fakeSubmitter{}
 	p := newTestControlPoller(t, conn, submitter)
-	// Don't seed — start from 0 so the article is inspected.
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	conn.mu.Lock()
+	conn.articles[1] = raw
+	conn.mu.Unlock()
+
 	require.NoError(t, p.tick(t.Context()))
 	assert.Empty(t, submitter.Calls(), "stage=analyze article must not submit")
 	assert.Equal(t, 1, p.HighWater(), "unprocessed article still advances high-water")
 }
 
 func TestControlPoller_UnparseableArticleAdvances(t *testing.T) {
-	conn := &fakeControlConn{articles: map[int]string{
-		1: "this is not a valid NNTP article",
-		2: controlArticle(t, "<ok@test>", "hc-ok"),
-	}}
+	// Seed against an empty group, then post both articles — this
+	// matches production where the daemon seeds before clients post.
+	conn := &fakeControlConn{articles: map[int]string{}}
 	submitter := &fakeSubmitter{}
 	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	conn.mu.Lock()
+	conn.articles[1] = "this is not a valid NNTP article"
+	conn.articles[2] = controlArticle(t, "<ok@test>", "hc-ok")
+	conn.mu.Unlock()
 
 	require.NoError(t, p.tick(t.Context()))
 	assert.Equal(t, []string{"hc-ok"}, submitter.Calls(),
@@ -270,9 +284,17 @@ func TestControlPoller_RejectsEmptyTicket(t *testing.T) {
 	const newHeader = "X-Honeycomb-Ticket:    "
 	raw = replaceOnce(t, raw, oldHeader, newHeader)
 
-	conn := &fakeControlConn{articles: map[int]string{1: raw}}
+	// Seed against an empty group, then post the malformed article —
+	// matching production wiring.
+	conn := &fakeControlConn{articles: map[int]string{}}
 	submitter := &fakeSubmitter{}
 	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	conn.mu.Lock()
+	conn.articles[1] = raw
+	conn.mu.Unlock()
+
 	// ParseArticle rejects an empty required header. The poller logs
 	// the parse failure and advances past the article without
 	// submitting.
@@ -305,14 +327,22 @@ func bytesIndex(haystack, needle string) int {
 // the actual production code path (nothing rewinds highWater in the
 // daemon) and let the lost-request bug slip through.
 func TestControlPoller_SubmitFailureRetriesOnNextTick(t *testing.T) {
-	conn := &fakeControlConn{articles: map[int]string{
-		1: controlArticle(t, "<retry@test>", "hc-retry"),
-	}}
+	// Seed against an empty group, then post the article AFTER seed —
+	// this matches the production wiring where the daemon seeds before
+	// any client can post. Without seed-then-post, an unseeded tick
+	// would correctly skip the pre-seed article and the test would
+	// never exercise the Submit retry path.
+	conn := &fakeControlConn{articles: map[int]string{}}
 	// fakeSubmitter.fail fires once via CompareAndSwap; the second call
 	// succeeds. This models a transient Dolt outage that recovers by
 	// the next tick.
 	submitter := &fakeSubmitter{fail: errors.New("dolt down")}
 	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	conn.mu.Lock()
+	conn.articles[1] = controlArticle(t, "<retry@test>", "hc-retry")
+	conn.mu.Unlock()
 
 	// First tick: submit fails. The high-water mark must stay at 0
 	// (i.e. NOT advance past article 1) so the poller will revisit
@@ -346,15 +376,20 @@ func TestControlPoller_SubmitFailureRetriesOnNextTick(t *testing.T) {
 // operator should know about — the daemon's WARN log surfaces the
 // failing article and operators can intervene.
 func TestControlPoller_SubmitFailureBlocksLaterArticles(t *testing.T) {
-	conn := &fakeControlConn{articles: map[int]string{
-		1: controlArticle(t, "<first@test>", "hc-first"),
-		2: controlArticle(t, "<second@test>", "hc-second"),
-	}}
+	// Seed against an empty group, then post both articles AFTER seed
+	// — matches production wiring (daemon seeds before clients post).
+	conn := &fakeControlConn{articles: map[int]string{}}
 	// Submitter fails the first call only; if the test reaches the
 	// second article during the same tick, it would succeed. The
 	// assertion below proves we did NOT skip ahead.
 	submitter := &fakeSubmitter{fail: errors.New("dolt down")}
 	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	conn.mu.Lock()
+	conn.articles[1] = controlArticle(t, "<first@test>", "hc-first")
+	conn.articles[2] = controlArticle(t, "<second@test>", "hc-second")
+	conn.mu.Unlock()
 
 	require.NoError(t, p.tick(t.Context()))
 	assert.Empty(t, submitter.Calls(),
@@ -495,6 +530,167 @@ func splitLines(s string) []string {
 		out = append(out, s[start:])
 	}
 	return out
+}
+
+// TestControlPoller_SeedDialFailureLeavesUnseeded is the unit-level
+// regression for the stale-article replay bug surfaced in code review.
+//
+// Before the fix, SeedHighWater set seeded=true on a dial failure but
+// left highWater at 0. A subsequent tick would then clamp hw=first-1
+// and walk every pre-existing article, replaying stale RUN_REQUESTs
+// from a prior daemon lifetime. The contract pinned here: a dial
+// failure MUST leave seeded=false so callers can either retry or fall
+// back to tick-time baseline-on-first-call (see the Run path).
+func TestControlPoller_SeedDialFailureLeavesUnseeded(t *testing.T) {
+	dialErr := errors.New("dial: connection refused")
+	p, err := NewControlPoller(&fakeSubmitter{},
+		func(context.Context) (ControlConn, error) { return nil, dialErr },
+		"myrepo")
+	require.NoError(t, err)
+
+	err = p.SeedHighWater(t.Context())
+	require.Error(t, err, "dial failure must surface")
+	assert.ErrorIs(t, err, dialErr)
+
+	p.mu.Lock()
+	seeded := p.seeded
+	hw := p.highWater
+	p.mu.Unlock()
+	assert.False(t, seeded,
+		"seeded flag must be false after a failed seed — otherwise tick() would walk pre-existing articles believing it has a baseline")
+	assert.Equal(t, 0, hw, "highWater must remain at zero after a failed seed")
+}
+
+// TestControlPoller_SeedGroupFailureLeavesUnseeded is the same
+// invariant but for the GROUP-step failure (e.g. the control
+// newsgroup hasn't been provisioned yet). The poller must NOT claim
+// to be seeded.
+func TestControlPoller_SeedGroupFailureLeavesUnseeded(t *testing.T) {
+	groupErr := errors.New("411 no such group")
+	conn := &fakeControlConn{groupErr: groupErr}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+
+	err := p.SeedHighWater(t.Context())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, groupErr)
+
+	p.mu.Lock()
+	seeded := p.seeded
+	hw := p.highWater
+	p.mu.Unlock()
+	assert.False(t, seeded, "seeded flag must be false after a GROUP failure")
+	assert.Equal(t, 0, hw)
+}
+
+// TestControlPoller_TickEstablishesBaselineWhenUnseeded pins the
+// recovery contract for the Run path: when SeedHighWater either
+// failed or was never called, the very first tick MUST treat the
+// current `last` as the baseline and skip pre-existing articles —
+// matching the documented behaviour that articles posted before the
+// daemon started are not replayed.
+//
+// Without this, a Run path whose initial seed failed would walk every
+// existing article on its first successful tick (the bug the cmdUp
+// path now refuses by failing boot). This test guards the in-poller
+// recovery so the foreground / non-cmdUp call paths remain safe.
+func TestControlPoller_TickEstablishesBaselineWhenUnseeded(t *testing.T) {
+	// Two pre-existing articles — these must NOT be processed.
+	conn := &fakeControlConn{articles: map[int]string{
+		1: controlArticle(t, "<stale1@test>", "hc-stale1"),
+		2: controlArticle(t, "<stale2@test>", "hc-stale2"),
+	}}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+
+	// Seeded is false (no SeedHighWater call). First tick should set
+	// the baseline at last (=2) and process nothing.
+	require.NoError(t, p.tick(t.Context()))
+	assert.Empty(t, submitter.Calls(),
+		"first tick after failed/missing seed must NOT replay pre-existing articles")
+	assert.Equal(t, 2, p.HighWater(), "first tick must establish baseline at last")
+
+	p.mu.Lock()
+	seeded := p.seeded
+	p.mu.Unlock()
+	assert.True(t, seeded, "tick must promote seeded=true after establishing baseline")
+
+	// Subsequent post must be picked up.
+	conn.mu.Lock()
+	conn.articles[3] = controlArticle(t, "<live@test>", "hc-live")
+	conn.mu.Unlock()
+
+	require.NoError(t, p.tick(t.Context()))
+	assert.Equal(t, []string{"hc-live"}, submitter.Calls(),
+		"post-baseline article must be processed normally")
+	assert.Equal(t, 3, p.HighWater())
+}
+
+// TestControlPoller_RunRecoversFromInitialSeedFailure exercises the
+// Run path's full recovery loop: initial SeedHighWater fails, Run
+// keeps polling, and the first successful tick establishes the
+// baseline at the current `last` instead of replaying the group.
+// This is the legacy / foreground call path; cmdUp's boot path
+// instead refuses to mark ready, but Run on its own must still
+// degrade gracefully so non-daemon usages do not silently misbehave.
+func TestControlPoller_RunRecoversFromInitialSeedFailure(t *testing.T) {
+	// Two pre-existing articles. These must NEVER be processed —
+	// they predate the poller's run.
+	conn := &fakeControlConn{articles: map[int]string{
+		1: controlArticle(t, "<old1@test>", "hc-old1"),
+		2: controlArticle(t, "<old2@test>", "hc-old2"),
+	}}
+	submitter := &fakeSubmitter{}
+
+	// Dialer fails the first call (Run's initial seed) and then
+	// returns the working conn. Models a transient NNTP outage that
+	// recovers before the first tick.
+	var dials int32
+	dialer := func(context.Context) (ControlConn, error) {
+		if atomic.AddInt32(&dials, 1) == 1 {
+			return nil, errors.New("dial: connection refused")
+		}
+		return conn, nil
+	}
+	p, err := NewControlPoller(submitter, dialer, "myrepo",
+		WithControlPollInterval(50*time.Millisecond))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(ctx) }()
+
+	// Wait for at least one tick to elapse and the baseline to be
+	// established at last=2.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.HighWater() == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Now post a new article AFTER baseline is set.
+	conn.mu.Lock()
+	conn.articles[3] = controlArticle(t, "<live@test>", "hc-live")
+	conn.mu.Unlock()
+
+	// Wait for it to be picked up.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(submitter.Calls()) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-runDone
+
+	// Stale articles must NOT have been replayed; only the post-
+	// baseline article was processed.
+	assert.Equal(t, []string{"hc-live"}, submitter.Calls(),
+		"Run with failed initial seed must NOT replay pre-existing articles")
 }
 
 func TestControlPoller_ValidatesRequiredFields(t *testing.T) {

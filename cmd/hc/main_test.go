@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +13,19 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/theappiary/honeycomb/internal/config"
 )
+
+// fakeSeeder is a controlPollerSeeder stub for the boot-orchestration
+// tests. It records the call and optionally returns the configured
+// error. A nil err means the seed succeeded.
+type fakeSeeder struct {
+	calls int
+	err   error
+}
+
+func (f *fakeSeeder) SeedHighWater(_ context.Context) error {
+	f.calls++
+	return f.err
+}
 
 func testConfig(t *testing.T) *config.Config {
 	t.Helper()
@@ -228,6 +243,87 @@ func TestClearDaemonReady_RemovesExistingFile(t *testing.T) {
 	_, err = os.Stat(readyPath(cfg))
 	assert.True(t, os.IsNotExist(err),
 		"clearDaemonReady must remove the file")
+}
+
+// TestBootControlPoller_SeedFailureRefusesReady is the regression
+// guard for the stale-article replay bug surfaced in code review.
+//
+// Before the fix, cmdUp called SeedHighWater, logged any error, then
+// unconditionally marked the daemon ready. The poller's seeded flag
+// got set even on failure (with highWater still 0), so the very first
+// successful tick would clamp hw=first-1 and walk every pre-existing
+// article — replaying stale RUN_REQUESTs from a prior daemon lifetime.
+//
+// The contract this test pins: a failed SeedHighWater MUST cause
+// bootControlPoller to return an error AND must NOT have written the
+// daemon-ready file. Without those two halves, the lock-and-ready
+// gate clients rely on becomes a lie.
+func TestBootControlPoller_SeedFailureRefusesReady(t *testing.T) {
+	cfg := testConfig(t)
+	seedErr := errors.New("dial: connection refused")
+	seeder := &fakeSeeder{err: seedErr}
+
+	err := bootControlPoller(t.Context(), cfg, seeder, 50*time.Millisecond)
+
+	require.Error(t, err, "seed failure must propagate as a boot error")
+	assert.ErrorIs(t, err, seedErr,
+		"the underlying seed error must be wrapped, not swallowed")
+	assert.Contains(t, err.Error(), "control poller seed",
+		"error must name the failing stage so operators can diagnose")
+	assert.Equal(t, 1, seeder.calls, "seed must have been attempted exactly once")
+
+	// The ready file MUST NOT exist. If it did, a client racing
+	// against boot would observe isDaemonReady()==true even though the
+	// poller has no baseline, and would post into a control group the
+	// poller is about to walk from first-1 — replaying stale articles.
+	_, statErr := os.Stat(readyPath(cfg))
+	assert.True(t, os.IsNotExist(statErr),
+		"daemon-ready file must NOT be written when seed failed (got stat err %v)", statErr)
+}
+
+// TestBootControlPoller_SeedSuccessMarksReady is the happy-path
+// counterpart: when SeedHighWater succeeds, bootControlPoller must
+// write the ready file so clients can post.
+func TestBootControlPoller_SeedSuccessMarksReady(t *testing.T) {
+	cfg := testConfig(t)
+	seeder := &fakeSeeder{} // err == nil
+
+	require.NoError(t, bootControlPoller(t.Context(), cfg, seeder, 50*time.Millisecond))
+
+	assert.Equal(t, 1, seeder.calls)
+	_, statErr := os.Stat(readyPath(cfg))
+	require.NoError(t, statErr, "ready file must exist after a successful boot")
+}
+
+// TestBootControlPoller_SeedTimeoutRefusesReady proves the seed
+// timeout boundary: a slow / wedged NNTP server cannot hang boot
+// indefinitely AND the daemon does not advertise readiness when the
+// seed times out. The behaviour must match a hard seed failure: error
+// returned, no ready file. We use a context-aware seeder that blocks
+// until its ctx fires so the timeout path actually exercises.
+func TestBootControlPoller_SeedTimeoutRefusesReady(t *testing.T) {
+	cfg := testConfig(t)
+	seeder := &timeoutSeeder{}
+
+	err := bootControlPoller(t.Context(), cfg, seeder, 25*time.Millisecond)
+
+	require.Error(t, err, "seed timeout must surface as a boot error")
+	assert.ErrorIs(t, err, context.DeadlineExceeded,
+		"the timeout error must be wrapped through the seeder")
+
+	_, statErr := os.Stat(readyPath(cfg))
+	assert.True(t, os.IsNotExist(statErr),
+		"ready file must NOT be written when seed timed out")
+}
+
+// timeoutSeeder is a controlPollerSeeder that blocks until ctx
+// expires, modelling a wedged NNTP server. Used by the seed-timeout
+// regression test.
+type timeoutSeeder struct{}
+
+func (timeoutSeeder) SeedHighWater(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 // TestWaitForSubstrateExit_DetectsLockReleaseMidWait models the

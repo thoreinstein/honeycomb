@@ -86,6 +86,35 @@ func clearDaemonReady(cfg *config.Config) {
 	}
 }
 
+// controlPollerSeeder is the slice of ControlPoller the boot path
+// uses to establish the high-water baseline. Defined consumer-side so
+// the seed-then-mark-ready sequence is unit-testable with a fake.
+type controlPollerSeeder interface {
+	SeedHighWater(ctx context.Context) error
+}
+
+// bootControlPoller seeds the poller and then marks the daemon ready,
+// in that order, atomically with respect to the lock-and-ready
+// contract: either both succeed or neither does. A failed seed is
+// FATAL — see the documentation in cmdUp for why "mark ready then
+// recover" is unsafe (the boot-window race causes silent article
+// loss).
+//
+// Extracted for testability. The caller (cmdUp) is responsible for
+// substrate teardown when this returns an error; this helper does not
+// touch the substrate.
+func bootControlPoller(ctx context.Context, cfg *config.Config, seeder controlPollerSeeder, seedTimeout time.Duration) error {
+	seedCtx, cancelSeed := context.WithTimeout(ctx, seedTimeout)
+	defer cancelSeed()
+	if err := seeder.SeedHighWater(seedCtx); err != nil {
+		return fmt.Errorf("control poller seed: %w", err)
+	}
+	if err := markDaemonReady(cfg); err != nil {
+		return fmt.Errorf("mark ready: %w", err)
+	}
+	return nil
+}
+
 // isDaemonReady reports whether the daemon is fully booted and
 // accepting RUN_REQUESTs. Both halves matter:
 //   - lock held: a daemon process exists at all (vs. crashed).
@@ -238,34 +267,26 @@ func cmdUp(ctx context.Context) error {
 		return fmt.Errorf("control poller setup: %w", err)
 	}
 
-	// Synchronously seed the high-water mark. Bounded context so a
-	// wedged NNTP server can't hang boot indefinitely; on failure we
-	// log and continue — the in-poller `seeded` flag was set inside
-	// SeedHighWater regardless, so Run will not double-seed, and the
-	// tick loop's natural retry covers transient NNTP issues.
+	// Seed the control poller's high-water mark and mark the daemon
+	// ready, in that order — atomic with respect to the lock-and-ready
+	// contract clients rely on.
 	//
-	// This MUST happen before markDaemonReady so the lock-and-ready
-	// gate seen by `hc run` clients only flips true once the poller
-	// is ready to observe their posts.
-	seedCtx, cancelSeed := context.WithTimeout(ctx, 30*time.Second)
-	if err := ctrlPoller.SeedHighWater(seedCtx); err != nil {
-		hclog.FromContext(ctx).WarnContext(ctx,
-			"control poller: seed failed during boot; tick loop will recover",
-			hclog.KeyError, err)
-	}
-	cancelSeed()
-
-	// Mark ready. From this point, `hc run` clients see
-	// isDaemonReady() == true and will post into the control group.
-	// The poller's high-water mark is fixed at the pre-post `last`,
-	// so any post lands at last+1 and gets walked by the next tick.
-	if err := markDaemonReady(cfg); err != nil {
+	// A failed seed is FATAL: without a known baseline the poller's
+	// first tick would clamp to first-1 and replay every pre-existing
+	// article in the control group, resurrecting stale RUN_REQUESTs
+	// from prior daemon lifetimes. The boot-window race also makes
+	// "mark ready then recover via tick" unsafe because a client
+	// posting in the gap would have its article silently skipped.
+	// Tearing the substrate down here forces the operator to see the
+	// failure rather than producing a daemon that quietly mis-processes
+	// work.
+	if err := bootControlPoller(ctx, cfg, ctrlPoller, 30*time.Second); err != nil {
 		setup.Cleanup()
 		downErr := mgr.Down(ctx)
 		if downErr != nil {
-			return fmt.Errorf("mark ready: %w (substrate shutdown also failed: %v)", err, downErr)
+			return fmt.Errorf("%w (substrate shutdown also failed: %v)", err, downErr)
 		}
-		return fmt.Errorf("mark ready: %w", err)
+		return err
 	}
 	defer clearDaemonReady(cfg)
 

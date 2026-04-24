@@ -229,18 +229,21 @@ func (p *ControlPoller) effectiveInterval() time.Duration {
 // Seed is idempotent — calling it twice clamps the high-water mark to
 // the latest server-reported value but never moves it backwards (a
 // concurrent successful Submit may have already advanced it past
-// last). The seeded flag stays true once set so Run will not re-seed
-// even if a follow-up SeedHighWater fails; the tick loop's natural
-// drift handling covers transient NNTP issues.
+// last).
+//
+// Failure semantics: the seeded flag is ONLY set on success. A failed
+// Seed leaves the poller un-seeded so subsequent callers (Run, or the
+// daemon's boot-time recovery path) can either retry the seed or fall
+// back to tick-time baseline-on-first-call. Marking seeded on failure
+// would advertise "I have a baseline" while highWater is still 0, and
+// the next tick would walk every pre-existing article from first to
+// last — replaying stale RUN_REQUESTs from before the daemon started.
+// The daemon (cmdUp) treats a Seed error as a fatal boot failure to
+// preserve the lock-and-ready contract; Run's recovery path lives in
+// tick().
 func (p *ControlPoller) SeedHighWater(ctx context.Context) error {
 	conn, err := p.dialer(ctx)
 	if err != nil {
-		// Mark as seed-attempted even on failure so Run does not
-		// double-seed when the daemon called SeedHighWater externally.
-		// Run's tick loop is the recovery path.
-		p.mu.Lock()
-		p.seeded = true
-		p.mu.Unlock()
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close() //nolint:errcheck
@@ -251,12 +254,6 @@ func (p *ControlPoller) SeedHighWater(ctx context.Context) error {
 
 	_, _, last, err := conn.Group(p.group)
 	if err != nil {
-		// The group may not exist yet — the daemon provisions it at
-		// startup, but that happens in parallel. Treat as "nothing to
-		// seed" and let the next tick retry.
-		p.mu.Lock()
-		p.seeded = true
-		p.mu.Unlock()
 		return fmt.Errorf("group: %w", err)
 	}
 	p.mu.Lock()
@@ -302,10 +299,23 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 	}
 
 	p.mu.Lock()
-	// If the group was rebuilt or truncated, high-water could predate
-	// the current article range — clamp up to first-1 so we don't
-	// rescan articles the server has since forgotten.
-	hw := max(p.highWater, first-1)
+	var hw int
+	if !p.seeded {
+		// First tick after a failed initial seed (only the Run path
+		// reaches this — cmdUp treats a seed error as fatal). Treat the
+		// current `last` as the baseline so we honour the documented
+		// contract: pre-boot articles are skipped, only newly arriving
+		// requests get processed. Without this branch, hw would default
+		// to first-1 and the loop would replay every existing article.
+		p.highWater = last
+		p.seeded = true
+		hw = last
+	} else {
+		// If the group was rebuilt or truncated, high-water could
+		// predate the current article range — clamp up to first-1 so
+		// we don't rescan articles the server has since forgotten.
+		hw = max(p.highWater, first-1)
+	}
 	p.mu.Unlock()
 
 	if last <= hw {
