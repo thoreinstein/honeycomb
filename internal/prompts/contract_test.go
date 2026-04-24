@@ -112,6 +112,18 @@ var registry = []PromptPair{
 			{Token: "decisions", CaseInsensitive: true},
 		},
 	},
+	{
+		Name:     "implement-pr",
+		Producer: "implement.md",
+		Enforcer: "implement.md", // Self-test for the output contract
+		Sentinels: []Sentinel{
+			// The implement prompt must start its output with ### Summary
+			// and forbid pre-amble headers to ensure clean PR titles.
+			{Token: "### Summary"},
+			{Token: "no pre-amble"},
+			{Token: "PR title"},
+		},
+	},
 }
 
 // loadPrompt reads the named prompt, preferring the repository's
