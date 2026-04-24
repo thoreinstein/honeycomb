@@ -43,6 +43,9 @@ func TestIsSubstrateRunning_LockHeld(t *testing.T) {
 	// Simulate hc up holding the lock.
 	lockFile, err := acquireLock(cfg)
 	require.NoError(t, err)
+	// Test cleanup: the lock auto-releases when the file descriptor
+	// closes; an error from Close on a temp-dir file at test teardown
+	// is not actionable and would only obscure the real assertion.
 	defer lockFile.Close() //nolint:errcheck
 
 	assert.True(t, isSubstrateRunning(cfg), "should report running when lock is held")
@@ -173,6 +176,8 @@ func TestIsDaemonReady_RequiresBothLockAndReadyFile(t *testing.T) {
 			if tc.lockHeld {
 				lockFile, err := acquireLock(cfg)
 				require.NoError(t, err)
+				// Test cleanup: lock releases on Close; any error from
+				// closing a temp-dir file at teardown is not actionable.
 				defer lockFile.Close() //nolint:errcheck
 			}
 			if tc.readyFile {
@@ -217,6 +222,8 @@ func TestIsDaemonReady_StaleReadyFileBeforeLockHold(t *testing.T) {
 	// Acquire the lock as cmdUp does on entry.
 	lockFile, err := acquireLock(cfg)
 	require.NoError(t, err)
+	// Test cleanup: lock releases on Close; any error from closing a
+	// temp-dir file at teardown is not actionable.
 	defer lockFile.Close() //nolint:errcheck
 
 	// Bug condition: with the lock now held by us and a stale ready
@@ -394,6 +401,11 @@ func TestWaitForSubstrateExit_DetectsLockReleaseMidWait(t *testing.T) {
 	// interval miss so the loop actually has to iterate.
 	go func() {
 		time.Sleep(250 * time.Millisecond)
+		// Deliberate ignore: this Close IS the test stimulus —
+		// releasing the lock is the event the assertion observes.
+		// A failure here would manifest as a timeout in the
+		// assertion below, which is a clearer signal than a logged
+		// Close error.
 		lockFile.Close() //nolint:errcheck
 	}()
 

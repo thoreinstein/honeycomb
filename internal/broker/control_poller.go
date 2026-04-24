@@ -71,8 +71,15 @@ func controlConnFromClient(c *nntp.Client) ControlConn {
 // mark persisted across ticks prevents the poller from double-
 // submitting the same request when a GROUP response includes articles
 // it already processed. Duplicate-submit protection is defence in
-// depth: the broker's Submit path is idempotent per-Message-ID via the
-// seen map below; the high-water mark is the fast path.
+// depth — but both layers live in the poller, not the broker. The
+// high-water mark is the fast path. The poller-local `seen` map below
+// catches the residual cases (e.g. high-water snapped backwards by a
+// rebuilt spool, or a transient Submit failure that retried after a
+// duplicate was already accepted) within this process lifetime. It
+// is wiped on daemon restart, and Broker.Submit itself has no
+// Message-ID-keyed idempotency: any caller that bypasses the poller
+// would create a fresh task. Today the poller is the only writer to
+// the control group's downstream, so process-local de-dup is enough.
 //
 // The poller is intentionally minimal — it does not persist its own
 // state to Dolt. On daemon restart the high-water is reset to the
@@ -246,6 +253,10 @@ func (p *ControlPoller) SeedHighWater(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
+	// Read-only NNTP probe — a Close failure here cannot affect the
+	// seed result we already returned, and we have no recovery to
+	// run on it. Logging would just add noise on shutdown when the
+	// listener is already torn down.
 	defer conn.Close() //nolint:errcheck
 
 	if deadline, ok := ctx.Deadline(); ok {
@@ -288,6 +299,10 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
+	// Per-tick connection — short-lived and read-only. A Close error
+	// at the end of the tick cannot un-process articles already
+	// submitted, and the next tick dials fresh; surfacing it would
+	// just spam WARN on graceful shutdown when the dialer goes away.
 	defer conn.Close() //nolint:errcheck
 	if deadline, ok := dialCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)

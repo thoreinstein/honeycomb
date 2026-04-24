@@ -62,6 +62,8 @@ func TestCmdRunClient_RejectsLockHeldButNotReady(t *testing.T) {
 	// has not yet finished seeding the control poller. No ready file.
 	lockFile, err := acquireLock(cfg)
 	require.NoError(t, err)
+	// Test cleanup: lock releases on Close; any error from closing a
+	// temp-dir file at teardown is not actionable.
 	defer lockFile.Close() //nolint:errcheck
 	require.True(t, isSubstrateRunning(cfg),
 		"precondition: lock held → isSubstrateRunning true")

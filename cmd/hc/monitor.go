@@ -128,6 +128,11 @@ func postArticle(ctx context.Context, cfg *config.Config, formatted string) erro
 	if err != nil {
 		return fmt.Errorf("nntp dial %s: %w", addr, err)
 	}
+	// One-shot CLI client connection. The Post above has either
+	// succeeded (article is on the spool, daemon will see it) or
+	// returned its own error which the caller already sees. A
+	// dangling Close error from QUIT teardown adds no signal and
+	// must not mask the real return value.
 	defer nc.Close() //nolint:errcheck
 
 	if err := nc.SetDeadline(deadline); err != nil {
