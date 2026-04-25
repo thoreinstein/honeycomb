@@ -770,8 +770,31 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 		return msg
 	case broker.EventDispatchFailed:
 		return fmt.Sprintf("dispatch %s failed: %s", e.Action, e.Error)
+	case broker.EventTriagerFallback:
+		return triagerFallbackStatusMessage(e)
 	default:
 		return ""
+	}
+}
+
+// triagerFallbackStatusMessage formats an EventTriagerFallback for the
+// Events Log. The shape is "triager fallback: PR #<n> — <reason>"
+// when both PR number and reason are populated, gracefully degrading
+// when either piece is missing so the line stays parseable. Pulled
+// out of brokerEventStatusMessage so the formatting is directly
+// unit-testable and so a future change (e.g. appending a truncated
+// FallbackError when verbose mode is on) is a one-place edit.
+func triagerFallbackStatusMessage(e broker.BrokerEvent) string {
+	reason := strings.TrimSpace(e.FallbackReason)
+	switch {
+	case e.PRNumber > 0 && reason != "":
+		return fmt.Sprintf("triager fallback: PR #%d — %s", e.PRNumber, reason)
+	case e.PRNumber > 0:
+		return fmt.Sprintf("triager fallback: PR #%d", e.PRNumber)
+	case reason != "":
+		return "triager fallback: " + reason
+	default:
+		return "triager fallback"
 	}
 }
 
@@ -808,6 +831,12 @@ func brokerEventToast(msg pipeline.BrokerEventMsg) (string, toast.Severity, bool
 			return "auto-fix applied: " + e.ArtifactRef, toast.SeverityInfo, true
 		}
 		return "", toast.SeverityInfo, false
+	case broker.EventTriagerFallback:
+		// Warning (not Error) because the fallback path still
+		// produces a verdict — the agent keeps draining events. The
+		// operator should see the LLM is unhealthy without the 30s
+		// Error TTL implying the pipeline itself is broken.
+		return triagerFallbackStatusMessage(e), toast.SeverityWarning, true
 	default:
 		return "", toast.SeverityInfo, false
 	}

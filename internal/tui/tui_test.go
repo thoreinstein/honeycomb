@@ -3290,3 +3290,51 @@ func TestDeriveHints_ASCIIFallback(t *testing.T) {
 	assert.Contains(t, joined, "Tab",
 		"non-UTF-8 narrow hints must name Tab by its ASCII label")
 }
+
+// TestBrokerEvent_FallbackFormatting pins the Events Log line shape
+// for EventTriagerFallback. Operators rely on the "PR #<n>" anchor
+// to correlate the failure with the right run, and on the trailing
+// reason to distinguish "llm error" from any future categorisation
+// the broker grows. A regression that drops either piece would make
+// the failure mode harder to triage at a glance.
+func TestBrokerEvent_FallbackFormatting(t *testing.T) {
+	got := brokerEventStatusMessage(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:           broker.EventTriagerFallback,
+		PRNumber:       42,
+		FallbackReason: "llm error",
+	}})
+	assert.Equal(t, "triager fallback: PR #42 — llm error", got,
+		"the canonical line must include PR number and reason separated by an em dash")
+}
+
+// TestBrokerEvent_FallbackFormatting_NoPR exercises the
+// graceful-degrade path: a fallback event with no PR number (e.g.
+// emitted from a request that never named one) must still produce
+// a parseable line rather than a stray "PR #0".
+func TestBrokerEvent_FallbackFormatting_NoPR(t *testing.T) {
+	got := brokerEventStatusMessage(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:           broker.EventTriagerFallback,
+		FallbackReason: "llm error",
+	}})
+	assert.Equal(t, "triager fallback: llm error", got,
+		"missing PR must drop the anchor cleanly without leaking 'PR #0'")
+}
+
+// TestBrokerEvent_FallbackUsesWarningSeverity pins the toast
+// severity. The fallback path still produces a verdict so the
+// pipeline keeps draining events — Warning is the right tier.
+// A regression to Error would imply a 30s TTL the operator doesn't
+// need; a regression to Info would let the failure dismiss too
+// quickly to read in a busy stack.
+func TestBrokerEvent_FallbackUsesWarningSeverity(t *testing.T) {
+	msg, severity, ok := brokerEventToast(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:           broker.EventTriagerFallback,
+		PRNumber:       42,
+		FallbackReason: "llm error",
+	}})
+	require.True(t, ok, "EventTriagerFallback must produce a toast")
+	assert.Equal(t, toast.SeverityWarning, severity,
+		"triager fallback uses Warning — the agent recovers, so it isn't an Error, but it isn't routine progress either")
+	assert.Contains(t, msg, "PR #42",
+		"toast text must reference the PR so the operator can correlate the failure")
+}
