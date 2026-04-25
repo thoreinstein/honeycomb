@@ -871,11 +871,77 @@ func TestBuildPRContent(t *testing.T) {
 			wantCloses:  true,
 		},
 		{
-			name:        "sanitizes ticket title",
+			// The fetched ticket title is authoritative metadata from
+			// the upstream tracker. deriveTitle MUST pass it through
+			// verbatim (modulo surrounding whitespace) — stripping
+			// pipeline-internal markers like "Re:" or "Address feedback"
+			// here would corrupt legitimate ticket titles that happen to
+			// begin with those words. Sanitization is reserved for the
+			// prose-fallback path (see the "prose fallback strips ..."
+			// cases below).
+			name:        "preserves authoritative fetched ticket title verbatim",
 			ticketID:    "hc-1",
 			ticketTitle: "Re: Address feedback: support foo widgets",
 			implBodies:  []string{"..."},
-			wantTitle:   []string{"hc-1: support foo widgets"},
+			wantTitle:   []string{"hc-1: Re: Address feedback: support foo widgets"},
+		},
+		{
+			// A second authoritative-title case: a ticket title that
+			// starts with a marker word as a substring ("Refactor" begins
+			// with "Re") should not be touched. Pins that the verbatim
+			// pass-through holds for normal English titles too.
+			name:        "preserves ticket title that begins with marker substring",
+			ticketID:    "hc-1b",
+			ticketTitle: "Refactor PR opener body builder",
+			implBodies:  []string{"..."},
+			wantTitle:   []string{"hc-1b: Refactor PR opener body builder"},
+		},
+		{
+			// Prose-fallback sanitization MUST strip the "Address
+			// feedback for <topic>" iteration marker and the joiner
+			// "for ". Regression guard for a previously-dead branch
+			// where TrimSpace ran before the joiner check, leaving "for"
+			// on the front of the title. Companion cases below exercise
+			// the "by " and "on " joiners.
+			name:       "prose fallback strips Address feedback for <topic>",
+			ticketID:   "hc-7",
+			implBodies: []string{"Address feedback for caching layer\n"},
+			wantTitle:  []string{"hc-7: caching layer"},
+			absentFromTitle: []string{
+				"Address feedback",
+				"for caching", // joiner must be stripped, not retained
+			},
+		},
+		{
+			name:       "prose fallback strips Address feedback by <author>",
+			ticketID:   "hc-8",
+			implBodies: []string{"Address feedback by reviewer-bot\n"},
+			wantTitle:  []string{"hc-8: reviewer-bot"},
+			absentFromTitle: []string{
+				"Address feedback",
+				"by reviewer-bot",
+			},
+		},
+		{
+			name:       "prose fallback strips Address feedback on <topic>",
+			ticketID:   "hc-9",
+			implBodies: []string{"Address feedback on retry semantics\n"},
+			wantTitle:  []string{"hc-9: retry semantics"},
+			absentFromTitle: []string{
+				"Address feedback",
+				"on retry",
+			},
+		},
+		{
+			// Colon joiner variant: "Address feedback: <topic>".
+			name:       "prose fallback strips Address feedback colon form",
+			ticketID:   "hc-10",
+			implBodies: []string{"Re: Address feedback: support foo widgets\n"},
+			wantTitle:  []string{"hc-10: support foo widgets"},
+			absentFromTitle: []string{
+				"Re:",
+				"Address feedback",
+			},
 		},
 		{
 			name:        "aggregates multiple iteration summaries",

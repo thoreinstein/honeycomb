@@ -675,16 +675,23 @@ func buildPRContent(ticketID, ticketTitle, ticketURLPrefix, branch string, implB
 }
 
 // deriveTitle builds a PR title from the ticket and implement body.
-// Preference order: sanitized ticket title, then first non-header,
-// non-empty line of most recent implBody, then "honeycomb: <ticketID>".
-// Trims to 72 runes to fit the commit-message subject line convention
-// GitHub renders.
+// Preference order: the fetched ticket title (verbatim), then first
+// non-header, non-empty line of most recent implBody (sanitized), then
+// "honeycomb: <ticketID>". Trims to 72 runes to fit the commit-message
+// subject line convention GitHub renders.
 //
 // In every branch where the ticketID is known, the returned title is
 // prefixed with "<ticketID>: " so reviewers can grep PRs by ticket and
 // the merged commit subject carries the identifier. The prose-fallback
 // branch detects an existing "<ticketID>: " prefix on the source line
 // and reuses it rather than double-prefixing.
+//
+// Sanitization applies ONLY on the prose-fallback path. The ticket
+// title is authoritative metadata fetched from the ticket tracker —
+// stripping "Re:" / "Address feedback" out of it would corrupt
+// legitimate ticket titles that happen to begin with those words.
+// Pipeline-internal iteration markers only appear in pipeline-generated
+// prose (handoff summaries, route-back articles), never in tickets.
 func deriveTitle(ticketID, ticketTitle string, implBodies []string) string {
 	const maxLen = 72
 
@@ -693,8 +700,11 @@ func deriveTitle(ticketID, ticketTitle string, implBodies []string) string {
 		prefix = ticketID + ": "
 	}
 
-	if strings.TrimSpace(ticketTitle) != "" {
-		title := prefix + sanitizeTitle(ticketTitle)
+	if trimmed := strings.TrimSpace(ticketTitle); trimmed != "" {
+		// Authoritative ticket title: pass through verbatim (only
+		// surrounding whitespace removed). No prefix-stripping — see
+		// the doc comment above.
+		title := prefix + trimmed
 		return truncateUTF8Runes(title, maxLen)
 	}
 
@@ -730,6 +740,13 @@ func truncateUTF8Runes(s string, maxRunes int) string {
 
 // sanitizeTitle strips pipeline-internal iteration markers and
 // common prefixes from a title string.
+//
+// Used ONLY for prose-fallback titles (firstProseLine of an implement
+// body). NOT applied to authoritative fetched ticket titles — see
+// deriveTitle. The markers stripped here are pipeline-internal
+// conventions ("Re:", "Address feedback") emitted by route-back /
+// review-rejection prose; tickets in the upstream tracker do not use
+// these prefixes.
 func sanitizeTitle(s string) string {
 	s = strings.TrimSpace(s)
 	// Strip "Re: " prefixes (common in routed feedback articles)
@@ -743,15 +760,30 @@ func sanitizeTitle(s string) string {
 		"Address feedback",
 	}
 	for _, m := range markers {
-		if strings.HasPrefix(strings.ToLower(s), strings.ToLower(m)) {
-			s = strings.TrimSpace(s[len(m):])
-			// Strip leading "by ", "for ", "on ", ": ", etc if they remain
-			s = strings.TrimPrefix(s, ":")
-			s = strings.TrimPrefix(s, " by")
-			s = strings.TrimPrefix(s, " for")
-			s = strings.TrimPrefix(s, " on")
-			s = strings.TrimSpace(s)
+		if !strings.HasPrefix(strings.ToLower(s), strings.ToLower(m)) {
+			continue
 		}
+		// After removing the marker, common joiner words may follow:
+		// "Address feedback: ...", "Address feedback for ...",
+		// "Address feedback by ...", "Address feedback on ...". Strip
+		// the joiner and any surrounding whitespace so the resulting
+		// title reads cleanly. Order matters: TrimLeft eats the space
+		// between marker and joiner, then TrimPrefix removes the
+		// joiner ("for ", "by ", "on ") — without leading space, since
+		// the space is gone — and the colon variant.
+		s = s[len(m):]
+		s = strings.TrimLeft(s, " \t")
+		s = strings.TrimPrefix(s, ":")
+		s = strings.TrimLeft(s, " \t")
+		switch {
+		case strings.HasPrefix(s, "for "):
+			s = s[len("for "):]
+		case strings.HasPrefix(s, "by "):
+			s = s[len("by "):]
+		case strings.HasPrefix(s, "on "):
+			s = s[len("on "):]
+		}
+		s = strings.TrimSpace(s)
 	}
 	return s
 }
