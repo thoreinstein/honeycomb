@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -418,6 +419,36 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
+	// Intake gate: skip events for PRs in terminal states (merged or
+	// closed). The worktree may already have been reaped by the merge-
+	// cleanup agent, so a triage that lands on APPLY would fail to
+	// commit; even pure REPLY/DEFER actions burn LLM budget on a PR
+	// that no longer accepts changes. Marking the event as seen — both
+	// in-memory and via the persisted PRState dedup slices — keeps the
+	// translator from re-emitting the same event after a restart or a
+	// baseline reset.
+	//
+	// Casing is normalised because the constant set in
+	// internal/ticket/github is lowercase ("merged"/"closed") but a
+	// future serializer change or hand-edited row could reintroduce
+	// upper-case; the gate must not silently ignore those.
+	if isTerminalPRState(record.PRState.LastState) {
+		lastState := strings.ToLower(strings.TrimSpace(record.PRState.LastState))
+		logger.InfoContext(ctx, "pr comments: skipping terminal pr",
+			"pr_number", record.PRState.PRNumber,
+			"last_state", lastState,
+			"event_id", eventID,
+		)
+		a.mu.Lock()
+		a.processed[key] = true
+		a.mu.Unlock()
+		if err := a.markEventSeen(ctx, record.RunID, e.Type, eventID); err != nil {
+			logger.WarnContext(ctx, "pr comments: persist seen-id failed",
+				hclog.KeyError, err, "event_id", eventID)
+		}
+		return
+	}
+
 	threadRoot := threadRootFor(e)
 	iterKey := threadRoot
 	already := record.PRState.CommentIterations[iterKey]
@@ -549,6 +580,63 @@ func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v 
 	}
 	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
 		return fmt.Errorf("defer: post reply: %w", err)
+	}
+	return nil
+}
+
+// isTerminalPRState reports whether a PRState.LastState string indicates
+// the PR can no longer accept changes ("merged" or "closed"). Matching
+// is case-insensitive and trim-tolerant: the production PR poller writes
+// lowercase values from internal/ticket/github's PRState constants, but
+// the gate must not silently ignore an upper-case row left by a hand-
+// edit or a future serializer change.
+func isTerminalPRState(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "merged", "closed":
+		return true
+	default:
+		return false
+	}
+}
+
+// markEventSeen appends eventID to PRState.SeenCommentIDs (for comment
+// events) or PRState.SeenReviewIDs (for review events) when it isn't
+// already present, then persists the record. Uses a fresh Get for the
+// same reason bumpIteration does — concurrent writes from the poller
+// carry orthogonal PRState fields in the same JSON blob, so a stale
+// record cache would risk rolling back the poller's dedup slice.
+//
+// The slice is kept sorted to match the format the poller writes via
+// sortedStringKeys; without that, the translator's diff against this
+// agent's writes would still work (it builds a set), but the on-disk
+// JSON would flip-flop between sorted and append-order on every poll,
+// muddying the diff in operator-facing tooling.
+func (a *PRCommentsAgent) markEventSeen(ctx context.Context, runID string, evType BrokerEventType, eventID string) error {
+	fresh, err := a.store.Get(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("mark seen: get: %w", err)
+	}
+	var slicePtr *[]string
+	switch evType {
+	case EventPRCommented:
+		slicePtr = &fresh.PRState.SeenCommentIDs
+	case EventPRReviewed:
+		slicePtr = &fresh.PRState.SeenReviewIDs
+	default:
+		// Caller already filtered to the two event types via
+		// shouldHandle; treat anything else as a no-op rather than an
+		// error so a future event addition doesn't silently break the
+		// terminal-state path.
+		return nil
+	}
+	if slices.Contains(*slicePtr, eventID) {
+		return nil
+	}
+	*slicePtr = append(*slicePtr, eventID)
+	slices.Sort(*slicePtr)
+	fresh.UpdatedAt = time.Now()
+	if err := a.store.Upsert(ctx, fresh); err != nil {
+		return fmt.Errorf("mark seen: upsert: %w", err)
 	}
 	return nil
 }

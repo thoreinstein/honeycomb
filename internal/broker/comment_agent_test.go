@@ -671,6 +671,211 @@ func TestPRCommentsAgent_DedupSkipsRepeatedEventID(t *testing.T) {
 	assert.Len(t, fx.replier.calls, 1)
 }
 
+// TestPRCommentsAgent_SkipsTerminalPR exercises the intake gate that
+// short-circuits processing for PRs whose RunRecord.PRState.LastState
+// has reached "merged" or "closed". Once the merge-cleanup agent has
+// reaped the worktree, an APPLY action cannot commit; even REPLY/DEFER
+// burns LLM budget on a thread that the human can no longer act on.
+//
+// The gate must:
+//   - keep the triager idle (no LLM call),
+//   - keep the replier / fixer / ticket creator idle (no side effects),
+//   - mark the event processed in-memory so the same event isn't re-
+//     evaluated within the lifetime of this agent process,
+//   - persist the event ID into PRState.SeenCommentIDs (or
+//     SeenReviewIDs) so a translator baseline reset / restart doesn't
+//     re-emit the event after the dedup cache is gone.
+func TestPRCommentsAgent_SkipsTerminalPR(t *testing.T) {
+	cases := []struct {
+		name      string
+		lastState string
+	}{
+		{"merged", "merged"},
+		{"closed", "closed"},
+		// Casing variants: PRState constants are lowercase, but the
+		// gate must defend against an upper-case row sneaking in via a
+		// hand-edit or future serializer change.
+		{"merged uppercase", "MERGED"},
+		{"closed mixed-case", "Closed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := setupCommentAgent(t)
+			runID := "run-term-" + tc.lastState
+			fx.store.records[runID] = RunRecord{
+				RunID:    runID,
+				TicketID: "hc-term",
+				State:    task.StateRunning,
+				Stage:    protocol.StageImplement,
+				PRState: PRState{
+					PRNumber:  42,
+					LastState: tc.lastState,
+				},
+			}
+			fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "should never run"}
+
+			cancel := runCommentAgent(t, fx.agent)
+			defer cancel()
+
+			fx.observer.ch <- cmtEvent(runID, "IC_kwDO_terminal")
+
+			// The skip path is synchronous — the agent updates the
+			// store before pulling the next event off the channel —
+			// but the goroutine still needs a tick to run. Wait on
+			// the persisted SeenCommentIDs as the observable signal.
+			waitFor(t, func() bool {
+				fx.store.mu.Lock()
+				defer fx.store.mu.Unlock()
+				rec := fx.store.records[runID]
+				return len(rec.PRState.SeenCommentIDs) == 1
+			})
+
+			fx.triager.mu.Lock()
+			assert.Empty(t, fx.triager.requests, "terminal-state PR must not invoke the triager")
+			fx.triager.mu.Unlock()
+			fx.replier.mu.Lock()
+			assert.Empty(t, fx.replier.calls, "terminal-state PR must not post a reply")
+			fx.replier.mu.Unlock()
+			fx.fixer.mu.Lock()
+			assert.Empty(t, fx.fixer.calls, "terminal-state PR must not invoke the fixer")
+			fx.fixer.mu.Unlock()
+			fx.tickets.mu.Lock()
+			assert.Empty(t, fx.tickets.calls, "terminal-state PR must not open a ticket")
+			fx.tickets.mu.Unlock()
+
+			fx.store.mu.Lock()
+			rec := fx.store.records[runID]
+			fx.store.mu.Unlock()
+			assert.Equal(t, []string{"IC_kwDO_terminal"}, rec.PRState.SeenCommentIDs,
+				"event ID must be persisted into PRState.SeenCommentIDs so the translator does not re-emit it after a baseline reset")
+
+			fx.agent.mu.Lock()
+			assert.True(t, fx.agent.processed[dedupKey(runID, "IC_kwDO_terminal")],
+				"in-memory dedup must record the skipped event so it isn't re-evaluated this lifetime")
+			fx.agent.mu.Unlock()
+		})
+	}
+}
+
+// TestPRCommentsAgent_SkipsTerminalPR_Review covers the EventPRReviewed
+// branch of the intake gate: the persisted seen-id slice the agent
+// updates is SeenReviewIDs (not SeenCommentIDs), and the review-
+// dispatch side effects must also stay quiet.
+func TestPRCommentsAgent_SkipsTerminalPR_Review(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.store.records["run-term-review"] = RunRecord{
+		RunID:    "run-term-review",
+		TicketID: "hc-term-review",
+		State:    task.StateRunning,
+		Stage:    protocol.StageImplement,
+		PRState: PRState{
+			PRNumber:  42,
+			LastState: "merged",
+		},
+	}
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "should never run"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- BrokerEvent{
+		Type:          EventPRReviewed,
+		TaskID:        "run-term-review",
+		TicketID:      "hc-term-review",
+		PRNumber:      42,
+		PRReviewID:    "PRR_kwDO_terminal",
+		PRReviewState: "CHANGES_REQUESTED",
+		Timestamp:     time.Now(),
+	}
+
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		rec := fx.store.records["run-term-review"]
+		return len(rec.PRState.SeenReviewIDs) == 1
+	})
+
+	fx.triager.mu.Lock()
+	assert.Empty(t, fx.triager.requests)
+	fx.triager.mu.Unlock()
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls)
+	fx.replier.mu.Unlock()
+
+	fx.store.mu.Lock()
+	rec := fx.store.records["run-term-review"]
+	fx.store.mu.Unlock()
+	assert.Equal(t, []string{"PRR_kwDO_terminal"}, rec.PRState.SeenReviewIDs,
+		"review event ID must be persisted into SeenReviewIDs (not SeenCommentIDs)")
+	assert.Empty(t, rec.PRState.SeenCommentIDs,
+		"a review event must not pollute SeenCommentIDs — the two slices live in different namespaces")
+}
+
+// TestPRCommentsAgent_SkipsTerminalPR_AlreadySeen guards against a
+// double-append on a transient retry: if the translator's seen-id slice
+// already carries the eventID (e.g. the poller emitted, the agent
+// processed once, the run later transitioned to merged, and the same
+// event somehow re-appeared), the gate must NOT duplicate the entry.
+func TestPRCommentsAgent_SkipsTerminalPR_AlreadySeen(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.store.records["run-term-already"] = RunRecord{
+		RunID:    "run-term-already",
+		TicketID: "hc-term-already",
+		State:    task.StateRunning,
+		Stage:    protocol.StageImplement,
+		PRState: PRState{
+			PRNumber:       42,
+			LastState:      "merged",
+			SeenCommentIDs: []string{"IC_kwDO_already"},
+		},
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-term-already", "IC_kwDO_already")
+
+	// Wait for the agent's in-memory dedup to reflect the skip — the
+	// store write is a no-op in this branch (slice already contains
+	// the id), so the persisted slice is the wrong signal to wait on.
+	waitFor(t, func() bool {
+		fx.agent.mu.Lock()
+		defer fx.agent.mu.Unlock()
+		return fx.agent.processed[dedupKey("run-term-already", "IC_kwDO_already")]
+	})
+
+	fx.store.mu.Lock()
+	defer fx.store.mu.Unlock()
+	rec := fx.store.records["run-term-already"]
+	assert.Equal(t, []string{"IC_kwDO_already"}, rec.PRState.SeenCommentIDs,
+		"already-seen IDs must not be appended a second time")
+}
+
+// TestIsTerminalPRState locks in the case-insensitive matching used by
+// the intake gate so a future PRState constant rename or serializer
+// change can't silently regress the gate.
+func TestIsTerminalPRState(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"open lowercase", "open", false},
+		{"empty string", "", false},
+		{"unknown", "draft", false},
+		{"merged lowercase", "merged", true},
+		{"closed lowercase", "closed", true},
+		{"merged uppercase", "MERGED", true},
+		{"closed mixed-case", "Closed", true},
+		{"merged with surrounding whitespace", "  merged  ", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isTerminalPRState(tc.in))
+		})
+	}
+}
+
 func TestPRCommentsAgent_TriagerErrorSkipsDispatch(t *testing.T) {
 	fx := setupCommentAgent(t)
 	fx.seedRun("run-terr", "hc-terr")
