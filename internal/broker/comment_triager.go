@@ -304,6 +304,7 @@ func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVe
 	if t.Emit != nil {
 		t.Emit(BrokerEvent{
 			Type:           EventTriagerFallback,
+			TaskID:         req.RunID,
 			TicketID:       req.TicketID,
 			PRNumber:       req.PRNumber,
 			FallbackReason: "llm error",
