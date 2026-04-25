@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ import (
 // captured for assertion.
 type fakeTriager struct {
 	mu         sync.Mutex
-	verdicts   map[int64]TriageVerdict
+	verdicts   map[string]TriageVerdict
 	defaultV   TriageVerdict
 	err        error
 	requests   []TriageRequest
@@ -53,11 +52,11 @@ type fakeReplier struct {
 
 type fakeReplyCall struct {
 	Number      int
-	InReplyToID int64
+	InReplyToID string
 	Body        string
 }
 
-func (f *fakeReplier) AddReply(_ context.Context, number int, inReplyToID int64, body string) error {
+func (f *fakeReplier) AddReply(_ context.Context, number int, inReplyToID string, body string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeReplyCall{Number: number, InReplyToID: inReplyToID, Body: body})
@@ -153,7 +152,7 @@ func setupCommentAgent(t *testing.T, opts ...PRCommentsAgentOption) *commentAgen
 	observer := NewObserver(16)
 	store := newCommentAgentRunStore()
 	fetcher := &fakeFetcher{articles: make(map[string]protocol.Article)}
-	triager := &fakeTriager{verdicts: make(map[int64]TriageVerdict)}
+	triager := &fakeTriager{verdicts: make(map[string]TriageVerdict)}
 	replier := &fakeReplier{}
 	tickets := &fakeTicketCreator{}
 	fixer := &fakeFixer{}
@@ -181,7 +180,7 @@ func (f *commentAgentFixture) seedRun(runID, ticketID string) {
 	}
 }
 
-func cmtEvent(runID string, commentID int64) BrokerEvent {
+func cmtEvent(runID string, commentID string) BrokerEvent {
 	return BrokerEvent{
 		Type:        EventPRCommented,
 		TaskID:      runID,
@@ -194,7 +193,7 @@ func cmtEvent(runID string, commentID int64) BrokerEvent {
 	}
 }
 
-func newInlineCmtEvent(runID string, commentID, inReplyTo int64, path string, line int) BrokerEvent {
+func newInlineCmtEvent(runID string, commentID, inReplyTo string, path string, line int) BrokerEvent {
 	e := cmtEvent(runID, commentID)
 	e.PRCommentInReplyTo = inReplyTo
 	e.PRCommentPath = path
@@ -283,13 +282,13 @@ func TestPRCommentsAgent_FiltersIrrelevantEvents(t *testing.T) {
 	// Wrong type.
 	fx.observer.ch <- BrokerEvent{Type: EventPROpened, TaskID: "run-filter"}
 	// Empty TaskID.
-	fx.observer.ch <- BrokerEvent{Type: EventPRCommented, TaskID: "", PRCommentID: 7}
-	// Zero comment ID.
-	fx.observer.ch <- BrokerEvent{Type: EventPRCommented, TaskID: "run-filter", PRCommentID: 0}
+	fx.observer.ch <- BrokerEvent{Type: EventPRCommented, TaskID: "", PRCommentID: "IC_kwDO_7"}
+	// Empty comment ID.
+	fx.observer.ch <- BrokerEvent{Type: EventPRCommented, TaskID: "run-filter", PRCommentID: ""}
 	// Dismissed review.
 	fx.observer.ch <- BrokerEvent{
 		Type: EventPRReviewed, TaskID: "run-filter",
-		PRReviewID: 99, PRReviewState: "DISMISSED",
+		PRReviewID: "PRR_kwDO_99", PRReviewState: "DISMISSED",
 	}
 
 	time.Sleep(150 * time.Millisecond)
@@ -314,8 +313,8 @@ func TestPRCommentsAgent_ReplyAction(t *testing.T) {
 	// Issue-style PR comment (no file anchor). GitHub's review-
 	// comments endpoint does not accept issue-comment IDs in
 	// `in_reply_to`; the reply MUST surface as a top-level PR
-	// comment, which AddReply signals via inReplyToID == 0.
-	fx.observer.ch <- cmtEvent("run-reply", 101)
+	// comment, which AddReply signals via inReplyToID == "".
+	fx.observer.ch <- cmtEvent("run-reply", "IC_kwDO_101")
 
 	waitFor(t, func() bool {
 		fx.replier.mu.Lock()
@@ -327,8 +326,8 @@ func TestPRCommentsAgent_ReplyAction(t *testing.T) {
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
 	assert.Equal(t, 42, fx.replier.calls[0].Number)
-	assert.Equal(t, int64(0), fx.replier.calls[0].InReplyToID,
-		"issue-style PR comments must reply as a top-level comment (inReplyToID==0)")
+	assert.Empty(t, fx.replier.calls[0].InReplyToID,
+		"issue-style PR comments must reply as a top-level comment (inReplyToID=='')")
 	assert.Contains(t, fx.replier.calls[0].Body, "abstraction lives in X")
 
 	fx.fixer.mu.Lock()
@@ -357,7 +356,7 @@ func TestPRCommentsAgent_ReplyAction_InlineTopLevel(t *testing.T) {
 
 	// Standalone top-level inline comment: has a file anchor,
 	// no InReplyTo.
-	fx.observer.ch <- newInlineCmtEvent("run-inline-top", 501, 0, "foo.go", 1)
+	fx.observer.ch <- newInlineCmtEvent("run-inline-top", "PRRC_kwDO_501", "", "foo.go", 1)
 
 	waitFor(t, func() bool {
 		fx.replier.mu.Lock()
@@ -368,7 +367,7 @@ func TestPRCommentsAgent_ReplyAction_InlineTopLevel(t *testing.T) {
 	fx.replier.mu.Lock()
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
-	assert.Equal(t, int64(501), fx.replier.calls[0].InReplyToID,
+	assert.Equal(t, "PRRC_kwDO_501", fx.replier.calls[0].InReplyToID,
 		"inline review comment without InReplyTo must thread under its own review-comment ID")
 }
 
@@ -388,7 +387,7 @@ func TestPRCommentsAgent_ReplyAction_InlineThreadReply(t *testing.T) {
 	defer cancel()
 
 	// Child comment in an inline thread: PRCommentInReplyTo is set.
-	fx.observer.ch <- newInlineCmtEvent("run-inline-reply", 603, 600, "foo.go", 7)
+	fx.observer.ch <- newInlineCmtEvent("run-inline-reply", "PRRC_kwDO_603", "PRRC_kwDO_600", "foo.go", 7)
 
 	waitFor(t, func() bool {
 		fx.replier.mu.Lock()
@@ -399,7 +398,7 @@ func TestPRCommentsAgent_ReplyAction_InlineThreadReply(t *testing.T) {
 	fx.replier.mu.Lock()
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
-	assert.Equal(t, int64(600), fx.replier.calls[0].InReplyToID,
+	assert.Equal(t, "PRRC_kwDO_600", fx.replier.calls[0].InReplyToID,
 		"inline thread reply must thread under PRCommentInReplyTo, not under the child's own ID")
 }
 
@@ -422,7 +421,7 @@ func TestPRCommentsAgent_ReplyAction_FormalReview(t *testing.T) {
 		TaskID:        "run-review",
 		TicketID:      "hc-review",
 		PRNumber:      42,
-		PRReviewID:    700,
+		PRReviewID:    "PRR_kwDO_700",
 		PRReviewState: "CHANGES_REQUESTED",
 		Timestamp:     time.Now(),
 	}
@@ -437,8 +436,8 @@ func TestPRCommentsAgent_ReplyAction_FormalReview(t *testing.T) {
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
 	assert.Equal(t, 42, fx.replier.calls[0].Number)
-	assert.Equal(t, int64(0), fx.replier.calls[0].InReplyToID,
-		"EventPRReviewed must reply as a top-level PR comment (inReplyToID==0); review IDs are not review-comment IDs")
+	assert.Empty(t, fx.replier.calls[0].InReplyToID,
+		"EventPRReviewed must reply as a top-level PR comment (inReplyToID==''); review IDs are not review-comment IDs")
 }
 
 // TestPRCommentsAgent_DeferAction_FormalReview covers the
@@ -463,7 +462,7 @@ func TestPRCommentsAgent_DeferAction_FormalReview(t *testing.T) {
 		TaskID:        "run-review-defer",
 		TicketID:      "hc-review-defer",
 		PRNumber:      42,
-		PRReviewID:    800,
+		PRReviewID:    "PRR_kwDO_800",
 		PRReviewState: "COMMENTED",
 		Timestamp:     time.Now(),
 	}
@@ -482,8 +481,8 @@ func TestPRCommentsAgent_DeferAction_FormalReview(t *testing.T) {
 	fx.replier.mu.Lock()
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
-	assert.Equal(t, int64(0), fx.replier.calls[0].InReplyToID,
-		"EventPRReviewed DEFER reply must post as a top-level PR comment (inReplyToID==0)")
+	assert.Empty(t, fx.replier.calls[0].InReplyToID,
+		"EventPRReviewed DEFER reply must post as a top-level PR comment (inReplyToID=='')")
 }
 
 func TestPRCommentsAgent_ApplyAction(t *testing.T) {
@@ -499,7 +498,7 @@ func TestPRCommentsAgent_ApplyAction(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- newInlineCmtEvent("run-apply", 202, 0, "foo.go", 10)
+	fx.observer.ch <- newInlineCmtEvent("run-apply", "PRRC_kwDO_202", "", "foo.go", 10)
 
 	waitFor(t, func() bool {
 		fx.fixer.mu.Lock()
@@ -529,9 +528,10 @@ func TestPRCommentsAgent_ApplyAction(t *testing.T) {
 		"confirmation reply must reference the commit SHA")
 	// Event is an inline review comment with no InReplyTo, so
 	// the confirmation threads under the comment's own review-
-	// comment ID (202). This is the only case where a non-zero
-	// inReplyToID is valid on the review-comments REST endpoint.
-	assert.Equal(t, int64(202), fx.replier.calls[0].InReplyToID,
+	// comment ID (PRRC_kwDO_202). This is the only case where a
+	// non-empty inReplyToID is valid on the review-comments REST
+	// endpoint.
+	assert.Equal(t, "PRRC_kwDO_202", fx.replier.calls[0].InReplyToID,
 		"inline review comment APPLY confirmation must thread under the comment's review-comment ID")
 }
 
@@ -549,7 +549,7 @@ func TestPRCommentsAgent_DeferAction(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- cmtEvent("run-defer", 303)
+	fx.observer.ch <- cmtEvent("run-defer", "IC_kwDO_303")
 
 	waitFor(t, func() bool {
 		fx.tickets.mu.Lock()
@@ -577,15 +577,15 @@ func TestPRCommentsAgent_DeferAction(t *testing.T) {
 	// Originating event is an issue-style comment (no file
 	// anchor); DEFER acknowledgement must route to the top-
 	// level PR-comment endpoint.
-	assert.Equal(t, int64(0), fx.replier.calls[0].InReplyToID,
-		"issue-style DEFER reply must post as a top-level PR comment (inReplyToID==0)")
+	assert.Empty(t, fx.replier.calls[0].InReplyToID,
+		"issue-style DEFER reply must post as a top-level PR comment (inReplyToID=='')")
 }
 
 func TestPRCommentsAgent_LoopGuardSkipsBeyondCeiling(t *testing.T) {
 	fx := setupCommentAgent(t, WithPRCommentsMaxIterations(1))
 	fx.seedRun("run-loop", "hc-loop")
 	// Pre-populate the iteration counter as if we've already replied
-	// once to thread root 500.
+	// once to thread root PRRC_kwDO_500.
 	fx.store.records["run-loop"] = RunRecord{
 		RunID:    "run-loop",
 		TicketID: "hc-loop",
@@ -593,7 +593,7 @@ func TestPRCommentsAgent_LoopGuardSkipsBeyondCeiling(t *testing.T) {
 		Stage:    protocol.StageImplement,
 		PRState: PRState{
 			CommentIterations: map[string]int{
-				strconv.FormatInt(500, 10): 1,
+				"PRRC_kwDO_500": 1,
 			},
 		},
 	}
@@ -603,7 +603,7 @@ func TestPRCommentsAgent_LoopGuardSkipsBeyondCeiling(t *testing.T) {
 	defer cancel()
 
 	// Incoming comment on the SAME thread root — should be skipped.
-	fx.observer.ch <- newInlineCmtEvent("run-loop", 501, 500, "x.go", 1)
+	fx.observer.ch <- newInlineCmtEvent("run-loop", "PRRC_kwDO_501", "PRRC_kwDO_500", "x.go", 1)
 	time.Sleep(150 * time.Millisecond)
 
 	fx.triager.mu.Lock()
@@ -622,18 +622,18 @@ func TestPRCommentsAgent_LoopGuardBumpsCounter(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- cmtEvent("run-bump", 600)
+	fx.observer.ch <- cmtEvent("run-bump", "IC_kwDO_600")
 	waitFor(t, func() bool {
 		fx.replier.mu.Lock()
 		defer fx.replier.mu.Unlock()
 		return len(fx.replier.calls) == 1
 	})
-	// After one handled event, CommentIterations[600]=1.
+	// After one handled event, CommentIterations["IC_kwDO_600"]=1.
 	waitFor(t, func() bool {
 		fx.store.mu.Lock()
 		defer fx.store.mu.Unlock()
 		rec := fx.store.records["run-bump"]
-		return rec.PRState.CommentIterations["600"] == 1
+		return rec.PRState.CommentIterations["IC_kwDO_600"] == 1
 	})
 }
 
@@ -645,7 +645,7 @@ func TestPRCommentsAgent_DedupSkipsRepeatedEventID(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- cmtEvent("run-dedup", 700)
+	fx.observer.ch <- cmtEvent("run-dedup", "IC_kwDO_700")
 	waitFor(t, func() bool {
 		fx.replier.mu.Lock()
 		defer fx.replier.mu.Unlock()
@@ -653,7 +653,7 @@ func TestPRCommentsAgent_DedupSkipsRepeatedEventID(t *testing.T) {
 	})
 
 	// Same (runID, commentID) again should not re-invoke.
-	fx.observer.ch <- cmtEvent("run-dedup", 700)
+	fx.observer.ch <- cmtEvent("run-dedup", "IC_kwDO_700")
 	time.Sleep(150 * time.Millisecond)
 	fx.replier.mu.Lock()
 	defer fx.replier.mu.Unlock()
@@ -668,7 +668,7 @@ func TestPRCommentsAgent_TriagerErrorSkipsDispatch(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- cmtEvent("run-terr", 800)
+	fx.observer.ch <- cmtEvent("run-terr", "IC_kwDO_800")
 	time.Sleep(150 * time.Millisecond)
 
 	fx.replier.mu.Lock()
@@ -703,7 +703,7 @@ func TestPRCommentsAgent_AssemblesArticles(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- cmtEvent("run-ctx", 900)
+	fx.observer.ch <- cmtEvent("run-ctx", "IC_kwDO_900")
 	waitFor(t, func() bool {
 		fx.triager.mu.Lock()
 		defer fx.triager.mu.Unlock()
@@ -729,12 +729,12 @@ func TestThreadRootFor(t *testing.T) {
 	cases := []struct {
 		name string
 		e    BrokerEvent
-		want int64
+		want string
 	}{
-		{"comment without reply", BrokerEvent{Type: EventPRCommented, PRCommentID: 10}, 10},
-		{"comment with reply", BrokerEvent{Type: EventPRCommented, PRCommentID: 11, PRCommentInReplyTo: 10}, 10},
-		{"review always its own id", BrokerEvent{Type: EventPRReviewed, PRReviewID: 99}, 99},
-		{"other event type returns 0", BrokerEvent{Type: EventPROpened}, 0},
+		{"comment without reply", BrokerEvent{Type: EventPRCommented, PRCommentID: "IC_10"}, "IC_10"},
+		{"comment with reply", BrokerEvent{Type: EventPRCommented, PRCommentID: "PRRC_11", PRCommentInReplyTo: "PRRC_10"}, "PRRC_10"},
+		{"review always its own id", BrokerEvent{Type: EventPRReviewed, PRReviewID: "PRR_99"}, "PRR_99"},
+		{"other event type returns empty string", BrokerEvent{Type: EventPROpened}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -746,50 +746,50 @@ func TestThreadRootFor(t *testing.T) {
 // TestReplyInReplyToFor locks in the narrower ID space that
 // PRCommentReplier.AddReply accepts: GitHub's review-comments
 // REST endpoint takes review-comment IDs (not review IDs, not
-// issue-comment IDs), so the agent must pass 0 for anything
+// issue-comment IDs), so the agent must pass "" for anything
 // that isn't an inline review comment.
 func TestReplyInReplyToFor(t *testing.T) {
 	cases := []struct {
 		name string
 		e    BrokerEvent
-		want int64
+		want string
 	}{
 		{
 			name: "issue-style comment routes to top-level PR comment",
-			e:    BrokerEvent{Type: EventPRCommented, PRCommentID: 10},
-			want: 0,
+			e:    BrokerEvent{Type: EventPRCommented, PRCommentID: "IC_10"},
+			want: "",
 		},
 		{
 			name: "inline comment without InReplyTo threads under itself",
 			e: BrokerEvent{
-				Type: EventPRCommented, PRCommentID: 20, PRCommentPath: "foo.go", PRCommentLine: 3,
+				Type: EventPRCommented, PRCommentID: "PRRC_20", PRCommentPath: "foo.go", PRCommentLine: 3,
 			},
-			want: 20,
+			want: "PRRC_20",
 		},
 		{
 			name: "inline thread reply threads under parent",
 			e: BrokerEvent{
-				Type: EventPRCommented, PRCommentID: 31, PRCommentInReplyTo: 30,
+				Type: EventPRCommented, PRCommentID: "PRRC_31", PRCommentInReplyTo: "PRRC_30",
 				PRCommentPath: "foo.go", PRCommentLine: 3,
 			},
-			want: 30,
+			want: "PRRC_30",
 		},
 		{
 			name: "inline with whitespace-only path treated as issue-style",
 			e: BrokerEvent{
-				Type: EventPRCommented, PRCommentID: 40, PRCommentPath: "   ",
+				Type: EventPRCommented, PRCommentID: "PRRC_40", PRCommentPath: "   ",
 			},
-			want: 0,
+			want: "",
 		},
 		{
 			name: "formal review never routes to in_reply_to",
-			e:    BrokerEvent{Type: EventPRReviewed, PRReviewID: 99},
-			want: 0,
+			e:    BrokerEvent{Type: EventPRReviewed, PRReviewID: "PRR_99"},
+			want: "",
 		},
 		{
 			name: "unknown event type routes to top-level",
 			e:    BrokerEvent{Type: EventPROpened},
-			want: 0,
+			want: "",
 		},
 	}
 	for _, tc := range cases {
@@ -825,7 +825,7 @@ func TestPRCommentsAgent_UnknownActionNoSideEffects(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- cmtEvent("run-unk", 1000)
+	fx.observer.ch <- cmtEvent("run-unk", "IC_kwDO_1000")
 	time.Sleep(150 * time.Millisecond)
 
 	fx.replier.mu.Lock()
@@ -904,7 +904,7 @@ func TestAssembleContext_CommentAuthorBodyReachTriager(t *testing.T) {
 		TaskID:          "run-body",
 		TicketID:        "hc-body",
 		PRNumber:        42,
-		PRCommentID:     501,
+		PRCommentID:     "IC_kwDO_501",
 		PRCommentAuthor: "reviewer-daisy",
 		PRCommentBody:   "please rename `Configurtion` to `Configuration` in pkg/foo.go",
 		Timestamp:       time.Now(),
@@ -947,7 +947,7 @@ func TestAssembleContext_ReviewAuthorBodyReachTriager(t *testing.T) {
 		TaskID:         "run-rev-body",
 		TicketID:       "hc-rev-body",
 		PRNumber:       42,
-		PRReviewID:     902,
+		PRReviewID:     "PRR_kwDO_902",
 		PRReviewState:  "CHANGES_REQUESTED",
 		PRReviewAuthor: "reviewer-ivy",
 		PRReviewBody:   "Several concerns before this can merge.",
@@ -996,7 +996,7 @@ func TestAssembleContext_ReviewEventCarriesReviewID(t *testing.T) {
 		TaskID:        "run-rev",
 		TicketID:      "hc-rev",
 		PRNumber:      42,
-		PRReviewID:    900,
+		PRReviewID:    "PRR_kwDO_900",
 		PRReviewState: "COMMENTED",
 		Timestamp:     time.Now(),
 	}
@@ -1010,8 +1010,8 @@ func TestAssembleContext_ReviewEventCarriesReviewID(t *testing.T) {
 	fx.triager.mu.Lock()
 	defer fx.triager.mu.Unlock()
 	require.Len(t, fx.triager.requests, 1)
-	assert.Equal(t, int64(900), fx.triager.requests[0].CommentID,
-		"EventPRReviewed must carry PRReviewID into TriageRequest.CommentID — the pre-fix code used e.PRCommentID which is 0 on review events")
+	assert.Equal(t, "PRR_kwDO_900", fx.triager.requests[0].CommentID,
+		"EventPRReviewed must carry PRReviewID into TriageRequest.CommentID — the pre-fix code used e.PRCommentID which is empty on review events")
 }
 
 // TestDeferBodyFromVerdict_PathWithoutLine pins the Copilot nit on

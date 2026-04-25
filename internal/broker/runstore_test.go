@@ -42,7 +42,7 @@ func TestPRState_IsZero(t *testing.T) {
 	})
 
 	t.Run("populated comment ids are non-zero", func(t *testing.T) {
-		p := PRState{SeenCommentIDs: []int64{42}}
+		p := PRState{SeenCommentIDs: []string{"IC_kwDO_42"}}
 		assert.False(t, p.IsZero())
 	})
 
@@ -92,8 +92,8 @@ func TestMarshalPRState(t *testing.T) {
 			PRNumber:          42,
 			LastState:         "open",
 			LastObservedUpdAt: time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC),
-			SeenCommentIDs:    []int64{1, 2, 3},
-			SeenReviewIDs:     []int64{10},
+			SeenCommentIDs:    []string{"IC_1", "IC_2", "IC_3"},
+			SeenReviewIDs:     []string{"PRR_10"},
 		}
 		got, err := marshalPRState(p)
 		require.NoError(t, err)
@@ -101,7 +101,7 @@ func TestMarshalPRState(t *testing.T) {
 		require.True(t, ok, "expected string, got %T", got)
 		assert.Contains(t, s, `"pr_number":42`)
 		assert.Contains(t, s, `"last_state":"open"`)
-		assert.Contains(t, s, `"seen_comment_ids":[1,2,3]`)
+		assert.Contains(t, s, `"seen_comment_ids":["IC_1","IC_2","IC_3"]`)
 	})
 }
 
@@ -123,8 +123,8 @@ func TestUnmarshalPRState(t *testing.T) {
 			PRNumber:          42,
 			LastState:         "merged",
 			LastObservedUpdAt: time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC),
-			SeenCommentIDs:    []int64{1, 2},
-			SeenReviewIDs:     []int64{100},
+			SeenCommentIDs:    []string{"IC_1", "IC_2"},
+			SeenReviewIDs:     []string{"PRR_100"},
 		}
 		encoded, err := marshalPRState(orig)
 		require.NoError(t, err)
@@ -143,5 +143,71 @@ func TestUnmarshalPRState(t *testing.T) {
 		_, err := unmarshalPRState(sql.NullString{Valid: true, String: "{broken"})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "decode pr_state")
+	})
+
+	// TestUnmarshalPRState_LegacyNumericIDs (subtest) pins the
+	// hc-4ni.17 backward-compatibility shim: existing Dolt rows
+	// persisted SeenCommentIDs / SeenReviewIDs as JSON arrays of
+	// integers (the int64-keyed translator's encoding). After the
+	// flip to GraphQL node-ID strings, the new decoder must accept
+	// `[1234, 5678]` and produce `["1234", "5678"]` so the run's
+	// dedup baseline survives the upgrade. Without this, every
+	// legacy row would fail to decode and the broker would re-fire
+	// every historical comment/review on the next poll.
+	t.Run("legacy numeric ids decode as stringified", func(t *testing.T) {
+		legacy := `{
+			"pr_number": 42,
+			"last_state": "open",
+			"seen_comment_ids": [101, 102],
+			"seen_review_ids": [200]
+		}`
+		got, err := unmarshalPRState(sql.NullString{Valid: true, String: legacy})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"101", "102"}, got.SeenCommentIDs,
+			"legacy numeric comment IDs must decode as their base-10 string form")
+		assert.Equal(t, []string{"200"}, got.SeenReviewIDs,
+			"legacy numeric review IDs must decode as their base-10 string form")
+	})
+
+	// String-array form (the post-flip wire shape) must continue to
+	// decode unchanged so an upgrade-then-downgrade-then-upgrade
+	// roundtrip stays idempotent.
+	t.Run("current string ids decode unchanged", func(t *testing.T) {
+		current := `{
+			"pr_number": 42,
+			"last_state": "open",
+			"seen_comment_ids": ["IC_kwDO_101", "IC_kwDO_102"],
+			"seen_review_ids": ["PRR_kwDO_200"]
+		}`
+		got, err := unmarshalPRState(sql.NullString{Valid: true, String: current})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"IC_kwDO_101", "IC_kwDO_102"}, got.SeenCommentIDs)
+		assert.Equal(t, []string{"PRR_kwDO_200"}, got.SeenReviewIDs)
+	})
+
+	// Heterogeneous mixed-shape arrays: a row written across the
+	// upgrade boundary could legitimately carry one shape today and
+	// the other tomorrow. The decoder must normalise both into the
+	// string form so dedup keeps working without manual repair.
+	t.Run("mixed numeric and string ids normalise to strings", func(t *testing.T) {
+		mixed := `{
+			"pr_number": 42,
+			"seen_comment_ids": [101, "IC_kwDO_102"]
+		}`
+		got, err := unmarshalPRState(sql.NullString{Valid: true, String: mixed})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"101", "IC_kwDO_102"}, got.SeenCommentIDs)
+	})
+
+	// Garbage in the array (object, bool, null) should surface as a
+	// decode error rather than silently dropping. PRState is a dedup
+	// baseline; quietly losing entries would re-fire historical
+	// activity on the next poll.
+	t.Run("non-scalar id rejects with field context", func(t *testing.T) {
+		bad := `{"seen_comment_ids": [101, {"not": "scalar"}]}`
+		_, err := unmarshalPRState(sql.NullString{Valid: true, String: bad})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "seen_comment_ids[1]",
+			"error must point at the offending index so an operator can locate the bad row")
 	})
 }

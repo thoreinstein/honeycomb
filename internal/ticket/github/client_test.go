@@ -425,6 +425,9 @@ func TestListPRs_PassesCorrectArgs(t *testing.T) {
 }
 
 func TestViewPR(t *testing.T) {
+	// IDs are GraphQL node strings ("IC_..." for issue comments,
+	// "PRR_..." for reviews) — see hc-4ni.17 for the wire-shape
+	// change that motivated the int64→string flip.
 	body := `{
 		"number": 42,
 		"state": "OPEN",
@@ -439,12 +442,12 @@ func TestViewPR(t *testing.T) {
 		"mergedAt": null,
 		"closedAt": null,
 		"comments": [
-			{"id": 100, "author": {"login": "bob"}, "body": "nice", "createdAt": "2026-04-22T09:15:00Z"},
-			{"id": 101, "author": {"login": "carol"}, "body": "fix this", "createdAt": "2026-04-22T09:20:00Z"}
+			{"id": "IC_kwDO_100", "author": {"login": "bob"}, "body": "nice", "createdAt": "2026-04-22T09:15:00Z"},
+			{"id": "IC_kwDO_101", "author": {"login": "carol"}, "body": "fix this", "createdAt": "2026-04-22T09:20:00Z"}
 		],
 		"reviews": [
-			{"id": 200, "author": {"login": "dave"}, "state": "APPROVED", "body": "lgtm", "submittedAt": "2026-04-22T09:30:00Z"},
-			{"id": 201, "author": {"login": "erin"}, "state": "CHANGES_REQUESTED", "body": "no", "submittedAt": "2026-04-22T09:45:00Z"}
+			{"id": "PRR_kwDO_200", "author": {"login": "dave"}, "state": "APPROVED", "body": "lgtm", "submittedAt": "2026-04-22T09:30:00Z"},
+			{"id": "PRR_kwDO_201", "author": {"login": "erin"}, "state": "CHANGES_REQUESTED", "body": "no", "submittedAt": "2026-04-22T09:45:00Z"}
 		]
 	}`
 
@@ -456,10 +459,10 @@ func TestViewPR(t *testing.T) {
 		assert.Equal(t, PRStateOpen, pr.State)
 		assert.Equal(t, "alice", pr.Author)
 		require.Len(t, pr.Comments, 2)
-		assert.Equal(t, int64(100), pr.Comments[0].ID)
+		assert.Equal(t, "IC_kwDO_100", pr.Comments[0].ID)
 		assert.Equal(t, "bob", pr.Comments[0].Author)
 		require.Len(t, pr.Reviews, 2)
-		assert.Equal(t, int64(200), pr.Reviews[0].ID)
+		assert.Equal(t, "PRR_kwDO_200", pr.Reviews[0].ID)
 		assert.Equal(t, PRReviewApproved, pr.Reviews[0].State)
 		assert.Equal(t, PRReviewChangesRequested, pr.Reviews[1].State)
 	})
@@ -695,6 +698,9 @@ func TestViewPR_MergesInlineReviewComments(t *testing.T) {
 	// PRSnapshot.Comments slice as the issue-style comments from
 	// `gh pr view --json`. Path / Line / InReplyTo are the new metadata
 	// the Translator uses to route file-anchored feedback.
+	//
+	// Issue and inline IDs are GraphQL node-IDs ("IC_..." / "PRRC_...");
+	// REST passes them through as `node_id` and `in_reply_to_node_id`.
 	prBody := `{
 		"number": 42,
 		"state": "OPEN",
@@ -709,19 +715,20 @@ func TestViewPR_MergesInlineReviewComments(t *testing.T) {
 		"mergedAt": null,
 		"closedAt": null,
 		"comments": [
-			{"id": 100, "author": {"login": "bob"}, "body": "issue-level", "createdAt": "2026-04-22T09:15:00Z"}
+			{"id": "IC_kwDO_100", "author": {"login": "bob"}, "body": "issue-level", "createdAt": "2026-04-22T09:15:00Z"}
 		],
 		"reviews": []
 	}`
-	// Two inline review comments: one top-level (no in_reply_to_id) and
-	// one reply. Replies are identified by a non-zero in_reply_to_id
-	// pointing at the parent comment's id.
+	// Two inline review comments: one top-level (no in_reply_to_node_id)
+	// and one reply. Replies are identified by a non-empty
+	// in_reply_to_node_id pointing at the parent comment's node_id.
 	//
 	// `gh api --paginate --slurp` wraps each page in an outer array —
 	// one page here means `[[c1, c2]]`, not `[c1, c2]`.
 	reviewCommentsBody := `[[
 		{
 			"id": 500,
+			"node_id": "PRRC_kwDO_500",
 			"user": {"login": "carol"},
 			"body": "line-level nit",
 			"path": "internal/foo.go",
@@ -730,11 +737,13 @@ func TestViewPR_MergesInlineReviewComments(t *testing.T) {
 		},
 		{
 			"id": 501,
+			"node_id": "PRRC_kwDO_501",
 			"user": {"login": "alice"},
 			"body": "reply",
 			"path": "internal/foo.go",
 			"line": 42,
 			"in_reply_to_id": 500,
+			"in_reply_to_node_id": "PRRC_kwDO_500",
 			"created_at": "2026-04-22T09:25:00Z"
 		}
 	]]`
@@ -748,23 +757,23 @@ func TestViewPR_MergesInlineReviewComments(t *testing.T) {
 	require.Len(t, pr.Comments, 3)
 
 	// Issue comment has empty Path / Line / InReplyTo.
-	assert.Equal(t, int64(100), pr.Comments[0].ID)
+	assert.Equal(t, "IC_kwDO_100", pr.Comments[0].ID)
 	assert.Equal(t, "bob", pr.Comments[0].Author)
 	assert.Empty(t, pr.Comments[0].Path, "issue comments should leave Path zero-valued")
 	assert.Zero(t, pr.Comments[0].Line)
-	assert.Zero(t, pr.Comments[0].InReplyTo)
+	assert.Empty(t, pr.Comments[0].InReplyTo)
 
-	// Top-level inline comment: Path + Line populated, InReplyTo zero.
-	assert.Equal(t, int64(500), pr.Comments[1].ID)
+	// Top-level inline comment: Path + Line populated, InReplyTo empty.
+	assert.Equal(t, "PRRC_kwDO_500", pr.Comments[1].ID)
 	assert.Equal(t, "carol", pr.Comments[1].Author)
 	assert.Equal(t, "internal/foo.go", pr.Comments[1].Path)
 	assert.Equal(t, 42, pr.Comments[1].Line)
-	assert.Zero(t, pr.Comments[1].InReplyTo, "top-level inline comment has no parent")
+	assert.Empty(t, pr.Comments[1].InReplyTo, "top-level inline comment has no parent")
 
-	// Reply: InReplyTo points at parent ID.
-	assert.Equal(t, int64(501), pr.Comments[2].ID)
-	assert.Equal(t, int64(500), pr.Comments[2].InReplyTo,
-		"reply should carry parent comment ID so the Translator can thread them")
+	// Reply: InReplyTo points at parent node-ID.
+	assert.Equal(t, "PRRC_kwDO_501", pr.Comments[2].ID)
+	assert.Equal(t, "PRRC_kwDO_500", pr.Comments[2].InReplyTo,
+		"reply should carry parent comment node-ID so the Translator can thread them")
 }
 
 func TestViewPR_HandlesEmptyReviewCommentsBody(t *testing.T) {
@@ -828,14 +837,14 @@ func TestViewPR_FlattensMultiPageReviewComments(t *testing.T) {
 	// — consumers should just see four PRComments in page order.
 	multiPageBody := `[
 		[
-			{"id": 1, "user": {"login": "u1"}, "body": "p1c1", "path": "a.go", "line": 1, "created_at": "2026-04-22T09:01:00Z"},
-			{"id": 2, "user": {"login": "u2"}, "body": "p1c2", "path": "a.go", "line": 2, "created_at": "2026-04-22T09:02:00Z"}
+			{"id": 1, "node_id": "PRRC_kwDO_1", "user": {"login": "u1"}, "body": "p1c1", "path": "a.go", "line": 1, "created_at": "2026-04-22T09:01:00Z"},
+			{"id": 2, "node_id": "PRRC_kwDO_2", "user": {"login": "u2"}, "body": "p1c2", "path": "a.go", "line": 2, "created_at": "2026-04-22T09:02:00Z"}
 		],
 		[
-			{"id": 3, "user": {"login": "u3"}, "body": "p2c1", "path": "b.go", "line": 1, "created_at": "2026-04-22T09:03:00Z"}
+			{"id": 3, "node_id": "PRRC_kwDO_3", "user": {"login": "u3"}, "body": "p2c1", "path": "b.go", "line": 1, "created_at": "2026-04-22T09:03:00Z"}
 		],
 		[
-			{"id": 4, "user": {"login": "u4"}, "body": "p3c1", "path": "c.go", "line": 1, "in_reply_to_id": 1, "created_at": "2026-04-22T09:04:00Z"}
+			{"id": 4, "node_id": "PRRC_kwDO_4", "user": {"login": "u4"}, "body": "p3c1", "path": "c.go", "line": 1, "in_reply_to_id": 1, "in_reply_to_node_id": "PRRC_kwDO_1", "created_at": "2026-04-22T09:04:00Z"}
 		]
 	]`
 
@@ -862,15 +871,15 @@ func TestViewPR_FlattensMultiPageReviewComments(t *testing.T) {
 	require.Len(t, pr.Comments, 4, "all four inline comments across three pages should be merged")
 
 	// Order should match the page / item order in the slurped response.
-	assert.Equal(t, int64(1), pr.Comments[0].ID)
-	assert.Equal(t, int64(2), pr.Comments[1].ID)
-	assert.Equal(t, int64(3), pr.Comments[2].ID)
-	assert.Equal(t, int64(4), pr.Comments[3].ID)
+	assert.Equal(t, "PRRC_kwDO_1", pr.Comments[0].ID)
+	assert.Equal(t, "PRRC_kwDO_2", pr.Comments[1].ID)
+	assert.Equal(t, "PRRC_kwDO_3", pr.Comments[2].ID)
+	assert.Equal(t, "PRRC_kwDO_4", pr.Comments[3].ID)
 
 	// Spot-check a field from a later page to prove it wasn't
 	// silently dropped by the old single-array parser.
 	assert.Equal(t, "b.go", pr.Comments[2].Path)
-	assert.Equal(t, int64(1), pr.Comments[3].InReplyTo,
+	assert.Equal(t, "PRRC_kwDO_1", pr.Comments[3].InReplyTo,
 		"reply metadata must survive flattening across pages")
 }
 
@@ -1035,7 +1044,7 @@ func TestAddReply_TopLevelIssueComment(t *testing.T) {
 	runner, calls := captureRunner("")
 	c := NewClient("owner/repo", WithRunner(runner))
 
-	require.NoError(t, c.AddReply(t.Context(), 42, 0, "Looks good"))
+	require.NoError(t, c.AddReply(t.Context(), 42, "", "Looks good"))
 
 	require.Len(t, *calls, 1)
 	argv := strings.Join((*calls)[0], " ")
@@ -1049,14 +1058,15 @@ func TestAddReply_InlineThreadedReply(t *testing.T) {
 	runner, calls := captureRunner("")
 	c := NewClient("owner/repo", WithRunner(runner))
 
-	require.NoError(t, c.AddReply(t.Context(), 42, 777, "Good catch"))
+	require.NoError(t, c.AddReply(t.Context(), 42, "PRRC_kwDO_777", "Good catch"))
 
 	require.Len(t, *calls, 1)
 	argv := strings.Join((*calls)[0], " ")
 	assert.Contains(t, argv, "gh api repos/owner/repo/pulls/42/comments")
 	assert.Contains(t, argv, "-X POST")
 	assert.Contains(t, argv, "body=Good catch")
-	assert.Contains(t, argv, "in_reply_to=777")
+	// `-f` (always-string) carries the node-ID through gh untouched.
+	assert.Contains(t, argv, "in_reply_to=PRRC_kwDO_777")
 }
 
 // TestAddReply_PreservesLeadingWhitespace pins the Copilot nit on the
@@ -1071,7 +1081,7 @@ func TestAddReply_PreservesLeadingWhitespace(t *testing.T) {
 	runner, calls := captureRunner("")
 	c := NewClient("owner/repo", WithRunner(runner))
 
-	require.NoError(t, c.AddReply(t.Context(), 42, 0, "    indented block\n"))
+	require.NoError(t, c.AddReply(t.Context(), 42, "", "    indented block\n"))
 
 	require.Len(t, *calls, 1)
 	argv := strings.Join((*calls)[0], " ")
@@ -1085,12 +1095,12 @@ func TestAddReply_RejectsInvalidInputs(t *testing.T) {
 	c := NewClient("owner/repo", WithRunner(stubRunner("")))
 
 	t.Run("non-positive number", func(t *testing.T) {
-		err := c.AddReply(t.Context(), 0, 0, "x")
+		err := c.AddReply(t.Context(), 0, "", "x")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "pr number")
 	})
 	t.Run("empty body", func(t *testing.T) {
-		err := c.AddReply(t.Context(), 1, 0, "   \n")
+		err := c.AddReply(t.Context(), 1, "", "   \n")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "body is empty")
 	})
@@ -1098,7 +1108,7 @@ func TestAddReply_RejectsInvalidInputs(t *testing.T) {
 
 func TestAddReply_PropagatesGhError(t *testing.T) {
 	c := NewClient("owner/repo", WithRunner(errorRunner("gh fell over")))
-	err := c.AddReply(t.Context(), 42, 0, "hello")
+	err := c.AddReply(t.Context(), 42, "", "hello")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gh fell over")
 }

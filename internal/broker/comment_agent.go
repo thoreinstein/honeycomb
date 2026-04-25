@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +54,7 @@ type TriageRequest struct {
 	RunID         string
 	TicketID      string
 	PRNumber      int
-	CommentID     int64
+	CommentID     string
 	CommentAuthor string
 	CommentBody   string
 	// CommentPath, CommentLine are populated only for inline review
@@ -64,11 +63,12 @@ type TriageRequest struct {
 	// relevant file in its prompt when they are set.
 	CommentPath string
 	CommentLine int
-	// ThreadRoot is the Message-ID-stable identifier for the
+	// ThreadRoot is the GraphQL node-ID identifier for the
 	// comment thread; for inline replies it's the top-level
 	// comment ID, for issue comments it's the comment's own ID.
-	// Used as the loop-guard key.
-	ThreadRoot int64
+	// Used as the loop-guard key. Empty when the event carried
+	// no usable identifier (in which case the agent skips it).
+	ThreadRoot string
 	// ReplyInReplyToID is the value the agent hands to
 	// PRCommentReplier.AddReply as `inReplyToID`. It is distinct
 	// from ThreadRoot because the set of IDs that can legally
@@ -76,15 +76,15 @@ type TriageRequest struct {
 	// set of IDs that identify a thread for loop-guard purposes:
 	//
 	//   - For inline review comments (PRCommentPath != ""), the
-	//     ID is the review-comment ID to thread the reply under
+	//     ID is the review-comment node-ID to thread the reply under
 	//     (PRCommentInReplyTo when set, else PRCommentID).
 	//   - For issue-style PR comments (PRCommentPath == "") and
-	//     formal PR reviews (EventPRReviewed), this is zero so
-	//     AddReply posts a top-level PR comment via
+	//     formal PR reviews (EventPRReviewed), this is the empty
+	//     string so AddReply posts a top-level PR comment via
 	//     `gh pr comment`. Review IDs and issue-comment IDs are
 	//     NOT valid `in_reply_to` values for the review-comments
 	//     REST endpoint, so passing them would 422 the call.
-	ReplyInReplyToID int64
+	ReplyInReplyToID string
 	// Branch is the run's git branch so the Triager can reference
 	// the worktree path if it needs to read files directly.
 	Branch string
@@ -129,10 +129,10 @@ type Triager interface {
 // without a real gh binary. Production callers pass *github.Client.
 type PRCommentReplier interface {
 	// AddReply posts a comment to PR `number`. When `inReplyToID` is
-	// non-zero, the reply is attached as a threaded response to the
-	// referenced review-comment ID (inline thread); a zero
+	// non-empty, the reply is attached as a threaded response to the
+	// referenced review-comment node-ID (inline thread); an empty
 	// `inReplyToID` means a top-level issue-style comment on the PR.
-	AddReply(ctx context.Context, number int, inReplyToID int64, body string) error
+	AddReply(ctx context.Context, number int, inReplyToID string, body string) error
 }
 
 // TicketCreator opens a follow-up issue in the ticket tracker. Used
@@ -354,12 +354,12 @@ func (a *PRCommentsAgent) shouldHandle(e BrokerEvent) bool {
 	}
 	switch e.Type {
 	case EventPRCommented:
-		return e.PRCommentID != 0
+		return e.PRCommentID != ""
 	case EventPRReviewed:
 		// Skip DISMISSED reviews: they carry no actionable payload
 		// and firing the LLM against them would bill the triage
 		// quota for nothing.
-		return e.PRReviewID != 0 && !strings.EqualFold(e.PRReviewState, "DISMISSED")
+		return e.PRReviewID != "" && !strings.EqualFold(e.PRReviewState, "DISMISSED")
 	default:
 		return false
 	}
@@ -379,8 +379,8 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 
 	// Select the event ID (comment vs review) for the dedup key.
 	eventID := eventIDFor(e)
-	if eventID == 0 {
-		logger.DebugContext(ctx, "pr comments: skipping event with zero id")
+	if eventID == "" {
+		logger.DebugContext(ctx, "pr comments: skipping event with empty id")
 		return
 	}
 	key := dedupKey(e.TaskID, eventID)
@@ -407,7 +407,7 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	}
 
 	threadRoot := threadRootFor(e)
-	iterKey := strconv.FormatInt(threadRoot, 10)
+	iterKey := threadRoot
 	already := record.PRState.CommentIterations[iterKey]
 	if already >= a.maxIterations {
 		logger.InfoContext(ctx, "pr comments: loop guard reached, skipping",
@@ -647,26 +647,26 @@ func (a *PRCommentsAgent) assembleContext(ctx context.Context, record RunRecord,
 }
 
 // eventIDFor returns the GitHub activity ID (comment or review)
-// associated with an event, or 0 when neither applies. Centralising
+// associated with an event, or "" when neither applies. Centralising
 // the pick here keeps the event-type switches at call sites short.
-func eventIDFor(e BrokerEvent) int64 {
+func eventIDFor(e BrokerEvent) string {
 	switch e.Type {
 	case EventPRCommented:
 		return e.PRCommentID
 	case EventPRReviewed:
 		return e.PRReviewID
 	default:
-		return 0
+		return ""
 	}
 }
 
 // threadRootFor returns the thread-root ID used as the loop-guard
-// key. For inline review comments with a non-zero InReplyTo, the
+// key. For inline review comments with a non-empty InReplyTo, the
 // parent is the root; otherwise the comment/review's own ID is the
 // root. Keeping the root stable across a thread lets the agent
 // count responses PER THREAD rather than per individual comment.
-func threadRootFor(e BrokerEvent) int64 {
-	if e.Type == EventPRCommented && e.PRCommentInReplyTo != 0 {
+func threadRootFor(e BrokerEvent) string {
+	if e.Type == EventPRCommented && e.PRCommentInReplyTo != "" {
 		return e.PRCommentInReplyTo
 	}
 	return eventIDFor(e)
@@ -684,28 +684,30 @@ func threadRootFor(e BrokerEvent) int64 {
 //     parent (PRCommentInReplyTo) when set, otherwise under the
 //     comment itself.
 //   - EventPRCommented without a file anchor is an issue-style
-//     PR comment. Return 0 so AddReply falls back to
+//     PR comment. Return "" so AddReply falls back to
 //     `gh pr comment` — the review-comments endpoint does not
 //     accept issue-comment IDs as `in_reply_to`.
 //   - EventPRReviewed carries a review ID, not a review-comment
-//     ID. Return 0 so the reply surfaces as a top-level PR
+//     ID. Return "" so the reply surfaces as a top-level PR
 //     comment. Threading a response under the review itself is
 //     not supported by the REST API the agent uses.
-func replyInReplyToFor(e BrokerEvent) int64 {
+func replyInReplyToFor(e BrokerEvent) string {
 	if e.Type == EventPRCommented && strings.TrimSpace(e.PRCommentPath) != "" {
-		if e.PRCommentInReplyTo != 0 {
+		if e.PRCommentInReplyTo != "" {
 			return e.PRCommentInReplyTo
 		}
 		return e.PRCommentID
 	}
-	return 0
+	return ""
 }
 
 // dedupKey combines runID + eventID into the in-memory dedup key.
-// Using strconv here (not fmt.Sprintf) because the hot path runs on
-// every event and the allocation difference adds up across a busy PR.
-func dedupKey(runID string, eventID int64) string {
-	return runID + "#" + strconv.FormatInt(eventID, 10)
+// The "#" separator is unambiguous because GraphQL node IDs use
+// alphanumerics + underscore; a "#" cannot appear inside either
+// half so two distinct (runID, eventID) pairs cannot collide on
+// concatenation.
+func dedupKey(runID string, eventID string) string {
+	return runID + "#" + eventID
 }
 
 // commentAuthorFor / commentBodyFor return the best-available author

@@ -5,6 +5,7 @@ package broker_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -623,8 +624,8 @@ func TestDoltStore_PRState_RoundTrip(t *testing.T) {
 				PRNumber:          42,
 				LastState:         "open",
 				LastObservedUpdAt: observed,
-				SeenCommentIDs:    []int64{1, 2, 3},
-				SeenReviewIDs:     []int64{100, 200},
+				SeenCommentIDs:    []string{"IC_1", "IC_2", "IC_3"},
+				SeenReviewIDs:     []string{"PRR_100", "PRR_200"},
 			},
 			CreatedAt: now, UpdatedAt: now,
 		}))
@@ -633,8 +634,8 @@ func TestDoltStore_PRState_RoundTrip(t *testing.T) {
 		assert.Equal(t, 42, got.PRState.PRNumber)
 		assert.Equal(t, "open", got.PRState.LastState)
 		assert.True(t, got.PRState.LastObservedUpdAt.Equal(observed))
-		assert.Equal(t, []int64{1, 2, 3}, got.PRState.SeenCommentIDs)
-		assert.Equal(t, []int64{100, 200}, got.PRState.SeenReviewIDs)
+		assert.Equal(t, []string{"IC_1", "IC_2", "IC_3"}, got.PRState.SeenCommentIDs)
+		assert.Equal(t, []string{"PRR_100", "PRR_200"}, got.PRState.SeenReviewIDs)
 	})
 
 	t.Run("upsert with zero PRState preserves the existing column", func(t *testing.T) {
@@ -795,8 +796,8 @@ func TestDoltStore_UpsertPreservesPRStateOnZeroIncoming(t *testing.T) {
 		PRNumber:            42,
 		LastState:           "OPEN",
 		LastObservedUpdAt:   now,
-		SeenCommentIDs:      []int64{1, 2, 3},
-		SeenReviewIDs:       []int64{100},
+		SeenCommentIDs:      []string{"IC_1", "IC_2", "IC_3"},
+		SeenReviewIDs:       []string{"PRR_100"},
 		CompletedCheckNames: []string{"ci"},
 	}
 	err := store.Upsert(ctx, broker.RunRecord{
@@ -829,7 +830,7 @@ func TestDoltStore_UpsertPreservesPRStateOnZeroIncoming(t *testing.T) {
 	assert.Equal(t, 1, got.GateIndex, "gate index must land")
 	assert.Equal(t, 42, got.PRState.PRNumber,
 		"pr_state must survive a non-poller Upsert that carries a zero PRState")
-	assert.Equal(t, []int64{1, 2, 3}, got.PRState.SeenCommentIDs,
+	assert.Equal(t, []string{"IC_1", "IC_2", "IC_3"}, got.PRState.SeenCommentIDs,
 		"poller's comment dedup set must not be clobbered by stage transitions")
 	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
 		"poller's check dedup set must not be clobbered by stage transitions")
@@ -977,8 +978,8 @@ func TestDoltStore_SetPRState(t *testing.T) {
 		PRNumber:            42,
 		LastState:           "open",
 		LastObservedUpdAt:   now,
-		SeenCommentIDs:      []int64{1, 2, 3},
-		SeenReviewIDs:       []int64{100},
+		SeenCommentIDs:      []string{"IC_1", "IC_2", "IC_3"},
+		SeenReviewIDs:       []string{"PRR_100"},
 		CompletedCheckNames: []string{"ci"},
 	}
 	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
@@ -1003,9 +1004,9 @@ func TestDoltStore_SetPRState(t *testing.T) {
 	assert.Equal(t, 42, got.PRState.PRNumber)
 	assert.Equal(t, "merged", got.PRState.LastState,
 		"LastState must advance to the fresh value")
-	assert.Equal(t, []int64{1, 2, 3}, got.PRState.SeenCommentIDs,
+	assert.Equal(t, []string{"IC_1", "IC_2", "IC_3"}, got.PRState.SeenCommentIDs,
 		"poller-owned SeenCommentIDs must survive the narrow SetPRState write")
-	assert.Equal(t, []int64{100}, got.PRState.SeenReviewIDs,
+	assert.Equal(t, []string{"PRR_100"}, got.PRState.SeenReviewIDs,
 		"poller-owned SeenReviewIDs must survive the narrow SetPRState write")
 	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
 		"poller-owned CompletedCheckNames must survive the narrow SetPRState write")
@@ -1084,7 +1085,7 @@ func TestDoltStore_SetPRState_ConcurrentWithUpsert(t *testing.T) {
 		PRState: broker.PRState{
 			PRNumber:       42,
 			LastState:      "open",
-			SeenCommentIDs: []int64{1, 2, 3},
+			SeenCommentIDs: []string{"IC_1", "IC_2", "IC_3"},
 		},
 		CreatedAt: now, UpdatedAt: now,
 	}))
@@ -1127,7 +1128,7 @@ func TestDoltStore_SetPRState_ConcurrentWithUpsert(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < pollerIterations; i++ {
-			commentID := int64(100 + i)
+			commentID := fmt.Sprintf("IC_kwDO_%d", 100+i)
 			committed := false
 			for attempt := 0; attempt < 10 && !committed; attempt++ {
 				rec, err := store.Get(ctx, runID)
@@ -1193,10 +1194,10 @@ func TestDoltStore_SetPRState_ConcurrentWithUpsert(t *testing.T) {
 	// Seed values are inviolate: the setter must never drop them and
 	// no Upsert in this test removed them (every simulated poller
 	// only appended).
-	assert.Contains(t, final.PRState.SeenCommentIDs, int64(1),
+	assert.Contains(t, final.PRState.SeenCommentIDs, "IC_1",
 		"seed SeenCommentIDs must survive the concurrent workload")
-	assert.Contains(t, final.PRState.SeenCommentIDs, int64(2))
-	assert.Contains(t, final.PRState.SeenCommentIDs, int64(3))
+	assert.Contains(t, final.PRState.SeenCommentIDs, "IC_2")
+	assert.Contains(t, final.PRState.SeenCommentIDs, "IC_3")
 
 	// The load-bearing assertion: every comment ID that a poller
 	// Upsert SUCCESSFULLY committed must still be present. With the
@@ -1205,14 +1206,14 @@ func TestDoltStore_SetPRState_ConcurrentWithUpsert(t *testing.T) {
 	// the opener's UPDATE to clobber the poller's write — dropping
 	// the ID. With atomic JSON_SET the opener never reads or writes
 	// seen_comment_ids at all, so no drop is possible.
-	seen := make(map[int64]struct{}, len(final.PRState.SeenCommentIDs))
+	seen := make(map[string]struct{}, len(final.PRState.SeenCommentIDs))
 	for _, id := range final.PRState.SeenCommentIDs {
 		seen[id] = struct{}{}
 	}
 
-	var missing []int64
+	var missing []string
 	persistedIDs.Range(func(key, _ any) bool {
-		id := key.(int64)
+		id := key.(string)
 		if _, ok := seen[id]; !ok {
 			missing = append(missing, id)
 		}

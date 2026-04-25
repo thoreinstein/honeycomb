@@ -69,6 +69,13 @@ func (t *Translator) Translate(runID string, prior github.PRPersistedState, snap
 	// Comments: diff IDs against the prior seen set.
 	seenComments := dedupSet(baselineReset, prior.SeenCommentIDs)
 	for _, c := range snapshot.Comments {
+		if c.ID == "" {
+			// gh occasionally emits a comment with no node-ID during
+			// API blips. Skipping rather than treating "" as a dedup
+			// key prevents one bad payload from suppressing every
+			// future comment that lacks an ID.
+			continue
+		}
 		if _, ok := seenComments[c.ID]; ok {
 			continue
 		}
@@ -81,6 +88,11 @@ func (t *Translator) Translate(runID string, prior github.PRPersistedState, snap
 	// Reviews: diff IDs against the prior seen set.
 	seenReviews := dedupSet(baselineReset, prior.SeenReviewIDs)
 	for _, r := range snapshot.Reviews {
+		if r.ID == "" {
+			// Same posture as the comment loop: empty node-IDs are a
+			// gh / API anomaly, not a dedup key.
+			continue
+		}
 		if _, ok := seenReviews[r.ID]; ok {
 			continue
 		}
@@ -115,8 +127,8 @@ func (t *Translator) Translate(runID string, prior github.PRPersistedState, snap
 		PRNumber:            snapshot.Number,
 		LastState:           snapshot.State,
 		LastObservedUpdAt:   snapshot.UpdatedAt,
-		SeenCommentIDs:      sortedInt64Keys(seenComments),
-		SeenReviewIDs:       sortedInt64Keys(seenReviews),
+		SeenCommentIDs:      sortedStringKeys(seenComments),
+		SeenReviewIDs:       sortedStringKeys(seenReviews),
 		CompletedCheckNames: sortedStringKeys(currentCompleted),
 	}
 	return events, next
@@ -238,7 +250,7 @@ func statusCheckEvent(runID string, snapshot github.PRSnapshot, ck github.PRStat
 	}
 }
 
-// dedupSet builds the int64 membership set the comment / review diff
+// dedupSet builds the string membership set the comment / review diff
 // iterates against. On a baseline reset it returns an empty set so
 // the new PR's IDs don't inherit the old PR's dedup namespace — a
 // retarget from PR #42 to PR #99 must not leak #42's seen-IDs into
@@ -249,19 +261,21 @@ func statusCheckEvent(runID string, snapshot github.PRSnapshot, ck github.PRStat
 // new PR's activity (an old, heavily-commented PR handing off to a
 // fresh one), and sizing against it would waste the allocation. The
 // caller's loop will grow the map to fit the new PR's IDs.
-func dedupSet(baselineReset bool, prior []int64) map[int64]struct{} {
+func dedupSet(baselineReset bool, prior []string) map[string]struct{} {
 	if baselineReset {
-		return make(map[int64]struct{})
+		return make(map[string]struct{})
 	}
-	out := make(map[int64]struct{}, len(prior))
+	out := make(map[string]struct{}, len(prior))
 	for _, id := range prior {
 		out[id] = struct{}{}
 	}
 	return out
 }
 
-// nameDedupSet builds the string membership set the status-check diff
-// keys on. Mirrors dedupSet but for check names.
+// nameDedupSet is an alias for dedupSet that's kept for clarity at
+// the status-check call site, where the input slice carries check
+// names rather than activity IDs. Both maps share the same shape so
+// the helpers stay symmetric.
 func nameDedupSet(prior []string) map[string]struct{} {
 	out := make(map[string]struct{}, len(prior))
 	for _, n := range prior {
@@ -270,20 +284,9 @@ func nameDedupSet(prior []string) map[string]struct{} {
 	return out
 }
 
-// sortedInt64Keys returns the map's keys as a sorted int64 slice.
+// sortedStringKeys returns the map's keys as a sorted string slice.
 // Stable ordering makes the persisted JSON diffable across polls and
 // the test assertions compare byte-for-byte.
-func sortedInt64Keys(set map[int64]struct{}) []int64 {
-	ids := make([]int64, 0, len(set))
-	for id := range set {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	return ids
-}
-
-// sortedStringKeys is the string analogue of sortedInt64Keys for the
-// status-check dedup set.
 func sortedStringKeys(set map[string]struct{}) []string {
 	names := make([]string, 0, len(set))
 	for n := range set {

@@ -272,8 +272,13 @@ type ghPRAuthor struct {
 
 // ghPRComment is the gh JSON shape for a PR issue-comment. gh emits
 // `createdAt` as RFC3339; time.Time can decode that directly.
+//
+// ID is a string because `gh pr view --json comments` now returns
+// GraphQL node IDs (e.g. "IC_kwDOABC...") rather than the legacy
+// numeric REST IDs. See hc-4ni.17 for the production parse failure
+// that motivated this flip.
 type ghPRComment struct {
-	ID        int64      `json:"id"`
+	ID        string     `json:"id"`
 	Author    ghPRAuthor `json:"author"`
 	Body      string     `json:"body"`
 	CreatedAt time.Time  `json:"createdAt"`
@@ -282,8 +287,12 @@ type ghPRComment struct {
 // ghPRReview is the gh JSON shape for a completed PR review. gh emits
 // empty-string state when the review was dismissed without body; we
 // normalise it in toPR.
+//
+// ID is a string because `gh pr view --json reviews` now returns
+// GraphQL node IDs (e.g. "PRR_kwDOABC...") rather than the legacy
+// numeric REST IDs. See hc-4ni.17.
 type ghPRReview struct {
-	ID          int64      `json:"id"`
+	ID          string     `json:"id"`
 	Author      ghPRAuthor `json:"author"`
 	State       string     `json:"state"`
 	Body        string     `json:"body"`
@@ -532,27 +541,34 @@ func (c *Client) ViewPR(ctx context.Context, number int) (PRSnapshot, error) {
 // ghReviewComment is the GitHub REST API shape for an inline PR
 // review comment (GET /repos/{owner}/{repo}/pulls/{num}/comments).
 // The `in_reply_to_id` field is absent for top-level comments; Go's
-// JSON decoder leaves it zero-valued, which matches PRComment's
-// "zero means thread root" convention.
+// JSON decoder leaves it empty, which matches PRComment's
+// "empty means thread root" convention.
+//
+// IDs are strings because the rest of the pipeline now keys on the
+// GraphQL node-ID string returned by `gh pr view --json` (see
+// hc-4ni.17). The REST endpoint exposes the node ID under `node_id`
+// and the legacy numeric id under `id`; we read `node_id` so the
+// inline-comment dedup namespace lines up with the issue-comment
+// namespace from `gh pr view`. `in_reply_to_node_id` is the matching
+// thread-parent string; absent on top-level comments and decoded as
+// an empty string.
 //
 // NB: these IDs live in a different REST namespace than issue
 // comments (GET /repos/{owner}/{repo}/issues/{num}/comments), but
-// GitHub's backing store has historically issued globally unique IDs
-// across the two tables. We therefore merge them into a single
-// Comments slice keyed by int64 ID without a Kind discriminator; if
-// GitHub ever recycles IDs between the two APIs the Translator's
-// dedup would silently collide and we'd need to add a namespacing
-// prefix (or a Kind field) to PRComment.
+// GraphQL node IDs are globally unique by design (the type prefix —
+// "IC_" for issue comments, "PRRC_" for PR review comments — disambiguates
+// them), so merging them into a single Comments slice keyed by string
+// ID is safe.
 type ghReviewComment struct {
-	ID   int64 `json:"id"`
+	ID   string `json:"node_id"`
 	User struct {
 		Login string `json:"login"`
 	} `json:"user"`
-	Body        string    `json:"body"`
-	Path        string    `json:"path"`
-	Line        int       `json:"line"`
-	InReplyToID int64     `json:"in_reply_to_id"`
-	CreatedAt   time.Time `json:"created_at"`
+	Body            string    `json:"body"`
+	Path            string    `json:"path"`
+	Line            int       `json:"line"`
+	InReplyToNodeID string    `json:"in_reply_to_node_id"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // listReviewComments fetches inline review comments for a PR via the
@@ -602,7 +618,7 @@ func (c *Client) listReviewComments(ctx context.Context, number int) ([]PRCommen
 				CreatedAt: r.CreatedAt,
 				Path:      r.Path,
 				Line:      r.Line,
-				InReplyTo: r.InReplyToID,
+				InReplyTo: r.InReplyToNodeID,
 			})
 		}
 	}
@@ -729,10 +745,10 @@ func parseCreatePROutput(out []byte) (string, int, error) {
 	return lastURL, lastNum, nil
 }
 
-// AddReply posts a reply to a PR. When inReplyToID is non-zero, the
+// AddReply posts a reply to a PR. When inReplyToID is non-empty, the
 // reply is attached as a threaded response to the referenced inline
-// review-comment ID via the GitHub REST API (`POST /repos/{owner}/
-// {repo}/pulls/{num}/comments` with `in_reply_to`). A zero
+// review-comment node-ID via the GitHub REST API (`POST /repos/{owner}/
+// {repo}/pulls/{num}/comments` with `in_reply_to`). An empty
 // inReplyToID falls back to `gh pr comment` so the reply surfaces as
 // a top-level PR comment — the common shape for issue-style comments
 // that don't participate in a file-anchored thread.
@@ -745,7 +761,13 @@ func parseCreatePROutput(out []byte) (string, int, error) {
 // to open with one. An empty body (post-trim) is an error because
 // GitHub would reject it server-side and the error message is
 // clearer when raised here.
-func (c *Client) AddReply(ctx context.Context, number int, inReplyToID int64, body string) error {
+//
+// inReplyToID is now the node-ID string (e.g. "PRRC_kwDO...") from
+// PRComment.ID rather than a numeric REST id. See hc-4ni.17 for the
+// flip rationale; the REST endpoint accepts node IDs in `in_reply_to`
+// the same way it used to accept the numeric form, so gh's `-f`
+// (always-string) encoding is the right encoder here.
+func (c *Client) AddReply(ctx context.Context, number int, inReplyToID string, body string) error {
 	if number <= 0 {
 		return fmt.Errorf("github add reply: pr number must be positive, got %d", number)
 	}
@@ -754,7 +776,7 @@ func (c *Client) AddReply(ctx context.Context, number int, inReplyToID int64, bo
 		return fmt.Errorf("github add reply: body is empty")
 	}
 
-	if inReplyToID == 0 {
+	if inReplyToID == "" {
 		// Top-level PR comment: `gh pr comment <number> --body <text>`.
 		_, err := c.runner(ctx, "gh", "pr", "comment", strconv.Itoa(number),
 			"--repo", c.repo, "--body", trimmed,
@@ -766,22 +788,19 @@ func (c *Client) AddReply(ctx context.Context, number int, inReplyToID int64, bo
 	}
 
 	// Inline-thread reply: POST to the pulls/{num}/comments endpoint
-	// with the in_reply_to field. gh's REST pass-through encodes the
-	// JSON body via `-f` (always-string) and `-F` (auto-typed from
-	// the value — purely digits decode as a JSON number). We use
-	// `-F in_reply_to=<id>` here so gh emits `"in_reply_to": <int>`
-	// in the JSON body rather than a stringified ID, which is what
-	// GitHub's API requires. No `:int` type suffix is needed because
-	// `-F` already infers from the value — the suffix form is for
-	// cases where the inferred type would be wrong.
+	// with the in_reply_to field. The node-ID is a string, so we use
+	// gh's `-f` (always-string) encoder rather than the `-F` (auto-
+	// typed) encoder we used for numeric IDs — `-F` would silently
+	// downgrade an all-digit prefix and we do not want to depend on
+	// the node-ID's character class.
 	path := fmt.Sprintf("repos/%s/pulls/%d/comments", c.repo, number)
 	_, err := c.runner(ctx, "gh", "api", path,
 		"-X", "POST",
 		"-f", "body="+trimmed,
-		"-F", fmt.Sprintf("in_reply_to=%d", inReplyToID),
+		"-f", "in_reply_to="+inReplyToID,
 	)
 	if err != nil {
-		return fmt.Errorf("github add review reply to comment %d on pr %d: %w", inReplyToID, number, err)
+		return fmt.Errorf("github add review reply to comment %s on pr %d: %w", inReplyToID, number, err)
 	}
 	return nil
 }

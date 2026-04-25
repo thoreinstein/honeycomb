@@ -398,8 +398,8 @@ func TestPRPollerSink_ActiveRuns_ProjectsPRState(t *testing.T) {
 			PRNumber:          42,
 			LastState:         "open",
 			LastObservedUpdAt: observed,
-			SeenCommentIDs:    []int64{1, 2},
-			SeenReviewIDs:     []int64{100},
+			SeenCommentIDs:    []string{"IC_1", "IC_2"},
+			SeenReviewIDs:     []string{"PRR_100"},
 		},
 	})
 
@@ -411,8 +411,8 @@ func TestPRPollerSink_ActiveRuns_ProjectsPRState(t *testing.T) {
 	assert.Equal(t, 42, got.PRNumber)
 	assert.Equal(t, github.PRStateOpen, got.LastState)
 	assert.True(t, got.LastObservedUpdAt.Equal(observed))
-	assert.Equal(t, []int64{1, 2}, got.SeenCommentIDs)
-	assert.Equal(t, []int64{100}, got.SeenReviewIDs)
+	assert.Equal(t, []string{"IC_1", "IC_2"}, got.SeenCommentIDs)
+	assert.Equal(t, []string{"PRR_100"}, got.SeenReviewIDs)
 }
 
 func TestPRPollerSink_Notify_EmitsEventsAndPersistsState(t *testing.T) {
@@ -656,7 +656,7 @@ func TestPRPollerSink_Notify_InlineCommentMetadataPropagated(t *testing.T) {
 	store := newMemStore(RunRecord{RunID: "run-1", TicketID: "t1", State: task.StateRunning})
 	var captured BrokerEvent
 	sink := NewPRPollerSink(store, func(e BrokerEvent) {
-		if e.Type == EventPRCommented && e.PRCommentID == 500 {
+		if e.Type == EventPRCommented && e.PRCommentID == "PRRC_kwDO_500" {
 			captured = e
 		}
 	})
@@ -667,10 +667,10 @@ func TestPRPollerSink_Notify_InlineCommentMetadataPropagated(t *testing.T) {
 		URL:       "u",
 		UpdatedAt: time.Now(),
 		Comments: []github.PRComment{
-			{ID: 500, Path: "internal/foo.go", Line: 42, InReplyTo: 100},
+			{ID: "PRRC_kwDO_500", Path: "internal/foo.go", Line: 42, InReplyTo: "PRRC_kwDO_100"},
 		},
 	}
-	// Prior seen-set is empty — comment ID 500 is new.
+	// Prior seen-set is empty — comment ID PRRC_kwDO_500 is new.
 	prior := github.PRPersistedState{
 		PRNumber:  snap.Number,
 		LastState: snap.State,
@@ -681,10 +681,10 @@ func TestPRPollerSink_Notify_InlineCommentMetadataPropagated(t *testing.T) {
 		snap,
 	))
 
-	assert.Equal(t, int64(500), captured.PRCommentID)
+	assert.Equal(t, "PRRC_kwDO_500", captured.PRCommentID)
 	assert.Equal(t, "internal/foo.go", captured.PRCommentPath)
 	assert.Equal(t, 42, captured.PRCommentLine)
-	assert.Equal(t, int64(100), captured.PRCommentInReplyTo)
+	assert.Equal(t, "PRRC_kwDO_100", captured.PRCommentInReplyTo)
 }
 
 func TestPRPollerSink_Notify_ReviewStatePropagated(t *testing.T) {
@@ -704,7 +704,7 @@ func TestPRPollerSink_Notify_ReviewStatePropagated(t *testing.T) {
 		URL:       "u",
 		UpdatedAt: time.Now(),
 		Reviews: []github.PRReview{
-			{ID: 200, State: github.PRReviewChangesRequested, Author: "alice"},
+			{ID: "PRR_kwDO_200", State: github.PRReviewChangesRequested, Author: "alice"},
 		},
 	}
 	prior := github.PRPersistedState{
@@ -718,7 +718,7 @@ func TestPRPollerSink_Notify_ReviewStatePropagated(t *testing.T) {
 	))
 
 	assert.Equal(t, EventPRReviewed, captured.Type)
-	assert.Equal(t, int64(200), captured.PRReviewID)
+	assert.Equal(t, "PRR_kwDO_200", captured.PRReviewID)
 	assert.Equal(t, "CHANGES_REQUESTED", captured.PRReviewState)
 }
 

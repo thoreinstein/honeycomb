@@ -43,8 +43,8 @@ func TestTranslator_ColdStart_EmitsOpenedOnly(t *testing.T) {
 	// spamming per-item events on the first observation.
 	translator, now := fixedClock(t)
 	snap := basePRSnapshot()
-	snap.Comments = []github.PRComment{{ID: 1, Author: "x"}}
-	snap.Reviews = []github.PRReview{{ID: 100, Author: "y", State: github.PRReviewApproved}}
+	snap.Comments = []github.PRComment{{ID: "IC_1", Author: "x"}}
+	snap.Reviews = []github.PRReview{{ID: "PRR_100", Author: "y", State: github.PRReviewApproved}}
 	snap.StatusChecks = []github.PRStatusCheck{{Name: "build", Conclusion: github.PRCheckSuccess}}
 
 	events, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
@@ -58,8 +58,8 @@ func TestTranslator_ColdStart_EmitsOpenedOnly(t *testing.T) {
 
 	// Baseline must include every existing comment / review / check so
 	// future polls don't mistakenly re-emit them as fresh activity.
-	assert.Equal(t, []int64{1}, next.SeenCommentIDs)
-	assert.Equal(t, []int64{100}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"IC_1"}, next.SeenCommentIDs)
+	assert.Equal(t, []string{"PRR_100"}, next.SeenReviewIDs)
 	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
 	assert.Equal(t, github.PRStateOpen, next.LastState)
 }
@@ -69,13 +69,13 @@ func TestTranslator_NoChanges_EmitsNothing(t *testing.T) {
 	// state equals the prior state modulo ordering.
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
-	snap.Comments = []github.PRComment{{ID: 1}}
+	snap.Comments = []github.PRComment{{ID: "IC_1"}}
 
 	prior := github.PRPersistedState{
 		PRNumber:          snap.Number,
 		LastState:         snap.State,
 		LastObservedUpdAt: snap.UpdatedAt,
-		SeenCommentIDs:    []int64{1},
+		SeenCommentIDs:    []string{"IC_1"},
 	}
 
 	events, _ := translator.Translate("run-abc", prior, snap)
@@ -156,26 +156,26 @@ func TestTranslator_NewComments_EmitsPerID(t *testing.T) {
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Comments = []github.PRComment{
-		{ID: 1, Author: "a"},
-		{ID: 2, Author: "b"}, // new
-		{ID: 3, Author: "c"}, // new
+		{ID: "IC_1", Author: "a"},
+		{ID: "IC_2", Author: "b"}, // new
+		{ID: "IC_3", Author: "c"}, // new
 	}
 	prior := github.PRPersistedState{
 		PRNumber:       snap.Number,
 		LastState:      snap.State,
-		SeenCommentIDs: []int64{1},
+		SeenCommentIDs: []string{"IC_1"},
 	}
 
 	events, next := translator.Translate("run-abc", prior, snap)
 
-	var got []int64
+	var got []string
 	for _, ev := range events {
 		if ev.Type == EventPRCommented {
 			got = append(got, ev.PRCommentID)
 		}
 	}
-	assert.ElementsMatch(t, []int64{2, 3}, got)
-	assert.Equal(t, []int64{1, 2, 3}, next.SeenCommentIDs)
+	assert.ElementsMatch(t, []string{"IC_2", "IC_3"}, got)
+	assert.Equal(t, []string{"IC_1", "IC_2", "IC_3"}, next.SeenCommentIDs)
 }
 
 func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
@@ -185,9 +185,9 @@ func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Comments = []github.PRComment{
-		{ID: 1, Author: "alice", Body: "top-level issue comment"},
-		{ID: 2, Author: "bob", Body: "inline nit", Path: "internal/foo.go", Line: 42},
-		{ID: 3, Author: "carol", Body: "reply", Path: "internal/foo.go", Line: 42, InReplyTo: 2},
+		{ID: "IC_1", Author: "alice", Body: "top-level issue comment"},
+		{ID: "PRRC_2", Author: "bob", Body: "inline nit", Path: "internal/foo.go", Line: 42},
+		{ID: "PRRC_3", Author: "carol", Body: "reply", Path: "internal/foo.go", Line: 42, InReplyTo: "PRRC_2"},
 	}
 	prior := github.PRPersistedState{
 		PRNumber:  snap.Number,
@@ -195,7 +195,7 @@ func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
 	}
 
 	events, _ := translator.Translate("run-abc", prior, snap)
-	byID := make(map[int64]BrokerEvent)
+	byID := make(map[string]BrokerEvent)
 	for _, ev := range events {
 		if ev.Type == EventPRCommented {
 			byID[ev.PRCommentID] = ev
@@ -203,21 +203,21 @@ func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
 	}
 
 	// Issue comment: no inline metadata.
-	issue := byID[1]
+	issue := byID["IC_1"]
 	assert.Empty(t, issue.PRCommentPath)
 	assert.Zero(t, issue.PRCommentLine)
-	assert.Zero(t, issue.PRCommentInReplyTo)
+	assert.Empty(t, issue.PRCommentInReplyTo)
 
 	// Inline top-level comment: Path + Line, no parent.
-	inline := byID[2]
+	inline := byID["PRRC_2"]
 	assert.Equal(t, "internal/foo.go", inline.PRCommentPath)
 	assert.Equal(t, 42, inline.PRCommentLine)
-	assert.Zero(t, inline.PRCommentInReplyTo)
+	assert.Empty(t, inline.PRCommentInReplyTo)
 
 	// Reply: parent ID threaded through.
-	reply := byID[3]
+	reply := byID["PRRC_3"]
 	assert.Equal(t, "internal/foo.go", reply.PRCommentPath)
-	assert.Equal(t, int64(2), reply.PRCommentInReplyTo)
+	assert.Equal(t, "PRRC_2", reply.PRCommentInReplyTo)
 }
 
 // TestTranslator_CommentAuthorBodyPropagate pins the body-plumbing
@@ -234,8 +234,8 @@ func TestTranslator_CommentAuthorBodyPropagate(t *testing.T) {
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Comments = []github.PRComment{
-		{ID: 1, Author: "alice", Body: "please rename this variable"},
-		{ID: 2, Author: "bob", Body: "inline nit: spacing", Path: "pkg/x.go", Line: 7},
+		{ID: "IC_1", Author: "alice", Body: "please rename this variable"},
+		{ID: "PRRC_2", Author: "bob", Body: "inline nit: spacing", Path: "pkg/x.go", Line: 7},
 	}
 	prior := github.PRPersistedState{
 		PRNumber:  snap.Number,
@@ -243,20 +243,20 @@ func TestTranslator_CommentAuthorBodyPropagate(t *testing.T) {
 	}
 
 	events, _ := translator.Translate("run-abc", prior, snap)
-	byID := make(map[int64]BrokerEvent)
+	byID := make(map[string]BrokerEvent)
 	for _, ev := range events {
 		if ev.Type == EventPRCommented {
 			byID[ev.PRCommentID] = ev
 		}
 	}
 
-	issue := byID[1]
+	issue := byID["IC_1"]
 	assert.Equal(t, "alice", issue.PRCommentAuthor,
 		"issue-comment author must round-trip onto the event")
 	assert.Equal(t, "please rename this variable", issue.PRCommentBody,
 		"issue-comment body must round-trip so the triager has text to classify")
 
-	inline := byID[2]
+	inline := byID["PRRC_2"]
 	assert.Equal(t, "bob", inline.PRCommentAuthor)
 	assert.Equal(t, "inline nit: spacing", inline.PRCommentBody,
 		"inline-comment body must round-trip alongside Path/Line")
@@ -272,8 +272,8 @@ func TestTranslator_ReviewAuthorBodyPropagate(t *testing.T) {
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Reviews = []github.PRReview{
-		{ID: 100, Author: "carol", State: github.PRReviewChangesRequested, Body: "several concerns listed below"},
-		{ID: 101, Author: "dave", State: github.PRReviewApproved}, // empty body is legal
+		{ID: "PRR_100", Author: "carol", State: github.PRReviewChangesRequested, Body: "several concerns listed below"},
+		{ID: "PRR_101", Author: "dave", State: github.PRReviewApproved}, // empty body is legal
 	}
 	prior := github.PRPersistedState{
 		PRNumber:  snap.Number,
@@ -281,19 +281,19 @@ func TestTranslator_ReviewAuthorBodyPropagate(t *testing.T) {
 	}
 
 	events, _ := translator.Translate("run-abc", prior, snap)
-	byID := make(map[int64]BrokerEvent)
+	byID := make(map[string]BrokerEvent)
 	for _, ev := range events {
 		if ev.Type == EventPRReviewed {
 			byID[ev.PRReviewID] = ev
 		}
 	}
 
-	changes := byID[100]
+	changes := byID["PRR_100"]
 	assert.Equal(t, "carol", changes.PRReviewAuthor)
 	assert.Equal(t, "several concerns listed below", changes.PRReviewBody,
 		"review body must reach the triager when the reviewer wrote one")
 
-	approved := byID[101]
+	approved := byID["PRR_101"]
 	assert.Equal(t, "dave", approved.PRReviewAuthor)
 	assert.Empty(t, approved.PRReviewBody,
 		"empty review body is valid (signal lives in inline comments); no fabrication")
@@ -303,13 +303,13 @@ func TestTranslator_NewReviews_EmitsPerID(t *testing.T) {
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Reviews = []github.PRReview{
-		{ID: 100, Author: "a", State: github.PRReviewCommented},
-		{ID: 101, Author: "b", State: github.PRReviewApproved}, // new
+		{ID: "PRR_100", Author: "a", State: github.PRReviewCommented},
+		{ID: "PRR_101", Author: "b", State: github.PRReviewApproved}, // new
 	}
 	prior := github.PRPersistedState{
 		PRNumber:      snap.Number,
 		LastState:     snap.State,
-		SeenReviewIDs: []int64{100},
+		SeenReviewIDs: []string{"PRR_100"},
 	}
 
 	events, next := translator.Translate("run-abc", prior, snap)
@@ -321,11 +321,11 @@ func TestTranslator_NewReviews_EmitsPerID(t *testing.T) {
 		}
 	}
 	require.Len(t, reviewEvents, 1)
-	assert.Equal(t, int64(101), reviewEvents[0].PRReviewID)
+	assert.Equal(t, "PRR_101", reviewEvents[0].PRReviewID)
 	assert.Equal(t, "APPROVED", reviewEvents[0].PRReviewState,
 		"review state string round-trips gh's uppercase label so observers can gate on APPROVED / CHANGES_REQUESTED")
 
-	assert.Equal(t, []int64{100, 101}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"PRR_100", "PRR_101"}, next.SeenReviewIDs)
 }
 
 func TestTranslator_StatusCheck_EmitsOnFirstTerminal(t *testing.T) {
@@ -434,8 +434,8 @@ func TestTranslator_BaselineReset_SuppressesActivityEvents(t *testing.T) {
 	// observers aren't flooded with historical activity on restart.
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
-	snap.Comments = []github.PRComment{{ID: 1}, {ID: 2}}
-	snap.Reviews = []github.PRReview{{ID: 100, State: github.PRReviewApproved}}
+	snap.Comments = []github.PRComment{{ID: "IC_1"}, {ID: "IC_2"}}
+	snap.Reviews = []github.PRReview{{ID: "PRR_100", State: github.PRReviewApproved}}
 	snap.StatusChecks = []github.PRStatusCheck{
 		{Name: "build", Conclusion: github.PRCheckSuccess},
 	}
@@ -445,8 +445,8 @@ func TestTranslator_BaselineReset_SuppressesActivityEvents(t *testing.T) {
 	assert.Equal(t, EventPROpened, events[0].Type)
 
 	// But the baseline still captures everything so future polls dedup.
-	assert.Equal(t, []int64{1, 2}, next.SeenCommentIDs)
-	assert.Equal(t, []int64{100}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"IC_1", "IC_2"}, next.SeenCommentIDs)
+	assert.Equal(t, []string{"PRR_100"}, next.SeenReviewIDs)
 	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
 }
 
@@ -464,8 +464,8 @@ func TestTranslator_RetargetsToDifferentPR(t *testing.T) {
 	prior := github.PRPersistedState{
 		PRNumber:            42,
 		LastState:           github.PRStateClosed,
-		SeenCommentIDs:      []int64{1, 2, 3},
-		SeenReviewIDs:       []int64{100},
+		SeenCommentIDs:      []string{"IC_1", "IC_2", "IC_3"},
+		SeenReviewIDs:       []string{"PRR_100"},
 		CompletedCheckNames: []string{"build"},
 	}
 
@@ -474,10 +474,10 @@ func TestTranslator_RetargetsToDifferentPR(t *testing.T) {
 	snap.Comments = []github.PRComment{
 		// Shared IDs with the old PR would silently dedup if we
 		// failed to reset; keeping one here pins the contract.
-		{ID: 1, Author: "a"},
-		{ID: 5, Author: "b"},
+		{ID: "IC_1", Author: "a"},
+		{ID: "IC_5", Author: "b"},
 	}
-	snap.Reviews = []github.PRReview{{ID: 100, State: github.PRReviewApproved}}
+	snap.Reviews = []github.PRReview{{ID: "PRR_100", State: github.PRReviewApproved}}
 	snap.StatusChecks = []github.PRStatusCheck{
 		{Name: "build", Conclusion: github.PRCheckSuccess},
 	}
@@ -489,9 +489,9 @@ func TestTranslator_RetargetsToDifferentPR(t *testing.T) {
 	assert.Equal(t, 99, events[0].PRNumber, "opened event must carry the NEW PR number")
 
 	assert.Equal(t, 99, next.PRNumber)
-	assert.Equal(t, []int64{1, 5}, next.SeenCommentIDs,
+	assert.Equal(t, []string{"IC_1", "IC_5"}, next.SeenCommentIDs,
 		"dedup set must reflect the new PR, not the old one")
-	assert.Equal(t, []int64{100}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"PRR_100"}, next.SeenReviewIDs)
 	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
 }
 
@@ -499,15 +499,17 @@ func TestTranslator_StableOrdering(t *testing.T) {
 	// Regression guard: the same (prior, snapshot) input produces the
 	// same next.SeenCommentIDs / SeenReviewIDs / CompletedCheckNames
 	// byte-for-byte across runs. Map iteration is randomised in Go,
-	// so the translator must sort its output.
+	// so the translator must sort its output. Use lexically ordered
+	// IDs (the GraphQL node-ID prefix is stable; only the suffix
+	// drives ordering) so the assertion mirrors the on-disk layout.
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Comments = []github.PRComment{
-		{ID: 3}, {ID: 1}, {ID: 2},
+		{ID: "IC_3"}, {ID: "IC_1"}, {ID: "IC_2"},
 	}
 	snap.Reviews = []github.PRReview{
-		{ID: 300, State: github.PRReviewApproved},
-		{ID: 100, State: github.PRReviewCommented},
+		{ID: "PRR_300", State: github.PRReviewApproved},
+		{ID: "PRR_100", State: github.PRReviewCommented},
 	}
 	snap.StatusChecks = []github.PRStatusCheck{
 		{Name: "zeta", Conclusion: github.PRCheckSuccess},
@@ -515,8 +517,8 @@ func TestTranslator_StableOrdering(t *testing.T) {
 	}
 
 	_, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
-	assert.Equal(t, []int64{1, 2, 3}, next.SeenCommentIDs)
-	assert.Equal(t, []int64{100, 300}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"IC_1", "IC_2", "IC_3"}, next.SeenCommentIDs)
+	assert.Equal(t, []string{"PRR_100", "PRR_300"}, next.SeenReviewIDs)
 	assert.Equal(t, []string{"alpha", "zeta"}, next.CompletedCheckNames)
 }
 

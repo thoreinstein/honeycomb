@@ -128,7 +128,7 @@ func TestPoller_ForwardsSnapshotOnObservation(t *testing.T) {
 	// snapshot the Translator will diff.
 	pr := basePR()
 	pr.UpdatedAt = pr.UpdatedAt.Add(time.Minute)
-	pr.Comments = []PRComment{{ID: 7}}
+	pr.Comments = []PRComment{{ID: "IC_kwDO_7"}}
 
 	client := newFakePRClient()
 	client.listByBranch["honeycomb/run-abc"] = []PRSnapshot{pr}
@@ -158,7 +158,7 @@ func TestPoller_ForwardsSnapshotOnObservation(t *testing.T) {
 	// Snapshot must be the ViewPR-fetched full PR.
 	assert.Equal(t, pr.Number, got.Snapshot.Number)
 	require.Len(t, got.Snapshot.Comments, 1)
-	assert.Equal(t, int64(7), got.Snapshot.Comments[0].ID)
+	assert.Equal(t, "IC_kwDO_7", got.Snapshot.Comments[0].ID)
 }
 
 func TestPoller_ShortCircuit_UpdatedAtUnchanged(t *testing.T) {

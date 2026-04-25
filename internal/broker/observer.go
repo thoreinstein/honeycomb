@@ -83,23 +83,26 @@ type BrokerEvent struct {
 	// PR fields populate on EventPR* events. PRNumber and PRURL are set
 	// on every PR event so observers can deep-link without another
 	// lookup; PRCommentID / PRReviewID are populated only on the
-	// corresponding activity events.
+	// corresponding activity events. The activity-ID fields are
+	// GraphQL node-ID strings (e.g. "IC_kwDO...", "PRR_kwDO...") to
+	// match gh's `--json` output; see hc-4ni.17 for the production
+	// parse failure that motivated the int64 → string flip.
 	PRNumber    int
 	PRURL       string
-	PRCommentID int64
-	PRReviewID  int64
+	PRCommentID string
+	PRReviewID  string
 	// PRCommentPath, PRCommentLine, PRCommentInReplyTo populate on
 	// EventPRCommented when the underlying comment is an inline review
 	// comment anchored to a file diff. PRCommentPath is the file path;
 	// PRCommentLine is the 1-indexed head-sha line number; and
-	// PRCommentInReplyTo is the parent comment ID (zero for a top-
-	// level, thread-starting comment). All three are zero-valued for
-	// issue-style comments, so observers can filter on
+	// PRCommentInReplyTo is the parent comment's node-ID (empty string
+	// for a top-level, thread-starting comment). All three are
+	// zero-valued for issue-style comments, so observers can filter on
 	// "PRCommentPath != ''" to route inline comments to a file-aware
 	// handler.
 	PRCommentPath      string
 	PRCommentLine      int
-	PRCommentInReplyTo int64
+	PRCommentInReplyTo string
 	// PRCommentAuthor / PRCommentBody carry the reviewer's GitHub
 	// login and the comment text on EventPRCommented. The PR Comments
 	// Agent's LLM-backed triager needs the body text to classify the

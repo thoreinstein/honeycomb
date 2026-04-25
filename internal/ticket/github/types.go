@@ -125,28 +125,35 @@ type PRSnapshot struct {
 // Translator can diff them through a single dedup path; callers that
 // need to distinguish them test whether Path is empty.
 //
+// IDs are GraphQL node-ID strings (e.g. "IC_kwDO..." for issue
+// comments, "PRRC_kwDO..." for inline review comments) — see
+// hc-4ni.17 for the production parse failure that motivated the
+// flip from int64 to string.
+//
 // Path / Line / InReplyTo are populated only on inline review
 // comments. Path is the file the comment targets; Line is the
 // 1-indexed line number on the head sha of the diff (gh uses GitHub's
 // `line` field, not the deprecated `position`). InReplyTo is the
-// parent comment's ID when this comment continues a thread — zero
-// means a top-level (thread-starting) comment. Issue comments leave
-// all three zero-valued.
+// parent comment's node-ID when this comment continues a thread; an
+// empty string means a top-level (thread-starting) comment. Issue
+// comments leave all three zero-valued.
 type PRComment struct {
-	ID        int64
+	ID        string
 	Author    string
 	Body      string
 	CreatedAt time.Time
 	Path      string
 	Line      int
-	InReplyTo int64
+	InReplyTo string
 }
 
 // PRReview is a completed pull request review event. A single reviewer
 // may leave multiple reviews over the PR's lifetime; each one is its
-// own PRReview with a unique ID.
+// own PRReview with a unique ID. ID is the GraphQL node-ID string
+// (e.g. "PRR_kwDO...") returned by `gh pr view --json reviews`; see
+// hc-4ni.17.
 type PRReview struct {
-	ID          int64
+	ID          string
 	Author      string
 	State       PRReviewState
 	Body        string

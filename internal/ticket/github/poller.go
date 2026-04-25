@@ -39,6 +39,12 @@ type RunSnapshot struct {
 // and vice versa. Callers adapt between the two at the integration
 // boundary.
 //
+// SeenCommentIDs / SeenReviewIDs hold GraphQL node-ID strings (see
+// hc-4ni.17 for the int64→string flip). Backward compatibility for
+// rows persisted under the legacy numeric encoding lives on
+// broker.PRState.UnmarshalJSON, not here, because the github package
+// must not depend on a SQL-driver concern.
+//
 // CompletedCheckNames tracks the set of status-check names that have
 // reached a terminal Conclusion. The broker-side Translator emits a
 // pr_status_check event the first time a check name appears here;
@@ -50,8 +56,8 @@ type PRPersistedState struct {
 	PRNumber            int
 	LastState           PRState
 	LastObservedUpdAt   time.Time
-	SeenCommentIDs      []int64
-	SeenReviewIDs       []int64
+	SeenCommentIDs      []string
+	SeenReviewIDs       []string
 	CompletedCheckNames []string
 }
 

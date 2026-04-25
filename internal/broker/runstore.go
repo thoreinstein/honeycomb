@@ -2,7 +2,10 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/theappiary/honeycomb/internal/broker/task"
@@ -66,7 +69,10 @@ const (
 // PRNumber is zero until a PR is discovered for the run's branch.
 // SeenCommentIDs / SeenReviewIDs are the set of IDs the poller has
 // already emitted events for; a sorted slice (not a map) so the JSON
-// encoding is stable and diffable by operators.
+// encoding is stable and diffable by operators. IDs are GraphQL
+// node-ID strings (see PRComment doc comment); PRState carries a
+// flexible UnmarshalJSON to read legacy rows that persisted them as
+// JSON numbers.
 //
 // CompletedCheckNames mirrors the poller's status-check dedup set —
 // names of checks already reported with a terminal Conclusion. A
@@ -83,17 +89,15 @@ const (
 //
 // Used as the loop guard: once a thread hits the configured ceiling,
 // further comments on that same thread are ignored so a bot replying
-// to our fixes can't run the agent in circles. Keys are stringified
-// int64 thread-root IDs — comment IDs or review IDs; JSON renders
-// map keys as strings anyway, but stringifying here keeps the
-// on-disk shape explicit and diffable, and preserves the
-// zero-count-absent invariant.
+// to our fixes can't run the agent in circles. Keys are thread-root
+// IDs (comment IDs or review IDs) used verbatim — JSON renders map
+// keys as strings anyway, and the zero-count-absent invariant holds.
 type PRState struct {
 	PRNumber            int            `json:"pr_number,omitempty"`
 	LastState           string         `json:"last_state,omitempty"`
 	LastObservedUpdAt   time.Time      `json:"last_observed_updated_at,omitzero"`
-	SeenCommentIDs      []int64        `json:"seen_comment_ids,omitempty"`
-	SeenReviewIDs       []int64        `json:"seen_review_ids,omitempty"`
+	SeenCommentIDs      []string       `json:"seen_comment_ids,omitempty"`
+	SeenReviewIDs       []string       `json:"seen_review_ids,omitempty"`
 	CompletedCheckNames []string       `json:"completed_check_names,omitempty"`
 	CommentIterations   map[string]int `json:"comment_iterations,omitempty"`
 }
@@ -106,6 +110,123 @@ func (p PRState) IsZero() bool {
 	return p.PRNumber == 0 && p.LastState == "" && p.LastObservedUpdAt.IsZero() &&
 		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0 &&
 		len(p.CompletedCheckNames) == 0 && len(p.CommentIterations) == 0
+}
+
+// UnmarshalJSON decodes a pr_state JSON blob, accepting both the
+// current string-encoded SeenCommentIDs / SeenReviewIDs arrays and
+// the legacy numeric encoding used before hc-4ni.17 flipped activity
+// IDs from int64 to GraphQL node-IDs. Existing Dolt rows hold
+// `[1234, 5678]`; the new encoding is `["IC_kwDO...", "PRR_kwDO..."]`.
+// Without this shim, every legacy row would fail to decode after
+// upgrade and the broker would lose its PR dedup baseline — re-firing
+// every historical comment/review event on the next poll.
+//
+// Numeric items are converted to their base-10 string form so the
+// dedup namespaces line up: a row whose poller emitted a numeric ID
+// and persisted "1234" continues to match a future poll snapshot
+// that observes "1234" too. Eventually every row gets re-written by
+// a successful poll and the legacy form drops out of production.
+//
+// The decode follows the standard "alias-with-flexible-arrays"
+// pattern: define an alias type that suppresses the receiver method
+// (otherwise we'd recurse), decode the static fields via the alias,
+// and decode the two flexible arrays into []json.RawMessage so each
+// item can be probed for its underlying type. Anything that isn't a
+// JSON number or string is rejected with a clear error rather than
+// silently dropped — corruption should surface, not propagate.
+func (p *PRState) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		PRNumber            int               `json:"pr_number,omitempty"`
+		LastState           string            `json:"last_state,omitempty"`
+		LastObservedUpdAt   time.Time         `json:"last_observed_updated_at,omitzero"`
+		SeenCommentIDs      []json.RawMessage `json:"seen_comment_ids,omitempty"`
+		SeenReviewIDs       []json.RawMessage `json:"seen_review_ids,omitempty"`
+		CompletedCheckNames []string          `json:"completed_check_names,omitempty"`
+		CommentIterations   map[string]int    `json:"comment_iterations,omitempty"`
+	}
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	commentIDs, err := decodeFlexibleIDArray(a.SeenCommentIDs, "seen_comment_ids")
+	if err != nil {
+		return err
+	}
+	reviewIDs, err := decodeFlexibleIDArray(a.SeenReviewIDs, "seen_review_ids")
+	if err != nil {
+		return err
+	}
+	*p = PRState{
+		PRNumber:            a.PRNumber,
+		LastState:           a.LastState,
+		LastObservedUpdAt:   a.LastObservedUpdAt,
+		SeenCommentIDs:      commentIDs,
+		SeenReviewIDs:       reviewIDs,
+		CompletedCheckNames: a.CompletedCheckNames,
+		CommentIterations:   a.CommentIterations,
+	}
+	return nil
+}
+
+// decodeFlexibleIDArray converts a JSON array whose items may be
+// either numeric (legacy) or string (current) into a []string in
+// declaration order. `field` is included in error messages so a
+// malformed row points the operator straight at the offending key.
+//
+// Returns nil (not an empty slice) for an absent / empty array so
+// the resulting PRState round-trips through omitempty without
+// growing an empty-array literal in the JSON output.
+func decodeFlexibleIDArray(raw []json.RawMessage, field string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for i, item := range raw {
+		s, err := decodeFlexibleID(item)
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d]: %w", field, i, err)
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// decodeFlexibleID accepts a single JSON value that is either a
+// number or a string and returns the canonical string form. Numbers
+// are formatted via strconv.FormatInt to keep parity with the
+// historical encoding produced by the int64-keyed translator. Any
+// other JSON type (null, bool, object, array) is an error — silently
+// coercing them would mask data corruption.
+func decodeFlexibleID(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "", errors.New("empty value")
+	}
+	// Strings are the common path on a freshly-written row.
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", fmt.Errorf("decode string id: %w", err)
+		}
+		return s, nil
+	}
+	// Numbers are the legacy path. Use json.Number to accept both
+	// integer and float-like inputs without falling into floating-
+	// point precision drift on >= 2^53 IDs (REST IDs reach into the
+	// billions; not 2^53 yet but close enough that float64 round-
+	// trips would be lossy).
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return "", fmt.Errorf("decode numeric id: %w", err)
+	}
+	// Prefer Int64 → FormatInt to drop any trailing ".0" that a
+	// JSON float-encoder might have introduced.
+	if i, err := n.Int64(); err == nil {
+		return strconv.FormatInt(i, 10), nil
+	}
+	// Fall back to the raw textual form. This catches IDs outside
+	// int64 range (theoretical — GitHub doesn't issue them) without
+	// dropping data.
+	return n.String(), nil
 }
 
 // RunRecord is a snapshot of a pipeline run's current state.
