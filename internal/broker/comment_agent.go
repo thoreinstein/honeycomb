@@ -248,9 +248,34 @@ type PRCommentsAgent struct {
 
 	repo string
 
+	// selfLogin is the GitHub login of the gh CLI's authenticated user
+	// — i.e. the identity the agent itself posts under. Used by
+	// selfAuthorGate to drop events the agent generated, preventing
+	// self-loops where its own reply re-fires the comment pipeline.
+	// Empty when identity resolution failed at startup; in that case
+	// the gate is omitted from the chain, the agent runs without
+	// self-author filtering, and a WARN is logged at boot. Trim and
+	// equality compare are case-sensitive because GitHub treats
+	// logins as case-preserving identifiers (canonical form is what
+	// the API returns).
+	selfLogin string
+
 	// maxIterations is the per-thread ceiling on automated responses.
 	// Defaults to defaultMaxCommentIterations.
 	maxIterations int
+
+	// gates is the ordered chain of intake filters run before the
+	// triager. A gate that returns dropped=true short-circuits the
+	// rest of the pipeline (triage, dispatch, iteration bump);
+	// handleEvent still marks the event as seen in-memory and
+	// persists it via markEventSeen so a future restart / baseline
+	// reset does not re-emit it. Order matters: gates earlier in the
+	// slice run first, so the cheapest / highest-precedence checks
+	// (e.g. self-author) come before disk-touching ones (terminal
+	// PR state lookup is performed after the RunRecord fetch and is
+	// part of handleEvent's main flow rather than a gate, because
+	// gates run on the BrokerEvent envelope alone).
+	gates []CommentGate
 
 	// processed tracks (runID, commentID) pairs the agent handled
 	// in-memory this lifetime. A restart repopulates the dedup via
@@ -259,6 +284,20 @@ type PRCommentsAgent struct {
 	mu        sync.Mutex
 	processed map[string]bool
 }
+
+// CommentGate is a pre-triage filter that decides whether an event
+// should be dropped before the agent does any context assembly /
+// LLM work. Returning dropped=true with a non-empty reason logs an
+// INFO line and marks the event seen so it does not re-fire after a
+// restart; reason is included as a structured log field. A nil gate
+// is a no-op and is safe to omit from the chain.
+//
+// Gates operate on the BrokerEvent envelope only — they do NOT see
+// the RunRecord. Cross-record checks (e.g. terminal PR state) live
+// in handleEvent after the store fetch, not in a gate, because the
+// gate chain runs before any disk I/O. Keeping gates pure makes the
+// chain cheap to evaluate and easy to test.
+type CommentGate func(e BrokerEvent) (dropped bool, reason string)
 
 // PRCommentsAgentOption configures a PRCommentsAgent.
 type PRCommentsAgentOption func(*PRCommentsAgent)
@@ -274,6 +313,45 @@ func WithPRCommentsMaxIterations(n int) PRCommentsAgentOption {
 			n = 1
 		}
 		a.maxIterations = n
+	}
+}
+
+// WithPRCommentsSelfLogin wires the GitHub login the agent itself
+// posts under. When non-empty, the agent installs a self-author
+// gate that drops any pr_commented / pr_reviewed event whose author
+// matches login (case-sensitive — GitHub logins are
+// case-preserving). Whitespace-only values are treated as unset so
+// a misconfigured operator value does not silently match every
+// comment whose author is empty.
+//
+// Empty / whitespace-only login disables the gate; the agent runs
+// without self-author filtering. The pipeline wiring logs WARN at
+// boot when identity resolution fails so operators can observe the
+// degraded mode.
+func WithPRCommentsSelfLogin(login string) PRCommentsAgentOption {
+	return func(a *PRCommentsAgent) {
+		login = strings.TrimSpace(login)
+		if login == "" {
+			return
+		}
+		a.selfLogin = login
+		a.gates = append(a.gates, selfAuthorGate(login))
+	}
+}
+
+// selfAuthorGate returns a CommentGate that drops any event whose
+// author equals login. The gate compares against
+// commentAuthorFor(e), which already centralises the
+// PRCommentAuthor / PRReviewAuthor pick per event type — so adding
+// a new event variant later only requires updating
+// commentAuthorFor, not this gate. login is captured by value so
+// the closure is safe to share across goroutines.
+func selfAuthorGate(login string) CommentGate {
+	return func(e BrokerEvent) (bool, string) {
+		if commentAuthorFor(e) != login {
+			return false, ""
+		}
+		return true, "self-authored event"
 	}
 }
 
@@ -408,6 +486,37 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	a.mu.Unlock()
 	if alreadyProcessed {
 		logger.DebugContext(ctx, "pr comments: already processed", "event_id", eventID)
+		return
+	}
+
+	// Run the gate chain on the BrokerEvent envelope before any
+	// disk I/O. A gate that returns dropped=true marks the event
+	// seen (in-memory + persisted via markEventSeen) and short-
+	// circuits the rest of the pipeline. The most important
+	// production gate is the self-author filter — without it, a
+	// reply the agent posts under its own gh token would round-trip
+	// through the poller and re-fire the comment loop. Gates emit
+	// INFO with the event author and reason so operators can audit
+	// drops without enabling DEBUG.
+	if dropped, reason := a.applyGates(e); dropped {
+		logger.InfoContext(ctx, "pr comments: gate dropped event",
+			"event_id", eventID,
+			"reason", reason,
+			"author", commentAuthorFor(e),
+		)
+		a.mu.Lock()
+		a.processed[key] = true
+		a.mu.Unlock()
+		if err := a.markEventSeen(ctx, e.TaskID, e.Type, eventID); err != nil {
+			// markEventSeen already wraps the underlying error; log
+			// at WARN so a missing RunRecord (ErrRunNotFound for a
+			// pruned run, surfacing as the wrapped get error) is
+			// observable but does not block the gate. The next
+			// poller tick will see the same event, hit the in-memory
+			// dedup, and skip silently.
+			logger.WarnContext(ctx, "pr comments: persist seen-id failed",
+				hclog.KeyError, err, "event_id", eventID)
+		}
 		return
 	}
 
@@ -623,6 +732,22 @@ func isTerminalPRState(s string) bool {
 	default:
 		return false
 	}
+}
+
+// applyGates runs the configured CommentGate chain over e in
+// declaration order, returning the first gate that drops the event.
+// A nil gate is skipped so a partially-configured agent still runs.
+// An empty chain reports dropped=false unconditionally.
+func (a *PRCommentsAgent) applyGates(e BrokerEvent) (bool, string) {
+	for _, g := range a.gates {
+		if g == nil {
+			continue
+		}
+		if dropped, reason := g(e); dropped {
+			return true, reason
+		}
+	}
+	return false, ""
 }
 
 // markEventSeen appends eventID to PRState.SeenCommentIDs (for comment
