@@ -402,6 +402,10 @@ func TestRequireCleanWorktree_MissingDirectory(t *testing.T) {
 // entries must produce a small, fixed-size error string with a count,
 // not a body that grows with the dirty set. Guards the memory /
 // log-sink pressure Copilot called out on PR #129.
+//
+// The body fits inside the TailWriter's 4 KiB ring (100 entries × ~16
+// bytes), so this exercises the not-truncated branch where the
+// historical "showing first N" wording is preserved.
 func TestSummarizePorcelain_BoundsVeryDirtyOutput(t *testing.T) {
 	var b strings.Builder
 	const n = 100
@@ -409,7 +413,9 @@ func TestSummarizePorcelain_BoundsVeryDirtyOutput(t *testing.T) {
 		fmt.Fprintf(&b, " M file-%03d.txt\n", i)
 	}
 
-	summary := summarizePorcelain([]byte(b.String()))
+	// Not truncated: writer captured every byte; totalLines matches
+	// the full count.
+	summary := summarizePorcelain([]byte(b.String()), n, false)
 
 	assert.Contains(t, summary, "100 entries",
 		"summary must name the total count so operators see scale even after truncation")
@@ -426,13 +432,53 @@ func TestSummarizePorcelain_BoundsVeryDirtyOutput(t *testing.T) {
 // verbatim (with a count) so no context is lost in common cases.
 func TestSummarizePorcelain_SmallOutputNotTruncated(t *testing.T) {
 	body := " M a.txt\n M b.txt\n"
-	summary := summarizePorcelain([]byte(body))
+	summary := summarizePorcelain([]byte(body), 2, false)
 	assert.Contains(t, summary, "2 entries",
 		"short dirty lists still include the count for consistency")
 	assert.Contains(t, summary, "a.txt")
 	assert.Contains(t, summary, "b.txt")
-	assert.NotContains(t, summary, "showing first",
-		"no truncation marker when the full body fits under the ceiling")
+	assert.NotContains(t, summary, "showing",
+		"no display qualifier when the full body fits under the ceiling")
+}
+
+// TestSummarizePorcelain_TruncatedTailReportsFromTail covers the new
+// branch the TailWriter integration introduced: when the writer
+// evicted bytes, the visible lines are the leading portion of the
+// retained tail (i.e. somewhere in the middle of git's enumeration),
+// NOT the first lines of the original output. The wording must shift
+// to "from tail" so operators don't misread the snippet as the start
+// of the dirty list. The total count must still come from the
+// writer's full-payload TotalLines counter so the "X more" arithmetic
+// is honest about scale.
+func TestSummarizePorcelain_TruncatedTailReportsFromTail(t *testing.T) {
+	// Simulate the writer state for a payload of 5000 lines where
+	// only the trailing 5 made it into the ring. Each tail line is
+	// distinguishable so the test can assert on what's visible.
+	tail := []byte(" M file-4995.txt\n M file-4996.txt\n M file-4997.txt\n M file-4998.txt\n M file-4999.txt\n")
+	summary := summarizePorcelain(tail, 5000, true)
+
+	assert.Contains(t, summary, "5000 entries",
+		"total count must reflect the writer's TotalLines, not just the tail's line count")
+	assert.Contains(t, summary, "showing from tail 5",
+		"truncated branch must use the from-tail wording so operators don't misread the snippet as the start of git's enumeration")
+	assert.Contains(t, summary, "4995 more",
+		"hidden-count arithmetic must stay accurate (totalLines - visible)")
+	assert.Contains(t, summary, "file-4999.txt",
+		"the trailing entries the writer retained must appear in the body")
+	assert.NotContains(t, summary, "file-0001.txt",
+		"entries the writer evicted must not appear in the summary")
+}
+
+// TestSummarizePorcelain_EmptyTailDefensiveFallback covers the
+// defensive empty-tail branch. requireCleanWorktree guards against
+// invoking summarizePorcelain on a clean worktree, but if every
+// byte of the porcelain output were somehow evicted (extremely
+// long lines, undersized ring), the function must still return a
+// well-formed string rather than panic on an out-of-range slice.
+func TestSummarizePorcelain_EmptyTailDefensiveFallback(t *testing.T) {
+	summary := summarizePorcelain(nil, 42, true)
+	assert.Equal(t, "(42 entries)", summary,
+		"empty tail must fall back to the bare entry count so the error string is still well-formed")
 }
 
 // TestClaudeCodeFixRunner_DirtyWorktreeAborts is the end-to-end

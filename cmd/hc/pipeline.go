@@ -841,6 +841,17 @@ func buildClaudeFixPrompt(args broker.CodeFixRunnerArgs) string {
 	}
 }
 
+// porcelainStdoutTailLimit bounds the trailing slice of git status
+// --porcelain output we retain. A repo with thousands of pending
+// entries can produce a multi-megabyte payload — buffering the full
+// body into bytes.Buffer (the implicit cmd.Output() behaviour)
+// pressured the broker's memory and the eventual error string the
+// same way an unbounded subagent transcript would. 4 KiB of porcelain
+// is ~50–400 entries depending on path length, which is enough to
+// identify some of the dirty files; the writer's TotalLines counter
+// preserves the full count for the summary.
+const porcelainStdoutTailLimit = 4 * 1024
+
 // requireCleanWorktree runs `git -C <dir> status --porcelain` and
 // returns an error if the output is non-empty. Extracted so the
 // clean-worktree invariant is directly unit-testable against a real
@@ -848,39 +859,91 @@ func buildClaudeFixPrompt(args broker.CodeFixRunnerArgs) string {
 //
 // A 10s ceiling guards against a wedged git process blocking the
 // whole Fix budget on the pre-check alone.
+//
+// Stdout is captured via a TailWriter ring buffer rather than
+// cmd.Output() so a worktree with thousands of pending entries
+// can't pressure the broker's memory. summarizePorcelain operates
+// on the retained tail plus the writer's full-payload TotalLines
+// count so the emitted error still reports total scale even when
+// most of the porcelain was evicted.
 func requireCleanWorktree(ctx context.Context, dir string) error {
 	statusCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(statusCtx, "git", "-C", dir, "status", "--porcelain")
+	stdoutTail := broker.NewTailWriter(porcelainStdoutTailLimit)
+	cmd.Stdout = stdoutTail
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return fmt.Errorf("claude code fix runner: git status: %w: %s", err, strings.TrimSpace(stderr.String()))
+	if err := cmd.Run(); err != nil {
+		// On exec failure (missing dir, git not on PATH, broken
+		// repository) surface stderr AND the captured stdout_tail.
+		// git diagnostics sometimes land on stdout (e.g. "fatal:"
+		// from `git -C` against a non-repo path), so dropping
+		// stdout here would hide the cause the same way the
+		// pre-TailWriter claude runner did.
+		return fmt.Errorf("claude code fix runner: git status: %w: stderr=%q stdout_tail=%q",
+			err,
+			strings.TrimSpace(stderr.String()),
+			strings.TrimSpace(stdoutTail.String()),
+		)
 	}
-	if len(bytes.TrimSpace(out)) > 0 {
+	if stdoutTail.TotalBytes() > 0 && len(bytes.TrimSpace(stdoutTail.Bytes())) > 0 {
 		return fmt.Errorf("claude code fix runner: worktree %s has uncommitted changes; refusing to invoke subagent:\n%s",
-			dir, summarizePorcelain(out))
+			dir, summarizePorcelain(stdoutTail.Bytes(), stdoutTail.TotalLines(), stdoutTail.Truncated()))
 	}
 	return nil
 }
 
-// summarizePorcelain bounds `git status --porcelain` output before it
-// lands in an error string. A very dirty worktree can produce
-// thousands of entries — dumping the whole payload into a returned
-// error pressures memory and log sinks downstream. Report the entry
-// count and show only the first maxPorcelainLines so operators still
-// have enough context to diagnose which files are in the way.
-func summarizePorcelain(out []byte) string {
+// summarizePorcelain bounds the dirty-worktree report attached to
+// the runner's error. `tail` is the (possibly-truncated) trailing
+// slice of `git status --porcelain` output captured by the
+// TailWriter; `totalLines` is the writer's cumulative newline count
+// across the full payload, including evicted bytes; `truncated` is
+// true when the writer evicted any bytes.
+//
+// When the tail holds the full payload (truncated == false), the
+// summary keeps the historical "showing first N" wording so existing
+// log readers don't have to relearn the format. When the writer
+// evicted bytes, the wording shifts to "showing N from tail" so
+// operators understand the visible lines are the trailing slice
+// (somewhere in the middle of git's enumeration order, not the
+// start). In both cases the entry count comes from the writer's
+// full-payload counter so the "X more" arithmetic is accurate even
+// when most of the original output is gone.
+func summarizePorcelain(tail []byte, totalLines int, truncated bool) string {
 	const maxPorcelainLines = 20
-	trimmed := strings.TrimRight(string(out), "\n")
-	lines := strings.Split(trimmed, "\n")
-	if len(lines) <= maxPorcelainLines {
-		return fmt.Sprintf("(%d entries)\n%s", len(lines), trimmed)
+	trimmed := strings.TrimRight(string(tail), "\n")
+	// Defensive: the caller guards against a clean worktree before
+	// invoking us, so an empty tail with totalLines > 0 only
+	// happens if every byte was evicted — rare with a 4 KiB ring
+	// against newline-terminated porcelain, but we still want a
+	// well-formed string instead of an empty body.
+	if trimmed == "" {
+		return fmt.Sprintf("(%d entries)", totalLines)
 	}
-	shown := strings.Join(lines[:maxPorcelainLines], "\n")
-	return fmt.Sprintf("(%d entries, showing first %d)\n%s\n... %d more",
-		len(lines), maxPorcelainLines, shown, len(lines)-maxPorcelainLines)
+	lines := strings.Split(trimmed, "\n")
+	visible := min(len(lines), maxPorcelainLines)
+	shown := strings.Join(lines[:visible], "\n")
+
+	// Fast path: nothing was evicted AND every line fits under the
+	// display ceiling. Return the full tail without any "showing"
+	// qualifier so short, clean reports stay terse.
+	if !truncated && visible == len(lines) {
+		return fmt.Sprintf("(%d entries)\n%s", totalLines, trimmed)
+	}
+
+	hidden := totalLines - visible
+	qualifier := "first"
+	if truncated {
+		// The visible lines are the leading portion of the
+		// retained tail, which is itself the trailing slice of
+		// git's full output. "from tail" disambiguates from the
+		// non-truncated case where "first" really does mean the
+		// start of git's enumeration.
+		qualifier = "from tail"
+	}
+	return fmt.Sprintf("(%d entries, showing %s %d)\n%s\n... %d more",
+		totalLines, qualifier, visible, shown, hidden)
 }
 
 // runClaudeFix shells out to the real `claude` binary. Held as a
