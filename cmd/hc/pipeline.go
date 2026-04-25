@@ -170,6 +170,8 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		WithGateMode(eng.GateMode(pc)).
 		WithGateCount(eng.GateCount(pc)).
 		WithStageKnowledge(eng.StageKnowledge(pc)).
+		WithStageKind(eng.StageKind(pc)).
+		WithStageObservationEvent(eng.StageObservationEvent(pc)).
 		WithWorktreeTTL(eng.WorktreeTTL(pc))
 
 	// Auto-wire the local-first GitHub PR poller (hc-4ni.1) when the

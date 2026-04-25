@@ -97,6 +97,95 @@ func (k StageKind) IsObservation() bool {
 	return k == StageKindObservation
 }
 
+// ObservationEvent names the substrate-level lifecycle event whose arrival
+// completes a kind=observation stage. The string values are deliberately
+// identical to the broker's BrokerEventType constants so the broker can
+// convert with a single string cast — keeping the canonical name list here
+// (in protocol) means the TOML schema, the broker, and the engine share
+// one source of truth instead of drifting per package.
+//
+// An observation stage MUST declare exactly one ObservationEvent. The broker
+// holds the task in StateRunning at that stage until a matching BrokerEvent
+// fires for the same task ID, then advances through gate auto-approval to
+// the stage's on_success successor (or to StatePendingMerge if terminal).
+// Stages with kind=agent must NOT declare an event — convertPipeline rejects
+// the combination at parse time so a configuration mistake surfaces before
+// the broker is ever dispatched.
+//
+// The set of events here is the subset of BrokerEventType values that
+// represent durable substrate transitions an observation stage could
+// reasonably wait on (PR lifecycle moments and post-merge cleanup). The
+// pure-broker events (EventStageStarted, EventGateApproved, etc.) are
+// excluded because they are not durable lifecycle moments — they would
+// either always fire (StageStarted is emitted by dispatchStage itself) or
+// race with the observation stage's own dispatch.
+type ObservationEvent string
+
+const (
+	// ObservationEventPROpened completes the stage on the first PR-open
+	// observation for the run. Subsequent observations of the same PR
+	// do not re-fire, so the stage advances exactly once.
+	ObservationEventPROpened ObservationEvent = "pr_opened"
+	// ObservationEventPRMerged completes the stage on the OPEN -> MERGED
+	// transition. Useful for stages that should advance only after the
+	// PR has actually shipped.
+	ObservationEventPRMerged ObservationEvent = "pr_merged"
+	// ObservationEventPRClosed completes the stage on the OPEN -> CLOSED
+	// (un-merged) transition.
+	ObservationEventPRClosed ObservationEvent = "pr_closed"
+	// ObservationEventPRReopened completes the stage on a CLOSED -> OPEN
+	// transition.
+	ObservationEventPRReopened ObservationEvent = "pr_reopened"
+	// ObservationEventPRCommented completes the stage on each new PR
+	// comment. The broker fires the event once per fresh comment ID, so
+	// a stage waiting on this advances on the first comment after it
+	// became running.
+	ObservationEventPRCommented ObservationEvent = "pr_commented"
+	// ObservationEventPRReviewed completes the stage on each new PR
+	// review.
+	ObservationEventPRReviewed ObservationEvent = "pr_reviewed"
+	// ObservationEventPRStatusCheck completes the stage on each terminal
+	// status-check transition. Useful for "wait for CI" stages.
+	ObservationEventPRStatusCheck ObservationEvent = "pr_status_check"
+	// ObservationEventRunComplete completes the stage when the post-merge
+	// cleanup chain finishes. Note: observation stages should not be the
+	// final stage of a pipeline that already relies on EventRunComplete
+	// to close out StatePendingMerge — the existing terminal-cleanup
+	// path is the canonical handler for that signal.
+	ObservationEventRunComplete ObservationEvent = "run_complete"
+)
+
+// validObservationEvents maps the canonical lower-case spelling of each
+// ObservationEvent to its typed value.
+var validObservationEvents = map[string]ObservationEvent{
+	string(ObservationEventPROpened):      ObservationEventPROpened,
+	string(ObservationEventPRMerged):      ObservationEventPRMerged,
+	string(ObservationEventPRClosed):      ObservationEventPRClosed,
+	string(ObservationEventPRReopened):    ObservationEventPRReopened,
+	string(ObservationEventPRCommented):   ObservationEventPRCommented,
+	string(ObservationEventPRReviewed):    ObservationEventPRReviewed,
+	string(ObservationEventPRStatusCheck): ObservationEventPRStatusCheck,
+	string(ObservationEventRunComplete):   ObservationEventRunComplete,
+}
+
+// ParseObservationEvent returns the typed ObservationEvent for s. Empty (or
+// whitespace-only) input resolves to "" so a kind=agent stage parses with no
+// event — convertPipeline enforces the cross-field invariant (observation
+// requires non-empty, agent requires empty). Unknown values return an error
+// so a typo like `event = "pr_open"` surfaces at parse time rather than
+// being silently dropped.
+func ParseObservationEvent(s string) (ObservationEvent, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(s))
+	if trimmed == "" {
+		return "", nil
+	}
+	e, ok := validObservationEvents[trimmed]
+	if !ok {
+		return "", fmt.Errorf("invalid observation event %q: must be one of pr_opened, pr_merged, pr_closed, pr_reopened, pr_commented, pr_reviewed, pr_status_check, run_complete", s)
+	}
+	return e, nil
+}
+
 // Status represents the lifecycle state of a task or stage article.
 type Status string
 

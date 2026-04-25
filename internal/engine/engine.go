@@ -308,6 +308,16 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			return nil, fmt.Errorf("stages.%s.kind: %w", name, err)
 		}
 
+		// Resolve observation event. Empty becomes "" — the cross-field
+		// invariant (observation requires non-empty event, agent requires
+		// empty event) is enforced in the validation block below so the
+		// error message can refer to both fields together. Unknown values
+		// fail fast here so a typo surfaces at parse time.
+		obsEvent, err := protocol.ParseObservationEvent(st.Event)
+		if err != nil {
+			return nil, fmt.Errorf("stages.%s.event: %w", name, err)
+		}
+
 		// Worktree: defaults to true when omitted; explicit worktree = false
 		// opts out. This keeps pipeline stages isolated from the main repo by
 		// default so ad-hoc edits don't corrupt the working tree. Observation
@@ -422,6 +432,7 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			MaxRetries:  maxRetries,
 			Knowledge:   knowledge,
 			Kind:        kind,
+			Event:       obsEvent,
 		}
 	}
 
@@ -431,6 +442,12 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 	// are required to NOT supply a prompt, runner, command, or gate so a
 	// misconfigured stage that meant to run an agent fails fast instead of
 	// silently being dispatched as observation. See protocol.StageKind.
+	//
+	// The Event field is the inverse: required for observation, rejected
+	// for agent. Without an event an observation stage would wait forever
+	// (no signal can advance it); without kind=observation an event would
+	// be silently ignored at runtime, hiding an authoring mistake behind
+	// "the agent ran but the substrate event never had any effect".
 	for name, sc := range stages {
 		if sc.Kind.IsObservation() {
 			if sc.Prompt != "" {
@@ -445,7 +462,13 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			if len(sc.Gates) > 0 {
 				return nil, fmt.Errorf("stage %q is kind=observation but declares a gate; observation stages must not declare prompt/runner/command/gate", name)
 			}
+			if sc.Event == "" {
+				return nil, fmt.Errorf("stage %q is kind=observation but has no event; declare event = \"<name>\" (e.g. pr_opened, pr_merged) so the broker knows which substrate signal advances the stage", name)
+			}
 			continue
+		}
+		if sc.Event != "" {
+			return nil, fmt.Errorf("stage %q declares event = %q but is not kind=observation; the event field only applies to observation stages", name, sc.Event)
 		}
 		if sc.Command != "" {
 			continue
@@ -594,6 +617,31 @@ func (e *Engine) StageKind(pc *PipelineConfig) func(protocol.Stage) protocol.Sta
 			return protocol.StageKindAgent
 		}
 		return sc.Kind
+	}
+}
+
+// StageObservationEvent returns a function that maps an observation stage
+// to the BrokerEventType whose arrival completes the stage. Returns the
+// empty BrokerEventType for any stage that is not kind=observation, or
+// for unknown stages — the broker treats an empty result as "no event
+// configured" and never advances the stage based on a substrate signal,
+// which keeps agent stages and unknown lookups indistinguishable to the
+// dispatch path.
+//
+// The cast from protocol.ObservationEvent to broker.BrokerEventType is
+// safe by construction: protocol.validObservationEvents only accepts
+// strings that match the broker's BrokerEventType values verbatim, so
+// the conversion is a no-op rename rather than a value reinterpretation.
+// This is the single point at which engine and broker enum spaces
+// touch — keep the mapping exact when adding new ObservationEvent
+// values, or the broker will silently ignore the new signal.
+func (e *Engine) StageObservationEvent(pc *PipelineConfig) func(protocol.Stage) broker.BrokerEventType {
+	return func(stage protocol.Stage) broker.BrokerEventType {
+		sc, ok := pc.Stages[stage]
+		if !ok {
+			return ""
+		}
+		return broker.BrokerEventType(sc.Event)
 	}
 }
 

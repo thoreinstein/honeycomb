@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/broker"
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
@@ -1159,6 +1160,7 @@ on_success = "watch"
 [stages.watch]
 description = "PR-merged observation"
 kind = "observation"
+event = "pr_merged"
 `), 0o600))
 
 		eng := New(testConfig(t))
@@ -1167,6 +1169,7 @@ kind = "observation"
 
 		watch := pc.Stages["watch"]
 		assert.Equal(t, protocol.StageKindObservation, watch.Kind, "explicit kind=observation must round-trip")
+		assert.Equal(t, protocol.ObservationEventPRMerged, watch.Event, "observation event must round-trip onto StageConfig")
 		assert.Empty(t, watch.Runner, "observation stages must not inherit defaults.runner — they launch no process")
 		assert.Empty(t, watch.Prompt, "observation stages must not have a prompt resolved")
 		assert.False(t, watch.Worktree, "observation stages must default worktree=false (no process to isolate)")
@@ -1179,6 +1182,17 @@ kind = "observation"
 		// historical dispatch path when they encounter a stage outside
 		// the configured set.
 		assert.Equal(t, protocol.StageKindAgent, kindOf("unknown-stage"))
+
+		// StageObservationEvent accessor must surface the configured
+		// trigger as a broker.BrokerEventType so the dispatch path can
+		// compare incoming events without a string conversion at every
+		// callsite. Agent stages and unknown stages must resolve to "".
+		eventOf := eng.StageObservationEvent(pc)
+		assert.Equal(t, broker.BrokerEventType("pr_merged"), eventOf("watch"))
+		assert.Equal(t, broker.BrokerEventType(""), eventOf("a"),
+			"agent stages must not resolve to a broker event")
+		assert.Equal(t, broker.BrokerEventType(""), eventOf("unknown-stage"),
+			"unknown stages must not resolve to a broker event")
 	})
 
 	t.Run("observation with prompt is rejected", func(t *testing.T) {
@@ -1190,6 +1204,7 @@ entry = "watch"
 
 [stages.watch]
 kind = "observation"
+event = "pr_merged"
 prompt = ".honeycomb/prompts/watch.md"
 `), 0o600))
 
@@ -1209,6 +1224,7 @@ entry = "watch"
 
 [stages.watch]
 kind = "observation"
+event = "pr_merged"
 runner = "claude"
 `), 0o600))
 
@@ -1228,6 +1244,7 @@ entry = "watch"
 
 [stages.watch]
 kind = "observation"
+event = "pr_merged"
 command = "/bin/true"
 `), 0o600))
 
@@ -1248,6 +1265,7 @@ entry = "watch"
 
 [stages.watch]
 kind = "observation"
+event = "pr_merged"
 
 [stages.watch.gate]
 prompt = ".honeycomb/prompts/g.md"
@@ -1258,6 +1276,66 @@ prompt = ".honeycomb/prompts/g.md"
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "kind=observation")
 		assert.Contains(t, err.Error(), "gate")
+	})
+
+	t.Run("observation without event is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "watch"
+
+[stages.watch]
+kind = "observation"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "kind=observation")
+		assert.Contains(t, err.Error(), "event")
+	})
+
+	t.Run("agent with event is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb", "prompts"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "prompts", "a.md"), []byte("x"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "a"
+
+[defaults]
+runner = "claude"
+
+[stages.a]
+prompt = ".honeycomb/prompts/a.md"
+event = "pr_merged"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "event")
+		assert.Contains(t, err.Error(), "kind=observation")
+	})
+
+	t.Run("invalid event value is rejected at parse time", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "watch"
+
+[stages.watch]
+kind = "observation"
+event = "pr_open"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "stages.watch.event")
+		assert.Contains(t, err.Error(), "invalid observation event")
 	})
 
 	t.Run("invalid kind value is rejected at parse time", func(t *testing.T) {

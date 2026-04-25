@@ -58,6 +58,12 @@ type StageConfig struct {
 	// process. See protocol.StageKind for full semantics. Empty means
 	// "agent" so pipelines that omit the TOML field keep working unchanged.
 	Kind protocol.StageKind
+	// Event names the substrate lifecycle event whose arrival completes
+	// this stage. Populated only when Kind == StageKindObservation —
+	// agent stages never have an Event. The string values are identical
+	// to broker.BrokerEventType values so the broker can convert with a
+	// single cast at the engine→broker boundary.
+	Event protocol.ObservationEvent
 }
 
 // KnowledgeConfig controls prior-art injection for a stage. When Enabled is

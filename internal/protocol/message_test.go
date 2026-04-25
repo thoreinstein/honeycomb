@@ -201,6 +201,46 @@ func TestStageKind_IsObservation(t *testing.T) {
 	assert.False(t, StageKind("garbage").IsObservation())
 }
 
+func TestParseObservationEvent(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    ObservationEvent
+		wantErr bool
+	}{
+		{"empty stays empty", "", "", false},
+		{"whitespace only stays empty", "  \t  ", "", false},
+		{"pr_opened literal", "pr_opened", ObservationEventPROpened, false},
+		{"pr_merged literal", "pr_merged", ObservationEventPRMerged, false},
+		{"pr_closed literal", "pr_closed", ObservationEventPRClosed, false},
+		{"pr_reopened literal", "pr_reopened", ObservationEventPRReopened, false},
+		{"pr_commented literal", "pr_commented", ObservationEventPRCommented, false},
+		{"pr_reviewed literal", "pr_reviewed", ObservationEventPRReviewed, false},
+		{"pr_status_check literal", "pr_status_check", ObservationEventPRStatusCheck, false},
+		{"run_complete literal", "run_complete", ObservationEventRunComplete, false},
+		{"upper-case allowed", "PR_MERGED", ObservationEventPRMerged, false},
+		{"surrounding whitespace allowed", "  pr_opened  ", ObservationEventPROpened, false},
+		// Common typos / paraphrases must NOT silently fall through —
+		// the broker's advancement path keys on the exact event name,
+		// so a wrong spelling would mean the stage waits forever.
+		{"pr_open is rejected", "pr_open", "", true},
+		{"merged is rejected", "merged", "", true},
+		{"runs_complete is rejected", "runs_complete", "", true},
+		{"empty stage_started is rejected", "stage_started", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseObservationEvent(tt.input)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	tests := []struct {
 		name  string

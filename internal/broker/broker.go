@@ -164,24 +164,26 @@ type Broker struct {
 	gateMode                func(protocol.Stage, int) string     // resolves gate mode per (stage, gateIndex)
 	gateCount               func(protocol.Stage) int             // number of gates configured per stage
 	stageKnowledge          func(protocol.Stage) StageKnowledge  // resolves prior-art injection settings per stage
-	observers               []*Observer                          // optional event observers for TUI
-	worktreeTTL             time.Duration                        // age threshold for automated worktree reaping (0 disables)
-	reapInterval            time.Duration                        // interval between reap cycles (0 uses defaultReapInterval)
-	reapInFlight            atomic.Bool                          // guards against overlapping reaper goroutines
-	dataDir                 string                               // absolute path to honeycomb data dir; used to pin stage/gate GOCACHE/GOMODCACHE outside worktrees
-	prPoller                PRPoller                             // optional poller that emits PR lifecycle events (hc-4ni.1)
-	prPollInterval          time.Duration                        // tick cadence for PR polling; clamped to prPollMinInterval
-	prPollJitter            time.Duration                        // upper bound on per-tick uniform random jitter; 0 disables
-	prPollInFlight          atomic.Bool                          // guards against overlapping PR poll cycles
-	prRateLimitProbe        PRRateLimitProbe                     // optional probe that surfaces gh API headroom for logging
-	prPollRateLimitLogEvery int                                  // log rate-limit headroom every N successful ticks; 0 disables
-	prPollTickCount         int                                  // number of ticks fired since broker start (for log cadence)
-	prPollRand              *rand.Rand                           // deterministic-in-test source for jitter; lazy-initialised
-	internalEvents          chan BrokerEvent                     // internal loop signal for EventRunComplete
-	autoCleanup             bool                                 // if true, auto-emit EventRunComplete on final stage approval (for tests)
-	doneCh                  chan struct{}                        // closed when Run() returns; unblocks internalEvents senders after shutdown
-	runStarted              atomic.Bool                          // guards against a second Run() call; see ErrBrokerAlreadyRun
-	daemon                  bool                                 // if true, Run() does not exit when the task map empties — it waits for more Submit calls
+	stageKind               func(protocol.Stage) protocol.StageKind
+	stageObsEvent           func(protocol.Stage) BrokerEventType
+	observers               []*Observer      // optional event observers for TUI
+	worktreeTTL             time.Duration    // age threshold for automated worktree reaping (0 disables)
+	reapInterval            time.Duration    // interval between reap cycles (0 uses defaultReapInterval)
+	reapInFlight            atomic.Bool      // guards against overlapping reaper goroutines
+	dataDir                 string           // absolute path to honeycomb data dir; used to pin stage/gate GOCACHE/GOMODCACHE outside worktrees
+	prPoller                PRPoller         // optional poller that emits PR lifecycle events (hc-4ni.1)
+	prPollInterval          time.Duration    // tick cadence for PR polling; clamped to prPollMinInterval
+	prPollJitter            time.Duration    // upper bound on per-tick uniform random jitter; 0 disables
+	prPollInFlight          atomic.Bool      // guards against overlapping PR poll cycles
+	prRateLimitProbe        PRRateLimitProbe // optional probe that surfaces gh API headroom for logging
+	prPollRateLimitLogEvery int              // log rate-limit headroom every N successful ticks; 0 disables
+	prPollTickCount         int              // number of ticks fired since broker start (for log cadence)
+	prPollRand              *rand.Rand       // deterministic-in-test source for jitter; lazy-initialised
+	internalEvents          chan BrokerEvent // internal loop signal for EventRunComplete
+	autoCleanup             bool             // if true, auto-emit EventRunComplete on final stage approval (for tests)
+	doneCh                  chan struct{}    // closed when Run() returns; unblocks internalEvents senders after shutdown
+	runStarted              atomic.Bool      // guards against a second Run() call; see ErrBrokerAlreadyRun
+	daemon                  bool             // if true, Run() does not exit when the task map empties — it waits for more Submit calls
 }
 
 // PRRateLimitProbe surfaces the broker-visible portion of GitHub's
@@ -451,6 +453,31 @@ func (b *Broker) WithStageKnowledge(fn func(protocol.Stage) StageKnowledge) *Bro
 	return b
 }
 
+// WithStageKind installs the resolver the dispatch path consults to
+// classify a stage as agent vs. observation. When unset (the default),
+// every stage is treated as agent — preserving the legacy behaviour for
+// callers that haven't migrated to the kind-aware engine accessor yet.
+// Observation stages launch no process; the broker holds the task in
+// StateRunning until WithStageObservationEvent's resolved event fires.
+func (b *Broker) WithStageKind(fn func(protocol.Stage) protocol.StageKind) *Broker {
+	b.stageKind = fn
+	return b
+}
+
+// WithStageObservationEvent installs the resolver that maps an
+// observation stage to the BrokerEventType whose arrival advances the
+// task. The empty BrokerEventType means "no event configured" — the
+// broker logs a warning the first time it tries to dispatch the stage
+// because that combination would wedge the run forever. Agent stages
+// must always resolve to "" here; the engine enforces the cross-field
+// invariant at parse time and the broker treats any leakage of a
+// non-empty event for a non-observation stage as "ignore" rather than
+// re-classifying the stage.
+func (b *Broker) WithStageObservationEvent(fn func(protocol.Stage) BrokerEventType) *Broker {
+	b.stageObsEvent = fn
+	return b
+}
+
 // WithStagePrompt sets the function that resolves the prompt path per stage.
 func (b *Broker) WithStagePrompt(fn func(protocol.Stage) string) *Broker {
 	b.stagePrompt = fn
@@ -682,7 +709,18 @@ func (b *Broker) WithDaemonMode() *Broker {
 // longer managing the run's lifecycle, so dropping the signal is the
 // correct behavior rather than a lost-signal bug.
 func (b *Broker) emit(e BrokerEvent) {
-	if e.Type == EventRunComplete && b.internalEvents != nil {
+	// Route lifecycle events that may complete an observation stage (and
+	// the legacy EventRunComplete that closes out StatePendingMerge) to
+	// the internal loop. handleInternalEvent dispatches based on event
+	// type and the task's current state, so the same channel covers
+	// "advance an observation stage in StateRunning" and "promote a
+	// PendingMerge task to Completed" without separate plumbing.
+	//
+	// Skip when the task ID is empty: events like EventTriagerFallback or
+	// rate-limit heartbeats fan out without a task context, and forwarding
+	// them to the internal loop would just be wasted work — handlers key
+	// on TaskID lookup and would early-return anyway.
+	if observationCompletes(e.Type) && e.TaskID != "" && b.internalEvents != nil {
 		select {
 		case b.internalEvents <- e:
 		case <-b.doneCh:
@@ -1944,6 +1982,45 @@ func (b *Broker) dispatchGate(ctx context.Context, t *task.Task, cmd string, cmd
 	}
 }
 
+// isObservationStage reports whether the configured StageKind resolver
+// classifies the given stage as kind=observation. Returns false when no
+// resolver is wired (the legacy default) so callers that haven't migrated
+// keep launching processes for every stage.
+func (b *Broker) isObservationStage(stage protocol.Stage) bool {
+	if b.stageKind == nil {
+		return false
+	}
+	return b.stageKind(stage).IsObservation()
+}
+
+// observationEventFor returns the BrokerEventType configured to advance
+// the given observation stage. Empty when no resolver is wired or the
+// stage is not observation; the dispatch path treats that as "wait
+// forever" and surfaces a WARN at first dispatch so an operator can spot
+// the misconfiguration before it deadlocks a run.
+func (b *Broker) observationEventFor(stage protocol.Stage) BrokerEventType {
+	if b.stageObsEvent == nil {
+		return ""
+	}
+	return b.stageObsEvent(stage)
+}
+
+// observationCompletes reports whether a BrokerEventType is one that an
+// observation stage may declare as its trigger. The event names here
+// must stay in lockstep with protocol.validObservationEvents — if a new
+// observation-eligible BrokerEventType is added, both lists need an
+// entry. Used by emit() to gate which events route into the broker's
+// internal loop for stage advancement.
+func observationCompletes(t BrokerEventType) bool {
+	switch t {
+	case EventPROpened, EventPRMerged, EventPRClosed, EventPRReopened,
+		EventPRCommented, EventPRReviewed, EventPRStatusCheck,
+		EventRunComplete:
+		return true
+	}
+	return false
+}
+
 // dispatchStage encapsulates the shared logic for starting a pipeline stage.
 // It handles state transitions, worktree preparation, assignment posting,
 // and process execution. Must be called with b.mu held.
@@ -1954,6 +2031,42 @@ func (b *Broker) dispatchStage(ctx context.Context, t *task.Task) {
 	defer func() {
 		b.recordRun(ctx, t)
 	}()
+
+	// Observation stages launch no process. Transition the task to
+	// StateRunning so observers see the stage has started, record a
+	// non-zero start timestamp so a later recordStageExit produces a
+	// usable history row, and return. The broker advances the task
+	// when the configured BrokerEvent fires (handled in
+	// handleInternalEvent). Doing this BEFORE the cmd lookup means an
+	// observation stage never reaches stageCmd / postAssignment / Start
+	// — those paths only run for kind=agent.
+	if b.isObservationStage(t.Stage) {
+		if err := t.Transition(task.EventStageStarted); err != nil {
+			logger.ErrorContext(ctx, "observation stage failed to transition to running",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage, hclog.KeyError, err)
+			return
+		}
+		b.stageStartedAt[t.ID] = time.Now()
+		expected := b.observationEventFor(t.Stage)
+		if expected == "" {
+			// A misconfigured observation stage with no event would wedge
+			// the run forever. The engine's parse-time validation makes
+			// this unreachable in practice — surface a WARN if it does
+			// happen so an operator can spot a custom dispatch path that
+			// bypassed the engine accessor.
+			logger.WarnContext(ctx, "observation stage has no configured event; run will not advance until cancelled",
+				hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+		} else {
+			logger.InfoContext(ctx, "observation stage waiting for event",
+				hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID, hclog.KeyStage, t.Stage,
+				"event", string(expected))
+		}
+		b.emit(BrokerEvent{
+			Type: EventStageStarted, TaskID: t.ID, TicketID: t.TicketID,
+			State: t.State, Stage: t.Stage, Timestamp: time.Now(),
+		})
+		return
+	}
 
 	name := processName(t.ID, t.Stage)
 	cmd, cmdArgs := b.stageCmd(t.Stage, t.ID)
@@ -2238,15 +2351,27 @@ func (b *Broker) dispatchQueued(ctx context.Context) {
 	}
 }
 
-// handleInternalEvent processes internal broker events, specifically
-// EventRunComplete from the post-merge cleanup agent. When cleanup
-// is finished for a run awaiting merge (StatePendingMerge), the
-// task is finally promoted to StateCompleted and pruned.
+// handleInternalEvent processes internal broker events. Two distinct
+// paths share this handler because both keys feed off the same
+// internalEvents channel:
+//
+//  1. EventRunComplete arriving while the task is in StatePendingMerge
+//     — the post-merge cleanup chain finishing — promotes the task to
+//     StateCompleted and prunes it. This is the legacy terminal-cleanup
+//     path; see WithAutoCleanup and the MergeCleanupAgent for the
+//     producers.
+//  2. A lifecycle event (EventPROpened, EventPRMerged, etc.) arriving
+//     while the task is in StateRunning at a kind=observation stage and
+//     the event type matches the stage's configured trigger — advances
+//     the stage through gate auto-approval to its on_success successor
+//     (or to StatePendingMerge for terminal observation stages).
+//
+// Path selection is by task state, NOT event type, because the same
+// EventRunComplete may legitimately satisfy a kind=observation stage
+// configured to wait on it (path 2) before the terminal-cleanup path
+// has anything to do — observation stages keep the task in StateRunning,
+// so the StatePendingMerge guard naturally separates the two cases.
 func (b *Broker) handleInternalEvent(ctx context.Context, e BrokerEvent) {
-	if e.Type != EventRunComplete {
-		return
-	}
-
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -2255,14 +2380,83 @@ func (b *Broker) handleInternalEvent(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
-	if t.State != task.StatePendingMerge {
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
+
+	// Path 1: PendingMerge → Completed on cleanup chain finishing.
+	if t.State == task.StatePendingMerge {
+		if e.Type != EventRunComplete {
+			return
+		}
+		if err := t.Transition(task.EventCleanupComplete); err != nil {
+			logger.ErrorContext(ctx, "failed to transition task to completed after cleanup", hclog.KeyError, err)
+			return
+		}
+		b.pruneTask(ctx, t.ID)
 		return
 	}
 
-	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID)
-	if err := t.Transition(task.EventCleanupComplete); err != nil {
-		logger.ErrorContext(ctx, "failed to transition task to completed after cleanup", hclog.KeyError, err)
+	// Path 2: observation-stage advancement.
+	if t.State != task.StateRunning {
 		return
+	}
+	if !b.isObservationStage(t.Stage) {
+		return
+	}
+	expected := b.observationEventFor(t.Stage)
+	if expected == "" || expected != e.Type {
+		return
+	}
+
+	b.advanceObservationStage(ctx, t, e, logger)
+}
+
+// advanceObservationStage promotes an observation stage from
+// StateRunning through gate auto-approval to its successor (or
+// StatePendingMerge for terminal observation stages). Mirrors the
+// StateRunning → EventStageComplete leg of handleProcessExit so the
+// rest of the pipeline (gate auto-approval, recordStageExit,
+// dispatchStage on the successor) operates on the same task lifecycle
+// shape regardless of whether the stage produced its result via a
+// process exit or a substrate event.
+//
+// Must be called with b.mu held and t.State == StateRunning. Caller
+// has already validated that the stage is observation and the event
+// type matches.
+func (b *Broker) advanceObservationStage(ctx context.Context, t *task.Task, e BrokerEvent, logger *slog.Logger) {
+	exitedStage := t.Stage
+	exitedGateIndex := t.GateIndex
+
+	if err := t.Transition(task.EventStageComplete); err != nil {
+		logger.ErrorContext(ctx, "observation stage_complete transition failed",
+			hclog.KeyStage, exitedStage, hclog.KeyError, err)
+		return
+	}
+	b.emit(BrokerEvent{
+		Type: EventStageCompleted, TaskID: t.ID, TicketID: t.TicketID,
+		State: t.State, Stage: exitedStage, ExitCode: 0, Timestamp: time.Now(),
+	})
+	logger.InfoContext(ctx, "observation stage completed",
+		hclog.KeyStage, exitedStage, "trigger", string(e.Type))
+
+	// Record the stage history row. ExitCode 0 mirrors a clean process
+	// exit so observers don't need a special case for "finished by
+	// substrate signal" — the row's StartedAt was populated in
+	// dispatchStage when we transitioned to StateRunning.
+	b.recordStageExit(ctx, t, exitedStage, exitedGateIndex, 0)
+	b.recordRun(ctx, t)
+
+	// Drive gate auto-approval. Observation stages are required at parse
+	// time to declare zero gates, so driveGates resolves the entire chain
+	// in one pass: every gate auto-approves (cmd resolves to "") and the
+	// task ends up in StateQueued at the next stage, or StatePendingMerge
+	// for terminal observation stages. The synthetic process.Event below
+	// is unused except as a placeholder — driveGates only reads its
+	// ExitCode, and we want a clean (zero) exit semantics here.
+	b.driveGates(ctx, t, process.Event{Name: processName(t.ID, exitedStage), ExitCode: 0}, logger)
+	b.recordRun(ctx, t)
+
+	if t.State == task.StateQueued {
+		b.dispatchStage(ctx, t)
 	}
 
 	b.pruneTask(ctx, t.ID)

@@ -73,7 +73,13 @@ type stageTOML struct {
 	// in protocol.ParseStageKind so pipelines authored before this field
 	// existed keep behaving identically. Unknown values are rejected at
 	// parse time.
-	Kind      string            `toml:"kind"`
+	Kind string `toml:"kind"`
+	// Event names the substrate-level lifecycle event whose arrival
+	// completes a kind=observation stage. Required when kind="observation"
+	// and rejected for kind="agent". The accepted names match
+	// protocol.ObservationEvent (e.g. "pr_opened", "pr_merged",
+	// "run_complete"); any other value fails at parse time.
+	Event     string            `toml:"event"`
 	OnSuccess stringOrStrings   `toml:"on_success"`
 	OnFailure stringOrStrings   `toml:"on_failure"`
 	Routing   []routingTOML     `toml:"routing"`
@@ -158,6 +164,7 @@ type shadowStage struct {
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
 	Kind        string            `toml:"kind"`
+	Event       string            `toml:"event"`
 	OnSuccess   interface{}       `toml:"on_success"`
 	OnFailure   interface{}       `toml:"on_failure"`
 	Routing     []routingTOML     `toml:"routing"`
@@ -255,6 +262,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Command:     ss.Command,
 			Args:        ss.Args,
 			Kind:        ss.Kind,
+			Event:       ss.Event,
 			OnSuccess:   onSuccess,
 			OnFailure:   onFailure,
 			Routing:     ss.Routing,
