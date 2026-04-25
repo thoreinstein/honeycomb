@@ -363,6 +363,48 @@ ORDER BY updated_at DESC`
 	return records, nil
 }
 
+// RunsWithOpenPR returns runs that have reached the pull-request phase
+// and whose PR is still active — i.e. PRState.PRNumber > 0 AND
+// PRState.LastState IN ('open', 'closed'). A merged PR is excluded
+// because the MergeCleanupAgent owns the post-merge lifecycle (via
+// RunsNeedingCleanup), and the daemon's adoption pass would otherwise
+// re-park a merged run in PendingMerge waiting for a transition that
+// already fired.
+//
+// JSON_EXTRACT keys off the canonical pr_state shape persisted by
+// SetPRState / Upsert (see PRState's JSON tags). A row whose pr_state
+// is SQL NULL — every cold-start run that never reached the PR stage —
+// makes JSON_EXTRACT return NULL, which fails both the > 0 numeric
+// comparison and the IN-list string comparison, so those runs are
+// excluded by construction. State is also constrained away from terminal
+// values: a completed/cancelled run with a still-open PR is the
+// MergeCleanupAgent's concern and re-adopting it as if its pipeline
+// were live would wedge the daemon in StatePendingMerge.
+//
+// Ordered by updated_at DESC so the most recently active runs are
+// adopted first; the daemon iterates the result in order and the
+// deterministic ordering keeps test assertions stable.
+func (s *DoltStore) RunsWithOpenPR(ctx context.Context) ([]RunRecord, error) {
+	query := `SELECT ` + runRecordColumns + `
+FROM pipeline_runs
+WHERE state NOT IN ('completed', 'failed', 'cancelled')
+  AND JSON_EXTRACT(pr_state, '$.pr_number') > 0
+  AND JSON_UNQUOTE(JSON_EXTRACT(pr_state, '$.last_state')) IN ('open', 'closed')
+ORDER BY updated_at DESC`
+
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore runs with open pr: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck // see Active() — spurious Close error would mask scan result
+
+	records, err := scanRunRecords(rows)
+	if err != nil {
+		return nil, fmt.Errorf("doltstore runs with open pr: %w", err)
+	}
+	return records, nil
+}
+
 // runRecordColumns is the SELECT list used by every read query so the
 // scan order stays in lockstep with scanRunRecord.
 const runRecordColumns = `run_id, ticket_id, state, stage, gate_index, retry_count,

@@ -111,6 +111,10 @@ func (m *memRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
 	return out, nil
 }
 
+func (m *memRunStore) RunsWithOpenPR(context.Context) ([]RunRecord, error) {
+	return nil, nil
+}
+
 // fixedTranslator returns a Translator with a deterministic clock so
 // event timestamps are comparable across test runs.
 func fixedTranslator(at time.Time) *Translator {

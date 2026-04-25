@@ -201,6 +201,10 @@ func (s *stubRunStore) RunsNeedingCleanup(_ context.Context) ([]broker.RunRecord
 	return nil, nil
 }
 
+func (s *stubRunStore) RunsWithOpenPR(_ context.Context) ([]broker.RunRecord, error) {
+	return nil, nil
+}
+
 // fakeStage builds a StageRecord for detail-view tests. StartedAt uses
 // a deterministic offset so sort-order assertions don't depend on the
 // wall clock.

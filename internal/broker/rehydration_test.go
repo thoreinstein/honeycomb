@@ -103,6 +103,9 @@ func (*fakeRehydrateStore) RunVerdicts(context.Context, string) ([]Verdict, erro
 func (*fakeRehydrateStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
 	return nil
 }
+func (*fakeRehydrateStore) RunsWithOpenPR(context.Context) ([]RunRecord, error) {
+	return nil, nil
+}
 
 func TestRehydrate_PromotesMergedPR(t *testing.T) {
 	store := &fakeRehydrateStore{

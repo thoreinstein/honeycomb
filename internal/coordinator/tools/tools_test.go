@@ -117,6 +117,14 @@ func (m *MockRunStore) RunsNeedingCleanup(ctx context.Context) ([]broker.RunReco
 	return nil, args.Error(1)
 }
 
+func (m *MockRunStore) RunsWithOpenPR(ctx context.Context) ([]broker.RunRecord, error) {
+	args := m.Called(ctx)
+	if v := args.Get(0); v != nil {
+		return v.([]broker.RunRecord), args.Error(1)
+	}
+	return nil, args.Error(1)
+}
+
 // MockNNTPFetcher is a mock implementation of broker.NNTPFetcher.
 type MockNNTPFetcher struct {
 	mock.Mock

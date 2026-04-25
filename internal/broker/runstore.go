@@ -312,6 +312,30 @@ type RunStore interface {
 	// Ordering is implementation-defined; callers that need a stable
 	// iteration order must sort after fetch.
 	RunsNeedingCleanup(ctx context.Context) ([]RunRecord, error)
+
+	// RunsWithOpenPR returns every run that has reached the
+	// pull-request phase and whose PR is not yet merged — i.e. the
+	// PRState carries a non-zero PRNumber AND a LastState of "open" or
+	// "closed". A merged PR is excluded because the MergeCleanupAgent
+	// (not the broker) owns the post-merge lifecycle, and re-adopting a
+	// merged run as if its pipeline were still in flight would wedge it
+	// in PendingMerge waiting for a transition that already fired.
+	//
+	// Used by the daemon's boot-time adoption pass: a fresh `hc up` walks
+	// this set and re-creates the in-memory task cohort for every run
+	// that was active when the previous daemon (or a foreground
+	// invocation) exited, so PR comments / reviews / status checks
+	// continue to drive the run forward instead of being silently
+	// ignored. Implementations should bound the result to non-terminal
+	// pipeline states and to runs that have actually opened a PR — runs
+	// that failed before reaching the PR stage are NOT re-adopted; the
+	// operator must re-trigger them explicitly.
+	//
+	// Ordering is implementation-defined; callers that need a stable
+	// iteration order must sort after fetch. An empty result is not an
+	// error — a daemon starting against a quiescent repo simply has
+	// nothing to adopt.
+	RunsWithOpenPR(ctx context.Context) ([]RunRecord, error)
 }
 
 // NoopRunStore discards all writes and returns empty results.
@@ -342,5 +366,8 @@ func (n *NoopRunStore) SetPRState(context.Context, string, int, string) error {
 	return nil
 }
 func (n *NoopRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
+	return nil, nil
+}
+func (n *NoopRunStore) RunsWithOpenPR(context.Context) ([]RunRecord, error) {
 	return nil, nil
 }

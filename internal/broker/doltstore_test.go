@@ -667,6 +667,107 @@ func TestDoltStore_PRState_RoundTrip(t *testing.T) {
 	})
 }
 
+// TestDoltStore_RunsWithOpenPR pins the JSON-aware filter the daemon's
+// boot-time adoption pass depends on: only runs whose PRState carries a
+// non-zero PRNumber AND a LastState of "open" or "closed" should
+// surface, and the result must exclude terminal pipeline states so a
+// completed/cancelled run with a still-open PR is left to the
+// MergeCleanupAgent rather than re-adopted as if its pipeline were
+// live.
+//
+// Seeds a deliberately-mixed set: zero-PR active runs, populated-but-
+// terminal runs, merged runs (cleanup-agent's territory), and the
+// active-with-open-PR / active-with-closed-PR shapes the adoption pass
+// must surface. Asserting on the returned ID set rather than slice
+// position keeps the test resilient to ORDER BY drift.
+func TestDoltStore_RunsWithOpenPR(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	seed := []broker.RunRecord{
+		// Active run with no PR yet — JSON_EXTRACT on a NULL pr_state
+		// yields NULL and fails both predicates, so this row must be
+		// excluded.
+		{
+			RunID: "run-no-pr", TicketID: "t1",
+			State: task.StateRunning, Stage: protocol.StageImplement,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		// Active with an OPEN PR — the canonical adoption candidate.
+		{
+			RunID: "run-active-open", TicketID: "t2",
+			State: task.StateRunning, Stage: protocol.StageReview,
+			PRState:   broker.PRState{PRNumber: 42, LastState: "open"},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		// Gated with a CLOSED-but-not-merged PR — must surface so a
+		// reviewer comment after the daemon restart still drives the
+		// run forward instead of being silently dropped.
+		{
+			RunID: "run-gated-closed", TicketID: "t3",
+			State: task.StateGated, Stage: protocol.StageReview,
+			PRState:   broker.PRState{PRNumber: 43, LastState: "closed"},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		// Completed run with an OPEN PR — the MergeCleanupAgent owns
+		// post-pipeline lifecycle; re-adopting would wedge the daemon
+		// in PendingMerge waiting for a transition that already fired.
+		{
+			RunID: "run-done-open", TicketID: "t4",
+			State: task.StateCompleted, Stage: protocol.StageCompound,
+			PRState:   broker.PRState{PRNumber: 44, LastState: "open"},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		// Failed run with an OPEN PR — same exclusion rationale.
+		{
+			RunID: "run-failed-open", TicketID: "t5",
+			State: task.StateFailed, Stage: protocol.StageImplement,
+			PRState:   broker.PRState{PRNumber: 45, LastState: "open"},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		// Active with a MERGED PR — the cleanup-agent's territory.
+		// Adoption would re-park the run in a pipeline state that no
+		// longer exists.
+		{
+			RunID: "run-active-merged", TicketID: "t6",
+			State: task.StateRunning, Stage: protocol.StageReview,
+			PRState:   broker.PRState{PRNumber: 46, LastState: "merged"},
+			CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	for _, r := range seed {
+		require.NoError(t, store.Upsert(ctx, r))
+	}
+
+	got, err := store.RunsWithOpenPR(ctx)
+	require.NoError(t, err)
+
+	ids := make(map[string]bool, len(got))
+	for _, r := range got {
+		ids[r.RunID] = true
+	}
+
+	assert.True(t, ids["run-active-open"],
+		"active run with PRNumber>0 and LastState=open must be adopted")
+	assert.True(t, ids["run-gated-closed"],
+		"gated run with PRNumber>0 and LastState=closed must be adopted — closed-not-merged means a reviewer can still reopen the PR")
+
+	assert.False(t, ids["run-no-pr"],
+		"a run that never reached the PR stage has no PR state to adopt")
+	assert.False(t, ids["run-done-open"],
+		"completed runs are the MergeCleanupAgent's territory; adoption would wedge them")
+	assert.False(t, ids["run-failed-open"],
+		"failed runs are terminal; the operator must re-trigger them explicitly")
+	assert.False(t, ids["run-active-merged"],
+		"merged PRs flow through RunsNeedingCleanup, not the adoption pass")
+
+	require.Len(t, got, 2, "exactly the two active+open/closed-PR rows should be returned")
+}
+
 // TestDoltStore_UpsertPreservesPRStateOnZeroIncoming pins the Copilot
 // nit on pr_state clobbering: the broker's stage/gate write paths all
 // go through Upsert with a zero-valued RunRecord.PRState, which
