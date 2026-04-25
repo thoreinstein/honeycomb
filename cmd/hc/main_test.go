@@ -11,7 +11,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/broker/process"
+	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
 // fakeSeeder is a controlPollerSeeder stub for the boot-orchestration
@@ -324,7 +328,7 @@ func TestBootControlPoller_SeedFailureRefusesReady(t *testing.T) {
 	seedErr := errors.New("dial: connection refused")
 	seeder := &fakeSeeder{err: seedErr}
 
-	err := bootControlPoller(t.Context(), cfg, seeder, 50*time.Millisecond)
+	err := bootControlPoller(t.Context(), cfg, seeder, nil, 50*time.Millisecond)
 
 	require.Error(t, err, "seed failure must propagate as a boot error")
 	assert.ErrorIs(t, err, seedErr,
@@ -349,7 +353,7 @@ func TestBootControlPoller_SeedSuccessMarksReady(t *testing.T) {
 	cfg := testConfig(t)
 	seeder := &fakeSeeder{} // err == nil
 
-	require.NoError(t, bootControlPoller(t.Context(), cfg, seeder, 50*time.Millisecond))
+	require.NoError(t, bootControlPoller(t.Context(), cfg, seeder, nil, 50*time.Millisecond))
 
 	assert.Equal(t, 1, seeder.calls)
 	_, statErr := os.Stat(readyPath(cfg))
@@ -366,7 +370,7 @@ func TestBootControlPoller_SeedTimeoutRefusesReady(t *testing.T) {
 	cfg := testConfig(t)
 	seeder := &timeoutSeeder{}
 
-	err := bootControlPoller(t.Context(), cfg, seeder, 25*time.Millisecond)
+	err := bootControlPoller(t.Context(), cfg, seeder, nil, 25*time.Millisecond)
 
 	require.Error(t, err, "seed timeout must surface as a boot error")
 	assert.ErrorIs(t, err, context.DeadlineExceeded,
@@ -385,6 +389,194 @@ type timeoutSeeder struct{}
 func (timeoutSeeder) SeedHighWater(ctx context.Context) error {
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+// TestBootControlPoller_AdoptionFailureRefusesReady pins the
+// systemic-integrity contract from Phase 3 of the daemon-adoption
+// design: an adoption failure (RunStore read error, AdoptRun rejection
+// for a missing pipeline stage) must propagate as a boot error AND
+// prevent the daemon from advertising readiness — same shape as a
+// failed seed, same rationale (a partially-hydrated cohort silently
+// drops PR signals for runs the persistent store still considers
+// active).
+func TestBootControlPoller_AdoptionFailureRefusesReady(t *testing.T) {
+	cfg := testConfig(t)
+	seeder := &fakeSeeder{} // seed succeeds
+	adoptErr := errors.New("dolt query failed")
+	adopt := func(_ context.Context) error { return adoptErr }
+
+	err := bootControlPoller(t.Context(), cfg, seeder, adopt, 50*time.Millisecond)
+
+	require.Error(t, err, "adoption failure must propagate as a boot error")
+	assert.ErrorIs(t, err, adoptErr,
+		"the underlying adoption error must be wrapped, not swallowed")
+	assert.Contains(t, err.Error(), "adopt active runs",
+		"error must name the failing stage so operators can diagnose")
+	assert.Equal(t, 1, seeder.calls,
+		"seed must run before adoption — if seed didn't fire, the order contract is broken")
+
+	_, statErr := os.Stat(readyPath(cfg))
+	assert.True(t, os.IsNotExist(statErr),
+		"daemon-ready file must NOT be written when adoption failed (got stat err %v)", statErr)
+}
+
+// TestBootControlPoller_AdoptionRunsBetweenSeedAndReady pins the
+// strict ordering contract: seed first, adopt second, ready third. The
+// adopt callback observes the ready file's absence at the moment it
+// runs — proving the marker has not yet been written. A reorder that
+// marks the daemon ready before adoption completes would let a client
+// race in and post a RUN_REQUEST against an unhydrated cohort.
+func TestBootControlPoller_AdoptionRunsBetweenSeedAndReady(t *testing.T) {
+	cfg := testConfig(t)
+	seeder := &fakeSeeder{}
+
+	var (
+		adoptCalls   int
+		seedAtAdopt  int
+		readyAtAdopt bool
+	)
+	adopt := func(_ context.Context) error {
+		adoptCalls++
+		seedAtAdopt = seeder.calls
+		_, statErr := os.Stat(readyPath(cfg))
+		readyAtAdopt = statErr == nil
+		return nil
+	}
+
+	require.NoError(t, bootControlPoller(t.Context(), cfg, seeder, adopt, 50*time.Millisecond))
+
+	assert.Equal(t, 1, adoptCalls, "adoption must fire exactly once")
+	assert.Equal(t, 1, seedAtAdopt,
+		"adoption must observe the seed has already happened")
+	assert.False(t, readyAtAdopt,
+		"adoption must observe ready=false; reordering would let clients post into an unhydrated cohort")
+
+	_, statErr := os.Stat(readyPath(cfg))
+	require.NoError(t, statErr, "ready file must exist after a successful boot")
+}
+
+// TestAdoptActiveRuns_NoStoreShortCircuits documents the cold-start
+// shape: a daemon booting against a deployment without a real RunStore
+// (Dolt unreachable, NoopRunStore in effect) has nothing persisted to
+// adopt and must return nil instead of falling over on a nil call.
+func TestAdoptActiveRuns_NoStoreShortCircuits(t *testing.T) {
+	t.Run("nil setup", func(t *testing.T) {
+		require.NoError(t, adoptActiveRuns(t.Context(), nil),
+			"nil setup must short-circuit (defensive — cmdUp does not pass nil)")
+	})
+
+	t.Run("nil store", func(t *testing.T) {
+		require.NoError(t, adoptActiveRuns(t.Context(), &PipelineSetup{Store: nil}))
+	})
+
+	t.Run("noop store", func(t *testing.T) {
+		require.NoError(t, adoptActiveRuns(t.Context(), &PipelineSetup{
+			Store: &broker.NoopRunStore{},
+		}))
+	})
+}
+
+// TestAdoptActiveRuns_PropagatesStoreError pins that a RunStore read
+// failure surfaces as a boot error rather than being swallowed — so
+// bootControlPoller can refuse readiness and the operator sees the
+// failure instead of running with an unhydrated cohort.
+func TestAdoptActiveRuns_PropagatesStoreError(t *testing.T) {
+	storeErr := errors.New("dolt offline")
+	store := &fakeAdoptStore{err: storeErr}
+
+	procMgr := process.NewManager()
+	b := broker.NewBroker(procMgr, []protocol.Stage{
+		protocol.StageRefine, protocol.StageImplement, protocol.StageReview,
+	})
+
+	err := adoptActiveRuns(t.Context(), &PipelineSetup{Store: store, Broker: b})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, storeErr)
+	assert.Contains(t, err.Error(), "query runs with open pr")
+}
+
+// TestAdoptActiveRuns_AdoptsEachRecord verifies the happy path: every
+// record returned by RunsWithOpenPR ends up registered in the broker's
+// task map. The fake store hands back two open-PR runs and we observe
+// the broker's Tasks() reflecting both.
+func TestAdoptActiveRuns_AdoptsEachRecord(t *testing.T) {
+	store := &fakeAdoptStore{
+		records: []broker.RunRecord{
+			{
+				RunID: "run-adopt-1", TicketID: "t1",
+				State: task.StateGated, Stage: protocol.StageReview,
+				PRState: broker.PRState{PRNumber: 11, LastState: "open"},
+			},
+			{
+				RunID: "run-adopt-2", TicketID: "t2",
+				State: task.StateRunning, Stage: protocol.StageImplement,
+				PRState: broker.PRState{PRNumber: 12, LastState: "open"},
+			},
+		},
+	}
+
+	procMgr := process.NewManager()
+	b := broker.NewBroker(procMgr, []protocol.Stage{
+		protocol.StageRefine, protocol.StageImplement, protocol.StageReview,
+	})
+
+	require.NoError(t, adoptActiveRuns(t.Context(), &PipelineSetup{Store: store, Broker: b}))
+
+	statuses := b.Tasks()
+	require.Len(t, statuses, 2)
+	ids := make(map[string]bool, len(statuses))
+	for _, s := range statuses {
+		ids[s.ID] = true
+	}
+	assert.True(t, ids["run-adopt-1"])
+	assert.True(t, ids["run-adopt-2"])
+}
+
+// TestAdoptActiveRuns_AdoptionFailurePropagates pins the
+// systemic-integrity gate: an AdoptRun rejection (e.g., persisted
+// stage no longer in pipeline) must propagate so bootControlPoller
+// can refuse readiness rather than booting a daemon whose cohort is
+// missing runs the persistent store still considers active.
+func TestAdoptActiveRuns_AdoptionFailurePropagates(t *testing.T) {
+	store := &fakeAdoptStore{
+		records: []broker.RunRecord{
+			{
+				RunID: "run-bad-stage", TicketID: "t1",
+				State: task.StateRunning,
+				// "ghost" is not in the broker's pipeline, so AdoptRun
+				// rejects it with a "not in pipeline" error.
+				Stage:   protocol.Stage("ghost"),
+				PRState: broker.PRState{PRNumber: 1, LastState: "open"},
+			},
+		},
+	}
+
+	procMgr := process.NewManager()
+	b := broker.NewBroker(procMgr, []protocol.Stage{
+		protocol.StageRefine, protocol.StageImplement, protocol.StageReview,
+	})
+
+	err := adoptActiveRuns(t.Context(), &PipelineSetup{Store: store, Broker: b})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "adopt run run-bad-stage",
+		"the offending RunID must be named in the error so operators can locate it")
+	assert.Contains(t, err.Error(), "not in pipeline")
+}
+
+// fakeAdoptStore is a narrow RunStore for the adoptActiveRuns boot
+// helper tests. Embeds NoopRunStore so we only need to redefine the
+// one method adoption actually calls.
+type fakeAdoptStore struct {
+	broker.NoopRunStore
+	records []broker.RunRecord
+	err     error
+}
+
+func (f *fakeAdoptStore) RunsWithOpenPR(_ context.Context) ([]broker.RunRecord, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.records, nil
 }
 
 // TestWaitForSubstrateExit_DetectsLockReleaseMidWait models the

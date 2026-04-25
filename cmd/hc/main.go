@@ -93,21 +93,41 @@ type controlPollerSeeder interface {
 	SeedHighWater(ctx context.Context) error
 }
 
-// bootControlPoller seeds the poller and then marks the daemon ready,
-// in that order, atomically with respect to the lock-and-ready
-// contract: either both succeed or neither does. A failed seed is
-// FATAL — see the documentation in cmdUp for why "mark ready then
-// recover" is unsafe (the boot-window race causes silent article
-// loss).
+// bootControlPoller seeds the poller, adopts in-flight runs from the
+// persistent store, then marks the daemon ready, in that order,
+// atomically with respect to the lock-and-ready contract: any failure
+// in the seed or adoption phase is FATAL and refuses readiness, so a
+// client cannot post into a control group whose poller has no baseline
+// — or against a daemon whose in-memory cohort is missing the runs the
+// previous daemon (or a foreground invocation) left behind.
+//
+// adopt is the callback that walks the persisted RunStore and rebuilds
+// the broker's in-memory task map for runs whose PR is still active
+// (see adoptActiveRuns). It runs AFTER the seed (so adoption failures
+// don't cause stale-article replay through a half-seeded poller) but
+// BEFORE markDaemonReady (so a client racing on isDaemonReady cannot
+// observe ready=true while the cohort is still being rebuilt). adopt
+// may be nil — useful for tests that exercise only the seed-and-ready
+// contract — and a nil callback is treated as a successful no-op.
+//
+// A failed seed or adoption is FATAL — see the documentation in cmdUp
+// for why "mark ready then recover" is unsafe (the boot-window race
+// causes silent article loss; an unsynchronised cohort drops PR
+// signals for runs the persistent store still considers active).
 //
 // Extracted for testability. The caller (cmdUp) is responsible for
 // substrate teardown when this returns an error; this helper does not
 // touch the substrate.
-func bootControlPoller(ctx context.Context, cfg *config.Config, seeder controlPollerSeeder, seedTimeout time.Duration) error {
+func bootControlPoller(ctx context.Context, cfg *config.Config, seeder controlPollerSeeder, adopt func(context.Context) error, seedTimeout time.Duration) error {
 	seedCtx, cancelSeed := context.WithTimeout(ctx, seedTimeout)
 	defer cancelSeed()
 	if err := seeder.SeedHighWater(seedCtx); err != nil {
 		return fmt.Errorf("control poller seed: %w", err)
+	}
+	if adopt != nil {
+		if err := adopt(ctx); err != nil {
+			return fmt.Errorf("adopt active runs: %w", err)
+		}
 	}
 	if err := markDaemonReady(cfg); err != nil {
 		return fmt.Errorf("mark ready: %w", err)
@@ -273,9 +293,10 @@ func cmdUp(ctx context.Context) error {
 		return fmt.Errorf("control poller setup: %w", err)
 	}
 
-	// Seed the control poller's high-water mark and mark the daemon
-	// ready, in that order — atomic with respect to the lock-and-ready
-	// contract clients rely on.
+	// Seed the control poller's high-water mark, adopt in-flight runs
+	// from the persistent store, then mark the daemon ready — in that
+	// order — atomic with respect to the lock-and-ready contract clients
+	// rely on.
 	//
 	// A failed seed is FATAL: without a known baseline the poller's
 	// first tick would clamp to first-1 and replay every pre-existing
@@ -286,7 +307,18 @@ func cmdUp(ctx context.Context) error {
 	// Tearing the substrate down here forces the operator to see the
 	// failure rather than producing a daemon that quietly mis-processes
 	// work.
-	if err := bootControlPoller(ctx, cfg, ctrlPoller, 30*time.Second); err != nil {
+	//
+	// Adoption failures are FATAL for the same systemic-integrity
+	// reason: a daemon that boots without rebuilding its in-memory task
+	// cohort will silently drop PR comments / gate verdicts / cleanup
+	// signals for runs the persistent store still considers active.
+	// The adoption pass runs strictly between seed and ready so a client
+	// cannot post a fresh RUN_REQUEST against a daemon whose cohort is
+	// still mid-rebuild.
+	adopt := func(adoptCtx context.Context) error {
+		return adoptActiveRuns(adoptCtx, setup)
+	}
+	if err := bootControlPoller(ctx, cfg, ctrlPoller, adopt, 30*time.Second); err != nil {
 		setup.Cleanup()
 		downErr := mgr.Down(ctx)
 		if downErr != nil {
@@ -367,6 +399,66 @@ func cmdUp(ctx context.Context) error {
 	}
 
 	fmt.Println("substrate down")
+	return nil
+}
+
+// adoptActiveRuns rebuilds the broker's in-memory task cohort from
+// the persistent store at daemon startup. Walks every RunRecord whose
+// PR is still active (non-zero PRNumber, LastState in {open, closed})
+// and calls Broker.AdoptRun for each — restoring the task state
+// machine, stage/gate result-message slot ids, worktree association,
+// and (when wired) the ticket body.
+//
+// Returns nil immediately when no real RunStore is configured: a
+// NoopRunStore deployment has nothing persisted to adopt, and a nil
+// store is the cold-start shape SetupPipeline produces when Dolt is
+// unreachable. Failure modes — RunStore read errors, AdoptRun
+// rejections from a stage that no longer exists in the pipeline —
+// are returned to the caller; bootControlPoller treats that as fatal
+// because a daemon running with a partial cohort silently drops PR
+// signals for the runs it didn't manage to adopt.
+//
+// The adoption pass is bounded: the parent ctx already carries the
+// boot timeout from cmdUp, and AdoptRun is in-memory only (no
+// network, no subprocess) so the pass completes in a single SQL round
+// trip plus a per-run map insert.
+func adoptActiveRuns(ctx context.Context, setup *PipelineSetup) error {
+	logger := hclog.FromContext(ctx)
+	if setup == nil {
+		// Defensive — cmdUp always passes a non-nil setup, but an
+		// untyped nil here would NPE on the field reads below.
+		return nil
+	}
+	store := setup.Store
+	if store == nil {
+		logger.InfoContext(ctx, "daemon adoption skipped: no run store")
+		return nil
+	}
+	if _, noop := store.(*broker.NoopRunStore); noop {
+		logger.InfoContext(ctx, "daemon adoption skipped: noop run store")
+		return nil
+	}
+
+	records, err := store.RunsWithOpenPR(ctx)
+	if err != nil {
+		return fmt.Errorf("query runs with open pr: %w", err)
+	}
+	if len(records) == 0 {
+		logger.InfoContext(ctx, "daemon adoption: no active open-PR runs to adopt")
+		return nil
+	}
+
+	for _, r := range records {
+		if err := setup.Broker.AdoptRun(ctx, r); err != nil {
+			// A failed adoption is fatal: most failure modes (stage
+			// no longer in pipeline) signal a config drift the
+			// operator must reconcile before the daemon can run
+			// safely. Surface the run id so the cause is grep-able.
+			return fmt.Errorf("adopt run %s: %w", r.RunID, err)
+		}
+	}
+	logger.InfoContext(ctx, "daemon adoption complete",
+		"adopted", len(records))
 	return nil
 }
 
