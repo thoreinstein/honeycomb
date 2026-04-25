@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -866,4 +867,38 @@ func TestTruncateFallbackError(t *testing.T) {
 		"long errors must be capped at triagerFallbackErrorMax + len(ellipsis)")
 	assert.True(t, strings.HasSuffix(got, "..."),
 		"truncated errors must end in an ellipsis so the cap is visible")
+}
+
+// TestTruncateFallbackError_Multibyte pins the rune-boundary contract.
+// Upstream LLM/proxy errors can include non-ASCII characters (UTF-8
+// punctuation in genkit error wrappers, transliterated Ollama banners,
+// localized error messages, etc.). A byte-based truncation would
+// happily slice a 3-byte rune mid-byte and emit invalid UTF-8 into
+// the broker event stream, so the truncation must operate on runes
+// and the documented "200 characters" cap must be honoured even when
+// byte length wildly exceeds it.
+func TestTruncateFallbackError_Multibyte(t *testing.T) {
+	// "★" is 3 bytes in UTF-8. Repeating it past the cap exercises
+	// the multibyte path: byte length is well over the cap, but each
+	// rune is a single character so the rune cap should govern.
+	multibyte := strings.Repeat("★", triagerFallbackErrorMax+50)
+	got := truncateFallbackError(multibyte)
+
+	assert.True(t, utf8.ValidString(got),
+		"truncated multibyte string must remain valid UTF-8 — slicing must not cut a rune")
+	assert.True(t, strings.HasSuffix(got, "..."),
+		"multibyte truncation must still terminate in the ellipsis")
+
+	// Strip the ellipsis and count runes in the body — the contract
+	// is "triagerFallbackErrorMax characters" not "triagerFallbackErrorMax bytes".
+	body := strings.TrimSuffix(got, "...")
+	assert.Equal(t, triagerFallbackErrorMax, utf8.RuneCountInString(body),
+		"truncation cap must be enforced in runes (characters), not bytes")
+
+	// A multibyte string whose rune count fits under the cap must
+	// pass through unchanged even though its byte length exceeds it —
+	// this is the case the byte-based fast path used to mishandle.
+	fits := strings.Repeat("★", triagerFallbackErrorMax-10)
+	assert.Equal(t, fits, truncateFallbackError(fits),
+		"multibyte input within the rune cap must pass through verbatim, even when byte length exceeds the cap")
 }

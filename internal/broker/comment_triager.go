@@ -10,6 +10,7 @@ import (
 	"strings"
 	"text/template"
 	"time"
+	"unicode/utf8"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -315,15 +316,30 @@ func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVe
 }
 
 // truncateFallbackError caps the underlying error string at
-// triagerFallbackErrorMax characters and appends an ellipsis when
-// truncation actually happens. Returns the input verbatim when it
-// is already within the cap so the common short-error path doesn't
-// pay an allocation.
+// triagerFallbackErrorMax characters (runes, not bytes) and appends
+// an ellipsis when truncation actually happens. Operates on runes so
+// multibyte upstream errors — UTF-8 messages from Ollama, non-ASCII
+// proxy banners, etc. — are never sliced mid-rune; doing that would
+// emit invalid UTF-8 into the broker event stream and break the
+// documented character-count contract. Returns the input verbatim
+// when it is already within the cap so the common short-error path
+// doesn't pay an allocation.
 func truncateFallbackError(s string) string {
+	// Fast path: byte length within cap implies rune count within
+	// cap (rune count is always <= byte count for valid UTF-8), so
+	// short errors return without scanning or allocating.
 	if len(s) <= triagerFallbackErrorMax {
 		return s
 	}
-	return s[:triagerFallbackErrorMax] + "..."
+	// Long-byte path: a multibyte string can still fit under the
+	// rune cap even when its byte length exceeds it; count first and
+	// only allocate the rune slice when truncation is actually
+	// required.
+	if utf8.RuneCountInString(s) <= triagerFallbackErrorMax {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:triagerFallbackErrorMax]) + "..."
 }
 
 // fallback returns the configured Fallback or a default DeferTriager
