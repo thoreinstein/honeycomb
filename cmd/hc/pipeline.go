@@ -291,7 +291,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	// APPLY verdicts from the GenkitTriager now flow through to
 	// claudeCodeFixRunner end-to-end — the previous
 	// DisableApplyTriager clamp has been lifted.
-	triager := buildCommentTriager(ctx, cfg, genkitInstance, genkitModel, genkitTimeout)
+	triager := buildCommentTriager(ctx, cfg, genkitInstance, genkitModel, genkitTimeout, b.Emit)
 	var prCommentsCancel context.CancelFunc
 	var prCommentsDone chan struct{}
 	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager, b.Emit); agent != nil {
@@ -576,7 +576,13 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 // The timeout arg is consumed as-is; callers are responsible for
 // choosing a sensible default (SetupPipelineWithDeps mirrors the
 // coordinator's 30s when the config doesn't override it).
-func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genkit, model string, timeout time.Duration) broker.Triager {
+//
+// emit is the broker's BrokerEvent emit hook (b.Emit). It is wired
+// onto the GenkitTriager so an LLM fallback delegation surfaces as
+// an EventTriagerFallback alongside stage and gate events. A nil
+// emit is tolerated (tests that exercise the selection logic
+// without a broker pass nil) — the triager falls back silently.
+func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genkit, model string, timeout time.Duration, emit func(broker.BrokerEvent)) broker.Triager {
 	logger := hclog.FromContext(ctx)
 	if g == nil || strings.TrimSpace(model) == "" {
 		logger.InfoContext(ctx, "pr comments: using DeferTriager (no coordinator model configured)")
@@ -594,6 +600,7 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 		Timeout:    timeout,
 		PromptPath: promptPath,
 		Fallback:   &broker.DeferTriager{},
+		Emit:       emit,
 	}
 }
 

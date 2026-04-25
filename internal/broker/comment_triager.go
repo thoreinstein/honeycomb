@@ -30,6 +30,13 @@ const embeddedTriagePromptPath = "prompts/pr-comment.md"
 // triage calls do not outlive routing decisions on the same model.
 const defaultTriageTimeout = 30 * time.Second
 
+// triagerFallbackErrorMax bounds the FallbackError string the
+// GenkitTriager attaches to EventTriagerFallback. Underlying errors
+// can wrap a multi-kilobyte HTTP body (genkit Generate occasionally
+// surfaces the raw upstream response on 5xx); truncating keeps the
+// Events Log readable without dropping the leading diagnostic.
+const triagerFallbackErrorMax = 200
+
 // DeferTriager is a conservative fallback Triager that classifies
 // every incoming comment as DEFER — it opens a follow-up ticket
 // acknowledging the feedback but never attempts an automated code
@@ -220,6 +227,15 @@ type GenkitTriager struct {
 	// to any Triager (e.g. a fake in tests) to observe the fallback
 	// path.
 	Fallback Triager
+	// Emit, when non-nil, is called with an EventTriagerFallback
+	// BrokerEvent every time Triage delegates to the configured
+	// Fallback. Nil is treated as "do not emit" so unit tests and
+	// any partial wiring still produce a safe verdict — the
+	// fallback delegation itself does not depend on Emit being set.
+	// Wired to broker.Broker.Emit at pipeline construction time so
+	// observers see fallback events on the same channel as stage
+	// and gate events.
+	Emit func(BrokerEvent)
 }
 
 // TriagePromptData is the struct handed to text/template when
@@ -261,7 +277,9 @@ type TriagePromptArticle struct {
 // dispatch path is not aborted — the agent still marks the comment
 // as processed and posts the conservative DEFER reply, which matches
 // the pre-LLM behaviour operators are already deployed against. The
-// error is logged at WARN so the failure is visible in telemetry.
+// error is logged at WARN so the failure is visible in telemetry,
+// and an EventTriagerFallback is emitted (when Emit is wired) so
+// the Events Log/TUI can surface the failure alongside stage events.
 func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
 	verdict, err := t.triage(ctx, req)
 	if err == nil {
@@ -273,15 +291,39 @@ func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVe
 	// future) otherwise read a misleading "falling back to
 	// DeferTriager" message that doesn't match the actual delegate.
 	fb := t.fallback()
+	fallbackType := fmt.Sprintf("%T", fb)
 	hclog.FromContext(ctx).WarnContext(ctx,
 		"pr comments: genkit triage failed, falling back to configured triager",
 		hclog.KeyError, err,
 		hclog.KeyRunID, req.RunID,
 		hclog.KeyTicketID, req.TicketID,
 		"pr_number", req.PRNumber,
-		"fallback_triager", fmt.Sprintf("%T", fb),
+		"fallback_triager", fallbackType,
 	)
+	if t.Emit != nil {
+		t.Emit(BrokerEvent{
+			Type:           EventTriagerFallback,
+			TicketID:       req.TicketID,
+			PRNumber:       req.PRNumber,
+			FallbackReason: "llm error",
+			FallbackError:  truncateFallbackError(err.Error()),
+			FallbackType:   fallbackType,
+			Timestamp:      time.Now(),
+		})
+	}
 	return fb.Triage(ctx, req)
+}
+
+// truncateFallbackError caps the underlying error string at
+// triagerFallbackErrorMax characters and appends an ellipsis when
+// truncation actually happens. Returns the input verbatim when it
+// is already within the cap so the common short-error path doesn't
+// pay an allocation.
+func truncateFallbackError(s string) string {
+	if len(s) <= triagerFallbackErrorMax {
+		return s
+	}
+	return s[:triagerFallbackErrorMax] + "..."
 }
 
 // fallback returns the configured Fallback or a default DeferTriager

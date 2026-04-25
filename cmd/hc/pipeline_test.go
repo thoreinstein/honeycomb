@@ -626,7 +626,7 @@ func TestPRCommentsAgentGuards_SatisfiedByConcreteTypes(t *testing.T) {
 // configured a coordinator model.
 func TestBuildCommentTriager_UsesGenkitWhenModelConfigured(t *testing.T) {
 	g := genkit.Init(context.Background())
-	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o-mini", 10*time.Second)
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o-mini", 10*time.Second, nil)
 	gt, ok := got.(*broker.GenkitTriager)
 	require.True(t, ok, "wiring must return an unwrapped *broker.GenkitTriager so APPLY verdicts reach claudeCodeFixRunner; got %T", got)
 	assert.Same(t, g, gt.Genkit,
@@ -653,7 +653,7 @@ func TestBuildCommentTriager_UsesGenkitWhenModelConfigured(t *testing.T) {
 // only about its absence from the default production path.
 func TestBuildCommentTriager_NoApplyClampInWiring(t *testing.T) {
 	g := genkit.Init(context.Background())
-	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o-mini", time.Second)
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o-mini", time.Second, nil)
 	_, wrapped := got.(*broker.DisableApplyTriager)
 	require.False(t, wrapped,
 		"production wiring must not wrap the GenkitTriager in a DisableApplyTriager; APPLY verdicts must flow through to claudeCodeFixRunner")
@@ -667,7 +667,7 @@ func TestBuildCommentTriager_NoApplyClampInWiring(t *testing.T) {
 // Genkit — the triager would fall back on every event, wasting
 // every poller tick on a pointless LLM attempt.
 func TestBuildCommentTriager_UsesDeferWhenNoModel(t *testing.T) {
-	got := buildCommentTriager(context.Background(), &config.Config{}, nil, "", 0)
+	got := buildCommentTriager(context.Background(), &config.Config{}, nil, "", 0, nil)
 	_, ok := got.(*broker.DeferTriager)
 	assert.True(t, ok, "DeferTriager must be selected when no coordinator model is configured; got %T", got)
 }
@@ -679,7 +679,7 @@ func TestBuildCommentTriager_UsesDeferWhenNoModel(t *testing.T) {
 // WARN log spam.
 func TestBuildCommentTriager_UsesDeferWhenModelEmpty(t *testing.T) {
 	g := genkit.Init(context.Background())
-	got := buildCommentTriager(context.Background(), &config.Config{}, g, "   ", time.Second)
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "   ", time.Second, nil)
 	_, ok := got.(*broker.DeferTriager)
 	assert.True(t, ok, "whitespace-only model name must be treated as unconfigured")
 }
@@ -695,7 +695,7 @@ func TestBuildCommentTriager_UsesRepoRootForPromptOverride(t *testing.T) {
 	g := genkit.Init(context.Background())
 	repoRoot := t.TempDir()
 	cfg := &config.Config{RepoRoot: repoRoot}
-	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", 5*time.Second)
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", 5*time.Second, nil)
 	gt, ok := got.(*broker.GenkitTriager)
 	require.True(t, ok, "wiring must return an unwrapped *broker.GenkitTriager; got %T", got)
 	wantPath := filepath.Join(repoRoot, ".honeycomb", "prompts", "pr-comment.md")
@@ -712,7 +712,7 @@ func TestBuildCommentTriager_UsesRepoRootForPromptOverride(t *testing.T) {
 // `/tmp/.honeycomb/prompts/pr-comment.md` every triage call.
 func TestBuildCommentTriager_EmptyRepoRootLeavesPromptPathEmpty(t *testing.T) {
 	g := genkit.Init(context.Background())
-	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o", time.Second)
+	got := buildCommentTriager(context.Background(), &config.Config{}, g, "openai/gpt-4o", time.Second, nil)
 	gt, ok := got.(*broker.GenkitTriager)
 	require.True(t, ok, "wiring must return an unwrapped *broker.GenkitTriager; got %T", got)
 	assert.Empty(t, gt.PromptPath,

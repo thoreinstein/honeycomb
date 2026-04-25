@@ -790,3 +790,80 @@ func TestGenkitTriager_DefaultFallbackIsDeferTriager(t *testing.T) {
 	assert.Contains(t, got.DeferTitle, "PR #55",
 		"default DeferTriager must still format the follow-up title for the anchor")
 }
+
+// TestGenkitTriager_EmitsEventOnFallback pins the new observability
+// contract: when the LLM path fails and the wrapper delegates to the
+// configured fallback, the triager fires exactly one
+// EventTriagerFallback BrokerEvent carrying the truncated underlying
+// error and the concrete fallback type. Without this, an operator
+// running with a broken OLLAMA_MODEL would only see the WARN log;
+// the Events Log/TUI panel would stay silent and the failure mode
+// would be invisible at a glance.
+func TestGenkitTriager_EmitsEventOnFallback(t *testing.T) {
+	var captured []BrokerEvent
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return nil, errors.New("upstream 503")
+	})
+	tr.Emit = func(e BrokerEvent) {
+		captured = append(captured, e)
+	}
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		RunID:    "run-emit",
+		TicketID: "t-emit",
+		PRNumber: 17,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, got.Action)
+
+	require.Equal(t, 1, len(captured),
+		"a single EventTriagerFallback must fire per fallback delegation")
+	e := captured[0]
+	assert.Equal(t, EventTriagerFallback, e.Type)
+	assert.Equal(t, "t-emit", e.TicketID,
+		"event must carry the ticket so observers can correlate the failure with the run")
+	assert.Equal(t, 17, e.PRNumber,
+		"event must carry the PR number so the Events Log can name the affected PR")
+	assert.Equal(t, "llm error", e.FallbackReason)
+	assert.Contains(t, e.FallbackError, "upstream 503",
+		"truncated error must include the upstream diagnostic")
+	assert.Contains(t, e.FallbackType, "recordingFallback",
+		"event must name the concrete fallback delegate the wrapper chose")
+	assert.False(t, e.Timestamp.IsZero(),
+		"event must carry a non-zero timestamp so the Events Log can sort it correctly")
+}
+
+// TestGenkitTriager_EmitNilDoesNotPanic guards the partial-wiring
+// path: tests and any future builder that omits Emit must still
+// complete the fallback delegation cleanly. A nil-pointer panic here
+// would take down the broker's event loop and surface as an
+// agent-wide hang.
+func TestGenkitTriager_EmitNilDoesNotPanic(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return nil, errors.New("upstream 503")
+	})
+	tr.Emit = nil
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 1})
+	require.NoError(t, err, "nil Emit must not bubble or panic")
+	assert.Equal(t, TriageDefer, got.Action)
+	assert.Equal(t, 1, fallback.Calls(),
+		"fallback must still fire when Emit is nil")
+}
+
+// TestTruncateFallbackError pins the truncation cap: short errors
+// pass through verbatim, and long errors get capped with an ellipsis
+// so the Events Log / status bar render predictably regardless of
+// what the upstream wraps into the error string.
+func TestTruncateFallbackError(t *testing.T) {
+	short := "upstream 503: rate limited"
+	assert.Equal(t, short, truncateFallbackError(short),
+		"short errors must pass through unchanged")
+
+	long := strings.Repeat("x", triagerFallbackErrorMax+50)
+	got := truncateFallbackError(long)
+	assert.Len(t, got, triagerFallbackErrorMax+3,
+		"long errors must be capped at triagerFallbackErrorMax + len(ellipsis)")
+	assert.True(t, strings.HasSuffix(got, "..."),
+		"truncated errors must end in an ellipsis so the cap is visible")
+}
