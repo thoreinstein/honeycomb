@@ -554,6 +554,35 @@ func TestDetectRepo_GHError(t *testing.T) {
 	assert.Contains(t, err.Error(), "no remote configured")
 }
 
+func TestGetSelf_ParsesLogin(t *testing.T) {
+	runner, calls := captureRunner("honeycomb-bot\n")
+	got, err := GetSelf(t.Context(), WithRunner(runner))
+	require.NoError(t, err)
+	assert.Equal(t, "honeycomb-bot", got, "trailing newline should be trimmed")
+	require.Len(t, *calls, 1)
+	assert.Equal(t, []string{
+		"gh", "api", "user", "--jq", ".login",
+	}, (*calls)[0])
+}
+
+func TestGetSelf_EmptyResultRejected(t *testing.T) {
+	// An empty login means gh succeeded but returned no payload —
+	// usually a misconfigured token. Treat it as an error so the
+	// caller falls back gracefully instead of wiring a blank
+	// login string into the self-author gate (which would match
+	// every comment whose author is empty).
+	runner := stubRunner("")
+	_, err := GetSelf(t.Context(), WithRunner(runner))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty")
+}
+
+func TestGetSelf_GHError(t *testing.T) {
+	_, err := GetSelf(t.Context(), WithRunner(errorRunner("authentication required")))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "authentication required")
+}
+
 func TestPRFields_IncludesNewKeys(t *testing.T) {
 	// Regression guard: the broker requires the merge commit OID and
 	// status-check rollup on every PR fetch — if a refactor drops these

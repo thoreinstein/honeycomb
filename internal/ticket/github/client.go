@@ -71,6 +71,40 @@ func DetectRepo(ctx context.Context, opts ...Option) (string, error) {
 	return repo, nil
 }
 
+// GetSelf returns the GitHub login of the user authenticated against
+// the local `gh` CLI. Used by the PR comments agent to recognise
+// events authored by its own token and skip them — otherwise an
+// agent-posted reply would re-fire the comment loop, billing triage
+// budget against itself and risking runaway echo threads.
+//
+// Failure modes the caller is expected to handle:
+//
+//   - gh is not on PATH: defaultRunner surfaces exec.ErrNotFound.
+//   - gh has no auth token: gh exits non-zero with a stderr message.
+//   - the response is empty: rejected here with an explicit error so
+//     the caller can fall back to the disabled-gate path rather than
+//     silently wiring an empty login (which would match every PR
+//     author whose login is empty — none in practice, but the empty
+//     string is a footgun across substring/equality checks).
+//
+// The runner defaults to the package's real gh invocation; tests
+// pass a stub via WithRunner.
+func GetSelf(ctx context.Context, opts ...Option) (string, error) {
+	c := &Client{runner: defaultRunner}
+	for _, o := range opts {
+		o(c)
+	}
+	out, err := c.runner(ctx, "gh", "api", "user", "--jq", ".login")
+	if err != nil {
+		return "", fmt.Errorf("github get self: %w", err)
+	}
+	login := strings.TrimSpace(string(out))
+	if login == "" {
+		return "", fmt.Errorf("github get self: gh returned empty login")
+	}
+	return login, nil
+}
+
 func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()
