@@ -466,6 +466,63 @@ func TestTranslator_BaselineReset_SuppressesActivityEvents(t *testing.T) {
 	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
 }
 
+func TestTranslator_LegacyIDFormat_TriggersBaselineReset(t *testing.T) {
+	// hc-4ni.17 follow-up: a row decoded from the pre-flip int64-keyed
+	// JSON encoding raises LegacyIDFormat on PRPersistedState. The
+	// stringified-numeric IDs ("101", "102") in that row can NEVER
+	// match a fresh GraphQL node-ID snapshot ("IC_kwDO_..."), so
+	// without a baseline reset the broker would re-emit every
+	// historical comment / review event on the first post-upgrade
+	// poll. The translator must therefore treat LegacyIDFormat as a
+	// reset trigger — same posture as the cold-start and PR-retarget
+	// paths — and capture the snapshot's IDs as the new dedup
+	// baseline without firing per-item events.
+	//
+	// The PR number is unchanged across the transition (42 → 42); only
+	// LegacyIDFormat distinguishes the migration from steady state.
+	// After this single poll, fromPollerState drops the flag and the
+	// row is rewritten in pure node-ID form, so subsequent polls fall
+	// through the normal dedup path.
+	translator, _ := fixedClock(t)
+	prior := github.PRPersistedState{
+		PRNumber:            42,
+		LastState:           github.PRStateOpen,
+		SeenCommentIDs:      []string{"101", "102"}, // legacy stringified numerics
+		SeenReviewIDs:       []string{"200"},
+		CompletedCheckNames: []string{"build"},
+		LegacyIDFormat:      true,
+	}
+
+	snap := basePRSnapshot()
+	// Snapshot carries node-IDs that DO NOT match any prior entry.
+	// Without a baseline reset, every one of these would emit a fresh
+	// EventPRCommented / EventPRReviewed event — exactly the bug.
+	snap.Comments = []github.PRComment{
+		{ID: "IC_kwDO_alpha", Author: "a"},
+		{ID: "IC_kwDO_beta", Author: "b"},
+	}
+	snap.Reviews = []github.PRReview{
+		{ID: "PRR_kwDO_gamma", State: github.PRReviewApproved},
+	}
+	snap.StatusChecks = []github.PRStatusCheck{
+		{Name: "build", Conclusion: github.PRCheckSuccess},
+	}
+
+	events, next := translator.Translate("run-abc", prior, snap)
+
+	// Exactly one EventPROpened, no per-item events.
+	require.Len(t, events, 1, "legacy-format reset must emit a single lifecycle event, not historical replays")
+	assert.Equal(t, EventPROpened, events[0].Type,
+		"baseline reset always surfaces as EventPROpened regardless of cause")
+
+	// New dedup baseline reflects the snapshot's node-IDs, NOT the
+	// prior numeric strings.
+	assert.Equal(t, []string{"IC_kwDO_alpha", "IC_kwDO_beta"}, next.SeenCommentIDs,
+		"post-reset dedup set must be the snapshot's node-IDs, not the legacy stringified numerics")
+	assert.Equal(t, []string{"PRR_kwDO_gamma"}, next.SeenReviewIDs)
+	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
+}
+
 func TestTranslator_RetargetsToDifferentPR(t *testing.T) {
 	// A run's branch now maps to a different PR number than prior.
 	// The translator must treat the new PR as a baseline reset:

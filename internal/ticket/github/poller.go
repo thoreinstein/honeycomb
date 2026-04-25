@@ -52,6 +52,15 @@ type RunSnapshot struct {
 // that transitions back to in-flight (re-run) is removed from the
 // set on the next observation so a fresh terminal conclusion fires
 // the event again.
+//
+// LegacyIDFormat is a transient signal lifted from broker.PRState
+// during run adoption. It is true when the persisted row was written
+// under the int64-keyed encoding (numeric IDs in the seen_*_ids
+// arrays); the broker-side Translator treats it as a baseline-reset
+// trigger so the first post-upgrade poll re-anchors dedup against the
+// snapshot's GraphQL node-IDs instead of replaying historical events
+// against stringified-numeric IDs that can never match. Never
+// persisted by this package — the next state written back drops it.
 type PRPersistedState struct {
 	PRNumber            int
 	LastState           PRState
@@ -59,6 +68,7 @@ type PRPersistedState struct {
 	SeenCommentIDs      []string
 	SeenReviewIDs       []string
 	CompletedCheckNames []string
+	LegacyIDFormat      bool
 }
 
 // IsZero reports whether this state is the cold-start zero value
@@ -66,6 +76,14 @@ type PRPersistedState struct {
 // Translator to suppress initial-snapshot events: the first
 // observation establishes a baseline, subsequent observations emit
 // transition events relative to it.
+//
+// LegacyIDFormat is intentionally NOT part of the zero-value check:
+// a zero PRState that was decoded from a row carrying nothing but
+// numerics can't logically exist (an empty array decodes the flag as
+// false), and a non-zero state that happens to also be flagged should
+// route through the LegacyIDFormat branch in the Translator rather
+// than the cold-start branch. Treating IsZero independently keeps the
+// two reset paths semantically distinct.
 func (p PRPersistedState) IsZero() bool {
 	return p.PRNumber == 0 && p.LastState == "" && p.LastObservedUpdAt.IsZero() &&
 		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0 &&

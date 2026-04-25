@@ -151,10 +151,14 @@ func TestUnmarshalPRState(t *testing.T) {
 	// integers (the int64-keyed translator's encoding). After the
 	// flip to GraphQL node-ID strings, the new decoder must accept
 	// `[1234, 5678]` and produce `["1234", "5678"]` so the run's
-	// dedup baseline survives the upgrade. Without this, every
-	// legacy row would fail to decode and the broker would re-fire
-	// every historical comment/review on the next poll.
-	t.Run("legacy numeric ids decode as stringified", func(t *testing.T) {
+	// dedup row survives the upgrade. It must ALSO raise
+	// LegacyIDFormat — without that signal, the stringified numeric
+	// IDs would never match the snapshot's node-IDs (which are
+	// alphanumeric like "IC_kwDO_...") and every historical
+	// comment/review would replay on the next poll. The Translator
+	// reads LegacyIDFormat as a baseline-reset trigger; see
+	// TestTranslator_LegacyIDFormat_TriggersBaselineReset.
+	t.Run("legacy numeric ids decode as stringified and flag legacy format", func(t *testing.T) {
 		legacy := `{
 			"pr_number": 42,
 			"last_state": "open",
@@ -167,12 +171,17 @@ func TestUnmarshalPRState(t *testing.T) {
 			"legacy numeric comment IDs must decode as their base-10 string form")
 		assert.Equal(t, []string{"200"}, got.SeenReviewIDs,
 			"legacy numeric review IDs must decode as their base-10 string form")
+		assert.True(t, got.LegacyIDFormat,
+			"any numeric id in the persisted row must raise LegacyIDFormat so the next translator pass resets the dedup baseline")
 	})
 
 	// String-array form (the post-flip wire shape) must continue to
 	// decode unchanged so an upgrade-then-downgrade-then-upgrade
-	// roundtrip stays idempotent.
-	t.Run("current string ids decode unchanged", func(t *testing.T) {
+	// roundtrip stays idempotent. Crucially it must NOT raise
+	// LegacyIDFormat — otherwise the translator would baseline-reset
+	// every poll forever and the broker would never emit comment /
+	// review events again.
+	t.Run("current string ids decode unchanged without legacy flag", func(t *testing.T) {
 		current := `{
 			"pr_number": 42,
 			"last_state": "open",
@@ -183,13 +192,18 @@ func TestUnmarshalPRState(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"IC_kwDO_101", "IC_kwDO_102"}, got.SeenCommentIDs)
 		assert.Equal(t, []string{"PRR_kwDO_200"}, got.SeenReviewIDs)
+		assert.False(t, got.LegacyIDFormat,
+			"pure string-array rows must NOT raise LegacyIDFormat or every poll would baseline-reset forever")
 	})
 
 	// Heterogeneous mixed-shape arrays: a row written across the
 	// upgrade boundary could legitimately carry one shape today and
 	// the other tomorrow. The decoder must normalise both into the
-	// string form so dedup keeps working without manual repair.
-	t.Run("mixed numeric and string ids normalise to strings", func(t *testing.T) {
+	// string form so dedup keeps working without manual repair, and
+	// MUST raise LegacyIDFormat — even one numeric item means the
+	// dedup namespace is partially wrong and a baseline reset is
+	// the only safe response.
+	t.Run("mixed numeric and string ids normalise to strings and flag legacy", func(t *testing.T) {
 		mixed := `{
 			"pr_number": 42,
 			"seen_comment_ids": [101, "IC_kwDO_102"]
@@ -197,6 +211,8 @@ func TestUnmarshalPRState(t *testing.T) {
 		got, err := unmarshalPRState(sql.NullString{Valid: true, String: mixed})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"101", "IC_kwDO_102"}, got.SeenCommentIDs)
+		assert.True(t, got.LegacyIDFormat,
+			"any numeric item — even alongside string items — must raise LegacyIDFormat")
 	})
 
 	// Garbage in the array (object, bool, null) should surface as a

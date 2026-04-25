@@ -48,15 +48,28 @@ func (t *Translator) WithClock(now func() time.Time) *Translator {
 // between the two re-emits rather than silently dropping — the
 // PRPollerSink enforces this order.
 //
-// Baseline reset: on cold-start (prior.IsZero) or when the run's
-// branch now tracks a different PR number than prior.PRNumber, only a
-// single EventPROpened is emitted and every comment / review /
-// terminal-check is captured as the dedup baseline. This suppresses
-// the "flood of historical activity" that would otherwise fire every
-// time the broker restarts or a branch retargets a new PR.
+// Baseline reset: on cold-start (prior.IsZero), when the run's
+// branch now tracks a different PR number than prior.PRNumber, or
+// when the prior state was decoded from a legacy int64-keyed row
+// (prior.LegacyIDFormat), only a single EventPROpened is emitted and
+// every comment / review / terminal-check is captured as the dedup
+// baseline. This suppresses the "flood of historical activity" that
+// would otherwise fire every time the broker restarts, retargets a
+// branch, or adopts a row written by the pre-hc-4ni.17 broker.
+//
+// The LegacyIDFormat reset is the migration counterpart to the
+// PRState.UnmarshalJSON shim: stringifying `[101]` to `["101"]` lets
+// the row decode, but the new translator dedups against GraphQL
+// node-IDs like "IC_kwDO_..." which can never match the stringified
+// numerics. Without the reset, every legacy row would replay all
+// historical comment/review events on the first post-upgrade poll.
+// Resetting baseline lets the next persisted row carry pure node-IDs
+// and the flag stays false thereafter.
 func (t *Translator) Translate(runID string, prior github.PRPersistedState, snapshot github.PRSnapshot) ([]BrokerEvent, github.PRPersistedState) {
 	now := t.clock()
-	baselineReset := prior.IsZero() || (prior.PRNumber != 0 && prior.PRNumber != snapshot.Number)
+	baselineReset := prior.IsZero() ||
+		prior.LegacyIDFormat ||
+		(prior.PRNumber != 0 && prior.PRNumber != snapshot.Number)
 
 	events := make([]BrokerEvent, 0, 4)
 

@@ -251,6 +251,11 @@ func (s *PRPollerSink) Notify(ctx context.Context, run github.RunSnapshot, snaps
 // toPollerState projects broker.PRState onto the poller's smaller
 // view. Separate types keep the github package from importing broker;
 // this helper is the only place the mapping lives.
+//
+// LegacyIDFormat is propagated through so the Translator can see the
+// pre-hc-4ni.17 numeric-ID marker that PRState.UnmarshalJSON raised on
+// adoption — without it, the broker would lose the upgrade-baseline-
+// reset signal between persistence and translation.
 func toPollerState(p PRState) github.PRPersistedState {
 	return github.PRPersistedState{
 		PRNumber:            p.PRNumber,
@@ -259,6 +264,7 @@ func toPollerState(p PRState) github.PRPersistedState {
 		SeenCommentIDs:      p.SeenCommentIDs,
 		SeenReviewIDs:       p.SeenReviewIDs,
 		CompletedCheckNames: p.CompletedCheckNames,
+		LegacyIDFormat:      p.LegacyIDFormat,
 	}
 }
 
@@ -266,6 +272,14 @@ func toPollerState(p PRState) github.PRPersistedState {
 // broker's PRState for persistence. The broker's type carries the
 // last PR state as a plain string (via JSON tags) so callers that
 // read the row can decode without depending on the github package.
+//
+// LegacyIDFormat is intentionally NOT carried back. The Translator
+// only constructs `next` after it has consumed the legacy marker
+// (either by emitting a baseline reset, or because the run already
+// uses string IDs), so the next persistence round must write a clean
+// row with the flag cleared. Threading it back through here would
+// cause every subsequent poll to retrigger baseline reset against
+// itself, suppressing every legitimate event.
 func fromPollerState(p github.PRPersistedState) PRState {
 	return PRState{
 		PRNumber:            p.PRNumber,

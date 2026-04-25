@@ -92,6 +92,18 @@ const (
 // to our fixes can't run the agent in circles. Keys are thread-root
 // IDs (comment IDs or review IDs) used verbatim — JSON renders map
 // keys as strings anyway, and the zero-count-absent invariant holds.
+//
+// LegacyIDFormat is a transient, in-memory flag set by UnmarshalJSON
+// when the persisted JSON carried at least one numeric (legacy
+// int64-keyed) ID in seen_comment_ids or seen_review_ids. It is NOT
+// persisted (json:"-") — it only signals to the Translator that the
+// dedup namespace is mid-migration and the next poll must reset its
+// baseline against the new GraphQL node-ID snapshot. After the first
+// post-upgrade poll the row is rewritten as a clean string-array and
+// the flag stays false forever afterwards. Without this signal, a
+// row holding `[101, 102]` would never match a snapshot carrying
+// `"IC_kwDO_..."` and the broker would re-emit every historical
+// comment / review event on the next poll.
 type PRState struct {
 	PRNumber            int            `json:"pr_number,omitempty"`
 	LastState           string         `json:"last_state,omitempty"`
@@ -100,6 +112,9 @@ type PRState struct {
 	SeenReviewIDs       []string       `json:"seen_review_ids,omitempty"`
 	CompletedCheckNames []string       `json:"completed_check_names,omitempty"`
 	CommentIterations   map[string]int `json:"comment_iterations,omitempty"`
+	// LegacyIDFormat is set by UnmarshalJSON when a legacy numeric ID
+	// was decoded; never serialized. See struct doc comment.
+	LegacyIDFormat bool `json:"-"`
 }
 
 // IsZero reports whether this PRState has never been populated (i.e.,
@@ -117,15 +132,19 @@ func (p PRState) IsZero() bool {
 // the legacy numeric encoding used before hc-4ni.17 flipped activity
 // IDs from int64 to GraphQL node-IDs. Existing Dolt rows hold
 // `[1234, 5678]`; the new encoding is `["IC_kwDO...", "PRR_kwDO..."]`.
-// Without this shim, every legacy row would fail to decode after
-// upgrade and the broker would lose its PR dedup baseline — re-firing
-// every historical comment/review event on the next poll.
 //
-// Numeric items are converted to their base-10 string form so the
-// dedup namespaces line up: a row whose poller emitted a numeric ID
-// and persisted "1234" continues to match a future poll snapshot
-// that observes "1234" too. Eventually every row gets re-written by
-// a successful poll and the legacy form drops out of production.
+// Without this shim, every legacy row would fail to decode after
+// upgrade. But just stringifying the legacy values is not enough on
+// its own: the post-flip translator dedups against GraphQL node-ID
+// strings like "IC_kwDO_..." and a stringified "1234" can never match
+// a future snapshot ID, so the broker would still re-emit every
+// historical comment / review event on the next poll. To avoid that,
+// the decoder also raises LegacyIDFormat on the result whenever any
+// numeric ID was observed — the Translator treats that as a baseline-
+// reset trigger so the first post-upgrade poll captures the snapshot's
+// node-IDs as the new dedup baseline rather than re-firing history.
+// After that single poll, the row is rewritten in pure string form and
+// the flag stays false forever afterwards.
 //
 // The decode follows the standard "alias-with-flexible-arrays"
 // pattern: define an alias type that suppresses the receiver method
@@ -148,11 +167,11 @@ func (p *PRState) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &a); err != nil {
 		return err
 	}
-	commentIDs, err := decodeFlexibleIDArray(a.SeenCommentIDs, "seen_comment_ids")
+	commentIDs, commentLegacy, err := decodeFlexibleIDArray(a.SeenCommentIDs, "seen_comment_ids")
 	if err != nil {
 		return err
 	}
-	reviewIDs, err := decodeFlexibleIDArray(a.SeenReviewIDs, "seen_review_ids")
+	reviewIDs, reviewLegacy, err := decodeFlexibleIDArray(a.SeenReviewIDs, "seen_review_ids")
 	if err != nil {
 		return err
 	}
@@ -164,50 +183,60 @@ func (p *PRState) UnmarshalJSON(data []byte) error {
 		SeenReviewIDs:       reviewIDs,
 		CompletedCheckNames: a.CompletedCheckNames,
 		CommentIterations:   a.CommentIterations,
+		LegacyIDFormat:      commentLegacy || reviewLegacy,
 	}
 	return nil
 }
 
 // decodeFlexibleIDArray converts a JSON array whose items may be
 // either numeric (legacy) or string (current) into a []string in
-// declaration order. `field` is included in error messages so a
-// malformed row points the operator straight at the offending key.
+// declaration order. The bool return is true iff at least one item
+// was numeric, signalling to the caller that the persisted row was
+// written by the pre-hc-4ni.17 int64-keyed translator and the dedup
+// namespace needs a baseline reset on the next poll. `field` is
+// included in error messages so a malformed row points the operator
+// straight at the offending key.
 //
 // Returns nil (not an empty slice) for an absent / empty array so
 // the resulting PRState round-trips through omitempty without
 // growing an empty-array literal in the JSON output.
-func decodeFlexibleIDArray(raw []json.RawMessage, field string) ([]string, error) {
+func decodeFlexibleIDArray(raw []json.RawMessage, field string) ([]string, bool, error) {
 	if len(raw) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
+	sawNumeric := false
 	out := make([]string, 0, len(raw))
 	for i, item := range raw {
-		s, err := decodeFlexibleID(item)
+		s, wasNumeric, err := decodeFlexibleID(item)
 		if err != nil {
-			return nil, fmt.Errorf("%s[%d]: %w", field, i, err)
+			return nil, false, fmt.Errorf("%s[%d]: %w", field, i, err)
+		}
+		if wasNumeric {
+			sawNumeric = true
 		}
 		out = append(out, s)
 	}
-	return out, nil
+	return out, sawNumeric, nil
 }
 
 // decodeFlexibleID accepts a single JSON value that is either a
-// number or a string and returns the canonical string form. Numbers
-// are formatted via strconv.FormatInt to keep parity with the
-// historical encoding produced by the int64-keyed translator. Any
-// other JSON type (null, bool, object, array) is an error — silently
-// coercing them would mask data corruption.
-func decodeFlexibleID(raw json.RawMessage) (string, error) {
+// number or a string and returns the canonical string form along
+// with a bool indicating whether the input was numeric (legacy
+// encoding). Numbers are formatted via strconv.FormatInt to keep
+// parity with the historical encoding produced by the int64-keyed
+// translator. Any other JSON type (null, bool, object, array) is an
+// error — silently coercing them would mask data corruption.
+func decodeFlexibleID(raw json.RawMessage) (string, bool, error) {
 	if len(raw) == 0 {
-		return "", errors.New("empty value")
+		return "", false, errors.New("empty value")
 	}
 	// Strings are the common path on a freshly-written row.
 	if raw[0] == '"' {
 		var s string
 		if err := json.Unmarshal(raw, &s); err != nil {
-			return "", fmt.Errorf("decode string id: %w", err)
+			return "", false, fmt.Errorf("decode string id: %w", err)
 		}
-		return s, nil
+		return s, false, nil
 	}
 	// Numbers are the legacy path. Use json.Number to accept both
 	// integer and float-like inputs without falling into floating-
@@ -216,17 +245,17 @@ func decodeFlexibleID(raw json.RawMessage) (string, error) {
 	// trips would be lossy).
 	var n json.Number
 	if err := json.Unmarshal(raw, &n); err != nil {
-		return "", fmt.Errorf("decode numeric id: %w", err)
+		return "", false, fmt.Errorf("decode numeric id: %w", err)
 	}
 	// Prefer Int64 → FormatInt to drop any trailing ".0" that a
 	// JSON float-encoder might have introduced.
 	if i, err := n.Int64(); err == nil {
-		return strconv.FormatInt(i, 10), nil
+		return strconv.FormatInt(i, 10), true, nil
 	}
 	// Fall back to the raw textual form. This catches IDs outside
 	// int64 range (theoretical — GitHub doesn't issue them) without
 	// dropping data.
-	return n.String(), nil
+	return n.String(), true, nil
 }
 
 // RunRecord is a snapshot of a pipeline run's current state.
