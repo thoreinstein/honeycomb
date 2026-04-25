@@ -597,7 +597,8 @@ func placeOverlay(bg, fg string, width, height int) string {
 	fgWidth := lipgloss.Width(fg)
 	fgHeight := len(fgLines)
 
-	// Center the overlay.
+	// Center the overlay, clamping non-negative so an overlay larger than
+	// the surrounding viewport still anchors at (0, 0) rather than off-screen.
 	startY := (height - fgHeight) / 2
 	startX := (width - fgWidth) / 2
 	if startY < 0 {
@@ -606,10 +607,6 @@ func placeOverlay(bg, fg string, width, height int) string {
 	if startX < 0 {
 		startX = 0
 	}
-	// Per-render centering log removed — placeOverlay fires every frame
-	// while an overlay is active, which buried the once-per-keypress
-	// diagnostics and could evict relevant entries from the log ring
-	// buffer. If centering math becomes suspect, prefer a unit test.
 
 	// Overwrite background lines with overlay lines, preserving bg prefix and suffix.
 	for i, fgLine := range fgLines {
@@ -1278,7 +1275,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// closed on its own.
 		resized := msg.Width != m.width || msg.Height != m.height
 		if resized {
-			hadOverlay := m.overlay != nil
 			m.width = msg.Width
 			m.height = msg.Height
 			// Dismiss overlay on a real resize — its panel was sized for
@@ -1289,11 +1285,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// that killed the overlay.
 			m.overlay = nil
 			m.recalcSizes()
-			slog.Info("window resized",
-				"width", m.width,
-				"height", m.height,
-				"dismissed_overlay", hadOverlay,
-			)
 		}
 		if !m.ready {
 			m.ready = true
@@ -2860,17 +2851,6 @@ func (m Model) View() tea.View {
 	// status bar — the user should always be able to see substrate health.
 	if m.overlay != nil {
 		overlayContent := viewOverlay(m.overlay)
-		// Only log when the overlay rendered empty — View() fires every
-		// frame so an unconditional log would flood the ring and evict
-		// keypress diagnostics. An empty overlayContent with a non-nil
-		// m.overlay is the bug signature we care about (overlay installed
-		// but rendering nothing).
-		if overlayContent == "" {
-			slog.Info("View overlay empty",
-				"width", m.width,
-				"workspace_height", workspaceHeight,
-			)
-		}
 		content = placeOverlay(content, overlayContent, m.width, workspaceHeight)
 	}
 
