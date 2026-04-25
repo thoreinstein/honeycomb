@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -891,11 +890,31 @@ func summarizePorcelain(out []byte) string {
 // a unit test against a hermetic git repo.
 var runClaudeFix = defaultRunClaudeFix
 
+// claudeStdoutTailLimit bounds the trailing slice of subagent stdout
+// retained for failure diagnostics. 4 KiB is large enough to surface
+// the typical "auth required" / "rate limited" / panic backtrace tail
+// that the claude CLI prints just before exiting, but small enough
+// that even a runaway transcript leaves the broker's memory bounded.
+// Stays a const (not a config knob) because the value lives at the
+// failure-handling boundary — operators tuning logging verbosity have
+// no need to reach in here, and a deployment-wide override would
+// re-introduce the unbounded-memory risk the ring buffer fixes.
+const claudeStdoutTailLimit = 4 * 1024
+
 // defaultRunClaudeFix is the production implementation of
 // runClaudeFix. Probes PATH for the claude binary up-front so a
 // missing deployment prerequisite surfaces as a named error rather
 // than the opaque `exec: "claude": executable file not found` that
 // exec.CommandContext would otherwise return.
+//
+// On a non-zero exit the returned error embeds both stderr and the
+// trailing slice of stdout. The claude CLI sometimes prints the
+// failure cause to stdout (auth prompts, rate-limit notices, panic
+// traces) rather than stderr, so dropping stdout entirely — as the
+// previous io.Discard sink did — left operators staring at empty
+// error strings. The stdout tail is captured through a TailWriter
+// ring buffer so the runner's memory footprint stays bounded
+// regardless of transcript volume.
 func defaultRunClaudeFix(ctx context.Context, dir, prompt string) error {
 	if _, err := exec.LookPath("claude"); err != nil {
 		return fmt.Errorf("claude binary not on PATH: %w", err)
@@ -907,16 +926,29 @@ func defaultRunClaudeFix(ctx context.Context, dir, prompt string) error {
 		prompt,
 	)
 	cmd.Dir = dir
-	// Discard stdout instead of buffering it with cmd.Output(). The
-	// subagent can stream a large transcript (tool calls, edit
-	// summaries, etc.) and we have no consumer for it — holding the
-	// full body in memory just to throw it away pressures the broker
-	// for no gain. Keep stderr captured so error context survives.
-	cmd.Stdout = io.Discard
+	// Capture only the trailing slice of stdout via a TailWriter ring
+	// buffer. Subagent transcripts can stream tens of kilobytes per
+	// invocation; buffering the full body just to surface it on
+	// failure would pressure the broker's memory for no gain. The
+	// ring's constant footprint preserves the diagnostic without
+	// re-introducing the unbounded-memory risk that motivated the
+	// original io.Discard.
+	stdoutTail := broker.NewTailWriter(claudeStdoutTailLimit)
+	cmd.Stdout = stdoutTail
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("claude: %w: %s", err, strings.TrimSpace(stderr.String()))
+		// Surface stderr AND stdout_tail so failures whose cause was
+		// printed to either stream remain diagnosable from logs.
+		// %q on the captured strings escapes embedded newlines and
+		// control characters so a multi-line transcript stays on a
+		// single log line — the Events Log and the TUI both pass
+		// these errors through unchanged.
+		return fmt.Errorf("claude: %w: stderr=%q stdout_tail=%q",
+			err,
+			strings.TrimSpace(stderr.String()),
+			strings.TrimSpace(stdoutTail.String()),
+		)
 	}
 	return nil
 }
