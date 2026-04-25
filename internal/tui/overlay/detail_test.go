@@ -404,6 +404,43 @@ func TestDiagnosticModel_ScrollToFocus(t *testing.T) {
 		"viewport should scroll past the top when focusing a later entry")
 }
 
+// TestDiagnosticModel_HalfPageScrolling verifies that ctrl+d and ctrl+u
+// are correctly delegated to the viewport for half-page scrolling.
+func TestDiagnosticModel_HalfPageScrolling(t *testing.T) {
+	// Small viewport, large content.
+	m := NewDiagnostic("run-abc", 60, 10)
+	// Create enough entries to ensure content is taller than the viewport.
+	entries := make([]DiagnosticEntry, 0, 20)
+	for i := 0; i < 20; i++ {
+		entries = append(entries, DiagnosticEntry{
+			Stage: broker.StageRecord{
+				Stage:     protocol.Stage("stage-" + fmt.Sprint(i)),
+				StartedAt: time.Now().Add(time.Duration(i) * time.Minute),
+			},
+			Article:    protocol.Article{Body: "Line 1\nLine 2\nLine 3\nLine 4"},
+			HasArticle: true,
+		})
+	}
+	m, _ = m.Update(DiagnosticFetchedMsg{Record: DiagnosticRun{
+		Run:     broker.RunRecord{RunID: "run-abc"},
+		Entries: entries,
+	}})
+
+	initialOffset := m.viewport.YOffset()
+	assert.Equal(t, 0, initialOffset, "should start at top")
+
+	// ctrl+d: scroll down.
+	m, _ = m.Update(tea.KeyPressMsg{Text: "ctrl+d"})
+	downOffset := m.viewport.YOffset()
+	assert.Greater(t, downOffset, initialOffset, "ctrl+d should scroll down")
+
+	// ctrl+u: scroll back up.
+	m, _ = m.Update(tea.KeyPressMsg{Text: "ctrl+u"})
+	upOffset := m.viewport.YOffset()
+	assert.Less(t, upOffset, downOffset, "ctrl+u should scroll up")
+	assert.Equal(t, initialOffset, upOffset, "should be back at start")
+}
+
 func TestDiagnosticModel_VerboseToggle(t *testing.T) {
 	m := NewDiagnostic("run-abc", 120, 30)
 	entries := []DiagnosticEntry{

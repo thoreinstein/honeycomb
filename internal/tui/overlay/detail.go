@@ -263,7 +263,7 @@ func (m DiagnosticModel) handleKey(msg tea.KeyPressMsg) (DiagnosticModel, tea.Cm
 		m.verboseOn = !m.verboseOn
 		m.rebuildContent()
 		return m, nil
-	case "j", "down", "k", "up", "pgdown", "pgup":
+	case "j", "down", "k", "up", "pgdown", "pgup", "ctrl+d", "ctrl+u":
 		var cmd tea.Cmd
 		m.viewport, cmd = m.viewport.Update(msg)
 		return m, cmd
