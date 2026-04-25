@@ -568,6 +568,135 @@ func TestClaudeCodeFixRunner_EmptyDirRejected(t *testing.T) {
 	assert.Contains(t, err.Error(), "dir is required")
 }
 
+// TestClaudeCodeFixRunner_FailureDiagnostics is the contract-level
+// regression cover for the stdout-tail diagnostic plan: when the
+// inner runClaudeFix surfaces a wrapped error of the new
+// "stderr=... stdout_tail=..." shape, the outer claudeCodeFixRunner
+// MUST pass both fragments through to the agent layer unchanged.
+// SubagentCodeFixer attaches the wrapped error to the
+// EventCodeFixSkipped payload, which is what operators see in the
+// TUI's Events Log — losing either token here would put us back in
+// the original "claude: exit status 1: " empty-diagnostic state
+// that motivated the integration.
+func TestClaudeCodeFixRunner_FailureDiagnostics(t *testing.T) {
+	dir := newGitRepoForTest(t)
+	// Stub returns the exact shape defaultRunClaudeFix produces on
+	// non-zero exit. The contract being tested is the wrapping
+	// behaviour, not the internal format string — that's covered
+	// end-to-end by TestDefaultRunClaudeFix_FailingBinaryEmitsTailDiagnostics.
+	stubErr := fmt.Errorf("claude: exit status 1: stderr=%q stdout_tail=%q",
+		"auth required: no API key configured",
+		"...prompting for credentials before exit",
+	)
+	withClaudeExecStub(t, func(context.Context, string, string) error {
+		return stubErr
+	})
+
+	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
+		Dir:    dir,
+		Prompt: "fix this",
+	})
+	require.Error(t, err, "subagent failure must surface to the caller")
+	msg := err.Error()
+	assert.Contains(t, msg, "claude code fix runner",
+		"outer wrap must identify the runner so the failure source is unambiguous")
+	assert.Contains(t, msg, `stderr="auth required: no API key configured"`,
+		"stderr fragment must survive the outer wrap so operators see the upstream cause")
+	assert.Contains(t, msg, `stdout_tail="...prompting for credentials before exit"`,
+		"stdout_tail fragment must survive the outer wrap so diagnostics the CLI prints to stdout aren't dropped")
+}
+
+// TestDefaultRunClaudeFix_FailingBinaryEmitsTailDiagnostics is the
+// end-to-end regression cover for the format string
+// defaultRunClaudeFix produces on non-zero exit. Substitutes a
+// synthetic shell script for the real `claude` binary by prepending
+// a temp dir to PATH, so the test exercises the actual exec path
+// without depending on a deployed claude install (or its auth, or
+// network). Asserts both stderr and stdout_tail are present and that
+// the "..." truncation marker is absent for a small payload.
+//
+// macOS/Linux only — the test skips on Windows because the synthetic
+// binary uses /bin/sh shebang semantics. Honeycomb's supported
+// platforms are macOS and Linux today (per the nix flake), so the
+// skip is informational rather than a coverage gap.
+func TestDefaultRunClaudeFix_FailingBinaryEmitsTailDiagnostics(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("sh not on PATH; cannot stage a synthetic claude binary: %v", err)
+	}
+
+	// Stage a fake claude script that prints to both streams and
+	// exits non-zero. The script's content is the synthetic
+	// diagnostic we want to see survive in the wrapped error.
+	binDir := t.TempDir()
+	scriptPath := filepath.Join(binDir, "claude")
+	const scriptBody = `#!/bin/sh
+echo "synthetic stderr line: rate limit exceeded" 1>&2
+echo "synthetic stdout line: please retry in 60s"
+exit 1
+`
+	require.NoError(t, os.WriteFile(scriptPath, []byte(scriptBody), 0o755),
+		"writing synthetic claude script must succeed for the test to be meaningful")
+
+	// Prepend the temp dir to PATH so exec.LookPath("claude")
+	// resolves our script. t.Setenv restores the original on
+	// cleanup.
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	err := defaultRunClaudeFix(context.Background(), t.TempDir(), "ignored prompt")
+	require.Error(t, err, "non-zero exit from the synthetic binary must surface as an error")
+	msg := err.Error()
+	assert.Contains(t, msg, "claude:",
+		"wrapped error must keep the claude: prefix so the source is identifiable")
+	assert.Contains(t, msg, `stderr="synthetic stderr line: rate limit exceeded"`,
+		"stderr from the synthetic binary must appear verbatim in the wrapped error")
+	assert.Contains(t, msg, `stdout_tail="synthetic stdout line: please retry in 60s"`,
+		"stdout from the synthetic binary must appear in the stdout_tail fragment so failure causes printed to stdout are surfaced")
+	assert.NotContains(t, msg, "...synthetic",
+		"truncation marker must not appear for a short payload that fits inside the ring")
+}
+
+// TestDefaultRunClaudeFix_OversizedStdoutTruncatedWithMarker pins
+// the bounded-memory contract end-to-end: a synthetic binary that
+// streams more bytes than the TailWriter's 4 KiB capacity must
+// produce a wrapped error whose stdout_tail starts with the "..."
+// marker (signalling truncation to log readers) and whose body is
+// the trailing slice of what the binary printed. Together with
+// TestTailWriter_LargeStreamConstantFootprint this proves the
+// runner stays bounded against runaway transcripts.
+func TestDefaultRunClaudeFix_OversizedStdoutTruncatedWithMarker(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("sh not on PATH: %v", err)
+	}
+
+	binDir := t.TempDir()
+	scriptPath := filepath.Join(binDir, "claude")
+	// Stream ~16 KiB of distinguishable content, then a marker line
+	// that MUST land in the retained 4 KiB tail. The marker's
+	// position past the 12 KiB cutoff guarantees the leading bytes
+	// got evicted.
+	const scriptBody = `#!/bin/sh
+i=0
+while [ $i -lt 256 ]; do
+  printf 'leading-noise-line-%03d-padding-padding-padding-padding\n' "$i"
+  i=$((i+1))
+done
+echo "TAIL-MARKER: this line must survive in the retained tail"
+exit 1
+`
+	require.NoError(t, os.WriteFile(scriptPath, []byte(scriptBody), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	err := defaultRunClaudeFix(context.Background(), t.TempDir(), "ignored")
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "TAIL-MARKER:",
+		"the trailing marker line must survive in the retained tail; eviction order is FIFO so the latest writes are kept")
+	assert.Contains(t, msg, `stdout_tail="...`,
+		"stdout_tail must start with the truncation marker when bytes were evicted, mirroring TailWriter.String()'s prefix contract")
+	assert.NotContains(t, msg, "leading-noise-line-000",
+		"the earliest-written lines must have been evicted from the ring")
+}
+
 // TestClaudeCodeFixRunner_CancelledContextAborts verifies that an
 // already-cancelled context terminates the runner before any
 // subagent invocation. Models the pipeline-shutdown case where the
