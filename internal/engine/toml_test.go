@@ -764,3 +764,48 @@ limit = 0
 		require.NoError(t, err, "limit = 0 must decode cleanly; it's the explicit no-inject form")
 	})
 }
+
+func TestParsePipelineFile_StageKind(t *testing.T) {
+	t.Run("kind defaults to empty (agent semantics)", func(t *testing.T) {
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+`)
+		cfg, err := parsePipelineFile(data)
+		require.NoError(t, err)
+		// The TOML layer keeps the raw string; protocol.ParseStageKind in
+		// convertPipeline maps "" → StageKindAgent. Tests for the
+		// resolved StageConfig.Kind live in engine_test.go.
+		assert.Empty(t, cfg.Stages["a"].Kind)
+	})
+
+	t.Run("kind = observation parses verbatim", func(t *testing.T) {
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+kind = "observation"
+`)
+		cfg, err := parsePipelineFile(data)
+		require.NoError(t, err)
+		assert.Equal(t, "observation", cfg.Stages["a"].Kind)
+	})
+
+	t.Run("kind = agent parses verbatim", func(t *testing.T) {
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+kind = "agent"
+command = "/bin/true"
+`)
+		cfg, err := parsePipelineFile(data)
+		require.NoError(t, err)
+		assert.Equal(t, "agent", cfg.Stages["a"].Kind)
+	})
+}

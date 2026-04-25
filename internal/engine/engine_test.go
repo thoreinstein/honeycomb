@@ -1084,3 +1084,197 @@ limit = 2
 	assert.Equal(t, []string{protocol.KnowledgeTypeTrap}, done.Knowledge.Types)
 	assert.Equal(t, 2, done.Knowledge.Limit)
 }
+
+// TestConvertPipeline_StageKind verifies that protocol.StageKind round-trips
+// through the engine's conversion layer: empty → agent (default behaviour),
+// explicit "observation" produces a stage that does not inherit defaults.runner
+// or default-to-true on worktree, and observation stages reject any of the
+// agent-only fields (prompt / runner / command / gate) so misconfiguration
+// fails fast.
+func TestConvertPipeline_StageKind(t *testing.T) {
+	t.Run("kind defaults to agent and inherits defaults.runner", func(t *testing.T) {
+		dir := t.TempDir()
+		writePipeline(t, dir, `
+[pipeline]
+entry = "a"
+
+[defaults]
+runner = "claude"
+
+[stages.a]
+prompt = ".honeycomb/prompts/a.md"
+`)
+		// Provide the prompt so resolvePrompt finds it on disk.
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb", "prompts"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "prompts", "a.md"), []byte("x"), 0o600))
+
+		eng := New(testConfig(t))
+		pc, err := eng.Resolve(dir)
+		require.NoError(t, err)
+
+		a := pc.Stages["a"]
+		assert.Equal(t, protocol.StageKindAgent, a.Kind, "omitted kind must resolve to agent for backward compat")
+		assert.Equal(t, "claude", a.Runner, "agent stages still inherit defaults.runner")
+		assert.True(t, a.Worktree, "agent stages still default worktree=true")
+	})
+
+	t.Run("kind=observation skips runner/prompt/worktree defaults", func(t *testing.T) {
+		dir := t.TempDir()
+		writePipeline(t, dir, `
+[pipeline]
+entry = "a"
+
+[defaults]
+runner = "claude"
+
+[stages.a]
+description = "first"
+on_success = "watch"
+
+[stages.watch]
+description = "PR-merged observation"
+kind = "observation"
+`)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb", "prompts"), 0o755))
+		// `a` needs a prompt for validation to pass; observation `watch`
+		// must not. resolvePrompt accepts the conventional layout via the
+		// embedded fallback path, so we don't need a real file for `a`
+		// when it points at .honeycomb/prompts/a.md and we write one.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "prompts", "a.md"), []byte("x"), 0o600))
+		// Patch the TOML to give `a` a prompt so the agent-stage validation
+		// passes; we have to rewrite because writePipeline already wrote
+		// the file above.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "a"
+
+[defaults]
+runner = "claude"
+
+[stages.a]
+description = "first"
+prompt = ".honeycomb/prompts/a.md"
+on_success = "watch"
+
+[stages.watch]
+description = "PR-merged observation"
+kind = "observation"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		pc, err := eng.Resolve(dir)
+		require.NoError(t, err)
+
+		watch := pc.Stages["watch"]
+		assert.Equal(t, protocol.StageKindObservation, watch.Kind, "explicit kind=observation must round-trip")
+		assert.Empty(t, watch.Runner, "observation stages must not inherit defaults.runner — they launch no process")
+		assert.Empty(t, watch.Prompt, "observation stages must not have a prompt resolved")
+		assert.False(t, watch.Worktree, "observation stages must default worktree=false (no process to isolate)")
+
+		// StageKind accessor must return the same value.
+		kindOf := eng.StageKind(pc)
+		assert.Equal(t, protocol.StageKindObservation, kindOf("watch"))
+		assert.Equal(t, protocol.StageKindAgent, kindOf("a"))
+		// Unknown stage falls back to agent so callers default to the
+		// historical dispatch path when they encounter a stage outside
+		// the configured set.
+		assert.Equal(t, protocol.StageKindAgent, kindOf("unknown-stage"))
+	})
+
+	t.Run("observation with prompt is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "watch"
+
+[stages.watch]
+kind = "observation"
+prompt = ".honeycomb/prompts/watch.md"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "kind=observation")
+		assert.Contains(t, err.Error(), "prompt")
+	})
+
+	t.Run("observation with explicit runner is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "watch"
+
+[stages.watch]
+kind = "observation"
+runner = "claude"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "kind=observation")
+		assert.Contains(t, err.Error(), "runner")
+	})
+
+	t.Run("observation with command is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "watch"
+
+[stages.watch]
+kind = "observation"
+command = "/bin/true"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "kind=observation")
+		assert.Contains(t, err.Error(), "command")
+	})
+
+	t.Run("observation with gate is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb", "prompts"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "prompts", "g.md"), []byte("x"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "watch"
+
+[stages.watch]
+kind = "observation"
+
+[stages.watch.gate]
+prompt = ".honeycomb/prompts/g.md"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "kind=observation")
+		assert.Contains(t, err.Error(), "gate")
+	})
+
+	t.Run("invalid kind value is rejected at parse time", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".honeycomb"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".honeycomb", "pipeline.toml"), []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+kind = "observe"
+`), 0o600))
+
+		eng := New(testConfig(t))
+		_, err := eng.Resolve(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "stages.a.kind")
+		assert.Contains(t, err.Error(), "invalid stage kind")
+	})
+}

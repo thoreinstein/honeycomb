@@ -299,10 +299,24 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			timeout = time.Duration(st.Timeout)
 		}
 
+		// Resolve stage kind first so the agent-only inheritance below can
+		// be skipped for observation stages. Empty TOML field becomes
+		// StageKindAgent; unknown values fail fast (a typo like
+		// `kind = "observe"` must not silently fall back to agent).
+		kind, err := protocol.ParseStageKind(st.Kind)
+		if err != nil {
+			return nil, fmt.Errorf("stages.%s.kind: %w", name, err)
+		}
+
 		// Worktree: defaults to true when omitted; explicit worktree = false
 		// opts out. This keeps pipeline stages isolated from the main repo by
-		// default so ad-hoc edits don't corrupt the working tree.
+		// default so ad-hoc edits don't corrupt the working tree. Observation
+		// stages launch no process and therefore default to false to avoid
+		// pointlessly minting a worktree the broker will never use.
 		worktree := true
+		if kind.IsObservation() {
+			worktree = false
+		}
 		if st.Worktree != nil {
 			worktree = *st.Worktree
 		}
@@ -321,28 +335,46 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			maxRetries = *st.MaxRetries
 		}
 
-		// Runner: stage-level overrides default.
-		runner := pt.Defaults.Runner
-		if st.Runner != "" {
+		// Runner / Model / Endpoint / Prompt: stage-level overrides default,
+		// but ONLY for agent stages. Observation stages must not inherit
+		// these because they launch no process — leaving the resolved
+		// runner empty lets the validation block below reject an
+		// observation stage that explicitly sets `runner = "..."` (a clear
+		// authoring mistake) without false-positive flagging stages that
+		// merely exist alongside `defaults.runner`.
+		var (
+			runner   string
+			model    string
+			endpoint string
+			prompt   string
+		)
+		if !kind.IsObservation() {
+			runner = pt.Defaults.Runner
+			if st.Runner != "" {
+				runner = st.Runner
+			}
+			model = pt.Defaults.Model
+			if st.Model != "" {
+				model = st.Model
+			}
+			endpoint = pt.Defaults.Endpoint
+			if st.Endpoint != "" {
+				endpoint = st.Endpoint
+			}
+			// Resolve relative prompt paths against the pipeline root
+			// directory. Falls back to embedded:// if the file is missing
+			// from disk but exists in the binary.
+			prompt = resolvePrompt(st.Prompt, rootDir)
+		} else {
+			// Preserve the raw author-supplied values (without the default
+			// inheritance) so the validation block below can reject an
+			// observation stage that explicitly sets runner/prompt — those
+			// are an authoring mistake, not a silent default.
 			runner = st.Runner
-		}
-
-		// Model: stage-level overrides default.
-		model := pt.Defaults.Model
-		if st.Model != "" {
 			model = st.Model
-		}
-
-		// Endpoint: stage-level overrides default.
-		endpoint := pt.Defaults.Endpoint
-		if st.Endpoint != "" {
 			endpoint = st.Endpoint
+			prompt = st.Prompt
 		}
-
-		// Resolve relative prompt paths against the pipeline root directory.
-		// Falls back to embedded:// if the file is missing from disk but exists
-		// in the binary.
-		prompt := resolvePrompt(st.Prompt, rootDir)
 
 		// Convert gate configs. A stage may have zero, one, or many gates;
 		// they execute serially in declaration order with independent runner/
@@ -389,11 +421,32 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 			Timeout:     timeout,
 			MaxRetries:  maxRetries,
 			Knowledge:   knowledge,
+			Kind:        kind,
 		}
 	}
 
 	// Validate: non-command stages must have a prompt and a resolved runner.
+	// Observation stages launch no process at all (they advance on a
+	// BrokerEvent), so the prompt/runner requirement does not apply — they
+	// are required to NOT supply a prompt, runner, command, or gate so a
+	// misconfigured stage that meant to run an agent fails fast instead of
+	// silently being dispatched as observation. See protocol.StageKind.
 	for name, sc := range stages {
+		if sc.Kind.IsObservation() {
+			if sc.Prompt != "" {
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a prompt; observation stages must not declare prompt/runner/command/gate", name)
+			}
+			if sc.Runner != "" {
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a runner; observation stages must not declare prompt/runner/command/gate", name)
+			}
+			if sc.Command != "" {
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a command; observation stages must not declare prompt/runner/command/gate", name)
+			}
+			if len(sc.Gates) > 0 {
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a gate; observation stages must not declare prompt/runner/command/gate", name)
+			}
+			continue
+		}
 		if sc.Command != "" {
 			continue
 		}
@@ -527,6 +580,20 @@ func (e *Engine) MaxRetries(pc *PipelineConfig) func(protocol.Stage) int {
 			return pc.DefaultMaxRetries
 		}
 		return sc.MaxRetries
+	}
+}
+
+// StageKind returns a function that maps a stage to its resolved kind.
+// Unknown stages default to StageKindAgent so callers that need to dispatch
+// can default to "treat as agent" when they encounter a stage outside the
+// configured set (e.g. a routing target the broker hasn't refreshed yet).
+func (e *Engine) StageKind(pc *PipelineConfig) func(protocol.Stage) protocol.StageKind {
+	return func(stage protocol.Stage) protocol.StageKind {
+		sc, ok := pc.Stages[stage]
+		if !ok {
+			return protocol.StageKindAgent
+		}
+		return sc.Kind
 	}
 }
 

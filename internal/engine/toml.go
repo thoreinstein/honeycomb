@@ -60,17 +60,24 @@ type defaultsSection struct {
 
 // stageTOML describes one stage of the pipeline.
 type stageTOML struct {
-	Description string            `toml:"description"`
-	Prompt      string            `toml:"prompt"`
-	Runner      string            `toml:"runner"`
-	Model       string            `toml:"model"`
-	Endpoint    string            `toml:"endpoint"`
-	Command     string            `toml:"command"`
-	Args        []string          `toml:"args"`
-	OnSuccess   stringOrStrings   `toml:"on_success"`
-	OnFailure   stringOrStrings   `toml:"on_failure"`
-	Routing     []routingTOML     `toml:"routing"`
-	ExitCodes   map[string]string `toml:"exit_codes"`
+	Description string   `toml:"description"`
+	Prompt      string   `toml:"prompt"`
+	Runner      string   `toml:"runner"`
+	Model       string   `toml:"model"`
+	Endpoint    string   `toml:"endpoint"`
+	Command     string   `toml:"command"`
+	Args        []string `toml:"args"`
+	// Kind classifies the stage as "agent" (the historical default that
+	// runs an agent process) or "observation" (broker advances on a
+	// BrokerEvent without launching a process). Empty resolves to "agent"
+	// in protocol.ParseStageKind so pipelines authored before this field
+	// existed keep behaving identically. Unknown values are rejected at
+	// parse time.
+	Kind      string            `toml:"kind"`
+	OnSuccess stringOrStrings   `toml:"on_success"`
+	OnFailure stringOrStrings   `toml:"on_failure"`
+	Routing   []routingTOML     `toml:"routing"`
+	ExitCodes map[string]string `toml:"exit_codes"`
 	// Gates is the resolved sequence of review gates for this stage. A stage
 	// may declare zero, one (via a single [stages.<name>.gate] table), or
 	// multiple (via [[stages.<name>.gate]] array-of-tables) gates. Gates run
@@ -150,6 +157,7 @@ type shadowStage struct {
 	Endpoint    string            `toml:"endpoint"`
 	Command     string            `toml:"command"`
 	Args        []string          `toml:"args"`
+	Kind        string            `toml:"kind"`
 	OnSuccess   interface{}       `toml:"on_success"`
 	OnFailure   interface{}       `toml:"on_failure"`
 	Routing     []routingTOML     `toml:"routing"`
@@ -246,6 +254,7 @@ func parsePipelineFile(data []byte) (*pipelineTOML, error) {
 			Endpoint:    ss.Endpoint,
 			Command:     ss.Command,
 			Args:        ss.Args,
+			Kind:        ss.Kind,
 			OnSuccess:   onSuccess,
 			OnFailure:   onFailure,
 			Routing:     ss.Routing,
