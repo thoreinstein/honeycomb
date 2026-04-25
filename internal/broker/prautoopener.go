@@ -340,8 +340,19 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 
 	// Fetch stage articles for title/body derivation. Failures fall
 	// through to a minimal body — the PR still opens.
-	implBodies := p.fetchSuccessfulStageBodies(ctx, e.TaskID, protocol.StageImplement)
-	reviewBody := p.fetchStageBody(ctx, e.TaskID, protocol.StageReview)
+	//
+	// One StageHistory query feeds both the implement aggregation and
+	// the review-body lookup. Splitting them into two store calls per
+	// compound completion would double Dolt traffic on every PR open
+	// for no gain — the records are sorted most-recent-first so the
+	// per-stage filters below pick the right entries from the same
+	// slice.
+	stageRecords := p.fetchStageRecords(ctx, e.TaskID)
+	implBodies := p.bodiesFromRecords(ctx, stageRecords, protocol.StageImplement)
+	reviewBody := ""
+	if reviewBodies := p.bodiesFromRecords(ctx, stageRecords, protocol.StageReview); len(reviewBodies) > 0 {
+		reviewBody = reviewBodies[0]
+	}
 
 	title, body := buildPRContent(e.TicketID, ticketTitle, p.ticketURLPrefix, branch, implBodies, reviewBody)
 
@@ -460,81 +471,58 @@ func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number 
 	}
 }
 
-// fetchSuccessfulStageBodies returns all successful stage article bodies for the given
-// run+stage, ordered most-recent-first (same as StageHistory). Returns nil on
-// any failure (store miss, empty history).
-func (p *PRAutoOpener) fetchSuccessfulStageBodies(ctx context.Context, runID string, stage protocol.Stage) []string {
-	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, runID, "stage", string(stage))
-
+// fetchStageRecords pulls the run's StageHistory once. Returns nil on
+// any failure (store miss, empty history). Logged at DEBUG — a missing
+// history is expected on runs that haven't reached the store yet, and
+// WARN would create noise.
+//
+// Split from the body-collection helpers so handleCompound can run
+// one query and feed the results to multiple per-stage filters
+// without doubling Dolt traffic on every PR open.
+func (p *PRAutoOpener) fetchStageRecords(ctx context.Context, runID string) []StageRecord {
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, runID)
 	records, err := p.store.StageHistory(ctx, runID)
 	if err != nil {
 		logger.DebugContext(ctx, "pr auto-opener: stage history unavailable", hclog.KeyError, err)
 		return nil
 	}
+	return records
+}
+
+// bodiesFromRecords returns every successful stage article body for the
+// requested stage in the input records, ordered most-recent-first
+// (StageHistory's order). Records with the wrong stage, a non-zero
+// exit code, or a blank ResultMessageID are skipped. NNTP fetch
+// failures on individual records are logged at DEBUG and dropped from
+// the result, matching the previous helper's "missing article is
+// expected" stance.
+//
+// Records-in / bodies-out shape lets handleCompound feed one
+// StageHistory result to both the implement and review filters
+// without re-querying Dolt.
+func (p *PRAutoOpener) bodiesFromRecords(ctx context.Context, records []StageRecord, stage protocol.Stage) []string {
+	if len(records) == 0 {
+		return nil
+	}
+	logger := hclog.FromContext(ctx).With("stage", string(stage))
 
 	var bodies []string
 	for _, rec := range records {
 		if rec.Stage != stage || rec.ExitCode != 0 || strings.TrimSpace(rec.ResultMessageID) == "" {
 			continue
 		}
-
 		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		art, err := p.fetcher.Fetch(fetchCtx, rec.ResultMessageID)
 		cancel()
 		if err != nil {
 			logger.DebugContext(ctx, "pr auto-opener: fetch stage article failed",
+				hclog.KeyRunID, rec.RunID,
 				"message_id", rec.ResultMessageID, hclog.KeyError, err)
 			continue
 		}
 		bodies = append(bodies, art.Body)
 	}
 	return bodies
-}
-
-// fetchStageBody returns the most recent successful stage article's
-// body for the given run+stage, or "" on any failure (store miss,
-// NNTP miss, empty history). Logged at DEBUG — a missing article is
-// expected on runs that rerouted past the stage, and at WARN it
-// would create alert noise.
-func (p *PRAutoOpener) fetchStageBody(ctx context.Context, runID string, stage protocol.Stage) string {
-	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, runID, "stage", string(stage))
-
-	records, err := p.store.StageHistory(ctx, runID)
-	if err != nil {
-		logger.DebugContext(ctx, "pr auto-opener: stage history unavailable", hclog.KeyError, err)
-		return ""
-	}
-
-	// StageHistory returns most-recent-first; find the first successful
-	// dispatch of the requested stage.
-	var msgID string
-	for _, rec := range records {
-		if rec.Stage != stage {
-			continue
-		}
-		if rec.ExitCode != 0 {
-			continue
-		}
-		if strings.TrimSpace(rec.ResultMessageID) == "" {
-			continue
-		}
-		msgID = rec.ResultMessageID
-		break
-	}
-	if msgID == "" {
-		logger.DebugContext(ctx, "pr auto-opener: no successful stage article found")
-		return ""
-	}
-
-	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	art, err := p.fetcher.Fetch(fetchCtx, msgID)
-	if err != nil {
-		logger.DebugContext(ctx, "pr auto-opener: fetch stage article failed",
-			"message_id", msgID, hclog.KeyError, err)
-		return ""
-	}
-	return art.Body
 }
 
 // emitSuccess fires an EventPROpened with the PR coordinates set so
@@ -636,6 +624,13 @@ func buildPRContent(ticketID, ticketTitle, ticketURLPrefix, branch string, implB
 			if iterSummary == "" {
 				iterSummary = firstProseLine(implBodies[i])
 			}
+			// Collapse to a single line — extractSection can return
+			// multi-paragraph markdown, and embedding `\n` inside a
+			// `- %s` bullet drops every continuation line out of the
+			// list. Take the first paragraph, then flatten remaining
+			// newlines so the bullet renders as one item even when the
+			// implement summary was wrapped across lines.
+			iterSummary = bulletizeSummary(iterSummary)
 			if iterSummary != "" {
 				fmt.Fprintf(&sb, "- %s\n", iterSummary)
 			}
@@ -830,6 +825,17 @@ func firstProseLine(md string) string {
 		return trimmed
 	}
 	return ""
+}
+
+// bulletizeSummary collapses an iteration summary into a single-line
+// string safe to drop into a `- %s` bullet. extractSection can return
+// multi-paragraph markdown, and embedding `\n` inside a list item makes
+// every continuation line fall out of the bullet on render. Reusing
+// firstParagraph (which already joins lines with single spaces) gives
+// us the leading paragraph as one string; trimming guards against a
+// trailing newline that would re-introduce the broken-bullet shape.
+func bulletizeSummary(s string) string {
+	return strings.TrimSpace(firstParagraph(s))
 }
 
 // firstParagraph returns the first non-empty paragraph of markdown,
