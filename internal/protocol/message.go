@@ -37,6 +37,66 @@ var validStages = map[string]Stage{
 	string(StageControl):   StageControl,
 }
 
+// StageKind classifies a pipeline stage by how the broker drives it. Two
+// kinds are defined today:
+//
+//   - StageKindAgent (default) — the stage launches an agent process via the
+//     stage's runner / prompt / command. This is the historical behaviour and
+//     is what every stage in pipelines authored before the kind field existed
+//     resolves to.
+//   - StageKindObservation — the stage launches no process. The broker holds
+//     the task in its in-flight state for the stage and advances when a
+//     specific BrokerEvent fires (e.g. EventPROpened, EventPRMerged). The
+//     broker treats observation stages as "wait for the substrate to report
+//     this lifecycle moment", not "do work" — so they have no runner, prompt,
+//     gate, or worktree of their own. This is the kind used by the post-merge
+//     PR-lifecycle stages (pr_open, pr_review, pr_fix, pr_merge, pr_cleanup).
+//
+// The zero value is StageKindAgent on purpose: omitting `kind = "..."` in
+// pipeline.toml must keep historical pipelines unchanged.
+type StageKind string
+
+const (
+	// StageKindAgent is the default and matches every stage authored before
+	// the kind field existed. The broker dispatches an agent process for
+	// these stages.
+	StageKindAgent StageKind = "agent"
+	// StageKindObservation marks a stage that launches no process and is
+	// satisfied by a BrokerEvent (PR lifecycle, run completion, etc.).
+	StageKindObservation StageKind = "observation"
+)
+
+// validStageKinds maps the canonical lower-case spelling of each StageKind
+// to its typed value. Keys mirror the constants verbatim so consumers can
+// reuse this table for both validation and parsing.
+var validStageKinds = map[string]StageKind{
+	string(StageKindAgent):       StageKindAgent,
+	string(StageKindObservation): StageKindObservation,
+}
+
+// ParseStageKind returns the typed StageKind for s. Empty (or whitespace-only)
+// input resolves to StageKindAgent (the historical default) so pipelines
+// authored before the kind field existed keep working without a TOML change.
+// Unknown values return an error so a typo like `kind = "observe"` surfaces
+// at parse time rather than being silently dropped.
+func ParseStageKind(s string) (StageKind, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(s))
+	if trimmed == "" {
+		return StageKindAgent, nil
+	}
+	k, ok := validStageKinds[trimmed]
+	if !ok {
+		return "", fmt.Errorf("invalid stage kind %q: must be one of agent, observation, or omitted", s)
+	}
+	return k, nil
+}
+
+// IsObservation reports whether the kind is StageKindObservation. Helper for
+// the broker's dispatch path which treats observation stages specially.
+func (k StageKind) IsObservation() bool {
+	return k == StageKindObservation
+}
+
 // Status represents the lifecycle state of a task or stage article.
 type Status string
 

@@ -162,6 +162,45 @@ func TestParseKnowledgeTypeFromBody(t *testing.T) {
 	}
 }
 
+func TestParseStageKind(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    StageKind
+		wantErr bool
+	}{
+		{"empty defaults to agent", "", StageKindAgent, false},
+		{"agent literal", "agent", StageKindAgent, false},
+		{"observation literal", "observation", StageKindObservation, false},
+		{"upper case", "OBSERVATION", StageKindObservation, false},
+		{"surrounding whitespace", "  agent  ", StageKindAgent, false},
+		{"unknown value rejected", "observe", "", true},
+		{"typo rejected", "agnet", "", true},
+		{"whitespace only treated as empty (defaults to agent)", "   ", StageKindAgent, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseStageKind(tt.input)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestStageKind_IsObservation(t *testing.T) {
+	assert.False(t, StageKindAgent.IsObservation())
+	assert.True(t, StageKindObservation.IsObservation())
+	// An unset / unknown value must not be treated as observation — the
+	// broker uses IsObservation to decide whether to skip the dispatch
+	// process, and a fall-through has to mean "treat as agent".
+	assert.False(t, StageKind("").IsObservation())
+	assert.False(t, StageKind("garbage").IsObservation())
+}
+
 func TestSanitize(t *testing.T) {
 	tests := []struct {
 		name  string
