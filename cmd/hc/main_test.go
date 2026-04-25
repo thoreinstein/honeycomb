@@ -420,6 +420,54 @@ func TestBootControlPoller_AdoptionFailureRefusesReady(t *testing.T) {
 		"daemon-ready file must NOT be written when adoption failed (got stat err %v)", statErr)
 }
 
+// TestBootControlPoller_AdoptionTimeoutRefusesReady is the regression
+// test for the previous review's "wedged adoption" finding: the boot
+// timeout MUST bound the adopt phase too, not just the seed phase. A
+// slow Dolt query in RunsWithOpenPR or a stuck ticket re-fetch inside
+// AdoptRun would otherwise hang `hc up` indefinitely despite the
+// caller passing a finite phaseTimeout — because before the fix
+// bootControlPoller used the parent ctx (uncapped) for adopt.
+//
+// The blocking adopt callback waits on its ctx, so the only way the
+// boot completes is for bootControlPoller to derive a per-phase
+// timeout context from ctx and pass that down. A regression that
+// reverts to the parent-ctx shape would block this test until the
+// outer t.Context() deadline (much longer than the seed budget),
+// which is exactly the operational pathology this guard rejects.
+func TestBootControlPoller_AdoptionTimeoutRefusesReady(t *testing.T) {
+	cfg := testConfig(t)
+	seeder := &fakeSeeder{} // seed succeeds within budget
+
+	// adopt blocks on its ctx so the only way it returns is via the
+	// per-phase timeout bootControlPoller is required to apply.
+	adopt := func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	start := time.Now()
+	err := bootControlPoller(t.Context(), cfg, seeder, adopt, 25*time.Millisecond)
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "adoption timeout must surface as a boot error")
+	assert.ErrorIs(t, err, context.DeadlineExceeded,
+		"the timeout error must propagate from the adopt context")
+	assert.Contains(t, err.Error(), "adopt active runs",
+		"the adopt error wrap must name the failing phase so operators can diagnose")
+
+	// The phase timeout is 25ms. A regression that uses the parent ctx
+	// would block until t.Context()'s test deadline (default 10m),
+	// which would manifest as an actual test timeout. Bound the elapsed
+	// time well above the budget but well below any plausible test
+	// hang to catch BOTH a too-eager cancel and a missing cancel.
+	assert.Less(t, elapsed, 2*time.Second,
+		"adopt must be cancelled by the per-phase timeout, not by the outer test context — got %v", elapsed)
+
+	_, statErr := os.Stat(readyPath(cfg))
+	assert.True(t, os.IsNotExist(statErr),
+		"daemon-ready file must NOT be written when adoption timed out (got stat err %v)", statErr)
+}
+
 // TestBootControlPoller_AdoptionRunsBetweenSeedAndReady pins the
 // strict ordering contract: seed first, adopt second, ready third. The
 // adopt callback observes the ready file's absence at the moment it

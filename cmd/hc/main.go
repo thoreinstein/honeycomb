@@ -110,6 +110,14 @@ type controlPollerSeeder interface {
 // may be nil — useful for tests that exercise only the seed-and-ready
 // contract — and a nil callback is treated as a successful no-op.
 //
+// phaseTimeout bounds EACH boot phase independently — seed and adopt
+// each get their own derived context with this budget. A wedged Dolt
+// query in RunsWithOpenPR or a stuck ticket re-fetch in AdoptRun must
+// not be allowed to hang `hc up` past the documented boot budget; the
+// previous shape (parent ctx for adopt) silently negated the timeout
+// the caller supplied. Contexts are derived from ctx so an outer
+// cancellation (SIGINT during boot) still preempts both phases.
+//
 // A failed seed or adoption is FATAL — see the documentation in cmdUp
 // for why "mark ready then recover" is unsafe (the boot-window race
 // causes silent article loss; an unsynchronised cohort drops PR
@@ -118,14 +126,22 @@ type controlPollerSeeder interface {
 // Extracted for testability. The caller (cmdUp) is responsible for
 // substrate teardown when this returns an error; this helper does not
 // touch the substrate.
-func bootControlPoller(ctx context.Context, cfg *config.Config, seeder controlPollerSeeder, adopt func(context.Context) error, seedTimeout time.Duration) error {
-	seedCtx, cancelSeed := context.WithTimeout(ctx, seedTimeout)
+func bootControlPoller(ctx context.Context, cfg *config.Config, seeder controlPollerSeeder, adopt func(context.Context) error, phaseTimeout time.Duration) error {
+	seedCtx, cancelSeed := context.WithTimeout(ctx, phaseTimeout)
 	defer cancelSeed()
 	if err := seeder.SeedHighWater(seedCtx); err != nil {
 		return fmt.Errorf("control poller seed: %w", err)
 	}
 	if adopt != nil {
-		if err := adopt(ctx); err != nil {
+		// Bound adopt with its own derived context so a wedged Dolt
+		// query (RunsWithOpenPR) or stuck ticket re-fetch (AdoptRun's
+		// optional ticket fetcher) cannot hang boot beyond phaseTimeout.
+		// The seed timeout already fired and was cleaned up above; this
+		// context is freshly derived from ctx so the operator's SIGINT
+		// (which cancels ctx) still preempts adopt promptly.
+		adoptCtx, cancelAdopt := context.WithTimeout(ctx, phaseTimeout)
+		defer cancelAdopt()
+		if err := adopt(adoptCtx); err != nil {
 			return fmt.Errorf("adopt active runs: %w", err)
 		}
 	}
@@ -418,10 +434,14 @@ func cmdUp(ctx context.Context) error {
 // because a daemon running with a partial cohort silently drops PR
 // signals for the runs it didn't manage to adopt.
 //
-// The adoption pass is bounded: the parent ctx already carries the
-// boot timeout from cmdUp, and AdoptRun is in-memory only (no
-// network, no subprocess) so the pass completes in a single SQL round
-// trip plus a per-run map insert.
+// The adoption pass is bounded by the caller: bootControlPoller
+// derives a phase-timeout context (currently the same budget as the
+// seed phase) before invoking this function, so a wedged
+// RunsWithOpenPR query or a stuck ticket re-fetch inside AdoptRun
+// cannot hang boot past the documented budget. AdoptRun itself is
+// in-memory only (no network, no subprocess) so the pass completes in
+// a single SQL round trip plus a per-run map insert; the timeout is a
+// systemic guard, not the expected runtime.
 func adoptActiveRuns(ctx context.Context, setup *PipelineSetup) error {
 	logger := hclog.FromContext(ctx)
 	if setup == nil {
