@@ -500,6 +500,23 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		return nil, nil, ""
 	}
 
+	// Resolve the gh CLI's authenticated user so the agent can drop
+	// events authored by its own token (the self-author gate). A
+	// failed lookup must not block boot — without filtering, the
+	// agent burns triage budget on its own replies, but with no
+	// filtering it still triages real reviewer comments correctly.
+	// Log WARN so operators see the degraded mode and can fix the
+	// gh auth without redeploying. Reuse a fresh timeout context: the
+	// detect context above was already deferred-cancel.
+	selfCtx, selfCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer selfCancel()
+	selfLogin, err := github.GetSelf(selfCtx)
+	if err != nil {
+		logger.WarnContext(ctx, "pr comments agent: self identity lookup failed; self-author gate disabled",
+			hclog.KeyError, err)
+		selfLogin = ""
+	}
+
 	// Construct the code fixer with the production runner (see
 	// claudeCodeFixRunner for the clean-worktree invariant and the
 	// scoped-prompt format) and the default exec-based commit
@@ -526,6 +543,11 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	}
 
 	observer := broker.NewObserver(64)
+	// Pass selfLogin via the option chain so an empty value (from a
+	// failed identity lookup) is a no-op and the agent simply runs
+	// without the self-author gate. WithPRCommentsSelfLogin trims
+	// whitespace internally; an empty / whitespace-only value
+	// installs no gate.
 	agent, err := broker.NewPRCommentsAgent(
 		observer,
 		store,
@@ -536,11 +558,16 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		fixer,
 		emit,
 		repoName,
+		broker.WithPRCommentsSelfLogin(selfLogin),
 	)
 	if err != nil {
 		logger.InfoContext(ctx, "pr comments agent disabled: construction failed",
 			hclog.KeyError, err)
 		return nil, nil, ""
+	}
+	if selfLogin != "" {
+		logger.InfoContext(ctx, "pr comments agent: self-author gate enabled",
+			"self_login", selfLogin)
 	}
 	_ = cfg // reserved: future per-repo max-iterations / labels wiring
 	return agent, observer, ghRepo
