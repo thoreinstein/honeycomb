@@ -94,16 +94,25 @@ const (
 // keys as strings anyway, and the zero-count-absent invariant holds.
 //
 // LegacyIDFormat is a transient, in-memory flag set by UnmarshalJSON
-// when the persisted JSON carried at least one numeric (legacy
-// int64-keyed) ID in seen_comment_ids or seen_review_ids. It is NOT
-// persisted (json:"-") — it only signals to the Translator that the
-// dedup namespace is mid-migration and the next poll must reset its
-// baseline against the new GraphQL node-ID snapshot. After the first
-// post-upgrade poll the row is rewritten as a clean string-array and
-// the flag stays false forever afterwards. Without this signal, a
-// row holding `[101, 102]` would never match a snapshot carrying
-// `"IC_kwDO_..."` and the broker would re-emit every historical
-// comment / review event on the next poll.
+// when the persisted JSON carried at least one legacy-shape ID in
+// seen_comment_ids or seen_review_ids. "Legacy-shape" covers BOTH
+// pre-hc-4ni.17 numeric IDs (`[101, 102]`) AND stringified-numeric
+// IDs (`["101","102"]`) written by an intermediate shim version
+// that converted the legacy ints to strings without raising the
+// baseline-reset signal. Either way the values are stale REST IDs
+// that can never match a future GraphQL node ID (`IC_kwDO_...`),
+// so dedup against them is poisoned until the next poll resets
+// the baseline.
+//
+// It is NOT persisted (json:"-") — it only signals to the
+// Translator that the dedup namespace is mid-migration and the
+// next poll must reset its baseline against the new GraphQL
+// node-ID snapshot. After the first post-upgrade poll the row is
+// rewritten as a clean GraphQL-id string array and the flag stays
+// false forever afterwards. Without this signal, a row holding
+// `[101, 102]` or `["101","102"]` would never match a snapshot
+// carrying `"IC_kwDO_..."` and the broker would re-emit every
+// historical comment / review event on the next poll.
 type PRState struct {
 	PRNumber            int            `json:"pr_number,omitempty"`
 	LastState           string         `json:"last_state,omitempty"`
@@ -139,12 +148,15 @@ func (p PRState) IsZero() bool {
 // strings like "IC_kwDO_..." and a stringified "1234" can never match
 // a future snapshot ID, so the broker would still re-emit every
 // historical comment / review event on the next poll. To avoid that,
-// the decoder also raises LegacyIDFormat on the result whenever any
-// numeric ID was observed — the Translator treats that as a baseline-
-// reset trigger so the first post-upgrade poll captures the snapshot's
+// the decoder raises LegacyIDFormat whenever any item is shape-legacy
+// — either decoded from a JSON number, OR decoded from a JSON string
+// whose contents are purely decimal digits (the residue of an
+// intermediate shim version that stringified legacy ints without
+// flagging them). The Translator treats that as a baseline-reset
+// trigger so the first post-upgrade poll captures the snapshot's
 // node-IDs as the new dedup baseline rather than re-firing history.
-// After that single poll, the row is rewritten in pure string form and
-// the flag stays false forever afterwards.
+// After that single poll, the row is rewritten in pure GraphQL-id
+// form and the flag stays false forever afterwards.
 //
 // The decode follows the standard "alias-with-flexible-arrays"
 // pattern: define an alias type that suppresses the receiver method
@@ -221,22 +233,42 @@ func decodeFlexibleIDArray(raw []json.RawMessage, field string) ([]string, bool,
 
 // decodeFlexibleID accepts a single JSON value that is either a
 // number or a string and returns the canonical string form along
-// with a bool indicating whether the input was numeric (legacy
-// encoding). Numbers are formatted via strconv.FormatInt to keep
-// parity with the historical encoding produced by the int64-keyed
-// translator. Any other JSON type (null, bool, object, array) is an
-// error — silently coercing them would mask data corruption.
+// with a bool indicating whether the input was a legacy-shape ID.
+// "Legacy" covers two on-disk shapes:
+//
+//  1. Pre-hc-4ni.17 rows that persisted IDs as JSON numbers
+//     (e.g. `[101, 102]`). Numbers are formatted via FormatInt to
+//     keep parity with the int64-keyed translator's historical
+//     output.
+//  2. Rows written by an intermediate shim version that stringified
+//     the same legacy numeric IDs without raising the baseline-reset
+//     signal (e.g. `["101","102"]`). On the wire these look modern,
+//     but the values are stale REST IDs that can never match a
+//     GraphQL node ID like `IC_kwDORxlSE8...` on a future snapshot.
+//     Without flagging them, dedup stays poisoned and every
+//     historical comment / review re-fires forever.
+//
+// GitHub's GraphQL node IDs always carry an alphabetic type prefix
+// (`IC_`, `PRR_`, `PRRC_`, …) followed by an underscore, so a
+// purely-decimal string is unambiguously the stringified-legacy
+// case — see isLegacyNumericString. Either path returns true so
+// the array decoder can roll the flag up to LegacyIDFormat and the
+// Translator resets its baseline on the next poll.
+//
+// Any other JSON type (null, bool, object, array) is an error —
+// silently coercing them would mask data corruption.
 func decodeFlexibleID(raw json.RawMessage) (string, bool, error) {
 	if len(raw) == 0 {
 		return "", false, errors.New("empty value")
 	}
-	// Strings are the common path on a freshly-written row.
+	// Strings are the common path on a freshly-written row, but a
+	// purely-decimal string is the intermediate-shim shape — flag it.
 	if raw[0] == '"' {
 		var s string
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return "", false, fmt.Errorf("decode string id: %w", err)
 		}
-		return s, false, nil
+		return s, isLegacyNumericString(s), nil
 	}
 	// Numbers are the legacy path. Use json.Number to accept both
 	// integer and float-like inputs without falling into floating-
@@ -256,6 +288,31 @@ func decodeFlexibleID(raw json.RawMessage) (string, bool, error) {
 	// int64 range (theoretical — GitHub doesn't issue them) without
 	// dropping data.
 	return n.String(), true, nil
+}
+
+// isLegacyNumericString reports whether s is a non-empty,
+// purely-decimal string — the on-disk shape an intermediate shim
+// version of hc-4ni.17 left behind when it stringified legacy REST
+// IDs without raising LegacyIDFormat. GraphQL node IDs from the
+// GitHub API always carry an alphabetic type prefix (`IC_`, `PRR_`,
+// `PRRC_`, …) followed by an underscore and a base64-shaped
+// payload, so a string composed entirely of `[0-9]` cannot be a
+// node ID and is always a legacy artifact whose dedup namespace
+// needs a baseline reset on the next poll.
+//
+// Empty strings return false: an empty ID is malformed input that
+// the array-decoder rejects elsewhere, and treating it as "legacy"
+// would needlessly trigger baseline resets on otherwise-clean data.
+func isLegacyNumericString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // RunRecord is a snapshot of a pipeline run's current state.

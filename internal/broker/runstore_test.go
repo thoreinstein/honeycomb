@@ -175,6 +175,30 @@ func TestUnmarshalPRState(t *testing.T) {
 			"any numeric id in the persisted row must raise LegacyIDFormat so the next translator pass resets the dedup baseline")
 	})
 
+	// Stringified-numeric ids — the residue of an intermediate shim
+	// version that converted legacy `[101, 102]` to `["101", "102"]`
+	// without raising LegacyIDFormat. On the wire these look modern,
+	// but the values are stale REST ids that will never match the
+	// snapshot's GraphQL node ids (`IC_kwDO_...`). The decoder MUST
+	// surface them as legacy so the translator resets the baseline;
+	// otherwise dedup stays poisoned and every historical comment /
+	// review re-fires on every subsequent poll forever.
+	t.Run("stringified numeric ids flag legacy format", func(t *testing.T) {
+		stringifiedLegacy := `{
+			"pr_number": 42,
+			"last_state": "open",
+			"seen_comment_ids": ["101", "102"],
+			"seen_review_ids": ["200"]
+		}`
+		got, err := unmarshalPRState(sql.NullString{Valid: true, String: stringifiedLegacy})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"101", "102"}, got.SeenCommentIDs,
+			"already-stringified legacy IDs decode unchanged")
+		assert.Equal(t, []string{"200"}, got.SeenReviewIDs)
+		assert.True(t, got.LegacyIDFormat,
+			"a purely-decimal string id is unambiguously a stringified-legacy REST id and must trigger a baseline reset")
+	})
+
 	// String-array form (the post-flip wire shape) must continue to
 	// decode unchanged so an upgrade-then-downgrade-then-upgrade
 	// roundtrip stays idempotent. Crucially it must NOT raise
