@@ -251,13 +251,15 @@ func cmdUp(ctx context.Context) error {
 	// constructed and *seeded* before we mark the daemon ready so a
 	// client cannot post into the control group during the boot
 	// window between lock acquisition and seed completion.
-	repoName := filepath.Base(cfg.RepoRoot)
-	if repoName == "" || repoName == "." {
-		workDir, werr := os.Getwd()
-		if werr == nil {
-			repoName = filepath.Base(workDir)
-		}
-	}
+	//
+	// MUST use setup.Repo so the slug matches the one SetupPipeline
+	// passed to EnsureNewsgroups when provisioning. Re-deriving from
+	// cfg.RepoRoot or os.Getwd() here can disagree with that slug
+	// when `hc up` is invoked from a subdirectory of the repo, leaving
+	// the poller pointing at a control group that was never provisioned
+	// (411 GROUP failures on the first tick) and bypassing the
+	// validateRepoName gate SetupPipeline already ran.
+	repoName := setup.Repo
 
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
 	controlDialer := broker.NewNNTPControlDialer(nntpAddr)
@@ -398,12 +400,11 @@ func rehydrateDaemon(ctx context.Context, cfg *config.Config, setup *PipelineSet
 	}
 
 	client := github.NewClient(ghRepo)
-	repoName := filepath.Base(cfg.RepoRoot)
-	if repoName == "" || repoName == "." {
-		if workDir, werr := os.Getwd(); werr == nil {
-			repoName = filepath.Base(workDir)
-		}
-	}
+	// Use setup.Repo for the same reason cmdUp does: SetupPipeline
+	// provisions newsgroups under this exact slug, and any consumer
+	// that needs to reach those groups must read it from PipelineSetup
+	// rather than re-deriving from cfg.RepoRoot or os.Getwd().
+	repoName := setup.Repo
 
 	rehydrateCtx, rhCancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer rhCancel()

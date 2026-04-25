@@ -39,7 +39,16 @@ type PipelineSetup struct {
 	// so the daemon can reach the persistence layer directly for
 	// boot-time tasks (e.g. rehydration) without calling back through
 	// the broker.
-	Store   broker.RunStore
+	Store broker.RunStore
+	// Repo is the validated newsgroup-safe repo slug derived from the
+	// invocation cwd (filepath.Base(os.Getwd())). Provisioning of every
+	// pipeline newsgroup uses this exact slug, so any consumer that
+	// needs to look up the same groups (the control poller in cmdUp,
+	// for example) MUST read it from here rather than re-deriving from
+	// cfg.RepoRoot — running from a subdirectory of the repo would
+	// produce a different basename and the consumer would point at a
+	// group that was never provisioned (411 GROUP failures).
+	Repo    string
 	Cleanup func() // closes Dolt DB connection and stops background goroutines
 }
 
@@ -354,6 +363,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		Config:   pc,
 		NNTPAddr: nntpAddr,
 		Store:    store,
+		Repo:     repo,
 		Cleanup:  cleanup,
 	}, nil
 }

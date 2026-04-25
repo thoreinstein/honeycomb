@@ -29,10 +29,21 @@ const controlPollDefaultInterval = 2 * time.Second
 const controlPollMinInterval = 200 * time.Millisecond
 
 // controlArticleFetchTimeout bounds each ARTICLE fetch the poller
-// issues while walking newly-arrived articles. The poller is a
-// background goroutine; a wedged article must not stall the whole
-// loop. The dial ceiling is set separately in Run.
+// issues while walking newly-arrived articles, applied as a fresh
+// deadline before every ArticleByNumber via conn.SetDeadline. The
+// poller is a background goroutine; a wedged article must not stall
+// the whole walk, and a per-tick budget would starve catch-up if
+// many articles arrived between ticks. controlDialTimeout covers
+// dial + GROUP separately so the per-article deadline can stay
+// scoped to one fetch.
 const controlArticleFetchTimeout = 5 * time.Second
+
+// controlDialTimeout bounds the dial + GROUP probe at the start of
+// each tick. Sized the same as controlArticleFetchTimeout because
+// both touch the same embedded NNTP server, but kept as a separate
+// constant so the two ceilings can move independently if dial
+// latency ever needs different handling than per-article reads.
+const controlDialTimeout = 5 * time.Second
 
 // ControlSubmitter is the narrow slice of Broker the ControlPoller
 // uses. Defined consumer-side so the poller is directly unit-testable
@@ -108,7 +119,7 @@ type ControlPoller struct {
 	mu        sync.Mutex
 	highWater int             // last article number processed
 	seen      map[string]bool // Message-IDs already submitted this process lifetime
-	seeded    bool            // true once SeedHighWater has run (success or failure); guards Run from re-seeding when the daemon seeded externally
+	seeded    bool            // true once SeedHighWater has succeeded; a failed seed leaves this false so Run / tick can retry. Guards Run from re-seeding when the daemon seeded externally.
 }
 
 // ControlPollerOption configures a ControlPoller.
@@ -293,9 +304,9 @@ func (p *ControlPoller) SeedHighWater(ctx context.Context) error {
 func (p *ControlPoller) tick(ctx context.Context) error {
 	logger := hclog.FromContext(ctx).With("component", "control-poller", "group", p.group)
 
-	dialCtx, cancel := context.WithTimeout(ctx, controlArticleFetchTimeout)
-	defer cancel()
+	dialCtx, cancel := context.WithTimeout(ctx, controlDialTimeout)
 	conn, err := p.dialer(dialCtx)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
@@ -304,9 +315,9 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 	// submitted, and the next tick dials fresh; surfacing it would
 	// just spam WARN on graceful shutdown when the dialer goes away.
 	defer conn.Close() //nolint:errcheck
-	if deadline, ok := dialCtx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
+	// Bound the GROUP probe with the dial budget. The per-ARTICLE
+	// deadline is reset inside the walk loop below.
+	_ = conn.SetDeadline(time.Now().Add(controlDialTimeout))
 
 	_, first, last, err := conn.Group(p.group)
 	if err != nil {
@@ -341,6 +352,11 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// Reset the connection deadline before every fetch so each
+		// ARTICLE gets its own controlArticleFetchTimeout budget. A
+		// single per-tick deadline would starve catch-up when many
+		// new articles landed between ticks.
+		_ = conn.SetDeadline(time.Now().Add(controlArticleFetchTimeout))
 		raw, err := conn.ArticleByNumber(num)
 		if err != nil {
 			// The spool genuinely skips numbers in NNTP (an article
