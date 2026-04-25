@@ -68,12 +68,13 @@ type PRAutoOpenerGithubClient interface {
 // the code shipped successfully. The operator sees
 // EventPRCreationFailed in logs/TUI and can open the PR manually.
 type PRAutoOpener struct {
-	observer *Observer
-	store    RunStore
-	fetcher  NNTPFetcher
-	git      PRAutoOpenerGitClient
-	gh       PRAutoOpenerGithubClient
-	emit     func(BrokerEvent)
+	observer      *Observer
+	store         RunStore
+	fetcher       NNTPFetcher
+	ticketFetcher TicketFetcher
+	git           PRAutoOpenerGitClient
+	gh            PRAutoOpenerGithubClient
+	emit          func(BrokerEvent)
 
 	// repo is the short repo slug (e.g. "honeycomb") used to locate
 	// compound knowledge articles in the right newsgroup. Not used for
@@ -124,15 +125,21 @@ func WithPRAutoOpenerTicketURLPrefix(prefix string) PRAutoOpenerOption {
 	return func(p *PRAutoOpener) { p.ticketURLPrefix = prefix }
 }
 
+// WithPRAutoOpenerTicketFetcher sets the ticket fetcher used to retrieve
+// ticket metadata for PR titles.
+func WithPRAutoOpenerTicketFetcher(f TicketFetcher) PRAutoOpenerOption {
+	return func(p *PRAutoOpener) { p.ticketFetcher = f }
+}
+
 // NewPRAutoOpener wires the auto-opener to a broker's observer channel.
 // The caller retains ownership of observer/store/fetcher/git/gh/emit —
 // the opener only reads from and writes through them.
 //
-// All five dependencies are required. A nil observer would make Run a
-// no-op; a nil store or fetcher would force every PR body to be empty;
-// a nil git/gh client would crash on first compound completion. Better
-// to reject the misconfiguration at construction time than to silently
-// swallow it at runtime.
+// All dependencies are required except ticketFetcher (optional). A nil
+// observer would make Run a no-op; a nil store or fetcher would force
+// every PR body to be empty; a nil git/gh client would crash on first
+// compound completion. Better to reject the misconfiguration at
+// construction time than to silently swallow it at runtime.
 func NewPRAutoOpener(
 	observer *Observer,
 	store RunStore,
@@ -316,12 +323,27 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
+	// Fetch ticket content for title derivation. Failure is non-fatal:
+	// buildPRContent handles fallback to the implement body.
+	ticketTitle := ""
+	if p.ticketFetcher != nil && e.TicketID != "" {
+		fetchCtx, cancel := context.WithTimeout(ctx, prAutoListTimeout) // reuse list timeout
+		content, err := p.ticketFetcher.Fetch(fetchCtx, e.TicketID)
+		cancel()
+		if err != nil {
+			logger.WarnContext(ctx, "pr auto-opener: ticket fetch failed; falling back to stage content",
+				hclog.KeyError, err)
+		} else {
+			ticketTitle = content.Title
+		}
+	}
+
 	// Fetch stage articles for title/body derivation. Failures fall
 	// through to a minimal body — the PR still opens.
-	implBody := p.fetchStageBody(ctx, e.TaskID, protocol.StageImplement)
+	implBodies := p.fetchSuccessfulStageBodies(ctx, e.TaskID, protocol.StageImplement)
 	reviewBody := p.fetchStageBody(ctx, e.TaskID, protocol.StageReview)
 
-	title, body := buildPRContent(e.TicketID, p.ticketURLPrefix, branch, implBody, reviewBody)
+	title, body := buildPRContent(e.TicketID, ticketTitle, p.ticketURLPrefix, branch, implBodies, reviewBody)
 
 	// Push first. If push fails, the PR can't open regardless.
 	// Context detached from Run ctx for the same reason as ListPRs —
@@ -438,6 +460,37 @@ func (p *PRAutoOpener) persistPRState(ctx context.Context, runID string, number 
 	}
 }
 
+// fetchSuccessfulStageBodies returns all successful stage article bodies for the given
+// run+stage, ordered most-recent-first (same as StageHistory). Returns nil on
+// any failure (store miss, empty history).
+func (p *PRAutoOpener) fetchSuccessfulStageBodies(ctx context.Context, runID string, stage protocol.Stage) []string {
+	logger := hclog.FromContext(ctx).With(hclog.KeyRunID, runID, "stage", string(stage))
+
+	records, err := p.store.StageHistory(ctx, runID)
+	if err != nil {
+		logger.DebugContext(ctx, "pr auto-opener: stage history unavailable", hclog.KeyError, err)
+		return nil
+	}
+
+	var bodies []string
+	for _, rec := range records {
+		if rec.Stage != stage || rec.ExitCode != 0 || strings.TrimSpace(rec.ResultMessageID) == "" {
+			continue
+		}
+
+		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		art, err := p.fetcher.Fetch(fetchCtx, rec.ResultMessageID)
+		cancel()
+		if err != nil {
+			logger.DebugContext(ctx, "pr auto-opener: fetch stage article failed",
+				"message_id", rec.ResultMessageID, hclog.KeyError, err)
+			continue
+		}
+		bodies = append(bodies, art.Body)
+	}
+	return bodies
+}
+
 // fetchStageBody returns the most recent successful stage article's
 // body for the given run+stage, or "" on any failure (store miss,
 // NNTP miss, empty history). Logged at DEBUG — a missing article is
@@ -532,36 +585,63 @@ func pickLatestPR(prs []github.PRSnapshot) github.PRSnapshot {
 	return best
 }
 
-// buildPRContent derives a PR title and body from the ticket ID, an
-// optional ticket URL prefix, and the markdown bodies of the run's
+// buildPRContent derives a PR title and body from the ticket ID, ticket title,
+// an optional ticket URL prefix, and the markdown bodies of the run's
 // implement/review articles. Missing bodies degrade gracefully to a
 // short default — the PR still opens with enough context to be useful.
 //
-// Title format: "<ticketID>: <first non-empty non-header line of implBody>",
-// truncated at 72 chars. When the implement body is empty we fall back
-// to "honeycomb: <ticketID>" so the title still mentions the ticket.
+// Title format: "<ticketID>: <sanitized ticket title>". When the ticket
+// fetch fails, falls back to the most recent implement summary.
 //
 // Body format:
 //
 //	## Summary
-//	<summary from implement>
+//	<most recent summary from implement>
+//
+//	## Iteration history (if > 1 iteration)
+//	- <summary 1>
+//	- <summary 2>
+//	...
+//
 //	## Review
 //	<review body excerpt>
 //	Closes <ticketURLPrefix><ticketID>
-func buildPRContent(ticketID, ticketURLPrefix, branch, implBody, reviewBody string) (string, string) {
-	title := deriveTitle(ticketID, implBody)
+func buildPRContent(ticketID, ticketTitle, ticketURLPrefix, branch string, implBodies []string, reviewBody string) (string, string) {
+	title := deriveTitle(ticketID, ticketTitle, implBodies)
 
 	var sb strings.Builder
 	sb.WriteString("## Summary\n\n")
-	summary := extractSection(implBody, "Summary")
+
+	var mostRecentImpl string
+	if len(implBodies) > 0 {
+		mostRecentImpl = implBodies[0]
+	}
+
+	summary := extractSection(mostRecentImpl, "Summary")
 	if summary == "" {
-		summary = firstParagraph(implBody)
+		summary = firstParagraph(mostRecentImpl)
 	}
 	if summary == "" {
 		summary = fmt.Sprintf("Honeycomb pipeline run for branch `%s`.", branch)
 	}
 	sb.WriteString(summary)
 	sb.WriteString("\n\n")
+
+	if len(implBodies) > 1 {
+		sb.WriteString("## Iteration history\n\n")
+		// implBodies is most-recent-first; iteration history should be
+		// chronological (oldest-first).
+		for i := len(implBodies) - 1; i >= 0; i-- {
+			iterSummary := extractSection(implBodies[i], "Summary")
+			if iterSummary == "" {
+				iterSummary = firstProseLine(implBodies[i])
+			}
+			if iterSummary != "" {
+				fmt.Fprintf(&sb, "- %s\n", iterSummary)
+			}
+		}
+		sb.WriteString("\n")
+	}
 
 	if trimmedReview := strings.TrimSpace(reviewBody); trimmedReview != "" {
 		sb.WriteString("## Review\n\n")
@@ -595,34 +675,77 @@ func buildPRContent(ticketID, ticketURLPrefix, branch, implBody, reviewBody stri
 }
 
 // deriveTitle builds a PR title from the ticket and implement body.
-// Preference order: first non-header, non-empty line of implBody, then
-// "honeycomb: <ticketID>". Trims to 72 runes to fit the commit-message
-// subject line convention GitHub renders.
-//
-// Truncation runs on the rune boundary — slicing by byte index could
-// cut mid-rune when the summary line contains non-ASCII (emoji from a
-// conventional-commit prefix, diacritics in a ticket title, the "→"
-// glyph some implement reports use). A malformed byte in a PR title
-// shows up as a replacement character in both `gh pr view` output and
-// GitHub's UI.
-func deriveTitle(ticketID, implBody string) string {
+// Preference order: sanitized ticket title, then first non-header,
+// non-empty line of most recent implBody, then "honeycomb: <ticketID>".
+// Trims to 72 runes to fit the commit-message subject line convention
+// GitHub renders.
+func deriveTitle(ticketID, ticketTitle string, implBodies []string) string {
 	const maxLen = 72
-	if line := firstProseLine(implBody); line != "" {
+
+	if strings.TrimSpace(ticketTitle) != "" {
 		prefix := ""
 		if strings.TrimSpace(ticketID) != "" {
 			prefix = ticketID + ": "
 		}
-		title := prefix + line
-		runes := []rune(title)
-		if len(runes) > maxLen {
-			title = string(runes[:maxLen-1]) + "…"
-		}
-		return title
+		title := prefix + sanitizeTitle(ticketTitle)
+		return truncateUTF8Runes(title, maxLen)
 	}
+
+	// Fallback path: most recent successful implement summary.
+	if len(implBodies) > 0 {
+		if line := firstProseLine(implBodies[0]); line != "" {
+			// Strip redundant <ticketID>: prefix from the line if it exists
+			// so we don't get "hc-XXX: <fragment>" noise in the fallback.
+			if strings.TrimSpace(ticketID) != "" {
+				prefix := ticketID + ": "
+				line = strings.TrimPrefix(line, prefix)
+			}
+			return truncateUTF8Runes(sanitizeTitle(line), maxLen)
+		}
+	}
+
 	if strings.TrimSpace(ticketID) != "" {
 		return "honeycomb: " + ticketID
 	}
 	return "honeycomb: auto-opened pipeline run"
+}
+
+// truncateUTF8Runes truncates s to at most maxRunes, adding an ellipsis
+// if truncated. Slicing is done on rune boundaries to ensure valid UTF-8.
+func truncateUTF8Runes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+// sanitizeTitle strips pipeline-internal iteration markers and
+// common prefixes from a title string.
+func sanitizeTitle(s string) string {
+	s = strings.TrimSpace(s)
+	// Strip "Re: " prefixes (common in routed feedback articles)
+	for strings.HasPrefix(strings.ToLower(s), "re:") {
+		s = strings.TrimSpace(s[3:])
+	}
+	// Strip common iteration markers
+	markers := []string{
+		"Address rejection feedback",
+		"Address the rejection feedback",
+		"Address feedback",
+	}
+	for _, m := range markers {
+		if strings.HasPrefix(strings.ToLower(s), strings.ToLower(m)) {
+			s = strings.TrimSpace(s[len(m):])
+			// Strip leading "by ", "for ", "on ", ": ", etc if they remain
+			s = strings.TrimPrefix(s, ":")
+			s = strings.TrimPrefix(s, " by")
+			s = strings.TrimPrefix(s, " for")
+			s = strings.TrimPrefix(s, " on")
+			s = strings.TrimSpace(s)
+		}
+	}
+	return s
 }
 
 // truncateUTF8 returns s clipped to at most maxBytes bytes, aligned to

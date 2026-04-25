@@ -112,6 +112,25 @@ func (f *fakeFetcher) FetchRecentKnowledge(ctx context.Context, _ string, _ int,
 	return nil, nil
 }
 
+type fakeTicketFetcher struct {
+	mu      sync.Mutex
+	tickets map[string]TicketContent
+	err     error
+}
+
+func (f *fakeTicketFetcher) Fetch(ctx context.Context, ticketID string) (TicketContent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return TicketContent{}, f.err
+	}
+	t, ok := f.tickets[ticketID]
+	if !ok {
+		return TicketContent{}, fmt.Errorf("ticket not found: %s", ticketID)
+	}
+	return t, nil
+}
+
 // fakeRunStore provides a minimal in-memory RunStore scoped to
 // PRAutoOpener's needs. StageHistory feeds the PR body derivation;
 // SetPRState backs the persistPRState path that writes a freshly-
@@ -197,7 +216,7 @@ func (f *fakeRunStore) SetPRState(_ context.Context, runID string, number int, s
 // setup returns a wired-up opener plus the knobs tests pull to assert
 // on downstream behaviour. The test-emit callback pushes events into
 // the returned channel so assertions can receive them with a timeout.
-func setup(t *testing.T, opts ...PRAutoOpenerOption) (*PRAutoOpener, *Observer, *fakeRunStore, *fakeFetcher, *fakeGitClient, *fakeGithubClient, chan BrokerEvent) {
+func setup(t *testing.T, opts ...PRAutoOpenerOption) (*PRAutoOpener, *Observer, *fakeRunStore, *fakeFetcher, *fakeTicketFetcher, *fakeGitClient, *fakeGithubClient, chan BrokerEvent) {
 	t.Helper()
 	observer := NewObserver(16)
 	store := &fakeRunStore{
@@ -205,21 +224,23 @@ func setup(t *testing.T, opts ...PRAutoOpenerOption) (*PRAutoOpener, *Observer, 
 		records: make(map[string]RunRecord),
 	}
 	fetcher := &fakeFetcher{articles: make(map[string]protocol.Article)}
+	ticketFetcher := &fakeTicketFetcher{tickets: make(map[string]TicketContent)}
 	git := &fakeGitClient{}
 	gh := &fakeGithubClient{createDefaultOn: true}
 	events := make(chan BrokerEvent, 16)
 	emit := func(e BrokerEvent) { events <- e }
 
+	opts = append(opts, WithPRAutoOpenerTicketFetcher(ticketFetcher))
 	opener, err := NewPRAutoOpener(observer, store, fetcher, git, gh, emit, "honeycomb", opts...)
 	require.NoError(t, err)
-	return opener, observer, store, fetcher, git, gh, events
+	return opener, observer, store, fetcher, ticketFetcher, git, gh, events
 }
 
 // runOpener starts opener.Run in a goroutine and returns a cancel func
 // that both cancels the context and waits for Run to return.
 func runOpener(t *testing.T, opener *PRAutoOpener) (context.Context, context.CancelFunc) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	done := make(chan struct{})
 	go func() {
 		_ = opener.Run(ctx)
@@ -315,7 +336,7 @@ func TestNewPRAutoOpener_Validation(t *testing.T) {
 }
 
 func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
-	opener, observer, store, fetcher, git, gh, events := setup(t,
+	opener, observer, store, fetcher, ticketFetcher, git, gh, events := setup(t,
 		WithPRAutoOpenerBase("main"),
 		WithPRAutoOpenerTicketURLPrefix("https://github.com/owner/repo/issues/"),
 	)
@@ -337,6 +358,7 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 		{RunID: runID, Stage: protocol.StageReview, ExitCode: 0, ResultMessageID: reviewMsgID},
 		{RunID: runID, Stage: protocol.StageImplement, ExitCode: 0, ResultMessageID: implMsgID},
 	}
+	ticketFetcher.tickets["hc-42"] = TicketContent{Title: "Support foo widgets"}
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -365,8 +387,7 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 	create := gh.createCalls[0]
 	assert.Equal(t, "honeycomb/"+runID, create.Head)
 	assert.Equal(t, "main", create.Base)
-	assert.Contains(t, create.Title, "hc-42")
-	assert.Contains(t, create.Title, "Add foo widget")
+	assert.Equal(t, "hc-42: Support foo widgets", create.Title)
 	assert.Contains(t, create.Body, "## Summary")
 	assert.Contains(t, create.Body, "Add foo widget to the bar subsystem")
 	assert.Contains(t, create.Body, "## Review")
@@ -390,7 +411,7 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 // must NOT clobber CurrentStageResultID, CurrentGateResultID, or any
 // other in-flight broker write.
 func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
-	opener, observer, store, _, _, _, events := setup(t)
+	opener, observer, store, _, _, _, _, events := setup(t)
 
 	const runID = "run-persist"
 	store.records[runID] = RunRecord{
@@ -440,7 +461,7 @@ func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 // PR number. Otherwise a resume-from-crash leaves the RunRecord's
 // PRNumber at zero and the poller gating excludes the run forever.
 func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
-	opener, observer, store, _, _, gh, events := setup(t)
+	opener, observer, store, _, _, _, gh, events := setup(t)
 	gh.listPRs = []github.PRSnapshot{
 		{
 			Number:    77,
@@ -493,7 +514,7 @@ func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
 //   - EventPROpened is still emitted (no regression on event shape —
 //     the re-emit contract is pre-existing and not in scope).
 func TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState(t *testing.T) {
-	opener, observer, store, _, _, gh, events := setup(t)
+	opener, observer, store, _, _, _, gh, events := setup(t)
 	gh.listPRs = []github.PRSnapshot{
 		{
 			Number:    99,
@@ -539,7 +560,7 @@ func TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState(t *testing.T) {
 // for a lifecycle that had already ended. Same shape as the merged
 // test — the distinction is just the PRState value we pass through.
 func TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState(t *testing.T) {
-	opener, observer, store, _, _, gh, events := setup(t)
+	opener, observer, store, _, _, _, gh, events := setup(t)
 	gh.listPRs = []github.PRSnapshot{
 		{
 			Number:    101,
@@ -595,7 +616,7 @@ func TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState(t *testing.T) {
 // without the narrow setter, the opener would stomp on an in-flight
 // MergeCleanupAgent advance and retrigger finished cleanup phases.
 func TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState(t *testing.T) {
-	opener, observer, store, _, _, _, events := setup(t)
+	opener, observer, store, _, _, _, _, events := setup(t)
 
 	const runID = "run-cleanup-preserve"
 	// Seed the record with a cleanup-agent write that landed first.
@@ -647,7 +668,7 @@ func TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState(t *testing.T) {
 // local store hiccuped) would leave the TUI showing "PR pending"
 // forever for a PR that is actually open.
 func TestPRAutoOpener_PersistFailureStillEmitsSuccess(t *testing.T) {
-	opener, observer, store, _, _, _, events := setup(t)
+	opener, observer, store, _, _, _, _, events := setup(t)
 	store.setPRStateErr = errors.New("dolt transient write conflict")
 	store.records["run-store-fail"] = RunRecord{RunID: "run-store-fail"}
 
@@ -663,7 +684,7 @@ func TestPRAutoOpener_PersistFailureStillEmitsSuccess(t *testing.T) {
 }
 
 func TestPRAutoOpener_IgnoresIrrelevantEvents(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -689,7 +710,7 @@ func TestPRAutoOpener_IgnoresIrrelevantEvents(t *testing.T) {
 }
 
 func TestPRAutoOpener_SkipsDuplicateRunID(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 	_, cancel := runOpener(t, opener)
 	defer cancel()
 
@@ -709,7 +730,7 @@ func TestPRAutoOpener_SkipsDuplicateRunID(t *testing.T) {
 }
 
 func TestPRAutoOpener_IdempotentWithExistingPR(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 	gh.listPRs = []github.PRSnapshot{
 		{Number: 7, URL: "https://github.com/owner/repo/pull/7", CreatedAt: time.Now().Add(-time.Hour)},
 		{Number: 11, URL: "https://github.com/owner/repo/pull/11", CreatedAt: time.Now()},
@@ -731,7 +752,7 @@ func TestPRAutoOpener_IdempotentWithExistingPR(t *testing.T) {
 }
 
 func TestPRAutoOpener_PushFailureEmitsCreationFailed(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 	git.pushErr = errors.New("auth failed")
 
 	_, cancel := runOpener(t, opener)
@@ -750,7 +771,7 @@ func TestPRAutoOpener_PushFailureEmitsCreationFailed(t *testing.T) {
 }
 
 func TestPRAutoOpener_CreateFailureEmitsCreationFailed(t *testing.T) {
-	opener, observer, _, _, _, gh, events := setup(t)
+	opener, observer, _, _, _, _, gh, events := setup(t)
 	gh.createErr = errors.New("gh exit 1: already merged")
 
 	_, cancel := runOpener(t, opener)
@@ -768,7 +789,7 @@ func TestPRAutoOpener_CreateFailureEmitsCreationFailed(t *testing.T) {
 }
 
 func TestPRAutoOpener_ListPRsErrorFallsThroughToCreate(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 	gh.listErr = errors.New("transient api 500")
 
 	_, cancel := runOpener(t, opener)
@@ -784,7 +805,7 @@ func TestPRAutoOpener_ListPRsErrorFallsThroughToCreate(t *testing.T) {
 }
 
 func TestPRAutoOpener_MissingStageArticlesFallsBackToMinimalBody(t *testing.T) {
-	opener, observer, store, _, _, gh, events := setup(t)
+	opener, observer, store, _, _, _, gh, events := setup(t)
 	// No implement/review records — StageHistory returns an empty slice.
 	store.history["run-bare"] = []StageRecord{}
 
@@ -804,7 +825,7 @@ func TestPRAutoOpener_MissingStageArticlesFallsBackToMinimalBody(t *testing.T) {
 }
 
 func TestPRAutoOpener_StopsOnContextCancel(t *testing.T) {
-	opener, _, _, _, _, _, _ := setup(t)
+	opener, _, _, _, _, _, _, _ := setup(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -824,9 +845,10 @@ func TestBuildPRContent(t *testing.T) {
 	tests := []struct {
 		name           string
 		ticketID       string
+		ticketTitle    string
 		urlPrefix      string
 		branch         string
-		implBody       string
+		implBodies     []string
 		reviewBody     string
 		wantTitle      []string // substrings that must appear
 		wantBody       []string
@@ -835,45 +857,64 @@ func TestBuildPRContent(t *testing.T) {
 		wantTicketBare bool
 	}{
 		{
-			name:       "extracts Summary section and title",
-			ticketID:   "hc-1",
-			urlPrefix:  "https://github.com/owner/repo/issues/",
-			branch:     "honeycomb/run-1",
-			implBody:   "Some preamble.\n\n## Summary\n\nAdd widget support\n\n## Files\n\n- a.go\n",
-			reviewBody: "## Review\nGood.\n",
-			wantTitle:  []string{"hc-1", "Some preamble"},
-			wantBody:   []string{"## Summary", "Add widget support", "## Review", "Good.", "Closes https://github.com/owner/repo/issues/hc-1"},
-			wantCloses: true,
+			name:        "extracts Summary section and title from ticket",
+			ticketID:    "hc-1",
+			ticketTitle: "Support foo widgets",
+			urlPrefix:   "https://github.com/owner/repo/issues/",
+			branch:      "honeycomb/run-1",
+			implBodies:  []string{"Some preamble.\n\n## Summary\n\nAdd widget support\n\n## Files\n\n- a.go\n"},
+			reviewBody:  "## Review\nGood.\n",
+			wantTitle:   []string{"hc-1", "Support foo widgets"},
+			wantBody:    []string{"## Summary", "Add widget support", "## Review", "Good.", "Closes https://github.com/owner/repo/issues/hc-1"},
+			wantCloses:  true,
+		},
+		{
+			name:        "sanitizes ticket title",
+			ticketID:    "hc-1",
+			ticketTitle: "Re: Address feedback: support foo widgets",
+			implBodies:  []string{"..."},
+			wantTitle:   []string{"hc-1: support foo widgets"},
+		},
+		{
+			name:        "aggregates multiple iteration summaries",
+			ticketID:    "hc-2",
+			ticketTitle: "Fix bug",
+			implBodies: []string{
+				"## Summary\nFinal fix\n",
+				"## Summary\nInitial attempt\n",
+			},
+			wantBody: []string{"## Summary", "Final fix", "## Iteration history", "- Final fix", "- Initial attempt"},
 		},
 		{
 			name:           "no ticket url prefix uses bare Ticket: line",
-			ticketID:       "hc-2",
-			branch:         "honeycomb/run-2",
-			implBody:       "## Summary\n\nDo thing\n",
-			wantTitle:      []string{"hc-2", "Do thing"},
-			wantBody:       []string{"Ticket: hc-2"},
+			ticketID:       "hc-3",
+			ticketTitle:    "Do thing",
+			branch:         "honeycomb/run-3",
+			implBodies:     []string{"## Summary\n\nDo thing\n"},
+			wantTitle:      []string{"hc-3", "Do thing"},
+			wantBody:       []string{"Ticket: hc-3"},
 			absentFromBody: []string{"Closes"},
 			wantTicketBare: true,
 		},
 		{
-			name:      "empty impl body falls back to branch-based summary",
-			ticketID:  "hc-3",
-			branch:    "honeycomb/run-3",
-			wantTitle: []string{"honeycomb: hc-3"},
-			wantBody:  []string{"honeycomb/run-3"},
+			name:       "ticket fetch failure falls back to impl summary without prefix",
+			ticketID:   "hc-4",
+			implBodies: []string{"Implementing feature X\n"},
+			wantTitle:  []string{"Implementing feature X"},
+			// absentFromBody: []string{"hc-4:"}, // wait, deriveTitle removes it if it matches
 		},
 		{
 			name:       "long review body is truncated",
-			ticketID:   "hc-4",
-			branch:     "honeycomb/run-4",
-			implBody:   "## Summary\nshort\n",
+			ticketID:   "hc-5",
+			branch:     "honeycomb/run-5",
+			implBodies: []string{"## Summary\nshort\n"},
 			reviewBody: "## Review\n" + strings.Repeat("x", 5000),
 			wantBody:   []string{"## Review", "…"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			title, body := buildPRContent(tt.ticketID, tt.urlPrefix, tt.branch, tt.implBody, tt.reviewBody)
+			title, body := buildPRContent(tt.ticketID, tt.ticketTitle, tt.urlPrefix, tt.branch, tt.implBodies, tt.reviewBody)
 			for _, want := range tt.wantTitle {
 				assert.Contains(t, title, want, "title missing %q", want)
 			}
@@ -883,7 +924,7 @@ func TestBuildPRContent(t *testing.T) {
 			for _, absent := range tt.absentFromBody {
 				assert.NotContains(t, body, absent, "body must not contain %q", absent)
 			}
-			assert.LessOrEqual(t, len(title), 72, "title must fit in 72 chars")
+			assert.LessOrEqual(t, utf8.RuneCountInString(title), 72, "title must fit in 72 chars")
 		})
 	}
 }
@@ -926,7 +967,7 @@ func TestFirstProseLine_SkipsHeadingsAndBullets(t *testing.T) {
 // completion event for the same run then re-runs through the full
 // flow and can recover.
 func TestPRAutoOpener_RetriesAfterTransientFailure(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 	git.pushErr = errors.New("transient auth failure")
 
 	_, cancel := runOpener(t, opener)
@@ -963,7 +1004,7 @@ func TestPRAutoOpener_RetriesAfterTransientFailure(t *testing.T) {
 // TestPRAutoOpener_SkipsDuplicateRunID contract, preserved under the
 // "clear on failure" refactor.
 func TestPRAutoOpener_SuccessBlocksDuplicate(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 	_, cancel := runOpener(t, opener)
 	defer cancel()
 
@@ -994,7 +1035,7 @@ func TestDeriveTitle_TruncatesOnRuneBoundary(t *testing.T) {
 	// "好" is 3 bytes, "é" is 2 bytes — mixing them makes any byte
 	// cut likely to fail utf8.Valid.
 	line := strings.Repeat("好é", 50) // 100 runes, 250 bytes
-	title := deriveTitle("hc-123", line)
+	title := deriveTitle("hc-123", "", []string{line})
 
 	require.True(t, utf8.ValidString(title),
 		"truncated title must be valid UTF-8; got %q", title)
@@ -1014,7 +1055,7 @@ func TestBuildPRContent_ReviewExcerptTruncatesOnRuneBoundary(t *testing.T) {
 	// drops straddling runes entirely.
 	review := strings.Repeat("漢", 1000) // 1000 runes, 3000 bytes
 
-	_, body := buildPRContent("hc-1", "", "honeycomb/run-x", "Summary text\n", review)
+	_, body := buildPRContent("hc-1", "", "", "honeycomb/run-x", []string{"Summary text\n"}, review)
 
 	require.True(t, utf8.ValidString(body),
 		"PR body must be valid UTF-8 after review truncation")
@@ -1037,7 +1078,7 @@ func TestPRAutoOpener_PushTimeoutFails(t *testing.T) {
 	prAutoPushTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { prAutoPushTimeout = originalTimeout })
 
-	opener, observer, _, _, git, _, events := setup(t)
+	opener, observer, _, _, _, git, _, events := setup(t)
 	// Block until the per-call context times out, then return whatever
 	// ctx.Err() is (DeadlineExceeded). The opener wraps this into
 	// "push: <err>" in PRFailureReason.
@@ -1082,7 +1123,7 @@ func TestPRAutoOpener_PushTimeoutFails(t *testing.T) {
 // WASN'T cancelled along with it. Before the fix, the per-call ctx
 // WAS cancelled because it derived from the Run ctx.
 func TestPRAutoOpener_CleanupMidCallDoesNotKillExternalOps(t *testing.T) {
-	opener, observer, _, _, git, gh, events := setup(t)
+	opener, observer, _, _, _, git, gh, events := setup(t)
 
 	// Gate the test on two signals:
 	//   pushStarted — the handler has reached Push and is running

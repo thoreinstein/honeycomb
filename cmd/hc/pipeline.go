@@ -258,7 +258,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	// until the setup's Cleanup func cancels it.
 	var prAutoCancel context.CancelFunc
 	var prAutoDone chan struct{}
-	if opener, observer, openerDesc := buildPRAutoOpener(ctx, cfg, store, fetcher, wtMgr, b.Emit, repo); opener != nil {
+	if opener, observer, openerDesc := buildPRAutoOpener(ctx, cfg, store, fetcher, ticketFetcher, wtMgr, b.Emit, repo); opener != nil {
 		b = b.WithObserver(observer)
 
 		// Derive a context that keeps the setup ctx's values (most
@@ -383,7 +383,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 // newsgroup-repo slug (not owner/repo) — the opener uses it for
 // knowledge-fetch calls; the gh binding uses the owner/repo form
 // internally via the github.Client we construct here.
-func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, emit func(broker.BrokerEvent), repoName string) (*broker.PRAutoOpener, *broker.Observer, string) {
+func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, ticketFetcher broker.TicketFetcher, wtMgr *worktree.Manager, emit func(broker.BrokerEvent), repoName string) (*broker.PRAutoOpener, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
@@ -418,6 +418,7 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 		ghClient,
 		emit,
 		repoName,
+		broker.WithPRAutoOpenerTicketFetcher(ticketFetcher),
 	)
 	if err != nil {
 		logger.InfoContext(ctx, "pr auto-opener disabled: construction failed",

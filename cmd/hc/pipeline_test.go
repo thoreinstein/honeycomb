@@ -156,6 +156,7 @@ func TestBuildPRAutoOpener_NoopStore_Disabled(t *testing.T) {
 		&config.Config{},
 		&broker.NoopRunStore{},
 		pipelineFakeFetcher{},
+		nil, // ticketFetcher: optional, nil is fine for guard tests
 		worktree.NewManager(t.TempDir()),
 		func(broker.BrokerEvent) {},
 		"testrepo",
@@ -174,6 +175,7 @@ func TestBuildPRAutoOpener_NilStore_Disabled(t *testing.T) {
 		&config.Config{},
 		nil,
 		pipelineFakeFetcher{},
+		nil, // ticketFetcher: optional, nil is fine for guard tests
 		worktree.NewManager(t.TempDir()),
 		func(broker.BrokerEvent) {},
 		"testrepo",
@@ -196,6 +198,7 @@ func TestBuildPRAutoOpener_NilFetcher_Disabled(t *testing.T) {
 		&config.Config{},
 		&nonNoopStore{},
 		nil, // nil fetcher
+		nil, // ticketFetcher: optional, nil is fine for guard tests
 		worktree.NewManager(t.TempDir()),
 		func(broker.BrokerEvent) {},
 		"testrepo",
@@ -214,7 +217,8 @@ func TestBuildPRAutoOpener_NilWtMgr_Disabled(t *testing.T) {
 		&config.Config{},
 		&nonNoopStore{},
 		pipelineFakeFetcher{},
-		nil,
+		nil, // ticketFetcher: optional, nil is fine for guard tests
+		nil, // nil wtMgr
 		func(broker.BrokerEvent) {},
 		"testrepo",
 	)
