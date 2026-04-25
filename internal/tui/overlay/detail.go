@@ -201,11 +201,13 @@ func diagnosticViewportSize(width, height int) (w, h int) {
 //
 // Key routing:
 //
-//   - Esc:     dismiss overlay.
-//   - j/k/↑/↓: viewport scroll (line-at-a-time).
-//   - g/G:     top / bottom.
-//   - n/p:     next / previous stage.
-//   - v:       toggle verbose-log placeholder expansion.
+//   - Esc:           dismiss overlay.
+//   - j/k/↑/↓:       viewport scroll (line-at-a-time).
+//   - pgup/pgdn:     viewport scroll (page-at-a-time).
+//   - ctrl+u/ctrl+d: viewport scroll (half-page-at-a-time).
+//   - g/G:           top / bottom.
+//   - n/p:           next / previous stage.
+//   - v:             toggle verbose-log placeholder expansion.
 //
 // All other keys are swallowed so background keystrokes don't leak
 // into chat/pipeline inputs while the overlay is active.
@@ -338,7 +340,7 @@ func (m DiagnosticModel) hintLine() string {
 		verbose = "on"
 	}
 	return fmt.Sprintf(
-		" j/k=scroll  g/G=top/bottom  n/p=stage  v=verbose(%s)  Esc=close",
+		" j/k=scroll  ^d/^u=half-page  g/G=top/bottom  n/p=stage  v=verbose(%s)  Esc=close",
 		verbose,
 	)
 }
