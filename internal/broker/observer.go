@@ -67,6 +67,18 @@ const (
 	EventDispatchSucceeded BrokerEventType = "dispatch_succeeded"
 	// EventDispatchFailed fires when PRCommentsAgent fails to dispatch an action.
 	EventDispatchFailed BrokerEventType = "dispatch_failed"
+
+	// EventTriagerFallback fires when an LLM-backed Triager (today,
+	// GenkitTriager) errors out and the wrapper delegates to its
+	// configured fallback Triager. Surfaces the upstream failure to
+	// observers so an operator can distinguish a deliberate
+	// "DeferTriager configured" deployment (no event) from an LLM
+	// path that is silently broken (event per failed Triage call).
+	// FallbackReason carries the human-readable explanation,
+	// FallbackError the truncated underlying error string, and
+	// FallbackType the concrete Go type of the delegate the wrapper
+	// fell back to.
+	EventTriagerFallback BrokerEventType = "triager_fallback"
 )
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.
@@ -192,6 +204,19 @@ type BrokerEvent struct {
 	ArtifactRef  string // Commit SHA (APPLY) or Ticket ID (DEFER)
 	Error        string // truncated error message on dispatch failure
 	Recoverable  bool   // true if the dispatch failure is considered retryable
+
+	// FallbackReason, FallbackError, FallbackType populate on
+	// EventTriagerFallback when an LLM-backed Triager delegates to
+	// its configured fallback. FallbackReason is a short
+	// human-readable category (e.g. "llm error"); FallbackError is
+	// the truncated underlying error string (capped at
+	// triagerFallbackErrorMax characters with an ellipsis suffix to
+	// keep the Events Log readable); FallbackType is the
+	// fmt.Sprintf("%T", ...) of the concrete delegate the wrapper
+	// fell back to. All three are empty on every non-fallback event.
+	FallbackReason string
+	FallbackError  string
+	FallbackType   string
 
 	Timestamp time.Time
 }
