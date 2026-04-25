@@ -834,7 +834,12 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 //   - b.stageResultIDs / b.gateResultIDs: from the persisted slot
 //     columns (CurrentStageResultID / CurrentGateResultID). Empty
 //     slots are skipped so observer fan-out doesn't advertise a
-//     stale/unset Message-ID.
+//     stale/unset Message-ID. NOTE: persisted StateRunning records
+//     have their stage slot DROPPED (not seeded) because the previous
+//     dispatch's process is dead and the next dispatch's
+//     postAssignment will allocate a fresh slot — keeping the stale
+//     ID would mis-attribute the new dispatch's history rows to the
+//     dead process's article.
 //   - b.stageStartedAt: seeded to the current time so a subsequent
 //     stage exit records a non-zero StageRecord.StartedAt. The exact
 //     wall-clock is unimportant — recordStageExit already substitutes
@@ -846,6 +851,23 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 //     re-creates the worktree (worktree stage) or falls through to the
 //     repo root (non-worktree stage) instead of dispatching with
 //     cmd.Dir pointing at a missing path.
+//
+// Restart contract for StateRunning: a record persisted as Running
+// describes a stage process that was alive when the previous daemon
+// (or foreground invocation) exited and is therefore now dead — the
+// process state lives in the OS, not in Dolt, and cannot survive a
+// daemon restart. AdoptRun downgrades such records to StateQueued so
+// dispatchQueued (called at the top of Broker.Run) re-spawns the
+// stage instead of leaving an orphaned in-memory task that no event
+// source can drive forward. The persisted CurrentStageResultID is
+// also dropped on this path; the fresh dispatch's postAssignment
+// allocates a new slot, and threading the stale slot through would
+// mis-attribute the new dispatch's history row to the previous
+// process's (orphan, possibly empty) article. Re-running a partially
+// completed stage is the correct semantic — stages are designed to
+// be re-runnable from a clean worktree, and the alternative
+// (silently dropping the run) violates the systemic-integrity
+// contract the adoption pass enforces.
 //
 // stageInputIDs is intentionally NOT restored — it is not persisted,
 // and backward routing for an adopted run falls back to using the
@@ -901,10 +923,23 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 			succsCopy[k] = v
 		}
 	}
+	// StateRunning describes a dispatch whose process died with the
+	// previous daemon. Downgrade to Queued so dispatchQueued re-spawns
+	// the stage; without this, the task would sit in tasks forever with
+	// no live process and no event source to drive it forward (the
+	// reviewer's "orphaned in-memory task" finding). See the
+	// "Restart contract for StateRunning" paragraph in the doc comment
+	// for the full rationale.
+	adoptState := r.State
+	stageSlotIsStale := false
+	if r.State == task.StateRunning {
+		adoptState = task.StateQueued
+		stageSlotIsStale = true
+	}
 	t := &task.Task{
 		ID:         r.RunID,
 		TicketID:   r.TicketID,
-		State:      r.State,
+		State:      adoptState,
 		Stage:      r.Stage,
 		Stages:     stagesCopy,
 		Successors: succsCopy,
@@ -930,7 +965,15 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 	defer b.mu.Unlock()
 
 	b.tasks[r.RunID] = t
-	if r.CurrentStageResultID != "" {
+	// Drop the stage slot for restart-bound runs: it points at the dead
+	// dispatch's article and dispatchStage → postAssignment will mint a
+	// fresh one on re-dispatch. Threading the stale slot through would
+	// make the new dispatch's stage-history row reference the previous
+	// process's (orphan) article. Gate slot is preserved because Gated
+	// records do not get the restart treatment — their advancement is
+	// driven by external verdicts (PR comments, manual reviews) whose
+	// articles will land against the persisted slot.
+	if r.CurrentStageResultID != "" && !stageSlotIsStale {
 		b.stageResultIDs[r.RunID] = r.CurrentStageResultID
 	}
 	if r.CurrentGateResultID != "" {
@@ -965,10 +1008,13 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 
 	logger.InfoContext(ctx, "adopted run from persisted state",
 		hclog.KeyRunID, r.RunID, hclog.KeyTicketID, r.TicketID,
-		hclog.KeyStage, r.Stage, "state", string(r.State),
+		hclog.KeyStage, r.Stage,
+		"persisted_state", string(r.State),
+		"adopted_state", string(adoptState),
+		"restart_scheduled", stageSlotIsStale,
 		"gate_index", r.GateIndex, "retry_count", r.RetryCount,
-		"has_stage_result_id", r.CurrentStageResultID != "",
-		"has_gate_result_id", r.CurrentGateResultID != "",
+		"has_stage_result_id", b.stageResultIDs[r.RunID] != "",
+		"has_gate_result_id", b.gateResultIDs[r.RunID] != "",
 		"worktree_attached", b.worktrees[r.RunID] != "")
 	return nil
 }

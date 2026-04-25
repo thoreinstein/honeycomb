@@ -151,7 +151,7 @@ func TestBroker_AdoptRun(t *testing.T) {
 			"stageStartedAt must be seeded so the next stage exit records a non-zero StartedAt")
 	})
 
-	t.Run("running state without gate slot leaves gateResultIDs untouched", func(t *testing.T) {
+	t.Run("running state is downgraded to queued so dispatchQueued re-spawns the dead stage", func(t *testing.T) {
 		procMgr := process.NewManager()
 		b := NewBroker(procMgr, defaultStages)
 
@@ -167,7 +167,27 @@ func TestBroker_AdoptRun(t *testing.T) {
 
 		b.mu.RLock()
 		defer b.mu.RUnlock()
-		assert.Equal(t, "<stage-running@honeycomb.local>", b.stageResultIDs["run-running"])
+		got := b.tasks["run-running"]
+		require.NotNil(t, got)
+		// The "orphan in-memory task" regression: a record persisted as
+		// Running describes a process that died with the previous
+		// daemon. AdoptRun must downgrade it to Queued so dispatchQueued
+		// (called at the top of Broker.Run) re-spawns the stage rather
+		// than leaving the task wedged with no event source able to
+		// drive it forward.
+		assert.Equal(t, task.StateQueued, got.State,
+			"adopted Running record must be downgraded to Queued so the next dispatchQueued re-spawns the dead stage")
+		assert.Equal(t, protocol.StageImplement, got.Stage,
+			"the stage to restart must be preserved across the downgrade")
+
+		// The stale slot belongs to the previous (dead) dispatch's
+		// article — keeping it would mis-attribute the new dispatch's
+		// stage-history row to the orphan article. The fresh
+		// postAssignment call inside dispatchStage will mint a new
+		// slot.
+		_, hasStage := b.stageResultIDs["run-running"]
+		assert.False(t, hasStage,
+			"CurrentStageResultID for a Running record must be DROPPED on adoption; the next dispatch allocates a fresh slot")
 		_, hasGate := b.gateResultIDs["run-running"]
 		assert.False(t, hasGate, "empty CurrentGateResultID must NOT seed an empty entry into gateResultIDs")
 	})
@@ -326,6 +346,87 @@ func (s *stubTicketFetcher) Fetch(_ context.Context, _ string) (TicketContent, e
 		return TicketContent{}, s.err
 	}
 	return s.content, nil
+}
+
+// TestBroker_AdoptRun_RestartedRunningTaskMakesForwardProgress is the
+// regression test for the "orphaned in-memory task" finding from the
+// previous review iteration: an adopted StateRunning record whose
+// process died with the previous daemon must NOT just sit in the task
+// map — Broker.Run must re-dispatch it via dispatchQueued and the
+// stage must actually execute and progress through the pipeline.
+//
+// The shape mirrors a daemon restart: AdoptRun is called BEFORE
+// Broker.Run (the production order, see adoptActiveRuns +
+// bootControlPoller). Without the StateRunning → StateQueued
+// downgrade the broker would block in dispatchQueued's "skip
+// non-queued" branch, the task would never receive a fresh process,
+// and Run would either wedge on the orphan task or exit immediately
+// without doing any work — both regressions this test catches.
+//
+// We use auto-cleanup + auto-approving gates so a single Run pass
+// drains the task all the way to StateCompleted, giving a clear
+// terminal signal to assert against. The "true" stage command exits
+// 0 so dispatchStage progresses each stage to gate review, then the
+// auto-approving gate moves it to the next stage, and so on until
+// the final stage approves and EventRunComplete fires.
+func TestBroker_AdoptRun_RestartedRunningTaskMakesForwardProgress(t *testing.T) {
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
+		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
+			return "true", nil
+		})
+
+	// Adopt the run BEFORE Run is called — the production order.
+	// State is Running, so the broker must downgrade to Queued for
+	// dispatchQueued to pick it up at startup.
+	require.NoError(t, b.AdoptRun(context.Background(), RunRecord{
+		RunID:    "run-restart-progress",
+		TicketID: "ticket-restart",
+		// Pretend the previous daemon dispatched the first stage
+		// before dying. AdoptRun's downgrade is what unblocks the
+		// broker's restart of this stage.
+		State: task.StateRunning,
+		Stage: protocol.StageRefine,
+		// The stale stage slot from the dead process is included to
+		// pin that the slot is dropped (not seeded) on restart paths
+		// — a fresh dispatch's stageResultIDs entry must come from
+		// postAssignment, not from this row. The "true" stage command
+		// in this test bypasses postAssignment (isAgent==false), so
+		// the assertion checks that adoption itself dropped the slot.
+		CurrentStageResultID: "<stale-from-dead-process@honeycomb.local>",
+	}))
+
+	// Pin the precondition: the adopted task is in StateQueued (not
+	// Running), so dispatchQueued's "skip non-queued" filter does NOT
+	// drop it. Without this, the test below could pass for the wrong
+	// reason (e.g., a no-op Run because there were no queued tasks).
+	statuses := b.Tasks()
+	require.Len(t, statuses, 1)
+	require.Equal(t, task.StateQueued, statuses[0].State,
+		"AdoptRun must downgrade the persisted Running record to Queued so dispatchQueued re-spawns the dead stage")
+
+	// And pin that the stale slot was dropped — the next dispatch
+	// must allocate a fresh one rather than mis-attributing its work
+	// to the orphan article.
+	b.mu.RLock()
+	_, hasStaleStage := b.stageResultIDs["run-restart-progress"]
+	b.mu.RUnlock()
+	require.False(t, hasStaleStage,
+		"the dead dispatch's stage slot must be dropped on adoption; carrying it would mis-attribute the new dispatch's history")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Forward-progress assertion: Run must drive the adopted task all
+	// the way to terminal. If the StateRunning → StateQueued downgrade
+	// regressed, Run would either block on the orphan in StatePendingMerge
+	// (caught by the ctx timeout) or return immediately without
+	// completing the pipeline (caught by the post-Run Tasks() check).
+	require.NoError(t, b.Run(ctx))
+	require.NoError(t, ctx.Err(),
+		"Run returned via context timeout; the adopted Running task did not make forward progress")
+	assert.Empty(t, b.Tasks(),
+		"the adopted task must reach a terminal state and be pruned from the in-memory map")
 }
 
 // TestRun_AutoCleanup_EmitsRunCompleteOnFinalGate isolates the
