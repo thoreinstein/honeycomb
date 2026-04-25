@@ -1162,41 +1162,15 @@ func (m Model) openHistoryOverlay() (tea.Model, tea.Cmd) {
 // matching control byte (0x0c, 0x13, 0x03); str is the canonical stringified
 // form ("ctrl+l", "ctrl+s", "ctrl+c") used for the fast path.
 func isCtrlKey(msg tea.KeyPressMsg, letter rune, rawCode rune, str string) bool {
-	// Diagnostic logging: capture which branch (if any) matched so we can
-	// tell whether a missed Ctrl+<letter> is due to unexpected msg.Mod /
-	// msg.Code / msg.String() values from a particular terminal transport.
 	if msg.String() == str {
-		slog.Info("isCtrlKey match",
-			"branch", "string",
-			"want", str,
-		)
 		return true
 	}
 	if msg.Mod == tea.ModCtrl && msg.Code == letter {
-		slog.Info("isCtrlKey match",
-			"branch", "mod+code",
-			"letter", string(letter),
-			"mod", int(msg.Mod),
-			"code", msg.Code,
-		)
 		return true
 	}
 	if msg.Mod == 0 && msg.Code == rawCode {
-		slog.Info("isCtrlKey match",
-			"branch", "raw-code",
-			"rawCode", int(rawCode),
-			"code", msg.Code,
-		)
 		return true
 	}
-	slog.Info("isCtrlKey no match",
-		"want_str", str,
-		"got_str", msg.String(),
-		"letter", string(letter),
-		"rawCode", int(rawCode),
-		"mod", int(msg.Mod),
-		"code", msg.Code,
-	)
 	return false
 }
 
@@ -1206,9 +1180,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Overlay dismiss: close overlay and return focus to underlying panels.
 	case overlay.OverlayDismissMsg:
-		slog.Info("overlay dismissed",
-			"had_overlay", m.overlay != nil,
-		)
 		m.overlay = nil
 		// Lift the dim treatment off the workspace panels now that the
 		// overlay is gone — recalcSizes re-reads m.overlay and pushes
@@ -1934,19 +1905,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 
 	case tea.KeyPressMsg:
-		// Diagnostic: capture modifier / non-printable key events only. We
-		// deliberately skip plain typed/pasted characters (Mod == 0 and
-		// Code in the printable range) so verbose logs don't end up
-		// recording chat content. msg.Text is intentionally omitted for
-		// the same reason — text content never appears in the diagnostic.
-		if msg.Mod != 0 || msg.Code < 0x20 || msg.Code == 0x7f {
-			slog.Info("tea.KeyPressMsg",
-				"code", msg.Code,
-				"mod", int(msg.Mod),
-				"string", msg.String(),
-			)
-		}
-
 		// Ctrl+C always quits, regardless of overlay state.
 		// Cancel any running pipeline so the broker goroutine exits.
 		if isCtrlKey(msg, 'c', 0x03, "ctrl+c") {
