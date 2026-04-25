@@ -101,6 +101,233 @@ func TestSubmit_MultipleTasks(t *testing.T) {
 	assert.Len(t, b.Tasks(), 2)
 }
 
+// TestBroker_AdoptRun pins the daemon-adoption mechanism: a RunRecord
+// in any non-terminal state must reconstruct an in-memory Task with the
+// persisted state, stage, gate index, retry count, and result-message
+// slot ids, plus a worktree association iff the conventional branch
+// directory exists on disk. The case-table walks the supported shapes
+// (gated, running, pending merge) and the failure modes (unknown
+// stage, missing worktree dir, no worktree manager).
+func TestBroker_AdoptRun(t *testing.T) {
+	t.Run("gated state restores stage + gate slot ids", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages)
+
+		now := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+		r := RunRecord{
+			RunID:                "run-adopted-1",
+			TicketID:             "ticket-1",
+			State:                task.StateGated,
+			Stage:                protocol.StageReview,
+			GateIndex:            1,
+			RetryCount:           2,
+			CurrentStageResultID: "<stage-1@honeycomb.local>",
+			CurrentGateResultID:  "<gate-1@honeycomb.local>",
+			CreatedAt:            now,
+			UpdatedAt:            now,
+		}
+		require.NoError(t, b.AdoptRun(context.Background(), r))
+
+		statuses := b.Tasks()
+		require.Len(t, statuses, 1)
+		assert.Equal(t, "run-adopted-1", statuses[0].ID)
+		assert.Equal(t, task.StateGated, statuses[0].State)
+		assert.Equal(t, protocol.StageReview, statuses[0].Stage)
+		assert.Equal(t, 2, statuses[0].RetryCount)
+
+		// Inspect the underlying maps directly — the public TaskStatus
+		// projection drops GateIndex / slot ids, but those are exactly
+		// what the adoption pass needs to round-trip.
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		got := b.tasks["run-adopted-1"]
+		require.NotNil(t, got)
+		assert.Equal(t, 1, got.GateIndex, "gate index must round-trip")
+		assert.True(t, now.Equal(got.CreatedAt),
+			"CreatedAt must be the persisted submit instant, not the adoption instant")
+		assert.Equal(t, "<stage-1@honeycomb.local>", b.stageResultIDs["run-adopted-1"])
+		assert.Equal(t, "<gate-1@honeycomb.local>", b.gateResultIDs["run-adopted-1"])
+		assert.False(t, b.stageStartedAt["run-adopted-1"].IsZero(),
+			"stageStartedAt must be seeded so the next stage exit records a non-zero StartedAt")
+	})
+
+	t.Run("running state without gate slot leaves gateResultIDs untouched", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages)
+
+		require.NoError(t, b.AdoptRun(context.Background(), RunRecord{
+			RunID:                "run-running",
+			TicketID:             "ticket-2",
+			State:                task.StateRunning,
+			Stage:                protocol.StageImplement,
+			CurrentStageResultID: "<stage-running@honeycomb.local>",
+			// CurrentGateResultID intentionally empty — running task
+			// has no gate in flight.
+		}))
+
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		assert.Equal(t, "<stage-running@honeycomb.local>", b.stageResultIDs["run-running"])
+		_, hasGate := b.gateResultIDs["run-running"]
+		assert.False(t, hasGate, "empty CurrentGateResultID must NOT seed an empty entry into gateResultIDs")
+	})
+
+	t.Run("pending merge state is adopted intact", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages)
+
+		require.NoError(t, b.AdoptRun(context.Background(), RunRecord{
+			RunID:    "run-pending",
+			TicketID: "ticket-3",
+			State:    task.StatePendingMerge,
+			Stage:    protocol.StageCompound,
+		}))
+
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		got := b.tasks["run-pending"]
+		require.NotNil(t, got)
+		assert.Equal(t, task.StatePendingMerge, got.State)
+	})
+
+	t.Run("stage not in pipeline returns error", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages)
+
+		err := b.AdoptRun(context.Background(), RunRecord{
+			RunID: "run-bad-stage",
+			Stage: protocol.Stage("nonexistent"),
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not in pipeline")
+
+		assert.Empty(t, b.Tasks(), "failed adoption must not register a task")
+	})
+
+	t.Run("empty run id returns error", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages)
+
+		err := b.AdoptRun(context.Background(), RunRecord{Stage: protocol.StageRefine})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "empty RunID")
+	})
+
+	t.Run("worktree association: present on disk → mapped", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+			func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return nil, nil
+			},
+		))
+
+		// Pre-create the conventional worktree dir so adoption sees it.
+		branch := "honeycomb/run-with-wt"
+		require.NoError(t, os.MkdirAll(mgr.Path(branch), 0o755))
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithWorktreeManager(mgr)
+
+		require.NoError(t, b.AdoptRun(context.Background(), RunRecord{
+			RunID:    "run-with-wt",
+			TicketID: "ticket-wt",
+			State:    task.StateRunning,
+			Stage:    protocol.StageImplement,
+		}))
+
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		assert.Equal(t, branch, b.worktrees["run-with-wt"],
+			"existing worktree dir must be associated so subsequent dispatches reuse it")
+	})
+
+	t.Run("worktree association: missing on disk → not mapped", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+			func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return nil, nil
+			},
+		))
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithWorktreeManager(mgr)
+
+		require.NoError(t, b.AdoptRun(context.Background(), RunRecord{
+			RunID:    "run-no-wt",
+			TicketID: "ticket-nowt",
+			State:    task.StateRunning,
+			Stage:    protocol.StageImplement,
+		}))
+
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		_, mapped := b.worktrees["run-no-wt"]
+		assert.False(t, mapped,
+			"a missing worktree dir must leave the entry off the map so ensureWorktree recreates it on next dispatch")
+	})
+
+	t.Run("ticket fetcher re-populates body when wired", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithTicketFetcher(&stubTicketFetcher{
+			content: TicketContent{
+				ID:          "ticket-99",
+				Title:       "Some adopted ticket",
+				Description: "Body restored after adoption.",
+			},
+		})
+
+		require.NoError(t, b.AdoptRun(context.Background(), RunRecord{
+			RunID:    "run-ticket",
+			TicketID: "ticket-99",
+			State:    task.StateRunning,
+			Stage:    protocol.StageRefine,
+		}))
+
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		got := b.tasks["run-ticket"]
+		require.NotNil(t, got)
+		assert.Contains(t, got.TicketBody, "Some adopted ticket")
+		assert.Contains(t, got.TicketBody, "Body restored after adoption.")
+	})
+
+	t.Run("ticket fetcher failure is non-fatal", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithTicketFetcher(&stubTicketFetcher{
+			err: errors.New("ticket store unreachable"),
+		})
+
+		err := b.AdoptRun(context.Background(), RunRecord{
+			RunID:    "run-ticket-err",
+			TicketID: "ticket-99",
+			State:    task.StateRunning,
+			Stage:    protocol.StageRefine,
+		})
+		require.NoError(t, err, "ticket fetch failure must not abort adoption")
+
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		got := b.tasks["run-ticket-err"]
+		require.NotNil(t, got)
+		assert.Empty(t, got.TicketBody,
+			"a failed re-fetch leaves TicketBody empty; the next dispatch fills it in")
+	})
+}
+
+// stubTicketFetcher returns a fixed TicketContent (or err) so AdoptRun's
+// optional re-fetch path is unit-testable without a real beads/gh client.
+type stubTicketFetcher struct {
+	content TicketContent
+	err     error
+}
+
+func (s *stubTicketFetcher) Fetch(_ context.Context, _ string) (TicketContent, error) {
+	if s.err != nil {
+		return TicketContent{}, s.err
+	}
+	return s.content, nil
+}
+
 // TestRun_AutoCleanup_EmitsRunCompleteOnFinalGate isolates the
 // WithAutoCleanup() helper: no external emit, no observer loop, just
 // the broker's auto-fan-out of EventRunComplete when the final stage's

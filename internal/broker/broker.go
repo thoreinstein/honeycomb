@@ -811,6 +811,168 @@ func (b *Broker) Submit(ctx context.Context, ticketID string) (string, error) {
 	return taskID, nil
 }
 
+// AdoptRun reconstructs a task from a persisted RunRecord and
+// registers it in the broker's in-memory maps. Used at daemon startup
+// to rejoin runs that were active when the previous daemon process
+// exited (or that were started in the foreground), so subsequent PR
+// events / gate verdicts / cleanup signals continue to drive them
+// forward instead of being silently dropped.
+//
+// Validation: r.Stage must be in this Broker's configured pipeline.
+// A drift between persisted state and the current pipeline config
+// (stage renamed, removed, or never registered) returns an error
+// rather than silently coercing — the daemon's adoption pass treats
+// that as fatal so an operator notices the misconfiguration before
+// the system goes live in an inconsistent state.
+//
+// Restored state, after the lock is taken:
+//   - b.tasks[runID]: a freshly-allocated Task with the persisted
+//     State, Stage, GateIndex, RetryCount, CreatedAt, and UpdatedAt.
+//     Stages and Successors are copied from the broker's live config
+//     so Task.Transition evaluates hasStage / advanceStage / isFinalStage
+//     against the current topology.
+//   - b.stageResultIDs / b.gateResultIDs: from the persisted slot
+//     columns (CurrentStageResultID / CurrentGateResultID). Empty
+//     slots are skipped so observer fan-out doesn't advertise a
+//     stale/unset Message-ID.
+//   - b.stageStartedAt: seeded to the current time so a subsequent
+//     stage exit records a non-zero StageRecord.StartedAt. The exact
+//     wall-clock is unimportant — recordStageExit already substitutes
+//     time.Now() on a zero — but seeding here keeps adopted runs'
+//     history rows consistent with fresh-dispatch ones.
+//   - b.worktrees[runID]: restored ONLY when the conventional branch
+//     directory exists on disk. If the worktree was reaped or removed,
+//     the entry stays off the map so ensureWorktree's next call
+//     re-creates the worktree (worktree stage) or falls through to the
+//     repo root (non-worktree stage) instead of dispatching with
+//     cmd.Dir pointing at a missing path.
+//
+// stageInputIDs is intentionally NOT restored — it is not persisted,
+// and backward routing for an adopted run falls back to using the
+// rejection/gate article as the parent for the target stage. This is
+// documented as a known limitation of the adoption design.
+//
+// Optional ticket-body re-fetch happens when WithTicketFetcher is
+// wired. A failure is logged at WARN and the empty body is left for
+// the next dispatch to fill — the only stage visible to the operator
+// is the one currently in flight, whose assignment article was already
+// posted by the previous daemon and references its body via
+// CurrentStageResultID.
+//
+// AdoptRun is safe to call on a running broker — b.mu guards the
+// in-memory map insertions — but the daemon's adoption pass invokes
+// it before Broker.Run() so the first dispatch tick observes the
+// fully-rehydrated task cohort.
+func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
+	if r.RunID == "" {
+		return fmt.Errorf("adopt run: empty RunID")
+	}
+	stageOK := false
+	for _, s := range b.stages {
+		if s == r.Stage {
+			stageOK = true
+			break
+		}
+	}
+	if !stageOK {
+		return fmt.Errorf("adopt run %s: stage %q not in pipeline %v", r.RunID, r.Stage, b.stages)
+	}
+
+	logger := hclog.FromContext(ctx)
+
+	// Reconstruct the task. CreatedAt comes from the persisted record so
+	// history references the original submit instant rather than the
+	// adoption instant. UpdatedAt is also preserved; subsequent
+	// transitions will refresh it.
+	now := time.Now()
+	createdAt := r.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	updatedAt := r.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+	stagesCopy := append([]protocol.Stage(nil), b.stages...)
+	var succsCopy map[protocol.Stage]protocol.Stage
+	if b.successors != nil {
+		succsCopy = make(map[protocol.Stage]protocol.Stage, len(b.successors))
+		for k, v := range b.successors {
+			succsCopy[k] = v
+		}
+	}
+	t := &task.Task{
+		ID:         r.RunID,
+		TicketID:   r.TicketID,
+		State:      r.State,
+		Stage:      r.Stage,
+		Stages:     stagesCopy,
+		Successors: succsCopy,
+		GateIndex:  r.GateIndex,
+		RetryCount: r.RetryCount,
+		CreatedAt:  createdAt,
+		UpdatedAt:  updatedAt,
+	}
+
+	// Best-effort ticket body re-fetch. A failure here does not abort
+	// adoption — the next dispatch (if any) will populate the body.
+	if b.ticketFetcher != nil && r.TicketID != "" {
+		content, err := b.ticketFetcher.Fetch(ctx, r.TicketID)
+		if err != nil {
+			logger.WarnContext(ctx, "adopt run: ticket re-fetch failed; body will be filled on next dispatch",
+				hclog.KeyRunID, r.RunID, hclog.KeyTicketID, r.TicketID, hclog.KeyError, err)
+		} else {
+			t.TicketBody = formatTicketContent(content)
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.tasks[r.RunID] = t
+	if r.CurrentStageResultID != "" {
+		b.stageResultIDs[r.RunID] = r.CurrentStageResultID
+	}
+	if r.CurrentGateResultID != "" {
+		b.gateResultIDs[r.RunID] = r.CurrentGateResultID
+	}
+	b.stageStartedAt[r.RunID] = now
+
+	// Restore worktree association ONLY when the conventional branch
+	// directory exists on disk. ensureWorktree uses
+	// fmt.Sprintf("honeycomb/%s", taskID) as the branch name, and the
+	// manager's Path joins that with its baseDir. If the worktree was
+	// reaped or manually removed, we leave the entry off the map so
+	// ensureWorktree's next call recreates it (worktree stage) or falls
+	// through to the repo root (non-worktree stage); mapping it without
+	// the directory would dispatch the next process with cmd.Dir
+	// pointing at a missing path.
+	if b.worktreeMgr != nil {
+		branch := fmt.Sprintf("honeycomb/%s", r.RunID)
+		path := b.worktreeMgr.Path(branch)
+		if _, err := os.Stat(path); err == nil {
+			b.worktrees[r.RunID] = branch
+		} else if !os.IsNotExist(err) {
+			// A non-NotExist stat error (permission, IO, …) is logged
+			// but does not abort adoption. The next stage that needs
+			// the worktree will surface the same error via
+			// ensureWorktree's path; failing adoption here would block
+			// a daemon boot on a transient filesystem hiccup.
+			logger.WarnContext(ctx, "adopt run: worktree stat failed; continuing without worktree association",
+				hclog.KeyRunID, r.RunID, "branch", branch, hclog.KeyError, err)
+		}
+	}
+
+	logger.InfoContext(ctx, "adopted run from persisted state",
+		hclog.KeyRunID, r.RunID, hclog.KeyTicketID, r.TicketID,
+		hclog.KeyStage, r.Stage, "state", string(r.State),
+		"gate_index", r.GateIndex, "retry_count", r.RetryCount,
+		"has_stage_result_id", r.CurrentStageResultID != "",
+		"has_gate_result_id", r.CurrentGateResultID != "",
+		"worktree_attached", b.worktrees[r.RunID] != "")
+	return nil
+}
+
 // TaskStatus is a read-only snapshot of a task's current state.
 // Contains no shared slices — safe for concurrent access.
 type TaskStatus struct {
