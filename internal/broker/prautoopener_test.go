@@ -843,18 +843,20 @@ func TestPRAutoOpener_StopsOnContextCancel(t *testing.T) {
 
 func TestBuildPRContent(t *testing.T) {
 	tests := []struct {
-		name           string
-		ticketID       string
-		ticketTitle    string
-		urlPrefix      string
-		branch         string
-		implBodies     []string
-		reviewBody     string
-		wantTitle      []string // substrings that must appear
-		wantBody       []string
-		absentFromBody []string
-		wantCloses     bool
-		wantTicketBare bool
+		name            string
+		ticketID        string
+		ticketTitle     string
+		urlPrefix       string
+		branch          string
+		implBodies      []string
+		reviewBody      string
+		wantTitle       []string       // substrings that must appear in the title
+		wantTitleCounts map[string]int // expected exact counts of substrings in the title
+		wantBody        []string
+		absentFromTitle []string // substrings that must NOT appear in the title
+		absentFromBody  []string
+		wantCloses      bool
+		wantTicketBare  bool
 	}{
 		{
 			name:        "extracts Summary section and title from ticket",
@@ -897,11 +899,28 @@ func TestBuildPRContent(t *testing.T) {
 			wantTicketBare: true,
 		},
 		{
-			name:       "ticket fetch failure falls back to impl summary without prefix",
+			// Regression guard: when the ticket fetch fails (no
+			// ticketTitle), the fallback path MUST keep the ticket ID
+			// prefix on the title so reviewers can still grep PRs by
+			// ticket. A prior implementation stripped the prefix here
+			// and produced bare prose titles — this case pins it back.
+			name:       "ticket fetch failure keeps ticket ID prefix on prose fallback",
 			ticketID:   "hc-4",
 			implBodies: []string{"Implementing feature X\n"},
-			wantTitle:  []string{"Implementing feature X"},
-			// absentFromBody: []string{"hc-4:"}, // wait, deriveTitle removes it if it matches
+			wantTitle:  []string{"hc-4: Implementing feature X"},
+		},
+		{
+			// Companion case: when the prose already begins with the
+			// ticket ID, deriveTitle must reuse it rather than prepend
+			// a second copy ("hc-6: hc-6: ..." is the bug to avoid).
+			// wantTitleCounts pins the prefix to exactly one occurrence
+			// so a future regression that prepends unconditionally would
+			// fail this case rather than silently double the ID.
+			name:            "ticket fetch failure does not double-prefix when prose already has ticket ID",
+			ticketID:        "hc-6",
+			implBodies:      []string{"hc-6: Implementing feature Y\n"},
+			wantTitle:       []string{"hc-6: Implementing feature Y"},
+			wantTitleCounts: map[string]int{"hc-6:": 1},
 		},
 		{
 			name:       "long review body is truncated",
@@ -917,6 +936,13 @@ func TestBuildPRContent(t *testing.T) {
 			title, body := buildPRContent(tt.ticketID, tt.ticketTitle, tt.urlPrefix, tt.branch, tt.implBodies, tt.reviewBody)
 			for _, want := range tt.wantTitle {
 				assert.Contains(t, title, want, "title missing %q", want)
+			}
+			for sub, want := range tt.wantTitleCounts {
+				assert.Equal(t, want, strings.Count(title, sub),
+					"title must contain %q exactly %d time(s); got %q", sub, want, title)
+			}
+			for _, absent := range tt.absentFromTitle {
+				assert.NotContains(t, title, absent, "title must not contain %q", absent)
 			}
 			for _, want := range tt.wantBody {
 				assert.Contains(t, body, want, "body missing %q", want)

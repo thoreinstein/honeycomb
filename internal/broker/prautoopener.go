@@ -679,28 +679,36 @@ func buildPRContent(ticketID, ticketTitle, ticketURLPrefix, branch string, implB
 // non-empty line of most recent implBody, then "honeycomb: <ticketID>".
 // Trims to 72 runes to fit the commit-message subject line convention
 // GitHub renders.
+//
+// In every branch where the ticketID is known, the returned title is
+// prefixed with "<ticketID>: " so reviewers can grep PRs by ticket and
+// the merged commit subject carries the identifier. The prose-fallback
+// branch detects an existing "<ticketID>: " prefix on the source line
+// and reuses it rather than double-prefixing.
 func deriveTitle(ticketID, ticketTitle string, implBodies []string) string {
 	const maxLen = 72
 
+	prefix := ""
+	if strings.TrimSpace(ticketID) != "" {
+		prefix = ticketID + ": "
+	}
+
 	if strings.TrimSpace(ticketTitle) != "" {
-		prefix := ""
-		if strings.TrimSpace(ticketID) != "" {
-			prefix = ticketID + ": "
-		}
 		title := prefix + sanitizeTitle(ticketTitle)
 		return truncateUTF8Runes(title, maxLen)
 	}
 
 	// Fallback path: most recent successful implement summary.
+	// Preserve the ticket ID prefix so reviewers can still identify
+	// the PR by ticket when the ticket fetch failed. If the prose
+	// already carries the prefix, reuse it to avoid "hc-XXX: hc-XXX:".
 	if len(implBodies) > 0 {
 		if line := firstProseLine(implBodies[0]); line != "" {
-			// Strip redundant <ticketID>: prefix from the line if it exists
-			// so we don't get "hc-XXX: <fragment>" noise in the fallback.
-			if strings.TrimSpace(ticketID) != "" {
-				prefix := ticketID + ": "
-				line = strings.TrimPrefix(line, prefix)
+			sanitized := sanitizeTitle(line)
+			if prefix != "" && !strings.HasPrefix(sanitized, prefix) {
+				sanitized = prefix + sanitized
 			}
-			return truncateUTF8Runes(sanitizeTitle(line), maxLen)
+			return truncateUTF8Runes(sanitized, maxLen)
 		}
 	}
 
