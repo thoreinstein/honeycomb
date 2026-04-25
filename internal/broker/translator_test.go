@@ -180,14 +180,20 @@ func TestTranslator_NewComments_EmitsPerID(t *testing.T) {
 
 func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
 	// Path / Line / InReplyTo from PRComment round-trip onto the
-	// EventPRCommented payload for inline review comments. Issue
-	// comments (empty Path) leave those fields zero.
+	// EventPRCommented payload for inline review comments, AND so do
+	// the numeric REST ids (RESTID / InReplyToRESTID). The REST ids
+	// are what the comment agent passes to AddReply for GitHub's
+	// documented `/replies` endpoint — losing them here would put us
+	// back in the broken-write-path state hc-4ni.17 review feedback
+	// caught. Issue comments (empty Path) leave the inline fields and
+	// the REST ids zero so the agent's shouldInlineReply branch is
+	// safe.
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Comments = []github.PRComment{
 		{ID: "IC_1", Author: "alice", Body: "top-level issue comment"},
-		{ID: "PRRC_2", Author: "bob", Body: "inline nit", Path: "internal/foo.go", Line: 42},
-		{ID: "PRRC_3", Author: "carol", Body: "reply", Path: "internal/foo.go", Line: 42, InReplyTo: "PRRC_2"},
+		{ID: "PRRC_2", RESTID: 200, Author: "bob", Body: "inline nit", Path: "internal/foo.go", Line: 42},
+		{ID: "PRRC_3", RESTID: 201, Author: "carol", Body: "reply", Path: "internal/foo.go", Line: 42, InReplyTo: "PRRC_2", InReplyToRESTID: 200},
 	}
 	prior := github.PRPersistedState{
 		PRNumber:  snap.Number,
@@ -202,22 +208,32 @@ func TestTranslator_InlineReviewCommentMetadataPropagates(t *testing.T) {
 		}
 	}
 
-	// Issue comment: no inline metadata.
+	// Issue comment: no inline metadata, no REST ids.
 	issue := byID["IC_1"]
 	assert.Empty(t, issue.PRCommentPath)
 	assert.Zero(t, issue.PRCommentLine)
 	assert.Empty(t, issue.PRCommentInReplyTo)
+	assert.Zero(t, issue.PRCommentRESTID,
+		"issue comments leave PRCommentRESTID zero; the agent must fall back to gh pr comment for them")
+	assert.Zero(t, issue.PRCommentInReplyToRESTID)
 
-	// Inline top-level comment: Path + Line, no parent.
+	// Inline top-level comment: Path + Line + own REST id, no parent.
 	inline := byID["PRRC_2"]
 	assert.Equal(t, "internal/foo.go", inline.PRCommentPath)
 	assert.Equal(t, 42, inline.PRCommentLine)
 	assert.Empty(t, inline.PRCommentInReplyTo)
+	assert.Equal(t, int64(200), inline.PRCommentRESTID,
+		"inline review comment must carry its numeric REST id so AddReply can hit the documented /replies endpoint")
+	assert.Zero(t, inline.PRCommentInReplyToRESTID,
+		"top-level inline comment has no parent REST id")
 
-	// Reply: parent ID threaded through.
+	// Reply: parent node-ID and REST id both threaded through.
 	reply := byID["PRRC_3"]
 	assert.Equal(t, "internal/foo.go", reply.PRCommentPath)
 	assert.Equal(t, "PRRC_2", reply.PRCommentInReplyTo)
+	assert.Equal(t, int64(201), reply.PRCommentRESTID)
+	assert.Equal(t, int64(200), reply.PRCommentInReplyToRESTID,
+		"thread reply must carry the parent's REST id; AddReply uses this as the integer comment_id in the URL path")
 }
 
 // TestTranslator_CommentAuthorBodyPropagate pins the body-plumbing

@@ -764,16 +764,28 @@ func TestViewPR_MergesInlineReviewComments(t *testing.T) {
 	assert.Empty(t, pr.Comments[0].InReplyTo)
 
 	// Top-level inline comment: Path + Line populated, InReplyTo empty.
+	// RESTID comes from the legacy numeric `id` field GitHub returns
+	// alongside `node_id` — we keep both because the documented reply
+	// endpoint requires the integer, while the rest of the pipeline
+	// dedups on the stable node-ID string.
 	assert.Equal(t, "PRRC_kwDO_500", pr.Comments[1].ID)
+	assert.Equal(t, int64(500), pr.Comments[1].RESTID,
+		"top-level inline comment must carry the numeric REST id for the reply endpoint")
 	assert.Equal(t, "carol", pr.Comments[1].Author)
 	assert.Equal(t, "internal/foo.go", pr.Comments[1].Path)
 	assert.Equal(t, 42, pr.Comments[1].Line)
 	assert.Empty(t, pr.Comments[1].InReplyTo, "top-level inline comment has no parent")
+	assert.Zero(t, pr.Comments[1].InReplyToRESTID, "top-level comment has no parent REST id")
 
-	// Reply: InReplyTo points at parent node-ID.
+	// Reply: InReplyTo points at parent node-ID, and InReplyToRESTID at
+	// the parent's numeric id — that integer is what the agent passes
+	// to the documented `/replies` endpoint as `comment_id`.
 	assert.Equal(t, "PRRC_kwDO_501", pr.Comments[2].ID)
+	assert.Equal(t, int64(501), pr.Comments[2].RESTID)
 	assert.Equal(t, "PRRC_kwDO_500", pr.Comments[2].InReplyTo,
 		"reply should carry parent comment node-ID so the Translator can thread them")
+	assert.Equal(t, int64(500), pr.Comments[2].InReplyToRESTID,
+		"reply must carry the parent's numeric REST id for the replies endpoint")
 }
 
 func TestViewPR_HandlesEmptyReviewCommentsBody(t *testing.T) {
@@ -1044,7 +1056,7 @@ func TestAddReply_TopLevelIssueComment(t *testing.T) {
 	runner, calls := captureRunner("")
 	c := NewClient("owner/repo", WithRunner(runner))
 
-	require.NoError(t, c.AddReply(t.Context(), 42, "", "Looks good"))
+	require.NoError(t, c.AddReply(t.Context(), 42, 0, "Looks good"))
 
 	require.Len(t, *calls, 1)
 	argv := strings.Join((*calls)[0], " ")
@@ -1054,19 +1066,37 @@ func TestAddReply_TopLevelIssueComment(t *testing.T) {
 	assert.NotContains(t, argv, "api", "top-level comments must use `gh pr comment`, not REST")
 }
 
+// TestAddReply_InlineThreadedReply pins the documented REST contract
+// for inline review-comment replies. Per
+// https://docs.github.com/en/rest/pulls/comments?apiVersion=2022-11-28#create-a-reply-for-a-review-comment
+// the endpoint is
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies`
+// where `comment_id` is the legacy numeric REST id of the review
+// comment to reply to — NOT a GraphQL node id like "PRRC_kwDO_777".
+// Earlier in this branch we mistakenly POSTed to the bare
+// `/pulls/{n}/comments` endpoint with `in_reply_to=<node_id>`, which
+// 404s/422s in production; this test now locks in the documented
+// shape.
 func TestAddReply_InlineThreadedReply(t *testing.T) {
 	runner, calls := captureRunner("")
 	c := NewClient("owner/repo", WithRunner(runner))
 
-	require.NoError(t, c.AddReply(t.Context(), 42, "PRRC_kwDO_777", "Good catch"))
+	require.NoError(t, c.AddReply(t.Context(), 42, 777, "Good catch"))
 
 	require.Len(t, *calls, 1)
 	argv := strings.Join((*calls)[0], " ")
-	assert.Contains(t, argv, "gh api repos/owner/repo/pulls/42/comments")
+	// The numeric comment id goes in the URL path, not the payload.
+	assert.Contains(t, argv, "gh api repos/owner/repo/pulls/42/comments/777/replies",
+		"reply endpoint must be the documented /comments/{comment_id}/replies form with the integer id in the URL")
 	assert.Contains(t, argv, "-X POST")
 	assert.Contains(t, argv, "body=Good catch")
-	// `-f` (always-string) carries the node-ID through gh untouched.
-	assert.Contains(t, argv, "in_reply_to=PRRC_kwDO_777")
+	// Regression guards: the legacy / mistaken shapes we used to emit
+	// must not reappear. `in_reply_to` and node-id strings would 404
+	// the call against current GitHub.
+	assert.NotContains(t, argv, "in_reply_to",
+		"in_reply_to is the wrong field name for the documented replies endpoint")
+	assert.NotContains(t, argv, "PRRC_",
+		"node-id strings are not accepted by the REST replies endpoint")
 }
 
 // TestAddReply_PreservesLeadingWhitespace pins the Copilot nit on the
@@ -1081,7 +1111,7 @@ func TestAddReply_PreservesLeadingWhitespace(t *testing.T) {
 	runner, calls := captureRunner("")
 	c := NewClient("owner/repo", WithRunner(runner))
 
-	require.NoError(t, c.AddReply(t.Context(), 42, "", "    indented block\n"))
+	require.NoError(t, c.AddReply(t.Context(), 42, 0, "    indented block\n"))
 
 	require.Len(t, *calls, 1)
 	argv := strings.Join((*calls)[0], " ")
@@ -1095,12 +1125,17 @@ func TestAddReply_RejectsInvalidInputs(t *testing.T) {
 	c := NewClient("owner/repo", WithRunner(stubRunner("")))
 
 	t.Run("non-positive number", func(t *testing.T) {
-		err := c.AddReply(t.Context(), 0, "", "x")
+		err := c.AddReply(t.Context(), 0, 0, "x")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "pr number")
 	})
+	t.Run("negative comment id", func(t *testing.T) {
+		err := c.AddReply(t.Context(), 1, -1, "x")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-negative")
+	})
 	t.Run("empty body", func(t *testing.T) {
-		err := c.AddReply(t.Context(), 1, "", "   \n")
+		err := c.AddReply(t.Context(), 1, 0, "   \n")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "body is empty")
 	})
@@ -1108,7 +1143,7 @@ func TestAddReply_RejectsInvalidInputs(t *testing.T) {
 
 func TestAddReply_PropagatesGhError(t *testing.T) {
 	c := NewClient("owner/repo", WithRunner(errorRunner("gh fell over")))
-	err := c.AddReply(t.Context(), 42, "", "hello")
+	err := c.AddReply(t.Context(), 42, 0, "hello")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gh fell over")
 }

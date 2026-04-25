@@ -202,6 +202,12 @@ func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, 
 		ev.PRCommentPath = c.Path
 		ev.PRCommentLine = c.Line
 		ev.PRCommentInReplyTo = c.InReplyTo
+		// REST ids only flow through for inline review comments — they
+		// are the wire value for the `/pulls/{n}/comments/{id}/replies`
+		// endpoint. Issue-style comments leave them zero; the agent
+		// falls back to `gh pr comment` for those.
+		ev.PRCommentRESTID = c.RESTID
+		ev.PRCommentInReplyToRESTID = c.InReplyToRESTID
 	}
 	return ev
 }

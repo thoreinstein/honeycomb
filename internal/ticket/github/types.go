@@ -128,7 +128,22 @@ type PRSnapshot struct {
 // IDs are GraphQL node-ID strings (e.g. "IC_kwDO..." for issue
 // comments, "PRRC_kwDO..." for inline review comments) — see
 // hc-4ni.17 for the production parse failure that motivated the
-// flip from int64 to string.
+// flip from int64 to string. Node IDs are stable across the v3/v4
+// API surface and are what `gh pr view --json` emits, so we use
+// them as the dedup / persistence key.
+//
+// RESTID and InReplyToRESTID hold the legacy numeric REST `id` /
+// `in_reply_to_id` for inline review comments and are populated
+// ONLY when the comment came back from the REST list endpoint
+// (`GET /repos/{owner}/{repo}/pulls/{n}/comments`). They are needed
+// because GitHub's documented reply endpoint —
+// `POST /repos/{owner}/{repo}/pulls/{n}/comments/{comment_id}/replies`
+// — accepts only the integer REST id, not the GraphQL node ID
+// (verified against https://docs.github.com/en/rest/pulls/comments).
+// Issue-style comments leave both zero because the
+// review-comment reply endpoint does not accept their IDs at all
+// (different REST namespace), so the agent falls back to
+// `gh pr comment` for those.
 //
 // Path / Line / InReplyTo are populated only on inline review
 // comments. Path is the file the comment targets; Line is the
@@ -138,13 +153,15 @@ type PRSnapshot struct {
 // empty string means a top-level (thread-starting) comment. Issue
 // comments leave all three zero-valued.
 type PRComment struct {
-	ID        string
-	Author    string
-	Body      string
-	CreatedAt time.Time
-	Path      string
-	Line      int
-	InReplyTo string
+	ID              string
+	RESTID          int64
+	Author          string
+	Body            string
+	CreatedAt       time.Time
+	Path            string
+	Line            int
+	InReplyTo       string
+	InReplyToRESTID int64
 }
 
 // PRReview is a completed pull request review event. A single reviewer

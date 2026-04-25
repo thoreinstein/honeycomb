@@ -100,9 +100,25 @@ type BrokerEvent struct {
 	// zero-valued for issue-style comments, so observers can filter on
 	// "PRCommentPath != ''" to route inline comments to a file-aware
 	// handler.
-	PRCommentPath      string
-	PRCommentLine      int
-	PRCommentInReplyTo string
+	//
+	// PRCommentRESTID and PRCommentInReplyToRESTID carry the numeric
+	// REST identifiers (`id` / `in_reply_to_id`) GitHub returns from
+	// `GET /repos/{o}/{r}/pulls/{n}/comments`. They are populated only
+	// for inline review comments — issue-style PR comments live in a
+	// different REST namespace (`/issues/{n}/comments`) whose IDs are
+	// not valid for the review-comment reply endpoint, and review IDs
+	// (EventPRReviewed) are not valid `comment_id`s either. The
+	// PRCommentsAgent uses PRCommentInReplyToRESTID (when non-zero,
+	// the parent's id) or PRCommentRESTID (when this comment is the
+	// thread root) as the integer `comment_id` in the documented
+	// `POST /repos/.../pulls/{n}/comments/{comment_id}/replies` reply
+	// endpoint. The string PRCommentID / PRCommentInReplyTo node IDs
+	// remain the dedup / loop-guard keys; the int64s are write-side only.
+	PRCommentPath            string
+	PRCommentLine            int
+	PRCommentInReplyTo       string
+	PRCommentRESTID          int64
+	PRCommentInReplyToRESTID int64
 	// PRCommentAuthor / PRCommentBody carry the reviewer's GitHub
 	// login and the comment text on EventPRCommented. The PR Comments
 	// Agent's LLM-backed triager needs the body text to classify the

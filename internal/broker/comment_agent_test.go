@@ -51,15 +51,15 @@ type fakeReplier struct {
 }
 
 type fakeReplyCall struct {
-	Number      int
-	InReplyToID string
-	Body        string
+	Number             int
+	InReplyToCommentID int64
+	Body               string
 }
 
-func (f *fakeReplier) AddReply(_ context.Context, number int, inReplyToID string, body string) error {
+func (f *fakeReplier) AddReply(_ context.Context, number int, inReplyToCommentID int64, body string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, fakeReplyCall{Number: number, InReplyToID: inReplyToID, Body: body})
+	f.calls = append(f.calls, fakeReplyCall{Number: number, InReplyToCommentID: inReplyToCommentID, Body: body})
 	return f.err
 }
 
@@ -193,9 +193,18 @@ func cmtEvent(runID string, commentID string) BrokerEvent {
 	}
 }
 
-func newInlineCmtEvent(runID string, commentID, inReplyTo string, path string, line int) BrokerEvent {
+// newInlineCmtEvent builds an inline-review-comment BrokerEvent.
+// commentID/inReplyTo are the GraphQL node-IDs (used for dedup);
+// restID/inReplyToRESTID are the legacy numeric REST ids GitHub
+// returns alongside the node ids — they are what the comment agent
+// hands to AddReply because the documented `/replies` endpoint
+// requires the integer id, not the node id (see hc-4ni.17 review
+// feedback).
+func newInlineCmtEvent(runID string, commentID, inReplyTo string, restID, inReplyToRESTID int64, path string, line int) BrokerEvent {
 	e := cmtEvent(runID, commentID)
 	e.PRCommentInReplyTo = inReplyTo
+	e.PRCommentRESTID = restID
+	e.PRCommentInReplyToRESTID = inReplyToRESTID
 	e.PRCommentPath = path
 	e.PRCommentLine = line
 	return e
@@ -311,9 +320,9 @@ func TestPRCommentsAgent_ReplyAction(t *testing.T) {
 	defer cancel()
 
 	// Issue-style PR comment (no file anchor). GitHub's review-
-	// comments endpoint does not accept issue-comment IDs in
-	// `in_reply_to`; the reply MUST surface as a top-level PR
-	// comment, which AddReply signals via inReplyToID == "".
+	// comments replies endpoint does not accept issue-comment ids;
+	// the reply MUST surface as a top-level PR comment, which
+	// AddReply signals via inReplyToCommentID == 0.
 	fx.observer.ch <- cmtEvent("run-reply", "IC_kwDO_101")
 
 	waitFor(t, func() bool {
@@ -326,8 +335,8 @@ func TestPRCommentsAgent_ReplyAction(t *testing.T) {
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
 	assert.Equal(t, 42, fx.replier.calls[0].Number)
-	assert.Empty(t, fx.replier.calls[0].InReplyToID,
-		"issue-style PR comments must reply as a top-level comment (inReplyToID=='')")
+	assert.Zero(t, fx.replier.calls[0].InReplyToCommentID,
+		"issue-style PR comments must reply as a top-level comment (inReplyToCommentID==0)")
 	assert.Contains(t, fx.replier.calls[0].Body, "abstraction lives in X")
 
 	fx.fixer.mu.Lock()
@@ -355,8 +364,8 @@ func TestPRCommentsAgent_ReplyAction_InlineTopLevel(t *testing.T) {
 	defer cancel()
 
 	// Standalone top-level inline comment: has a file anchor,
-	// no InReplyTo.
-	fx.observer.ch <- newInlineCmtEvent("run-inline-top", "PRRC_kwDO_501", "", "foo.go", 1)
+	// no InReplyTo, REST id 501 with no parent REST id.
+	fx.observer.ch <- newInlineCmtEvent("run-inline-top", "PRRC_kwDO_501", "", 501, 0, "foo.go", 1)
 
 	waitFor(t, func() bool {
 		fx.replier.mu.Lock()
@@ -367,8 +376,8 @@ func TestPRCommentsAgent_ReplyAction_InlineTopLevel(t *testing.T) {
 	fx.replier.mu.Lock()
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
-	assert.Equal(t, "PRRC_kwDO_501", fx.replier.calls[0].InReplyToID,
-		"inline review comment without InReplyTo must thread under its own review-comment ID")
+	assert.Equal(t, int64(501), fx.replier.calls[0].InReplyToCommentID,
+		"inline review comment without InReplyTo must thread under its own numeric REST id (the documented /replies endpoint requires the integer id, not the node id)")
 }
 
 // TestPRCommentsAgent_ReplyAction_InlineThreadReply covers the
@@ -387,7 +396,9 @@ func TestPRCommentsAgent_ReplyAction_InlineThreadReply(t *testing.T) {
 	defer cancel()
 
 	// Child comment in an inline thread: PRCommentInReplyTo is set.
-	fx.observer.ch <- newInlineCmtEvent("run-inline-reply", "PRRC_kwDO_603", "PRRC_kwDO_600", "foo.go", 7)
+	// Reply must thread under the parent's REST id (600), NOT the
+	// child's own (603).
+	fx.observer.ch <- newInlineCmtEvent("run-inline-reply", "PRRC_kwDO_603", "PRRC_kwDO_600", 603, 600, "foo.go", 7)
 
 	waitFor(t, func() bool {
 		fx.replier.mu.Lock()
@@ -398,8 +409,8 @@ func TestPRCommentsAgent_ReplyAction_InlineThreadReply(t *testing.T) {
 	fx.replier.mu.Lock()
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
-	assert.Equal(t, "PRRC_kwDO_600", fx.replier.calls[0].InReplyToID,
-		"inline thread reply must thread under PRCommentInReplyTo, not under the child's own ID")
+	assert.Equal(t, int64(600), fx.replier.calls[0].InReplyToCommentID,
+		"inline thread reply must thread under the parent's numeric REST id (PRCommentInReplyToRESTID), not under the child's own id")
 }
 
 // TestPRCommentsAgent_ReplyAction_FormalReview covers the
@@ -436,14 +447,14 @@ func TestPRCommentsAgent_ReplyAction_FormalReview(t *testing.T) {
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
 	assert.Equal(t, 42, fx.replier.calls[0].Number)
-	assert.Empty(t, fx.replier.calls[0].InReplyToID,
-		"EventPRReviewed must reply as a top-level PR comment (inReplyToID==''); review IDs are not review-comment IDs")
+	assert.Zero(t, fx.replier.calls[0].InReplyToCommentID,
+		"EventPRReviewed must reply as a top-level PR comment (inReplyToCommentID==0); review IDs are not review-comment IDs")
 }
 
 // TestPRCommentsAgent_DeferAction_FormalReview covers the
 // EventPRReviewed DEFER path. The acknowledging reply must also
-// route to the top-level PR-comment endpoint (inReplyToID==0)
-// rather than the inline review-comments REST path.
+// route to the top-level PR-comment endpoint (inReplyToCommentID==0)
+// rather than the inline review-comments /replies REST path.
 func TestPRCommentsAgent_DeferAction_FormalReview(t *testing.T) {
 	fx := setupCommentAgent(t)
 	fx.seedRun("run-review-defer", "hc-review-defer")
@@ -481,8 +492,8 @@ func TestPRCommentsAgent_DeferAction_FormalReview(t *testing.T) {
 	fx.replier.mu.Lock()
 	defer fx.replier.mu.Unlock()
 	require.Len(t, fx.replier.calls, 1)
-	assert.Empty(t, fx.replier.calls[0].InReplyToID,
-		"EventPRReviewed DEFER reply must post as a top-level PR comment (inReplyToID=='')")
+	assert.Zero(t, fx.replier.calls[0].InReplyToCommentID,
+		"EventPRReviewed DEFER reply must post as a top-level PR comment (inReplyToCommentID==0)")
 }
 
 func TestPRCommentsAgent_ApplyAction(t *testing.T) {
@@ -498,7 +509,7 @@ func TestPRCommentsAgent_ApplyAction(t *testing.T) {
 	cancel := runCommentAgent(t, fx.agent)
 	defer cancel()
 
-	fx.observer.ch <- newInlineCmtEvent("run-apply", "PRRC_kwDO_202", "", "foo.go", 10)
+	fx.observer.ch <- newInlineCmtEvent("run-apply", "PRRC_kwDO_202", "", 202, 0, "foo.go", 10)
 
 	waitFor(t, func() bool {
 		fx.fixer.mu.Lock()
@@ -527,12 +538,12 @@ func TestPRCommentsAgent_ApplyAction(t *testing.T) {
 	assert.Contains(t, fx.replier.calls[0].Body, "abcdef1",
 		"confirmation reply must reference the commit SHA")
 	// Event is an inline review comment with no InReplyTo, so
-	// the confirmation threads under the comment's own review-
-	// comment ID (PRRC_kwDO_202). This is the only case where a
-	// non-empty inReplyToID is valid on the review-comments REST
-	// endpoint.
-	assert.Equal(t, "PRRC_kwDO_202", fx.replier.calls[0].InReplyToID,
-		"inline review comment APPLY confirmation must thread under the comment's review-comment ID")
+	// the confirmation threads under the comment's own numeric
+	// REST id (202). This is the only case where a non-zero
+	// inReplyToCommentID is valid on the review-comments /replies
+	// REST endpoint.
+	assert.Equal(t, int64(202), fx.replier.calls[0].InReplyToCommentID,
+		"inline review comment APPLY confirmation must thread under the comment's numeric REST id")
 }
 
 func TestPRCommentsAgent_DeferAction(t *testing.T) {
@@ -577,8 +588,8 @@ func TestPRCommentsAgent_DeferAction(t *testing.T) {
 	// Originating event is an issue-style comment (no file
 	// anchor); DEFER acknowledgement must route to the top-
 	// level PR-comment endpoint.
-	assert.Empty(t, fx.replier.calls[0].InReplyToID,
-		"issue-style DEFER reply must post as a top-level PR comment (inReplyToID=='')")
+	assert.Zero(t, fx.replier.calls[0].InReplyToCommentID,
+		"issue-style DEFER reply must post as a top-level PR comment (inReplyToCommentID==0)")
 }
 
 func TestPRCommentsAgent_LoopGuardSkipsBeyondCeiling(t *testing.T) {
@@ -603,7 +614,7 @@ func TestPRCommentsAgent_LoopGuardSkipsBeyondCeiling(t *testing.T) {
 	defer cancel()
 
 	// Incoming comment on the SAME thread root — should be skipped.
-	fx.observer.ch <- newInlineCmtEvent("run-loop", "PRRC_kwDO_501", "PRRC_kwDO_500", "x.go", 1)
+	fx.observer.ch <- newInlineCmtEvent("run-loop", "PRRC_kwDO_501", "PRRC_kwDO_500", 501, 500, "x.go", 1)
 	time.Sleep(150 * time.Millisecond)
 
 	fx.triager.mu.Lock()
@@ -745,51 +756,55 @@ func TestThreadRootFor(t *testing.T) {
 
 // TestReplyInReplyToFor locks in the narrower ID space that
 // PRCommentReplier.AddReply accepts: GitHub's review-comments
-// REST endpoint takes review-comment IDs (not review IDs, not
-// issue-comment IDs), so the agent must pass "" for anything
-// that isn't an inline review comment.
+// `/replies` REST endpoint takes the integer REST id of an inline
+// review comment (not a review id, not an issue-comment id, not a
+// node-id), so the agent must return 0 for anything that isn't an
+// inline review comment.
 func TestReplyInReplyToFor(t *testing.T) {
 	cases := []struct {
 		name string
 		e    BrokerEvent
-		want string
+		want int64
 	}{
 		{
 			name: "issue-style comment routes to top-level PR comment",
 			e:    BrokerEvent{Type: EventPRCommented, PRCommentID: "IC_10"},
-			want: "",
+			want: 0,
 		},
 		{
 			name: "inline comment without InReplyTo threads under itself",
 			e: BrokerEvent{
-				Type: EventPRCommented, PRCommentID: "PRRC_20", PRCommentPath: "foo.go", PRCommentLine: 3,
+				Type: EventPRCommented, PRCommentID: "PRRC_20", PRCommentRESTID: 20,
+				PRCommentPath: "foo.go", PRCommentLine: 3,
 			},
-			want: "PRRC_20",
+			want: 20,
 		},
 		{
 			name: "inline thread reply threads under parent",
 			e: BrokerEvent{
-				Type: EventPRCommented, PRCommentID: "PRRC_31", PRCommentInReplyTo: "PRRC_30",
+				Type: EventPRCommented, PRCommentID: "PRRC_31", PRCommentRESTID: 31,
+				PRCommentInReplyTo: "PRRC_30", PRCommentInReplyToRESTID: 30,
 				PRCommentPath: "foo.go", PRCommentLine: 3,
 			},
-			want: "PRRC_30",
+			want: 30,
 		},
 		{
 			name: "inline with whitespace-only path treated as issue-style",
 			e: BrokerEvent{
-				Type: EventPRCommented, PRCommentID: "PRRC_40", PRCommentPath: "   ",
+				Type: EventPRCommented, PRCommentID: "PRRC_40", PRCommentRESTID: 40,
+				PRCommentPath: "   ",
 			},
-			want: "",
+			want: 0,
 		},
 		{
 			name: "formal review never routes to in_reply_to",
 			e:    BrokerEvent{Type: EventPRReviewed, PRReviewID: "PRR_99"},
-			want: "",
+			want: 0,
 		},
 		{
 			name: "unknown event type routes to top-level",
 			e:    BrokerEvent{Type: EventPROpened},
-			want: "",
+			want: 0,
 		},
 	}
 	for _, tc := range cases {

@@ -69,22 +69,30 @@ type TriageRequest struct {
 	// Used as the loop-guard key. Empty when the event carried
 	// no usable identifier (in which case the agent skips it).
 	ThreadRoot string
-	// ReplyInReplyToID is the value the agent hands to
-	// PRCommentReplier.AddReply as `inReplyToID`. It is distinct
-	// from ThreadRoot because the set of IDs that can legally
-	// appear in GitHub's `in_reply_to` field is narrower than the
-	// set of IDs that identify a thread for loop-guard purposes:
+	// ReplyInReplyToCommentID is the integer REST `comment_id` the
+	// agent hands to PRCommentReplier.AddReply for the documented
+	// `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies`
+	// endpoint. It is the legacy numeric REST id, NOT the GraphQL
+	// node-ID — GitHub's REST router only accepts integer ids on the
+	// replies endpoint. The set of IDs that can legally appear here
+	// is narrower than ThreadRoot's:
 	//
-	//   - For inline review comments (PRCommentPath != ""), the
-	//     ID is the review-comment node-ID to thread the reply under
-	//     (PRCommentInReplyTo when set, else PRCommentID).
+	//   - For inline review comments (PRCommentPath != ""), this is
+	//     the parent's REST id (PRCommentInReplyToRESTID) when this
+	//     comment continues a thread, or this comment's own REST id
+	//     (PRCommentRESTID) when it is the thread root.
 	//   - For issue-style PR comments (PRCommentPath == "") and
-	//     formal PR reviews (EventPRReviewed), this is the empty
-	//     string so AddReply posts a top-level PR comment via
-	//     `gh pr comment`. Review IDs and issue-comment IDs are
-	//     NOT valid `in_reply_to` values for the review-comments
-	//     REST endpoint, so passing them would 422 the call.
-	ReplyInReplyToID string
+	//     formal PR reviews (EventPRReviewed), this is zero so
+	//     AddReply posts a top-level PR comment via `gh pr comment`.
+	//     Review IDs and issue-comment REST ids are NOT valid
+	//     `comment_id`s for the review-comments reply endpoint, so
+	//     passing them would 404 / 422 the call.
+	//
+	// ThreadRoot keeps using the GraphQL node-ID for loop-guard
+	// dedup so the in-memory and persisted "seen" sets stay stable
+	// across the v3/v4 API surface; only the wire value for the
+	// reply call uses the integer REST id.
+	ReplyInReplyToCommentID int64
 	// Branch is the run's git branch so the Triager can reference
 	// the worktree path if it needs to read files directly.
 	Branch string
@@ -128,11 +136,15 @@ type Triager interface {
 // Narrow consumer-side contract so the comment agent can be tested
 // without a real gh binary. Production callers pass *github.Client.
 type PRCommentReplier interface {
-	// AddReply posts a comment to PR `number`. When `inReplyToID` is
-	// non-empty, the reply is attached as a threaded response to the
-	// referenced review-comment node-ID (inline thread); an empty
-	// `inReplyToID` means a top-level issue-style comment on the PR.
-	AddReply(ctx context.Context, number int, inReplyToID string, body string) error
+	// AddReply posts a comment to PR `number`. When
+	// `inReplyToCommentID` is non-zero, the reply is attached as a
+	// threaded response to the referenced inline review comment via
+	// GitHub's documented `POST /repos/{o}/{r}/pulls/{n}/comments/
+	// {comment_id}/replies` endpoint; the value is the legacy numeric
+	// REST id of the review comment (NOT the GraphQL node-ID — see
+	// hc-4ni.17 review feedback). A zero `inReplyToCommentID` means a
+	// top-level issue-style comment on the PR.
+	AddReply(ctx context.Context, number int, inReplyToCommentID int64, body string) error
 }
 
 // TicketCreator opens a follow-up issue in the ticket tracker. Used
@@ -421,7 +433,7 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		return
 	}
 	req.ThreadRoot = threadRoot
-	req.ReplyInReplyToID = replyInReplyToFor(e)
+	req.ReplyInReplyToCommentID = replyInReplyToFor(e)
 
 	verdict, err := a.triager.Triage(ctx, req)
 	if err != nil {
@@ -494,7 +506,7 @@ func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v 
 	}
 
 	body := applyReplyBody(v, result)
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToID, body); err != nil {
+	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
 		return fmt.Errorf("apply: post confirmation: %w", err)
 	}
 	return nil
@@ -505,7 +517,7 @@ func (a *PRCommentsAgent) handleReply(ctx context.Context, req TriageRequest, v 
 	if strings.TrimSpace(v.ReplyBody) == "" {
 		return errors.New("reply: body is empty")
 	}
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToID, v.ReplyBody); err != nil {
+	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, v.ReplyBody); err != nil {
 		return fmt.Errorf("reply: %w", err)
 	}
 	return nil
@@ -535,7 +547,7 @@ func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v 
 	if strings.TrimSpace(ticketID) != "" {
 		body = strings.TrimRight(body, "\n") + fmt.Sprintf("\n\nTracking as %s.", ticketID)
 	}
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToID, body); err != nil {
+	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
 		return fmt.Errorf("defer: post reply: %w", err)
 	}
 	return nil
@@ -672,33 +684,35 @@ func threadRootFor(e BrokerEvent) string {
 	return eventIDFor(e)
 }
 
-// replyInReplyToFor returns the value the agent passes to
-// PRCommentReplier.AddReply as `inReplyToID`. GitHub's review-
-// comments REST endpoint (`POST /repos/{o}/{r}/pulls/{n}/comments`
-// with `in_reply_to`) only accepts inline review-comment IDs;
-// passing a review ID or an issue-style comment ID 422s the call.
-// So the ID space is narrower than threadRootFor's:
+// replyInReplyToFor returns the integer REST `comment_id` the agent
+// passes to PRCommentReplier.AddReply for GitHub's documented
+// `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies`
+// endpoint. The endpoint only accepts the legacy numeric REST id of
+// an inline review comment; passing a review id, an issue-style
+// comment id, or a GraphQL node id 404s / 422s the call. So the ID
+// space is narrower than threadRootFor's:
 //
 //   - EventPRCommented with a file anchor (PRCommentPath != "")
 //     is an inline review comment. Thread the reply under its
-//     parent (PRCommentInReplyTo) when set, otherwise under the
-//     comment itself.
+//     parent's REST id (PRCommentInReplyToRESTID) when this comment
+//     continues a thread, or under the comment's own REST id
+//     (PRCommentRESTID) when it is the thread root.
 //   - EventPRCommented without a file anchor is an issue-style
-//     PR comment. Return "" so AddReply falls back to
+//     PR comment. Return 0 so AddReply falls back to
 //     `gh pr comment` — the review-comments endpoint does not
-//     accept issue-comment IDs as `in_reply_to`.
+//     accept issue-comment ids as `comment_id`.
 //   - EventPRReviewed carries a review ID, not a review-comment
-//     ID. Return "" so the reply surfaces as a top-level PR
+//     ID. Return 0 so the reply surfaces as a top-level PR
 //     comment. Threading a response under the review itself is
 //     not supported by the REST API the agent uses.
-func replyInReplyToFor(e BrokerEvent) string {
+func replyInReplyToFor(e BrokerEvent) int64 {
 	if e.Type == EventPRCommented && strings.TrimSpace(e.PRCommentPath) != "" {
-		if e.PRCommentInReplyTo != "" {
-			return e.PRCommentInReplyTo
+		if e.PRCommentInReplyToRESTID != 0 {
+			return e.PRCommentInReplyToRESTID
 		}
-		return e.PRCommentID
+		return e.PRCommentRESTID
 	}
-	return ""
+	return 0
 }
 
 // dedupKey combines runID + eventID into the in-memory dedup key.
