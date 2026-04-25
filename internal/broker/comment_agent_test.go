@@ -145,6 +145,9 @@ type commentAgentFixture struct {
 	replier  *fakeReplier
 	tickets  *fakeTicketCreator
 	fixer    *fakeFixer
+
+	mu     sync.Mutex
+	events []BrokerEvent
 }
 
 func setupCommentAgent(t *testing.T, opts ...PRCommentsAgentOption) *commentAgentFixture {
@@ -157,10 +160,7 @@ func setupCommentAgent(t *testing.T, opts ...PRCommentsAgentOption) *commentAgen
 	tickets := &fakeTicketCreator{}
 	fixer := &fakeFixer{}
 
-	agent, err := NewPRCommentsAgent(observer, store, fetcher, triager, replier, tickets, fixer, "honeycomb", opts...)
-	require.NoError(t, err)
-	return &commentAgentFixture{
-		agent:    agent,
+	f := &commentAgentFixture{
 		observer: observer,
 		store:    store,
 		fetcher:  fetcher,
@@ -169,6 +169,17 @@ func setupCommentAgent(t *testing.T, opts ...PRCommentsAgentOption) *commentAgen
 		tickets:  tickets,
 		fixer:    fixer,
 	}
+
+	emit := func(e BrokerEvent) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.events = append(f.events, e)
+	}
+
+	agent, err := NewPRCommentsAgent(observer, store, fetcher, triager, replier, tickets, fixer, emit, "honeycomb", opts...)
+	require.NoError(t, err)
+	f.agent = agent
+	return f
 }
 
 func (f *commentAgentFixture) seedRun(runID, ticketID string) {
@@ -239,7 +250,7 @@ func waitFor(t *testing.T, cond func() bool) {
 }
 
 func TestNewPRCommentsAgent_Validation(t *testing.T) {
-	validArgs := func() (*Observer, RunStore, NNTPFetcher, Triager, PRCommentReplier, TicketCreator, CodeFixer, string) {
+	validArgs := func() (*Observer, RunStore, NNTPFetcher, Triager, PRCommentReplier, TicketCreator, CodeFixer, func(BrokerEvent), string) {
 		return NewObserver(1),
 			newCommentAgentRunStore(),
 			&fakeFetcher{},
@@ -247,36 +258,43 @@ func TestNewPRCommentsAgent_Validation(t *testing.T) {
 			&fakeReplier{},
 			&fakeTicketCreator{},
 			&fakeFixer{},
+			func(BrokerEvent) {},
 			"honeycomb"
 	}
 
 	t.Run("nil observer", func(t *testing.T) {
-		_, s, f, tr, r, tk, fx, repo := validArgs()
-		_, err := NewPRCommentsAgent(nil, s, f, tr, r, tk, fx, repo)
+		_, s, f, tr, r, tk, fx, em, repo := validArgs()
+		_, err := NewPRCommentsAgent(nil, s, f, tr, r, tk, fx, em, repo)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "observer")
 	})
 	t.Run("nil store", func(t *testing.T) {
-		o, _, f, tr, r, tk, fx, repo := validArgs()
-		_, err := NewPRCommentsAgent(o, nil, f, tr, r, tk, fx, repo)
+		o, _, f, tr, r, tk, fx, em, repo := validArgs()
+		_, err := NewPRCommentsAgent(o, nil, f, tr, r, tk, fx, em, repo)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "store")
 	})
 	t.Run("nil triager", func(t *testing.T) {
-		o, s, f, _, r, tk, fx, repo := validArgs()
-		_, err := NewPRCommentsAgent(o, s, f, nil, r, tk, fx, repo)
+		o, s, f, _, r, tk, fx, em, repo := validArgs()
+		_, err := NewPRCommentsAgent(o, s, f, nil, r, tk, fx, em, repo)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "triager")
 	})
 	t.Run("nil replier", func(t *testing.T) {
-		o, s, f, tr, _, tk, fx, repo := validArgs()
-		_, err := NewPRCommentsAgent(o, s, f, tr, nil, tk, fx, repo)
+		o, s, f, tr, _, tk, fx, em, repo := validArgs()
+		_, err := NewPRCommentsAgent(o, s, f, tr, nil, tk, fx, em, repo)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "replier")
 	})
+	t.Run("nil emit", func(t *testing.T) {
+		o, s, f, tr, r, tk, fx, _, repo := validArgs()
+		_, err := NewPRCommentsAgent(o, s, f, tr, r, tk, fx, nil, repo)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "emit callback")
+	})
 	t.Run("empty repo", func(t *testing.T) {
-		o, s, f, tr, r, tk, fx, _ := validArgs()
-		_, err := NewPRCommentsAgent(o, s, f, tr, r, tk, fx, "  ")
+		o, s, f, tr, r, tk, fx, em, _ := validArgs()
+		_, err := NewPRCommentsAgent(o, s, f, tr, r, tk, fx, em, "  ")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "repo")
 	})
@@ -1273,4 +1291,75 @@ func TestDeferBodyFromVerdict_WhitespaceCommentPath(t *testing.T) {
 	)
 	assert.NotContains(t, body, "Anchor:",
 		"whitespace-only CommentPath must suppress the Anchor line entirely")
+}
+
+func TestPRCommentsAgent_Instrumentation(t *testing.T) {
+	t.Run("apply success", func(t *testing.T) {
+		fx := setupCommentAgent(t)
+		fx.seedRun("run-instrument", "hc-1")
+		fx.triager.defaultV = TriageVerdict{
+			Action:    TriageApply,
+			Reason:    "fix bug",
+			FixPrompt: "apply fix",
+		}
+		fx.fixer.result = CodeFixResult{CommitSHA: "abc123456789"}
+
+		cancel := runCommentAgent(t, fx.agent)
+		defer cancel()
+
+		fx.observer.ch <- cmtEvent("run-instrument", "IC_1")
+
+		waitFor(t, func() bool {
+			fx.mu.Lock()
+			defer fx.mu.Unlock()
+			return len(fx.events) >= 2
+		})
+
+		fx.mu.Lock()
+		defer fx.mu.Unlock()
+		require.Len(t, fx.events, 2)
+		assert.Equal(t, EventTriageVerdict, fx.events[0].Type)
+		assert.Equal(t, "APPLY", fx.events[0].TriageAction)
+		assert.Equal(t, "IC_1", fx.events[0].ThreadRoot)
+		assert.Equal(t, "fix bug", fx.events[0].Reason)
+		assert.Equal(t, "run-instrument", fx.events[0].RunID,
+			"RunID must be propagated from the source event so observers can correlate with the run")
+		assert.Equal(t, "run-instrument", fx.events[0].TaskID)
+
+		assert.Equal(t, EventDispatchSucceeded, fx.events[1].Type)
+		assert.Equal(t, "apply", fx.events[1].Action)
+		assert.Equal(t, "abc123456789", fx.events[1].ArtifactRef)
+		assert.Equal(t, "run-instrument", fx.events[1].RunID)
+	})
+
+	t.Run("defer failure", func(t *testing.T) {
+		fx := setupCommentAgent(t)
+		fx.seedRun("run-fail", "hc-2")
+		fx.triager.defaultV = TriageVerdict{
+			Action:     TriageDefer,
+			Reason:     "out of scope",
+			DeferTitle: "Follow up",
+			ReplyBody:  "Deferred",
+		}
+		fx.tickets.err = errors.New("beads down")
+
+		cancel := runCommentAgent(t, fx.agent)
+		defer cancel()
+
+		fx.observer.ch <- cmtEvent("run-fail", "IC_2")
+
+		waitFor(t, func() bool {
+			fx.mu.Lock()
+			defer fx.mu.Unlock()
+			return len(fx.events) >= 2
+		})
+
+		fx.mu.Lock()
+		defer fx.mu.Unlock()
+		require.Len(t, fx.events, 2)
+		assert.Equal(t, EventTriageVerdict, fx.events[0].Type)
+		assert.Equal(t, EventDispatchFailed, fx.events[1].Type)
+		assert.Equal(t, "defer", fx.events[1].Action)
+		assert.Contains(t, fx.events[1].Error, "beads down")
+	})
 }

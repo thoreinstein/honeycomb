@@ -751,6 +751,25 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 		return "pipeline failed: " + e.TicketID
 	case broker.EventTaskCancelled:
 		return "pipeline cancelled: " + e.TicketID
+	case broker.EventTriageVerdict:
+		action := strings.ToLower(e.TriageAction)
+		root := e.ThreadRoot
+		if len(root) > 7 {
+			root = root[:7]
+		}
+		return fmt.Sprintf("triage %s: PR #%d — %s", action, e.PRNumber, root)
+	case broker.EventDispatchSucceeded:
+		msg := "dispatched " + e.Action
+		if e.ArtifactRef != "" {
+			ref := e.ArtifactRef
+			if len(ref) > 7 {
+				ref = ref[:7]
+			}
+			msg += ": " + ref
+		}
+		return msg
+	case broker.EventDispatchFailed:
+		return fmt.Sprintf("dispatch %s failed: %s", e.Action, e.Error)
 	default:
 		return ""
 	}
@@ -782,6 +801,13 @@ func brokerEventToast(msg pipeline.BrokerEventMsg) (string, toast.Severity, bool
 		return "gate approved: " + stage, toast.SeverityInfo, true
 	case broker.EventGateRejected:
 		return "gate rejected: " + stage, toast.SeverityWarning, true
+	case broker.EventDispatchFailed:
+		return fmt.Sprintf("dispatch %s failed: %s", e.Action, e.Error), toast.SeverityWarning, true
+	case broker.EventDispatchSucceeded:
+		if strings.EqualFold(e.Action, "apply") {
+			return "auto-fix applied: " + e.ArtifactRef, toast.SeverityInfo, true
+		}
+		return "", toast.SeverityInfo, false
 	default:
 		return "", toast.SeverityInfo, false
 	}

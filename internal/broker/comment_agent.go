@@ -244,6 +244,7 @@ type PRCommentsAgent struct {
 	replier  PRCommentReplier
 	tickets  TicketCreator
 	fixer    CodeFixer
+	emit     func(BrokerEvent)
 
 	repo string
 
@@ -276,7 +277,7 @@ func WithPRCommentsMaxIterations(n int) PRCommentsAgentOption {
 	}
 }
 
-// NewPRCommentsAgent wires the agent. All seven dependencies are
+// NewPRCommentsAgent wires the agent. All eight dependencies are
 // required — a nil in any slot would silently degrade to a different
 // failure mode at runtime (e.g. no triager → infinite loops, no
 // replier → silent drops). Rejecting nil at construction surfaces
@@ -289,6 +290,7 @@ func NewPRCommentsAgent(
 	replier PRCommentReplier,
 	tickets TicketCreator,
 	fixer CodeFixer,
+	emit func(BrokerEvent),
 	repo string,
 	opts ...PRCommentsAgentOption,
 ) (*PRCommentsAgent, error) {
@@ -307,6 +309,8 @@ func NewPRCommentsAgent(
 		return nil, errors.New("prcomments: tickets is required")
 	case fixer == nil:
 		return nil, errors.New("prcomments: fixer is required")
+	case emit == nil:
+		return nil, errors.New("prcomments: emit callback is required")
 	case strings.TrimSpace(repo) == "":
 		return nil, errors.New("prcomments: repo is required")
 	}
@@ -318,6 +322,7 @@ func NewPRCommentsAgent(
 		replier:       replier,
 		tickets:       tickets,
 		fixer:         fixer,
+		emit:          emit,
 		repo:          repo,
 		maxIterations: defaultMaxCommentIterations,
 		processed:     make(map[string]bool),
@@ -478,11 +483,32 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		"reason", verdict.Reason,
 	)
 
-	if err := a.dispatch(ctx, req, verdict); err != nil {
+	// Instrument triage verdict.
+	a.emitEvent(e, EventTriageVerdict, func(ev *BrokerEvent) {
+		ev.TriageAction = string(verdict.Action)
+		ev.ThreadRoot = threadRoot
+		ev.Reason = truncate(verdict.Reason, 200)
+	})
+
+	ref, err := a.dispatch(ctx, req, verdict)
+	if err != nil {
 		logger.WarnContext(ctx, "pr comments: dispatch failed",
 			"action", string(verdict.Action), hclog.KeyError, err)
+
+		// Instrument dispatch failure.
+		a.emitEvent(e, EventDispatchFailed, func(ev *BrokerEvent) {
+			ev.Action = strings.ToLower(string(verdict.Action))
+			ev.Error = truncate(err.Error(), 200)
+			ev.Recoverable = false
+		})
 		return
 	}
+
+	// Instrument dispatch success.
+	a.emitEvent(e, EventDispatchSucceeded, func(ev *BrokerEvent) {
+		ev.Action = strings.ToLower(string(verdict.Action))
+		ev.ArtifactRef = ref
+	})
 
 	// Mark processed BEFORE persisting the iteration bump so a
 	// partial failure (iteration-bump succeeds, Upsert fails) still
@@ -502,7 +528,7 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 // responsible for emitting its own operational events (e.g. the
 // reply posted, the ticket opened) and returning any error that
 // should surface to the caller.
-func (a *PRCommentsAgent) dispatch(ctx context.Context, req TriageRequest, v TriageVerdict) error {
+func (a *PRCommentsAgent) dispatch(ctx context.Context, req TriageRequest, v TriageVerdict) (string, error) {
 	switch v.Action {
 	case TriageApply:
 		return a.handleApply(ctx, req, v)
@@ -511,7 +537,7 @@ func (a *PRCommentsAgent) dispatch(ctx context.Context, req TriageRequest, v Tri
 	case TriageDefer:
 		return a.handleDefer(ctx, req, v)
 	default:
-		return fmt.Errorf("prcomments: unknown triage action %q", v.Action)
+		return "", fmt.Errorf("prcomments: unknown triage action %q", v.Action)
 	}
 }
 
@@ -519,9 +545,9 @@ func (a *PRCommentsAgent) dispatch(ctx context.Context, req TriageRequest, v Tri
 // Full wiring (subagent spawn, worktree checks, push retry) lives in
 // Phase 4; this stub wires the interface so the Phase 2 event loop
 // is end-to-end testable.
-func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v TriageVerdict) error {
+func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v TriageVerdict) (string, error) {
 	if strings.TrimSpace(v.FixPrompt) == "" {
-		return errors.New("apply: fix prompt is empty")
+		return "", errors.New("apply: fix prompt is empty")
 	}
 	fixReq := CodeFixRequest{
 		RunID:       req.RunID,
@@ -533,37 +559,37 @@ func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v 
 	}
 	result, err := a.fixer.Fix(ctx, fixReq)
 	if err != nil {
-		return fmt.Errorf("apply: %w", err)
+		return "", fmt.Errorf("apply: %w", err)
 	}
 
 	body := applyReplyBody(v, result)
 	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
-		return fmt.Errorf("apply: post confirmation: %w", err)
+		return "", fmt.Errorf("apply: post confirmation: %w", err)
 	}
-	return nil
+	return result.CommitSHA, nil
 }
 
 // handleReply posts the Triager-drafted body verbatim.
-func (a *PRCommentsAgent) handleReply(ctx context.Context, req TriageRequest, v TriageVerdict) error {
+func (a *PRCommentsAgent) handleReply(ctx context.Context, req TriageRequest, v TriageVerdict) (string, error) {
 	if strings.TrimSpace(v.ReplyBody) == "" {
-		return errors.New("reply: body is empty")
+		return "", errors.New("reply: body is empty")
 	}
 	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, v.ReplyBody); err != nil {
-		return fmt.Errorf("reply: %w", err)
+		return "", fmt.Errorf("reply: %w", err)
 	}
-	return nil
+	return "", nil
 }
 
 // handleDefer opens a follow-up ticket and posts an acknowledging
 // reply that references it. The reply is posted after the ticket is
 // created so the linked ID in the reply body is always valid; a
 // failure to create the ticket aborts before the reply fires.
-func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v TriageVerdict) error {
+func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v TriageVerdict) (string, error) {
 	if strings.TrimSpace(v.DeferTitle) == "" {
-		return errors.New("defer: title is empty")
+		return "", errors.New("defer: title is empty")
 	}
 	if strings.TrimSpace(v.ReplyBody) == "" {
-		return errors.New("defer: reply body is empty")
+		return "", errors.New("defer: reply body is empty")
 	}
 	ticketID, err := a.tickets.Create(ctx, TicketCreateRequest{
 		Title:    v.DeferTitle,
@@ -572,16 +598,16 @@ func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v 
 		ParentID: req.TicketID,
 	})
 	if err != nil {
-		return fmt.Errorf("defer: create ticket: %w", err)
+		return "", fmt.Errorf("defer: create ticket: %w", err)
 	}
 	body := v.ReplyBody
 	if strings.TrimSpace(ticketID) != "" {
 		body = strings.TrimRight(body, "\n") + fmt.Sprintf("\n\nTracking as %s.", ticketID)
 	}
 	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
-		return fmt.Errorf("defer: post reply: %w", err)
+		return "", fmt.Errorf("defer: post reply: %w", err)
 	}
-	return nil
+	return ticketID, nil
 }
 
 // isTerminalPRState reports whether a PRState.LastState string indicates
@@ -905,6 +931,37 @@ func deferBodyFromVerdict(req TriageRequest, v TriageVerdict) string {
 		}
 	}
 	return sb.String()
+}
+
+// emitEvent fires a BrokerEvent with the common envelope populated from base.
+func (a *PRCommentsAgent) emitEvent(base BrokerEvent, etype BrokerEventType, mutator func(*BrokerEvent)) {
+	e := BrokerEvent{
+		Type:      etype,
+		TaskID:    base.TaskID,
+		RunID:     base.TaskID,
+		TicketID:  base.TicketID,
+		Stage:     base.Stage,
+		State:     base.State,
+		PRNumber:  base.PRNumber,
+		Timestamp: time.Now(),
+	}
+	if mutator != nil {
+		mutator(&e)
+	}
+	a.emit(e)
+}
+
+// truncate returns s clipped to at most maxRunes, adding an ellipsis if
+// truncated. Slicing is done on rune boundaries to ensure valid UTF-8.
+func truncate(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 0 {
+		return ""
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 // shortSHA returns the first 7 characters of a commit SHA, or the

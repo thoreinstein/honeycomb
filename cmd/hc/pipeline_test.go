@@ -260,6 +260,7 @@ func TestBuildPRCommentsAgent_NoopStore_Disabled(t *testing.T) {
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
 		nil,
+		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent, "NoopRunStore must disable the comments agent")
 	assert.Nil(t, observer)
@@ -275,6 +276,7 @@ func TestBuildPRCommentsAgent_NilStore_Disabled(t *testing.T) {
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
 		nil,
+		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
 	assert.Nil(t, observer)
@@ -290,6 +292,7 @@ func TestBuildPRCommentsAgent_NilFetcher_Disabled(t *testing.T) {
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
 		nil,
+		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
 	assert.Nil(t, observer)
@@ -305,6 +308,7 @@ func TestBuildPRCommentsAgent_NilWtMgr_Disabled(t *testing.T) {
 		nil,
 		"testrepo",
 		nil,
+		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
 	assert.Nil(t, observer)
@@ -593,6 +597,7 @@ func TestBuildPRCommentsAgent_BDMissing_Disabled(t *testing.T) {
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
 		nil,
+		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent, "agent must not wire when bd is missing")
 	assert.Nil(t, observer)

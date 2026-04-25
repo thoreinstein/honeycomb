@@ -60,12 +60,24 @@ const (
 	// a broker restart that re-observes the same EventPRMerged does
 	// not double-emit.
 	EventRunComplete BrokerEventType = "run_complete"
+
+	// EventTriageVerdict fires when PRCommentsAgent triager returns a verdict.
+	EventTriageVerdict BrokerEventType = "triage_verdict"
+	// EventDispatchSucceeded fires when PRCommentsAgent successfully dispatches an action.
+	EventDispatchSucceeded BrokerEventType = "dispatch_succeeded"
+	// EventDispatchFailed fires when PRCommentsAgent fails to dispatch an action.
+	EventDispatchFailed BrokerEventType = "dispatch_failed"
 )
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.
 type BrokerEvent struct {
-	Type      BrokerEventType
-	TaskID    string
+	Type   BrokerEventType
+	TaskID string
+	// RunID mirrors TaskID. Triage/dispatch events reference the run by
+	// the canonical name used in plans, articles, and logs. Keeping both
+	// fields lets observers that already key off TaskID stay unchanged
+	// while triage/dispatch consumers can read RunID without aliasing.
+	RunID     string
 	TicketID  string
 	State     task.State
 	Stage     protocol.Stage
@@ -169,7 +181,19 @@ type BrokerEvent struct {
 	// event without sniffing for "http" prefixes to disambiguate
 	// failure reasons. Empty on every non-failure event.
 	PRFailureReason string
-	Timestamp       time.Time
+
+	// Triage and Dispatch fields for PRCommentsAgent instrumentation.
+	// Populated on EventTriageVerdict, EventDispatchSucceeded, and
+	// EventDispatchFailed.
+	TriageAction string // APPLY, REPLY, DEFER
+	ThreadRoot   string // GraphQL node-ID of the comment/review thread root
+	Reason       string // truncated reason for the triage verdict
+	Action       string // dispatched action (apply, reply, defer)
+	ArtifactRef  string // Commit SHA (APPLY) or Ticket ID (DEFER)
+	Error        string // truncated error message on dispatch failure
+	Recoverable  bool   // true if the dispatch failure is considered retryable
+
+	Timestamp time.Time
 }
 
 // Observer receives BrokerEvent notifications via a buffered channel.

@@ -294,7 +294,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	triager := buildCommentTriager(ctx, cfg, genkitInstance, genkitModel, genkitTimeout)
 	var prCommentsCancel context.CancelFunc
 	var prCommentsDone chan struct{}
-	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager); agent != nil {
+	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager, b.Emit); agent != nil {
 		b = b.WithObserver(observer)
 		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		prCommentsCancel = cancel
@@ -459,7 +459,7 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // runner. The clean-worktree invariant on claudeCodeFixRunner
 // remains the last line of defence against accidental sweeps of
 // unrelated dirty state into the auto-commit.
-func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager) (*broker.PRCommentsAgent, *broker.Observer, string) {
+func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager, emit func(broker.BrokerEvent)) (*broker.PRCommentsAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
@@ -534,6 +534,7 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		ghClient,
 		tickets,
 		fixer,
+		emit,
 		repoName,
 	)
 	if err != nil {
