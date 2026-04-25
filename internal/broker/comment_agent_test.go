@@ -869,6 +869,270 @@ func TestPRCommentsAgent_SkipsTerminalPR_AlreadySeen(t *testing.T) {
 		"already-seen IDs must not be appended a second time")
 }
 
+// TestPRCommentsAgent_SkipsSelfAuthoredEvents exercises the self-
+// author gate installed by WithPRCommentsSelfLogin. Events whose
+// PRCommentAuthor / PRReviewAuthor matches the configured login
+// must be dropped before the triager runs and persisted into the
+// per-PR seen-id slices so a baseline reset / restart does not re-
+// emit them.
+//
+// The gate is the load-bearing guard against self-loops: without
+// it, every reply the agent posts under its own gh token round-
+// trips through the poller and re-enters the comment pipeline.
+// Once the iteration ceiling per thread is exhausted the loop
+// guard kicks in, but until then the agent would burn triage
+// budget against its own replies.
+func TestPRCommentsAgent_SkipsSelfAuthoredEvents(t *testing.T) {
+	cases := []struct {
+		name      string
+		runID     string
+		event     BrokerEvent
+		seenSlice func(rec RunRecord) []string
+		eventID   string
+	}{
+		{
+			name:  "issue-style comment authored by self",
+			runID: "run-self-issue",
+			event: func() BrokerEvent {
+				e := cmtEvent("run-self-issue", "IC_kwDO_self_1")
+				e.PRCommentAuthor = "honeycomb-bot"
+				return e
+			}(),
+			seenSlice: func(rec RunRecord) []string { return rec.PRState.SeenCommentIDs },
+			eventID:   "IC_kwDO_self_1",
+		},
+		{
+			name:  "inline review comment authored by self",
+			runID: "run-self-inline",
+			event: func() BrokerEvent {
+				e := newInlineCmtEvent("run-self-inline", "PRRC_kwDO_self_2", "", 502, 0, "foo.go", 1)
+				e.PRCommentAuthor = "honeycomb-bot"
+				return e
+			}(),
+			seenSlice: func(rec RunRecord) []string { return rec.PRState.SeenCommentIDs },
+			eventID:   "PRRC_kwDO_self_2",
+		},
+		{
+			name:  "formal review authored by self",
+			runID: "run-self-review",
+			event: BrokerEvent{
+				Type:           EventPRReviewed,
+				TaskID:         "run-self-review",
+				TicketID:       "hc-self-review",
+				PRNumber:       42,
+				PRReviewID:     "PRR_kwDO_self_3",
+				PRReviewState:  "COMMENTED",
+				PRReviewAuthor: "honeycomb-bot",
+				Timestamp:      time.Now(),
+			},
+			seenSlice: func(rec RunRecord) []string { return rec.PRState.SeenReviewIDs },
+			eventID:   "PRR_kwDO_self_3",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := setupCommentAgent(t, WithPRCommentsSelfLogin("honeycomb-bot"))
+			fx.seedRun(tc.runID, "hc-self")
+			fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "should never run"}
+
+			cancel := runCommentAgent(t, fx.agent)
+			defer cancel()
+
+			fx.observer.ch <- tc.event
+
+			// Wait on the persisted seen-id slice — the gate marks
+			// the event seen synchronously after dropping, so this
+			// is the latest observable signal in the skip path.
+			waitFor(t, func() bool {
+				fx.store.mu.Lock()
+				defer fx.store.mu.Unlock()
+				rec := fx.store.records[tc.runID]
+				return len(tc.seenSlice(rec)) == 1
+			})
+
+			fx.triager.mu.Lock()
+			assert.Empty(t, fx.triager.requests, "self-authored event must not invoke the triager")
+			fx.triager.mu.Unlock()
+			fx.replier.mu.Lock()
+			assert.Empty(t, fx.replier.calls, "self-authored event must not post a reply")
+			fx.replier.mu.Unlock()
+			fx.fixer.mu.Lock()
+			assert.Empty(t, fx.fixer.calls, "self-authored event must not invoke the fixer")
+			fx.fixer.mu.Unlock()
+			fx.tickets.mu.Lock()
+			assert.Empty(t, fx.tickets.calls, "self-authored event must not open a ticket")
+			fx.tickets.mu.Unlock()
+
+			fx.store.mu.Lock()
+			rec := fx.store.records[tc.runID]
+			fx.store.mu.Unlock()
+			assert.Equal(t, []string{tc.eventID}, tc.seenSlice(rec),
+				"self-authored event ID must be persisted into the per-PR seen-id slice so it isn't re-emitted after a baseline reset")
+
+			fx.agent.mu.Lock()
+			assert.True(t, fx.agent.processed[dedupKey(tc.runID, tc.eventID)],
+				"in-memory dedup must record the self-authored event so it isn't re-evaluated this lifetime")
+			fx.agent.mu.Unlock()
+		})
+	}
+}
+
+// TestPRCommentsAgent_NoSelfLoginAllowsSelfEvents is the negative
+// pair for TestPRCommentsAgent_SkipsSelfAuthoredEvents: when no
+// selfLogin is configured (the failed-identity-lookup path), the
+// gate is not installed and an event whose author matches what
+// would have been the self-login flows through to the triager
+// just like any other comment. This guards against an over-eager
+// future change that installs the gate even when the option is
+// omitted, which would silently swallow real reviewer comments
+// during a temporary gh auth outage.
+func TestPRCommentsAgent_NoSelfLoginAllowsSelfEvents(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-no-self", "hc-no-self")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ok"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	e := cmtEvent("run-no-self", "IC_kwDO_no_self")
+	e.PRCommentAuthor = "honeycomb-bot"
+	fx.observer.ch <- e
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	fx.triager.mu.Lock()
+	assert.Len(t, fx.triager.requests, 1,
+		"with no self-login configured, the gate must be absent and the event must reach the triager")
+	fx.triager.mu.Unlock()
+}
+
+// TestPRCommentsAgent_SelfLoginIsTrimmed locks in the contract that
+// WithPRCommentsSelfLogin trims whitespace and ignores empty values
+// so a misconfigured operator value (e.g. " " from a stray env var)
+// cannot silently match every comment whose author is empty.
+func TestPRCommentsAgent_SelfLoginIsTrimmed(t *testing.T) {
+	cases := []struct {
+		name        string
+		login       string
+		expectGated bool
+	}{
+		{name: "empty string disables gate", login: "", expectGated: false},
+		{name: "whitespace-only disables gate", login: "   ", expectGated: false},
+		{name: "trimmed value enables gate", login: "  honeycomb-bot  ", expectGated: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := setupCommentAgent(t, WithPRCommentsSelfLogin(tc.login))
+			fx.seedRun("run-trim", "hc-trim")
+			fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ok"}
+
+			cancel := runCommentAgent(t, fx.agent)
+			defer cancel()
+
+			e := cmtEvent("run-trim", "IC_kwDO_trim")
+			e.PRCommentAuthor = "honeycomb-bot"
+			fx.observer.ch <- e
+
+			if tc.expectGated {
+				// Gated events are persisted into the seen-id
+				// slice via markEventSeen.
+				waitFor(t, func() bool {
+					fx.store.mu.Lock()
+					defer fx.store.mu.Unlock()
+					rec := fx.store.records["run-trim"]
+					return len(rec.PRState.SeenCommentIDs) == 1
+				})
+				fx.triager.mu.Lock()
+				assert.Empty(t, fx.triager.requests, "gate should drop event before triage")
+				fx.triager.mu.Unlock()
+			} else {
+				// Without the gate, the event flows to the
+				// replier as a normal reply.
+				waitFor(t, func() bool {
+					fx.replier.mu.Lock()
+					defer fx.replier.mu.Unlock()
+					return len(fx.replier.calls) == 1
+				})
+			}
+		})
+	}
+}
+
+// TestSelfAuthorGate locks in the gate's pure-function contract so
+// changes to commentAuthorFor or the gate's matching rules surface
+// as test failures rather than runtime regressions.
+func TestSelfAuthorGate(t *testing.T) {
+	gate := selfAuthorGate("honeycomb-bot")
+	cases := []struct {
+		name       string
+		event      BrokerEvent
+		wantDrop   bool
+		wantReason string
+	}{
+		{
+			name: "issue comment matches",
+			event: BrokerEvent{
+				Type:            EventPRCommented,
+				PRCommentAuthor: "honeycomb-bot",
+			},
+			wantDrop:   true,
+			wantReason: "self-authored event",
+		},
+		{
+			name: "issue comment from other author",
+			event: BrokerEvent{
+				Type:            EventPRCommented,
+				PRCommentAuthor: "alice",
+			},
+			wantDrop: false,
+		},
+		{
+			name: "review matches",
+			event: BrokerEvent{
+				Type:           EventPRReviewed,
+				PRReviewAuthor: "honeycomb-bot",
+			},
+			wantDrop:   true,
+			wantReason: "self-authored event",
+		},
+		{
+			name: "review from other author",
+			event: BrokerEvent{
+				Type:           EventPRReviewed,
+				PRReviewAuthor: "alice",
+			},
+			wantDrop: false,
+		},
+		{
+			name: "case-sensitive: different casing does not match",
+			event: BrokerEvent{
+				Type:            EventPRCommented,
+				PRCommentAuthor: "HONEYCOMB-BOT",
+			},
+			wantDrop: false,
+		},
+		{
+			name: "empty author does not match non-empty login",
+			event: BrokerEvent{
+				Type:            EventPRCommented,
+				PRCommentAuthor: "",
+			},
+			wantDrop: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drop, reason := gate(tc.event)
+			assert.Equal(t, tc.wantDrop, drop)
+			assert.Equal(t, tc.wantReason, reason)
+		})
+	}
+}
+
 // TestIsTerminalPRState locks in the case-insensitive matching used by
 // the intake gate so a future PRState constant rename or serializer
 // change can't silently regress the gate.
