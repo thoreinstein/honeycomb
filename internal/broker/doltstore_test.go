@@ -1239,3 +1239,102 @@ func TestDoltStore_SetPRState_ConcurrentWithUpsert(t *testing.T) {
 	assert.Less(t, final.PRState.PRNumber, 1000+openers,
 		"final PRNumber must be one of the values the openers wrote")
 }
+
+// TestDoltStore_AppendSeenCommentIDs walks the new batch-append setter
+// through the contract the PRCommentsAgent's APPLY-batch flush
+// depends on:
+//
+//  1. Appending to a row whose SeenCommentIDs is empty produces the
+//     supplied set, sorted.
+//  2. A second append unions with the existing slice, dedupes
+//     repeats, and re-sorts the result.
+//  3. Other PRState fields (LastState, SeenReviewIDs,
+//     CompletedCheckNames, CommentIterations) and the merge_cleanup_state
+//     column are NEVER touched on the way through — the setter must be
+//     as narrow as SetPRState about what it writes.
+//  4. Empty / nil commentIDs is a successful no-op (so the agent can
+//     call this unconditionally on a flush).
+//  5. A missing run surfaces ErrRunNotFound so callers can abandon
+//     stale references.
+func TestDoltStore_AppendSeenCommentIDs(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// Seed a run with poller-owned PRState fields populated and a
+	// non-pending merge_cleanup_state so we can verify those survive
+	// every AppendSeenCommentIDs call below.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-append", TicketID: "ticket-1",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		PRState: broker.PRState{
+			PRNumber:            42,
+			LastState:           "open",
+			LastObservedUpdAt:   now,
+			SeenReviewIDs:       []string{"PRR_100"},
+			CompletedCheckNames: []string{"ci"},
+			CommentIterations:   map[string]int{"IC_root": 1},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, store.SetMergeCleanupState(
+		ctx, "run-append", broker.CleanupStateTicketClosed))
+
+	// 1. Empty baseline → first batch lands sorted.
+	require.NoError(t, store.AppendSeenCommentIDs(ctx, "run-append",
+		[]string{"IC_3", "IC_1", "IC_2"}))
+	got, err := store.Get(ctx, "run-append")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"IC_1", "IC_2", "IC_3"}, got.PRState.SeenCommentIDs)
+
+	// 2. Second batch unions with the persisted slice and dedupes
+	// duplicates supplied alongside genuinely new IDs.
+	require.NoError(t, store.AppendSeenCommentIDs(ctx, "run-append",
+		[]string{"IC_2", "IC_4", "IC_5", "IC_5"}))
+	got, err = store.Get(ctx, "run-append")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"IC_1", "IC_2", "IC_3", "IC_4", "IC_5"},
+		got.PRState.SeenCommentIDs,
+		"AppendSeenCommentIDs must produce a deduplicated, sorted union")
+
+	// 3. Every other PRState field and the merge_cleanup_state column
+	// must survive untouched. These are the load-bearing assertions —
+	// a Get→Upsert implementation that wrote a full RunRecord back
+	// would risk clobbering any of them under poller / cleanup
+	// concurrency. The narrow JSON_SET path NEVER reads or writes
+	// these columns, so no clobber is possible regardless of
+	// interleaving.
+	assert.Equal(t, 42, got.PRState.PRNumber,
+		"PRNumber must survive AppendSeenCommentIDs")
+	assert.Equal(t, "open", got.PRState.LastState,
+		"LastState must survive AppendSeenCommentIDs")
+	assert.Equal(t, []string{"PRR_100"}, got.PRState.SeenReviewIDs,
+		"SeenReviewIDs must survive AppendSeenCommentIDs")
+	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
+		"CompletedCheckNames must survive AppendSeenCommentIDs")
+	assert.Equal(t, map[string]int{"IC_root": 1}, got.PRState.CommentIterations,
+		"CommentIterations must survive AppendSeenCommentIDs")
+	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState,
+		"merge_cleanup_state must survive AppendSeenCommentIDs verbatim — "+
+			"the setter must not read or write this column")
+
+	// 4. Empty / nil inputs are no-ops — neither must be an error
+	// path the caller has to special-case.
+	require.NoError(t, store.AppendSeenCommentIDs(ctx, "run-append", nil))
+	require.NoError(t, store.AppendSeenCommentIDs(ctx, "run-append", []string{}))
+	got, err = store.Get(ctx, "run-append")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"IC_1", "IC_2", "IC_3", "IC_4", "IC_5"},
+		got.PRState.SeenCommentIDs,
+		"empty / nil input must leave SeenCommentIDs unchanged")
+
+	// 5. Missing run → ErrRunNotFound so the agent's flush can drop
+	// the batch instead of retrying forever against a pruned run.
+	err = store.AppendSeenCommentIDs(ctx, "run-missing", []string{"IC_1"})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
+		"expected ErrRunNotFound, got %v", err)
+}

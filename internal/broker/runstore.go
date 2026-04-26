@@ -503,6 +503,36 @@ type RunStore interface {
 	// mechanism and the race the production implementation closes.
 	SetPRState(ctx context.Context, runID string, number int, state string) error
 
+	// AppendSeenCommentIDs appends the given comment / review IDs to
+	// PRState.SeenCommentIDs in a single atomic write. Used by the
+	// PRCommentsAgent's batch flush to mark every comment in a
+	// successfully-applied APPLY batch as seen — the per-comment
+	// markEventSeen path is too granular for a 10-comment batch and
+	// risks losing IDs if the broker is killed between individual
+	// upserts.
+	//
+	// The write is idempotent: IDs already present in the persisted
+	// slice are dropped before the union is written back. The
+	// resulting slice is sorted to match the on-disk shape every
+	// other PRState writer produces, so operator diffs over the
+	// pipeline_runs.pr_state column stay readable. An empty / nil
+	// commentIDs slice is a successful no-op.
+	//
+	// Implementations must NOT touch any other PRState field
+	// (SeenReviewIDs, CompletedCheckNames, CommentIterations, etc.)
+	// or any other column on the pipeline_runs row. The same
+	// concurrency contract that applies to SetPRState applies here:
+	// a concurrent poller Upsert on the same row MUST NOT cause any
+	// poller-owned PRState field to be reverted. The DoltStore
+	// implementation uses a serialisation-retry loop around a
+	// single-row read-then-update so a serialisation conflict with
+	// the poller is recovered automatically.
+	//
+	// Writing to a missing run returns an error matching
+	// ErrRunNotFound (via errors.Is) so callers can distinguish a
+	// pruned run from a transient store failure.
+	AppendSeenCommentIDs(ctx context.Context, runID string, commentIDs []string) error
+
 	// RunsNeedingCleanup returns every run whose MergeCleanupState is
 	// not CleanupStateComplete. The MergeCleanupAgent's retry loop uses
 	// this to rediscover runs stuck in a partial cleanup phase after a
@@ -570,6 +600,9 @@ func (n *NoopRunStore) SetMergeCleanupState(context.Context, string, CleanupStat
 	return nil
 }
 func (n *NoopRunStore) SetPRState(context.Context, string, int, string) error {
+	return nil
+}
+func (n *NoopRunStore) AppendSeenCommentIDs(context.Context, string, []string) error {
 	return nil
 }
 func (n *NoopRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {

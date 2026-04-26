@@ -100,6 +100,9 @@ func (*fakeRehydrateStore) GateVerdict(context.Context, string, protocol.Stage, 
 func (*fakeRehydrateStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
 	return nil, nil
 }
+func (*fakeRehydrateStore) AppendSeenCommentIDs(context.Context, string, []string) error {
+	return nil
+}
 func (*fakeRehydrateStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
 	return nil
 }

@@ -100,6 +100,38 @@ func (m *memRunStore) SetPRState(_ context.Context, id string, number int, state
 	return nil
 }
 
+func (m *memRunStore) AppendSeenCommentIDs(_ context.Context, id string, ids []string) error {
+	r, ok := m.records[id]
+	if !ok {
+		return ErrRunNotFound
+	}
+	seen := make(map[string]struct{}, len(r.PRState.SeenCommentIDs)+len(ids))
+	for _, existing := range r.PRState.SeenCommentIDs {
+		seen[existing] = struct{}{}
+	}
+	for _, n := range ids {
+		if n == "" {
+			continue
+		}
+		seen[n] = struct{}{}
+	}
+	merged := make([]string, 0, len(seen))
+	for x := range seen {
+		merged = append(merged, x)
+	}
+	// Tests rely on a deterministic order; the production DoltStore
+	// sorts identically.
+	for i := 1; i < len(merged); i++ {
+		for j := i; j > 0 && merged[j-1] > merged[j]; j-- {
+			merged[j-1], merged[j] = merged[j], merged[j-1]
+		}
+	}
+	r.PRState.SeenCommentIDs = merged
+	r.UpdatedAt = time.Now()
+	m.records[id] = r
+	return nil
+}
+
 func (m *memRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
 	out := make([]RunRecord, 0, len(m.records))
 	for _, r := range m.records {

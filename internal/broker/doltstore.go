@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"sort"
 	"strings"
 	"time"
 
@@ -317,6 +318,132 @@ WHERE run_id = ?`
 		return nil
 	}
 	return fmt.Errorf("doltstore set pr_state %s: serialization failure after %d attempts: %w",
+		runID, doltSerializationRetries, lastErr)
+}
+
+// AppendSeenCommentIDs writes a deduplicated, sorted union of
+// PRState.SeenCommentIDs and the supplied IDs back into the pr_state
+// JSON blob in a single atomic round-trip. Used by the
+// PRCommentsAgent's APPLY-batch flush to mark every comment in a
+// successfully-applied batch as seen.
+//
+// Implementation — read-then-update with a serialisation-retry loop.
+// We can't reuse SetPRState's pure single-statement JSON_SET because
+// the new value depends on the previously-persisted slice contents
+// (we have to dedupe and sort against whatever was there before).
+// Instead, the loop reads the existing seen_comment_ids array, takes
+// the sorted union with the supplied IDs, and rewrites just that
+// JSON path via JSON_SET — every other key in pr_state is preserved
+// by JSON_SET's definition, just like SetPRState. A concurrent poller
+// Upsert that races between our read and our update produces a
+// MySQL/Dolt serialisation failure (1213/40001), which the retry
+// loop recovers by re-reading the latest snapshot.
+//
+// Empty / nil commentIDs is a successful no-op so the agent can call
+// this unconditionally on a flush without first checking the batch
+// size. A missing run returns ErrRunNotFound.
+func (s *DoltStore) AppendSeenCommentIDs(ctx context.Context, runID string, commentIDs []string) error {
+	if len(commentIDs) == 0 {
+		return nil
+	}
+
+	// Single-statement UPDATE rewrites only the seen_comment_ids path.
+	// Other PRState keys (seen_review_ids, completed_check_names,
+	// comment_iterations, last_observed_updated_at, pr_number,
+	// last_state) round-trip untouched because JSON_SET only mutates
+	// the named paths; the rest of the blob is preserved as-is.
+	query := `UPDATE pipeline_runs
+SET pr_state = JSON_SET(COALESCE(pr_state, JSON_OBJECT()), '$.seen_comment_ids', CAST(? AS JSON)),
+    updated_at = ?
+WHERE run_id = ?`
+
+	var lastErr error
+	for attempt := range doltSerializationRetries {
+		if ctx.Err() != nil {
+			return fmt.Errorf("doltstore append seen_comment_ids %s: %w", runID, ctx.Err())
+		}
+		if attempt > 0 {
+			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			backoff := time.Duration(rand.Int64N(int64(ceiling)))
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("doltstore append seen_comment_ids %s: %w", runID, ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+
+		// Read the current pr_state so we can compute the union
+		// server-side. A missing row surfaces ErrRunNotFound here so
+		// the caller can distinguish a pruned run from a transient
+		// store failure without consulting RowsAffected later.
+		var prStateRaw sql.NullString
+		row := s.db.QueryRowContext(ctx, `SELECT pr_state FROM pipeline_runs WHERE run_id = ?`, runID)
+		if err := row.Scan(&prStateRaw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("doltstore append seen_comment_ids %s: %w", runID, ErrRunNotFound)
+			}
+			return fmt.Errorf("doltstore append seen_comment_ids %s: read: %w", runID, err)
+		}
+		existing, err := unmarshalPRState(prStateRaw)
+		if err != nil {
+			return fmt.Errorf("doltstore append seen_comment_ids %s: decode: %w", runID, err)
+		}
+
+		// Union, dedupe, sort. The seen set is small (caps at the run's
+		// PR comment count) so a map-backed dedupe is plenty fast and
+		// keeps the resulting slice's encoding deterministic for
+		// operator diffs.
+		seen := make(map[string]struct{}, len(existing.SeenCommentIDs)+len(commentIDs))
+		for _, id := range existing.SeenCommentIDs {
+			seen[id] = struct{}{}
+		}
+		for _, id := range commentIDs {
+			if id == "" {
+				continue
+			}
+			seen[id] = struct{}{}
+		}
+		merged := make([]string, 0, len(seen))
+		for id := range seen {
+			merged = append(merged, id)
+		}
+		sort.Strings(merged)
+
+		mergedJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("doltstore append seen_comment_ids %s: encode: %w", runID, err)
+		}
+
+		res, err := s.db.ExecContext(ctx, query, string(mergedJSON), time.Now(), runID)
+		if err != nil {
+			if IsDoltSerializationFailure(err) {
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("doltstore append seen_comment_ids %s: %w", runID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("doltstore append seen_comment_ids %s: rows affected: %w", runID, err)
+		}
+		if n == 0 {
+			// Either the row was deleted between our SELECT and our
+			// UPDATE (rare — runs are not deleted under normal flow)
+			// or the JSON write produced an identical blob (the supplied
+			// IDs were already a subset of the persisted slice). Probe
+			// existence to disambiguate, matching the SetPRState pattern.
+			var exists int
+			probe := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
+			if err := probe.Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("doltstore append seen_comment_ids %s: %w", runID, ErrRunNotFound)
+				}
+				return fmt.Errorf("doltstore append seen_comment_ids %s: verify row: %w", runID, err)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("doltstore append seen_comment_ids %s: serialization failure after %d attempts: %w",
 		runID, doltSerializationRetries, lastErr)
 }
 

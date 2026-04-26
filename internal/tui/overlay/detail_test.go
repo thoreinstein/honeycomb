@@ -197,6 +197,10 @@ func (s *stubRunStore) SetPRState(_ context.Context, _ string, _ int, _ string) 
 	return nil
 }
 
+func (s *stubRunStore) AppendSeenCommentIDs(_ context.Context, _ string, _ []string) error {
+	return nil
+}
+
 func (s *stubRunStore) RunsNeedingCleanup(_ context.Context) ([]broker.RunRecord, error) {
 	return nil, nil
 }
