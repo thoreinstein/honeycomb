@@ -109,6 +109,20 @@ func (s PRSubstate) IsTerminal() bool {
 	return false
 }
 
+// canReopen reports whether a PR-lifecycle event is permitted to flip
+// the row out of a terminal substate. The broker contract reopens
+// closed PRs (EventPRReopened on closed -> open transitions, and
+// EventPROpened on baseline reset of a previously-closed run) but
+// never resurrects merged or open-failed PRs. Centralised so
+// applyPREvent and any future call site share one definition of the
+// terminal-lock escape.
+func canReopen(sub PRSubstate, t broker.BrokerEventType) bool {
+	if sub != PRStateClosed {
+		return false
+	}
+	return t == broker.EventPRReopened || t == broker.EventPROpened
+}
+
 // PRPanelState holds the state of the synthetic PR pseudo-stage rendered
 // after the configured pipeline stages. Lifetime: nil before the first PR
 // event lands (or the run is hydrated with an existing PRState); non-nil
@@ -1248,6 +1262,19 @@ func isPREvent(t broker.BrokerEventType) bool {
 // late event — a poller tick that fires after the operator has already
 // merged the PR must not silently revert the row to "triaging".
 //
+// One escape from the terminal lock: PRStateClosed is the only
+// "terminal" state the broker contract considers reversible. The
+// translator (internal/broker/translator.go) emits EventPRReopened on
+// `closed -> open` transitions, and EventPROpened on a baseline reset
+// of an adopted-as-closed run. Both events must be allowed to flip the
+// substate back to PRStateOpened; otherwise a panel hydrated from
+// `LastState=="closed"` (see internal/broker/doltstore_test.go's
+// "Gated with a CLOSED-but-not-merged PR" adoption case) would stay
+// stuck in `closed` forever and silently drop reviewer feedback that
+// arrives after the reopen. PRStateMerged and PRStateOpenFailed have
+// no broker-supported escape — a merged PR cannot be un-merged, and a
+// failed creation has no PR to reopen — so they remain truly terminal.
+//
 // Substate disambiguation:
 //   - EventDispatchSucceeded resolves to PRStateApplying when its
 //     TriageAction is "APPLY", PRStateReplying when it is "REPLY", and
@@ -1284,7 +1311,12 @@ func (m *Model) applyPREvent(e broker.BrokerEvent) {
 	// number, branch). A late EventTriageVerdict — possible if a poller
 	// tick was queued before the merge landed — must not regress the
 	// substate. The plan's risk list calls this out explicitly.
-	if m.pr.Substate.IsTerminal() {
+	//
+	// Exception: PRStateClosed must release on EventPRReopened or
+	// EventPROpened so a hydrated-as-closed panel can recover when the
+	// PR is reopened on GitHub. See the function-level docstring for
+	// the broker-contract rationale.
+	if m.pr.Substate.IsTerminal() && !canReopen(m.pr.Substate, e.Type) {
 		return
 	}
 
@@ -1292,6 +1324,18 @@ func (m *Model) applyPREvent(e broker.BrokerEvent) {
 	case broker.EventPRPushed:
 		m.pr.Substate = PRStatePushed
 	case broker.EventPROpened, broker.EventPRReopened:
+		// If this transition is unsticking PRStateClosed, restart the
+		// elapsed clock at the reopen event so the duration column
+		// reflects "time spent in the new active phase" rather than
+		// continuing to add to the original push-to-close duration.
+		// The renderer's tick path will keep recomputing Elapsed off
+		// StartedAt for as long as the substate stays non-terminal.
+		if m.pr.Substate == PRStateClosed {
+			if !e.Timestamp.IsZero() {
+				m.pr.StartedAt = e.Timestamp
+			}
+			m.pr.Elapsed = 0
+		}
 		m.pr.Substate = PRStateOpened
 		// Reset apply-batch counters when the PR transitions back to
 		// "opened" — a stale (3/5) from a prior triage round would

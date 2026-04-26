@@ -165,6 +165,93 @@ func TestApplyPREvent_TerminalStatesLock(t *testing.T) {
 	}
 }
 
+// TestApplyPREvent_HydratedClosedReopens covers the broker-contract
+// path explicitly: a panel hydrated with LastState=="closed" must
+// release back to PRStateOpened on EventPRReopened (and on a bare
+// EventPROpened, which fires on baseline reset of a previously-closed
+// run). This is the companion case to TestApplyPREvent_TerminalStatesLock
+// — closed is "terminal-by-default" but the GitHub side can flip a
+// closed PR back to open, so the broker emits EventPRReopened on
+// closed -> open transitions and the panel must follow.
+//
+// The TerminalStatesLock test pins that a late activity event (e.g., a
+// queued triage tick) cannot regress from closed; this test pins the
+// other half — that an explicit reopen MUST regress from closed. Both
+// invariants live on the same `IsTerminal() && !canReopen(...)` line in
+// applyPREvent, so a refactor that drops the canReopen clause breaks
+// this test without touching the lock test.
+func TestApplyPREvent_HydratedClosedReopens(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name      string
+		reopenEvt broker.BrokerEventType
+	}{
+		{"EventPRReopened (closed -> open)", broker.EventPRReopened},
+		{"EventPROpened (baseline reset of closed)", broker.EventPROpened},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Hydrate the panel as if the daemon adopted a run whose
+			// persisted PRState is closed — the same shape RunsWithOpenPR
+			// produces for a closed-but-reopenable run at adoption time.
+			m := testModel().HydratePRState(42, "closed", "honeycomb/run-1", now)
+			pr, ok := m.PRState()
+			require.True(t, ok, "HydratePRState(LastState=closed) must populate m.pr")
+			require.Equal(t, PRStateClosed, pr.Substate,
+				"hydrated closed run starts in PRStateClosed; the reopen path is what unsticks it")
+
+			// The reopen event arrives — broker translator emits
+			// EventPRReopened on closed -> open transitions.
+			m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+				Type:      tc.reopenEvt,
+				TicketID:  "ticket-1",
+				PRNumber:  42,
+				Timestamp: now.Add(time.Hour),
+			}})
+			pr, _ = m.PRState()
+			assert.Equal(t, PRStateOpened, pr.Substate,
+				"hydrated-closed panel must release to PRStateOpened on reopen — refusing would silently drop reviewer feedback that arrives after the reopen")
+
+			// And a follow-up triage event must now land normally — the
+			// reopen escape is incomplete if the row is unstuck but
+			// further activity is still locked out.
+			m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+				Type:         broker.EventTriageVerdict,
+				TicketID:     "ticket-1",
+				PRNumber:     42,
+				TriageAction: "APPLY",
+				Timestamp:    now.Add(2 * time.Hour),
+			}})
+			pr, _ = m.PRState()
+			assert.Equal(t, PRStateTriaging, pr.Substate,
+				"after reopen, normal triage activity must transition the row")
+		})
+	}
+}
+
+// TestApplyPREvent_HydratedMergedDoesNotReopen pins the negative case:
+// a hydrated-merged panel must NOT release on EventPRReopened. The
+// broker contract treats merged as truly terminal — the GitHub side
+// cannot un-merge a PR — so the panel should stay locked even if a
+// stray reopen event arrives. canReopen returns false for any non-
+// closed substate; this test ensures that branch is exercised so a
+// refactor that loosens it (e.g., to "any reopen unsticks any
+// terminal") fails here.
+func TestApplyPREvent_HydratedMergedDoesNotReopen(t *testing.T) {
+	now := time.Now()
+	m := testModel().HydratePRState(42, "merged", "honeycomb/run-1", now)
+	require.Equal(t, PRStateMerged, mustPR(t, m).Substate)
+
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventPRReopened,
+		TicketID:  "ticket-1",
+		PRNumber:  42,
+		Timestamp: now.Add(time.Hour),
+	}})
+	assert.Equal(t, PRStateMerged, mustPR(t, m).Substate,
+		"merged is broker-terminal — no reopen path can flip it")
+}
+
 // TestApplyPREvent_OpenFailedCarriesReason: the failure-reason field
 // must round-trip into PRPanelState so the renderer can surface it
 // without forcing the operator to flip to logs.
