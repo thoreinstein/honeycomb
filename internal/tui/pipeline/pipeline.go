@@ -294,6 +294,29 @@ func (m Model) hasRunningStages() bool {
 	return false
 }
 
+// hasRunningPR reports whether the synthetic PR pseudo-stage is in a
+// running substate (triaging, applying, or replying). The spinner tick
+// loop honours this in addition to hasRunningStages so PR-only activity
+// — which can happen long after every configured stage has completed —
+// keeps the row's icon animated. Without it, prIcon falls back to the
+// static ▶ glyph for triaging/applying/replying because spinnerChar is
+// only refreshed while a SpinnerTickMsg is in flight.
+//
+// Pushed and opened are deliberately excluded: they map to the static
+// "↗" glyph (work has left the local pipeline), not a Braille spinner,
+// so animating them would render no visible change while paying for the
+// 100ms tick cadence.
+func (m Model) hasRunningPR() bool {
+	if m.pr == nil {
+		return false
+	}
+	switch m.pr.Substate {
+	case PRStateTriaging, PRStateApplying, PRStateReplying:
+		return true
+	}
+	return false
+}
+
 // Init returns commands to start listening for broker events and ticking the
 // elapsed timers.
 func (m Model) Init() tea.Cmd {
@@ -328,7 +351,22 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		if isPREvent(msg.Event.Type) {
 			m.applyPREvent(msg.Event)
 			m.rows = m.buildRows()
-			return m, StartListening(m.observer, m.done)
+			cmds := []tea.Cmd{StartListening(m.observer, m.done)}
+			// Kick off the spinner tick loop when the PR enters a
+			// running substate (triaging / applying / replying) and
+			// no loop is already in-flight. Without this the PR row's
+			// icon would freeze on the last frame the spinner happened
+			// to be on when the configured pipeline finished — or on
+			// the static "▶" fallback when the PR row is the only
+			// running thing in the panel. SpinnerTickMsg's stop
+			// condition (hasRunningStages || hasRunningPR) keeps the
+			// loop alive across stage→PR handoffs and tears it down
+			// once the PR reaches a terminal substate.
+			if m.hasRunningPR() && !m.spinnerActive {
+				m.spinnerActive = true
+				cmds = append(cmds, spinnerTickCmd())
+			}
+			return m, tea.Batch(cmds...)
 		}
 
 		var s *StageInfo
@@ -418,11 +456,17 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case SpinnerTickMsg:
-		if m.hasRunningStages() {
+		// Continue ticking while either a configured stage is running or
+		// the synthetic PR row is in a running substate. The PR clause
+		// is what keeps the row's Braille glyph animating during long
+		// post-pipeline phases (triage cohort, apply backlog) — the
+		// configured-stage clause has already gone idle by that point so
+		// hasRunningStages alone would tear the loop down prematurely.
+		if m.hasRunningStages() || m.hasRunningPR() {
 			m.spinner = (m.spinner + 1) % len(brailleFrames)
 			return m, spinnerTickCmd()
 		}
-		// No running stages — stop the spinner tick loop.
+		// Nothing running on either surface — stop the spinner tick loop.
 		m.spinnerActive = false
 		return m, nil
 
@@ -957,6 +1001,16 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 	}
 
 	// Otherwise, this is a loop-back or a retry of an already-started stage.
+	// Drop any synthetic PR pseudo-stage state from the previous iteration:
+	// the configured pipeline is the active surface again, so a stale
+	// "pr/applying #42" override would silently mask the new stage in both
+	// the overview row list and the status bar. The next push event in
+	// this iteration will re-allocate m.pr (with the same PR number, since
+	// the run keeps its branch across iterations) so this is a transient
+	// reset, not data loss. spinnerActive is left untouched — the new
+	// stage's StateRunning transition below will already kick the loop
+	// back into life via the existing post-switch dispatch.
+	m.pr = nil
 	// Capture the detail view's anchor before mutating m.stages so we can
 	// re-pin (or invalidate) it against the rewritten list. The plain
 	// index-into-m.stages coupling breaks as soon as we prune pending
