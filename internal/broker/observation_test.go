@@ -278,11 +278,15 @@ func TestRun_ObservationStage_TerminalStageReachesPendingMerge(t *testing.T) {
 	})
 
 	// Wait for the task to land in StatePendingMerge (terminal-observation
-	// final-stage special case in Task.Transition).
+	// final-stage special case in Task.Transition). 5s mirrors the outer
+	// ctx deadline — 2s was tight enough that a busy CI runner with
+	// parallel tests scheduled on the same core could miss it; the
+	// transition itself happens in microseconds, so the longer ceiling
+	// only changes failure timing, not steady-state behaviour.
 	require.Eventually(t, func() bool {
 		tasks := b.Tasks()
 		return len(tasks) == 1 && tasks[0].State == task.StatePendingMerge
-	}, 2*time.Second, 10*time.Millisecond,
+	}, 5*time.Second, 10*time.Millisecond,
 		"task must reach StatePendingMerge after the observation stage's event fires on the terminal stage")
 
 	// Now signal cleanup completion the way the MergeCleanupAgent would.

@@ -51,12 +51,19 @@ type StageConfig struct {
 	// (Enabled=false) opts out; pipeline defaults populate sensible values
 	// for the built-in stages when the TOML omits the block.
 	Knowledge KnowledgeConfig
-	// Kind classifies the stage by how the broker drives it. The zero value
-	// (StageKindAgent) is the historical behaviour: the broker dispatches an
-	// agent process. StageKindObservation marks a stage that the broker
-	// advances on a BrokerEvent (e.g. EventPROpened) without launching any
-	// process. See protocol.StageKind for full semantics. Empty means
-	// "agent" so pipelines that omit the TOML field keep working unchanged.
+	// Kind classifies the stage by how the broker drives it.
+	// StageKindAgent is the historical behaviour: the broker dispatches
+	// an agent process. StageKindObservation marks a stage that the
+	// broker advances on a BrokerEvent (e.g. EventPROpened) without
+	// launching any process. See protocol.StageKind for full semantics.
+	//
+	// The Go zero value is the empty string, not StageKindAgent —
+	// ParseStageKind / convertPipeline resolve an omitted, empty, or
+	// whitespace-only field to StageKindAgent at the TOML→engine
+	// boundary so pipelines that predate the kind field keep working
+	// unchanged. Direct callers that read this field on an unresolved
+	// StageConfig must run the same parse step before branching on the
+	// value.
 	Kind protocol.StageKind
 	// Event names the substrate lifecycle event whose arrival completes
 	// this stage. Populated only when Kind == StageKindObservation —

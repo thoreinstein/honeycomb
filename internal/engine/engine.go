@@ -451,16 +451,30 @@ func convertPipeline(pt *pipelineTOML, rootDir string) (*PipelineConfig, error) 
 	for name, sc := range stages {
 		if sc.Kind.IsObservation() {
 			if sc.Prompt != "" {
-				return nil, fmt.Errorf("stage %q is kind=observation but declares a prompt; observation stages must not declare prompt/runner/command/gate", name)
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a prompt; observation stages must not declare prompt/runner/command/gate/model/endpoint/worktree", name)
 			}
 			if sc.Runner != "" {
-				return nil, fmt.Errorf("stage %q is kind=observation but declares a runner; observation stages must not declare prompt/runner/command/gate", name)
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a runner; observation stages must not declare prompt/runner/command/gate/model/endpoint/worktree", name)
 			}
 			if sc.Command != "" {
-				return nil, fmt.Errorf("stage %q is kind=observation but declares a command; observation stages must not declare prompt/runner/command/gate", name)
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a command; observation stages must not declare prompt/runner/command/gate/model/endpoint/worktree", name)
 			}
 			if len(sc.Gates) > 0 {
-				return nil, fmt.Errorf("stage %q is kind=observation but declares a gate; observation stages must not declare prompt/runner/command/gate", name)
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a gate; observation stages must not declare prompt/runner/command/gate/model/endpoint/worktree", name)
+			}
+			// Reject the rest of the agent-only knobs explicitly so
+			// operators don't get a silent contract drift where the
+			// stage looks part-agent. Observation stages don't run a
+			// process, so model/endpoint never get used; they don't own
+			// a checkout, so worktree=true is meaningless.
+			if sc.Model != "" {
+				return nil, fmt.Errorf("stage %q is kind=observation but declares a model; observation stages must not declare prompt/runner/command/gate/model/endpoint/worktree", name)
+			}
+			if sc.Endpoint != "" {
+				return nil, fmt.Errorf("stage %q is kind=observation but declares an endpoint; observation stages must not declare prompt/runner/command/gate/model/endpoint/worktree", name)
+			}
+			if sc.Worktree {
+				return nil, fmt.Errorf("stage %q is kind=observation but declares worktree=true; observation stages must not declare prompt/runner/command/gate/model/endpoint/worktree", name)
 			}
 			if sc.Event == "" {
 				return nil, fmt.Errorf("stage %q is kind=observation but has no event; declare event = \"<name>\" (e.g. pr_opened, pr_merged) so the broker knows which substrate signal advances the stage", name)

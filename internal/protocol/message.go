@@ -52,8 +52,12 @@ var validStages = map[string]Stage{
 //     gate, or worktree of their own. This is the kind used by the post-merge
 //     PR-lifecycle stages (pr_open, pr_review, pr_fix, pr_merge, pr_cleanup).
 //
-// The zero value is StageKindAgent on purpose: omitting `kind = "..."` in
-// pipeline.toml must keep historical pipelines unchanged.
+// The Go zero value of StageKind is the empty string; ParseStageKind
+// (and convertPipeline at the engine→broker boundary) maps an omitted,
+// empty, or whitespace-only `kind` field to StageKindAgent on purpose,
+// so omitting `kind = "..."` in pipeline.toml keeps historical
+// pipelines unchanged. A bare `var k StageKind` is "" and must be
+// resolved through that path before being treated as a stage kind.
 type StageKind string
 
 const (
