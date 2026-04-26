@@ -2043,17 +2043,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Ctrl+L opens logs overlay (no-op if already showing logs).
 		if isCtrlKey(msg, 'l', 0x0c, "ctrl+l") {
-			// Info-level so the diagnostic lands in the default log
-			// output without requiring --verbose. Fires at most once per
-			// operator keypress, so volume isn't a concern.
-			slog.Info("Ctrl+L handler entered",
+			// Debug-level so the trace is available under --verbose for
+			// troubleshooting overlay lifecycle without polluting the
+			// default operator log. Demoted in follow-up to hc-4wn.
+			slog.Debug("Ctrl+L handler entered",
 				"overlay_nil", m.overlay == nil,
 				"ring_nil", m.ring == nil,
 				"width", m.width,
 				"height", m.height,
 			)
 			if _, ok := m.overlay.(*overlay.LogsModel); ok {
-				slog.Info("Ctrl+L no-op: logs overlay already active")
+				slog.Debug("Ctrl+L no-op: logs overlay already active")
 				return m, nil
 			}
 			if m.ring != nil {
@@ -2061,13 +2061,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				lm := overlay.NewLogs(m.ring, w, h)
 				m.overlay = &lm
 				m.recalcSizes()
-				slog.Info("Ctrl+L overlay assigned",
+				slog.Debug("Ctrl+L overlay assigned",
 					"overlay_w", w,
 					"overlay_h", h,
 				)
 				return m, lm.Init()
 			}
-			slog.Info("Ctrl+L no-op: ring handler unavailable")
+			slog.Debug("Ctrl+L no-op: ring handler unavailable")
 			return m, nil
 		}
 
