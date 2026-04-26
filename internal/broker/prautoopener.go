@@ -369,6 +369,23 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
+	// Emit EventPRPushed BEFORE the gh pr create round-trip so operators
+	// see the push land in the Events Log and can distinguish "branch is
+	// up on the remote, gh is still talking to GitHub" from "we are
+	// stuck somewhere upstream of the push". On a happy-path run this
+	// fires a fraction of a second before EventPROpened; on a CreatePR
+	// failure, it remains the last positive signal before
+	// EventPRCreationFailed.
+	p.emit(BrokerEvent{
+		Type:      EventPRPushed,
+		TaskID:    e.TaskID,
+		TicketID:  e.TicketID,
+		State:     e.State,
+		Stage:     e.Stage,
+		Branch:    branch,
+		Timestamp: time.Now(),
+	})
+
 	// Context detached from Run ctx for the same reason as ListPRs —
 	// see the shield rationale above.
 	createCtx, cancelCreate := context.WithTimeout(context.WithoutCancel(ctx), prAutoCreateTimeout)
@@ -526,14 +543,18 @@ func (p *PRAutoOpener) bodiesFromRecords(ctx context.Context, records []StageRec
 }
 
 // emitSuccess fires an EventPROpened with the PR coordinates set so
-// downstream observers can deep-link without a round-trip.
-func (p *PRAutoOpener) emitSuccess(_ context.Context, e BrokerEvent, _ string, url string, number int) {
+// downstream observers can deep-link without a round-trip. Branch is
+// populated alongside PR coordinates so TUI consumers can render the
+// "branch -> PR" relationship without re-deriving the branch from
+// TaskID.
+func (p *PRAutoOpener) emitSuccess(_ context.Context, e BrokerEvent, branch string, url string, number int) {
 	p.emit(BrokerEvent{
 		Type:      EventPROpened,
 		TaskID:    e.TaskID,
 		TicketID:  e.TicketID,
 		State:     e.State,
 		Stage:     e.Stage,
+		Branch:    branch,
 		PRNumber:  number,
 		PRURL:     url,
 		Timestamp: time.Now(),
@@ -544,14 +565,17 @@ func (p *PRAutoOpener) emitSuccess(_ context.Context, e BrokerEvent, _ string, u
 // known) and the diagnostic message in PRFailureReason. PRURL is left
 // empty so downstream observers can continue to treat it as an actual
 // URL across every event type without sniffing for "http" prefixes to
-// disambiguate failure reasons from real deep-links.
-func (p *PRAutoOpener) emitFailure(_ context.Context, e BrokerEvent, _ string, reason string) {
+// disambiguate failure reasons from real deep-links. Branch (when known)
+// is propagated through the dedicated field so observers don't need to
+// parse the failure reason to identify the branch.
+func (p *PRAutoOpener) emitFailure(_ context.Context, e BrokerEvent, branch string, reason string) {
 	p.emit(BrokerEvent{
 		Type:            EventPRCreationFailed,
 		TaskID:          e.TaskID,
 		TicketID:        e.TicketID,
 		State:           e.State,
 		Stage:           e.Stage,
+		Branch:          branch,
 		PRFailureReason: reason,
 		Timestamp:       time.Now(),
 	})

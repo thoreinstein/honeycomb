@@ -23,6 +23,15 @@ const (
 	EventRouting        BrokerEventType = "routing"
 	EventRouteDecided   BrokerEventType = "route_decided"
 
+	// EventPRPushed fires when PRAutoOpener has successfully pushed a
+	// run's branch to the remote, BEFORE it issues `gh pr create`. It
+	// gives operators visibility into the gap between "implementation
+	// complete" and "PR opened" on slow networks or when the gh call
+	// stalls — without it, the only signal is silence followed by
+	// either EventPROpened or EventPRCreationFailed many seconds later.
+	// Branch is populated; PRNumber/PRURL are zero-valued because no PR
+	// exists yet at this point in the sequence.
+	EventPRPushed BrokerEventType = "pr_pushed"
 	// EventPROpened fires on the first observation of a PR for a run.
 	// Subsequent observations of the same PR do not re-emit.
 	EventPROpened BrokerEventType = "pr_opened"
@@ -104,6 +113,12 @@ type BrokerEvent struct {
 	GateResult    string // "approved", "rejected", "auto-approved"
 	MessageID     string // NNTP message-ID of the stage result article
 	GateMessageID string // NNTP message-ID of the gate review article
+	// Branch is the local git branch associated with the run (e.g.
+	// "honeycomb/run-abc123"). Populated on EventPRPushed and on every
+	// PR lifecycle event the poller emits, so the TUI can render
+	// human-readable lines like "branch pushed: honeycomb/run-abc123"
+	// without re-deriving the branch from TaskID.
+	Branch string
 	// PR fields populate on EventPR* events. PRNumber and PRURL are set
 	// on every PR event so observers can deep-link without another
 	// lookup; PRCommentID / PRReviewID are populated only on the

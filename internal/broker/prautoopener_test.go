@@ -264,6 +264,25 @@ func waitForEvent(t *testing.T, ch <-chan BrokerEvent) BrokerEvent {
 	}
 }
 
+// waitForTerminalEvent drains intermediate EventPRPushed signals (the
+// "branch is up on the remote, gh pr create is next" hint emitted on
+// every push success) and returns the next event — the one whose Type
+// most tests in this file actually care about (EventPROpened or
+// EventPRCreationFailed).
+//
+// Tests that explicitly verify the EventPRPushed → EventPROpened
+// ordering use waitForEvent twice instead.
+func waitForTerminalEvent(t *testing.T, ch <-chan BrokerEvent) BrokerEvent {
+	t.Helper()
+	for {
+		e := waitForEvent(t, ch)
+		if e.Type == EventPRPushed {
+			continue
+		}
+		return e
+	}
+}
+
 func compoundEvent(taskID, ticketID string) BrokerEvent {
 	return BrokerEvent{
 		Type:      EventStageCompleted,
@@ -365,10 +384,24 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 
 	observer.ch <- compoundEvent(runID, "hc-42")
 
+	// EventPRPushed must arrive FIRST — emitted right after Push
+	// succeeds, before the gh pr create round-trip starts. Carries the
+	// branch (so TUI can render "branch pushed: honeycomb/run-abc123")
+	// but no PR coordinates yet.
+	pushed := waitForEvent(t, events)
+	assert.Equal(t, EventPRPushed, pushed.Type, "EventPRPushed must precede EventPROpened on the success path")
+	assert.Equal(t, runID, pushed.TaskID)
+	assert.Equal(t, "hc-42", pushed.TicketID)
+	assert.Equal(t, "honeycomb/"+runID, pushed.Branch)
+	assert.Zero(t, pushed.PRNumber, "PRNumber must be zero on EventPRPushed — no PR exists yet")
+	assert.Empty(t, pushed.PRURL, "PRURL must be empty on EventPRPushed — no PR exists yet")
+
+	// EventPROpened follows once gh pr create returns the PR coordinates.
 	e := waitForEvent(t, events)
 	assert.Equal(t, EventPROpened, e.Type)
 	assert.Equal(t, runID, e.TaskID)
 	assert.Equal(t, "hc-42", e.TicketID)
+	assert.Equal(t, "honeycomb/"+runID, e.Branch, "EventPROpened must carry the branch alongside PR coordinates")
 	assert.Equal(t, 42, e.PRNumber)
 	assert.Equal(t, "https://github.com/owner/repo/pull/42", e.PRURL)
 
@@ -427,7 +460,10 @@ func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 	defer cancel()
 
 	observer.ch <- compoundEvent(runID, "hc-persist")
-	e := waitForEvent(t, events)
+	// Skip the intermediate EventPRPushed (asserted in
+	// TestPRAutoOpener_OpensPROnCompoundSuccess) — this test cares
+	// about the persistence shape on EventPROpened.
+	e := waitForTerminalEvent(t, events)
 	require.Equal(t, EventPROpened, e.Type)
 
 	store.mu.Lock()
@@ -637,7 +673,9 @@ func TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState(t *testing.T) {
 	defer cancel()
 
 	observer.ch <- compoundEvent(runID, "hc-cleanup-preserve")
-	e := waitForEvent(t, events)
+	// Skip the intermediate EventPRPushed — this test pins the
+	// merge-cleanup-state preservation property on EventPROpened.
+	e := waitForTerminalEvent(t, events)
 	require.Equal(t, EventPROpened, e.Type)
 
 	store.mu.Lock()
@@ -677,7 +715,9 @@ func TestPRAutoOpener_PersistFailureStillEmitsSuccess(t *testing.T) {
 
 	observer.ch <- compoundEvent("run-store-fail", "hc-store-fail")
 
-	e := waitForEvent(t, events)
+	// Skip the intermediate EventPRPushed; this test pins the
+	// "persist failure must not block EventPROpened" guarantee.
+	e := waitForTerminalEvent(t, events)
 	assert.Equal(t, EventPROpened, e.Type,
 		"store SetPRState failure must not block EventPROpened — the PR is already open on GitHub")
 	assert.Equal(t, 42, e.PRNumber)
@@ -715,7 +755,13 @@ func TestPRAutoOpener_SkipsDuplicateRunID(t *testing.T) {
 	defer cancel()
 
 	observer.ch <- compoundEvent("run-dup", "hc-dup")
-	_ = waitForEvent(t, events) // first opens successfully
+	// First completion emits EventPRPushed then EventPROpened. Drain
+	// both so the no-event-on-duplicate assertion below sees a clean
+	// channel.
+	pushed := waitForEvent(t, events)
+	require.Equal(t, EventPRPushed, pushed.Type, "first completion must emit EventPRPushed before EventPROpened")
+	opened := waitForEvent(t, events)
+	require.Equal(t, EventPROpened, opened.Type, "first completion must open the PR")
 
 	// Second completion for the same run must be skipped on the
 	// fast-path without touching git or gh.
@@ -779,9 +825,13 @@ func TestPRAutoOpener_CreateFailureEmitsCreationFailed(t *testing.T) {
 
 	observer.ch <- compoundEvent("run-create-fail", "hc-f2")
 
-	e := waitForEvent(t, events)
+	// Push succeeded so EventPRPushed fires first; the create failure
+	// then surfaces as EventPRCreationFailed. Skip the intermediate.
+	e := waitForTerminalEvent(t, events)
 	assert.Equal(t, EventPRCreationFailed, e.Type)
 	assert.Equal(t, "run-create-fail", e.TaskID)
+	assert.Equal(t, "honeycomb/run-create-fail", e.Branch,
+		"create-failure event must carry the branch so observers can render the failed push target")
 	assert.Contains(t, e.PRFailureReason, "create")
 	assert.Contains(t, e.PRFailureReason, "already merged",
 		"underlying gh error must surface in the failure reason so operators can diagnose")
@@ -796,7 +846,11 @@ func TestPRAutoOpener_ListPRsErrorFallsThroughToCreate(t *testing.T) {
 	defer cancel()
 
 	observer.ch <- compoundEvent("run-list-err", "hc-le")
-	e := waitForEvent(t, events)
+	// Push then create both succeed, so EventPRPushed fires first then
+	// EventPROpened — same shape as the happy path. Skip the
+	// intermediate; the property under test is "ListPRs error doesn't
+	// block PR creation", not the event sequence.
+	e := waitForTerminalEvent(t, events)
 	assert.Equal(t, EventPROpened, e.Type,
 		"transient ListPRs failure must not block PR creation")
 
@@ -1080,7 +1134,9 @@ func TestPRAutoOpener_RetriesAfterTransientFailure(t *testing.T) {
 	// run in opened[] after failure, so this second event would have
 	// been silently skipped.
 	observer.ch <- compoundEvent("run-retry", "hc-retry")
-	e = waitForEvent(t, events)
+	// Push now succeeds, so EventPRPushed fires first then
+	// EventPROpened. Skip the intermediate.
+	e = waitForTerminalEvent(t, events)
 	assert.Equal(t, EventPROpened, e.Type,
 		"retry after transient failure must produce EventPROpened, not be silently skipped")
 	assert.Equal(t, 2, len(git.calls),
@@ -1101,6 +1157,11 @@ func TestPRAutoOpener_SuccessBlocksDuplicate(t *testing.T) {
 	defer cancel()
 
 	observer.ch <- compoundEvent("run-dup-success", "hc-1")
+	// First completion emits EventPRPushed then EventPROpened — drain
+	// both so the no-event-on-duplicate assertion below sees a clean
+	// channel.
+	pushed := waitForEvent(t, events)
+	require.Equal(t, EventPRPushed, pushed.Type)
 	e := waitForEvent(t, events)
 	require.Equal(t, EventPROpened, e.Type)
 
@@ -1261,7 +1322,10 @@ func TestPRAutoOpener_CleanupMidCallDoesNotKillExternalOps(t *testing.T) {
 	// handler proceeds and emits EventPROpened.
 	close(pushReleased)
 
-	e := waitForEvent(t, events)
+	// Skip the intermediate EventPRPushed; this test pins the
+	// "Cleanup mid-call must not kill in-flight push" guarantee on
+	// the final EventPROpened arrival.
+	e := waitForTerminalEvent(t, events)
 	assert.Equal(t, EventPROpened, e.Type,
 		"Run ctx cancel mid-handler must not kill the in-flight op — pre-fix this yielded EventPRCreationFailed")
 	assert.False(t, pushCtxCancelled,

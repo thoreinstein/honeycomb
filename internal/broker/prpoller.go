@@ -229,6 +229,15 @@ func (s *PRPollerSink) Notify(ctx context.Context, run github.RunSnapshot, snaps
 			ev.TicketID = record.TicketID
 			ev.State = record.State
 			ev.Stage = record.Stage
+			// Branch is the local git branch the run lives on. The
+			// poller already carries it in run.Branch (derived from
+			// the same branchForRun() helper PRAutoOpener uses), so
+			// every PR lifecycle event the sink emits ends up with
+			// the same Branch field that EventPRPushed populates —
+			// observers can render branch-aware lines uniformly
+			// across discovery (poll) and creation (auto-opener)
+			// paths.
+			ev.Branch = run.Branch
 			s.emit(ev)
 		}
 	} else if len(events) > 0 {
