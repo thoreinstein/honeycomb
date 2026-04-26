@@ -126,64 +126,66 @@ type SubstrateConfig struct {
 // process manager. It reacts to process exits and drives tasks through
 // their pipeline stages.
 type Broker struct {
-	mu                      sync.RWMutex
-	procMgr                 *process.Manager
-	tasks                   map[string]*task.Task // keyed by task ID
-	procs                   map[string]string     // process name → task ID
-	stages                  []protocol.Stage
-	entry                   protocol.Stage                    // starting stage
-	successors              map[protocol.Stage]protocol.Stage // on_success DAG edges
-	stageCmd                StageCommand
-	gateCmd                 GateCommand
-	store                   RunStore
-	coord                   coordinator.Coordinator              // optional LLM routing on failure
-	evaluator               RouteEvaluator                       // optional deterministic routing rules
-	submitCh                chan struct{}                        // signals Run to dispatch newly queued tasks
-	failed                  int                                  // count of tasks that reached FAILED state
-	worktreeStages          map[protocol.Stage]bool              // stages with worktree = true
-	worktreeMgr             *worktree.Manager                    // optional worktree manager
-	worktrees               map[string]string                    // taskID → worktree branch (for cleanup)
-	substrateConfig         SubstrateConfig                      // repo scope for stage/gate newsgroup derivation
-	poster                  NNTPPoster                           // optional NNTP poster for initial task articles
-	fetcher                 NNTPFetcher                          // optional NNTP fetcher for verdict-aware routing
-	ticketFetcher           TicketFetcher                        // optional ticket metadata fetcher
-	maxRetries              func(protocol.Stage) int             // optional: max gate retries per stage
-	gateResultIDs           map[string]string                    // taskID → pre-generated result message-ID for current gate
-	stageResultIDs          map[string]string                    // taskID → pre-generated result message-ID for current stage
-	stageStartedAt          map[string]time.Time                 // taskID → wall-clock time of current stage's most recent dispatch
-	stageInputIDs           map[string]map[protocol.Stage]string // taskID → stage → parent msg-ID used as input (first dispatch only)
-	stageRunner             func(protocol.Stage) string          // resolves runner name per stage
-	stageModel              func(protocol.Stage) string          // resolves model name per stage
-	stageEndpoint           func(protocol.Stage) string          // resolves API endpoint per stage
-	gateRunner              func(protocol.Stage, int) string     // resolves gate runner per (stage, gateIndex)
-	gateModel               func(protocol.Stage, int) string     // resolves gate model per (stage, gateIndex)
-	gateEndpoint            func(protocol.Stage, int) string     // resolves gate API endpoint per (stage, gateIndex)
-	stagePrompt             func(protocol.Stage) string          // resolves prompt path per stage
-	stageVerbose            func(protocol.Stage) bool            // resolves verbose capture setting per stage
-	gatePrompt              func(protocol.Stage, int) string     // resolves gate prompt path per (stage, gateIndex)
-	gateMode                func(protocol.Stage, int) string     // resolves gate mode per (stage, gateIndex)
-	gateCount               func(protocol.Stage) int             // number of gates configured per stage
-	stageKnowledge          func(protocol.Stage) StageKnowledge  // resolves prior-art injection settings per stage
-	stageKind               func(protocol.Stage) protocol.StageKind
-	stageObsEvent           func(protocol.Stage) BrokerEventType
-	observers               []*Observer      // optional event observers for TUI
-	worktreeTTL             time.Duration    // age threshold for automated worktree reaping (0 disables)
-	reapInterval            time.Duration    // interval between reap cycles (0 uses defaultReapInterval)
-	reapInFlight            atomic.Bool      // guards against overlapping reaper goroutines
-	dataDir                 string           // absolute path to honeycomb data dir; used to pin stage/gate GOCACHE/GOMODCACHE outside worktrees
-	prPoller                PRPoller         // optional poller that emits PR lifecycle events (hc-4ni.1)
-	prPollInterval          time.Duration    // tick cadence for PR polling; clamped to prPollMinInterval
-	prPollJitter            time.Duration    // upper bound on per-tick uniform random jitter; 0 disables
-	prPollInFlight          atomic.Bool      // guards against overlapping PR poll cycles
-	prRateLimitProbe        PRRateLimitProbe // optional probe that surfaces gh API headroom for logging
-	prPollRateLimitLogEvery int              // log rate-limit headroom every N successful ticks; 0 disables
-	prPollTickCount         int              // number of ticks fired since broker start (for log cadence)
-	prPollRand              *rand.Rand       // deterministic-in-test source for jitter; lazy-initialised
-	internalEvents          chan BrokerEvent // internal loop signal for EventRunComplete
-	autoCleanup             bool             // if true, auto-emit EventRunComplete on final stage approval (for tests)
-	doneCh                  chan struct{}    // closed when Run() returns; unblocks internalEvents senders after shutdown
-	runStarted              atomic.Bool      // guards against a second Run() call; see ErrBrokerAlreadyRun
-	daemon                  bool             // if true, Run() does not exit when the task map empties — it waits for more Submit calls
+	mu                           sync.RWMutex
+	procMgr                      *process.Manager
+	tasks                        map[string]*task.Task // keyed by task ID
+	procs                        map[string]string     // process name → task ID
+	stages                       []protocol.Stage
+	entry                        protocol.Stage                    // starting stage
+	successors                   map[protocol.Stage]protocol.Stage // on_success DAG edges
+	stageCmd                     StageCommand
+	gateCmd                      GateCommand
+	store                        RunStore
+	coord                        coordinator.Coordinator              // optional LLM routing on failure
+	evaluator                    RouteEvaluator                       // optional deterministic routing rules
+	submitCh                     chan struct{}                        // signals Run to dispatch newly queued tasks
+	failed                       int                                  // count of tasks that reached FAILED state
+	worktreeStages               map[protocol.Stage]bool              // stages with worktree = true
+	worktreeMgr                  *worktree.Manager                    // optional worktree manager
+	worktrees                    map[string]string                    // taskID → worktree branch (for cleanup)
+	substrateConfig              SubstrateConfig                      // repo scope for stage/gate newsgroup derivation
+	poster                       NNTPPoster                           // optional NNTP poster for initial task articles
+	fetcher                      NNTPFetcher                          // optional NNTP fetcher for verdict-aware routing
+	ticketFetcher                TicketFetcher                        // optional ticket metadata fetcher
+	maxRetries                   func(protocol.Stage) int             // optional: max gate retries per stage
+	gateResultIDs                map[string]string                    // taskID → pre-generated result message-ID for current gate
+	stageResultIDs               map[string]string                    // taskID → pre-generated result message-ID for current stage
+	stageStartedAt               map[string]time.Time                 // taskID → wall-clock time of current stage's most recent dispatch
+	stageInputIDs                map[string]map[protocol.Stage]string // taskID → stage → parent msg-ID used as input (first dispatch only)
+	stageRunner                  func(protocol.Stage) string          // resolves runner name per stage
+	stageModel                   func(protocol.Stage) string          // resolves model name per stage
+	stageEndpoint                func(protocol.Stage) string          // resolves API endpoint per stage
+	gateRunner                   func(protocol.Stage, int) string     // resolves gate runner per (stage, gateIndex)
+	gateModel                    func(protocol.Stage, int) string     // resolves gate model per (stage, gateIndex)
+	gateEndpoint                 func(protocol.Stage, int) string     // resolves gate API endpoint per (stage, gateIndex)
+	stagePrompt                  func(protocol.Stage) string          // resolves prompt path per stage
+	stageVerbose                 func(protocol.Stage) bool            // resolves verbose capture setting per stage
+	gatePrompt                   func(protocol.Stage, int) string     // resolves gate prompt path per (stage, gateIndex)
+	gateMode                     func(protocol.Stage, int) string     // resolves gate mode per (stage, gateIndex)
+	gateCount                    func(protocol.Stage) int             // number of gates configured per stage
+	stageKnowledge               func(protocol.Stage) StageKnowledge  // resolves prior-art injection settings per stage
+	stageKind                    func(protocol.Stage) protocol.StageKind
+	stageObsEvent                func(protocol.Stage) BrokerEventType
+	observers                    []*Observer      // optional event observers for TUI
+	worktreeTTL                  time.Duration    // age threshold for automated worktree reaping (0 disables)
+	reapInterval                 time.Duration    // interval between reap cycles (0 uses defaultReapInterval)
+	reapInFlight                 atomic.Bool      // guards against overlapping reaper goroutines
+	dataDir                      string           // absolute path to honeycomb data dir; used to pin stage/gate GOCACHE/GOMODCACHE outside worktrees
+	prPoller                     PRPoller         // optional poller that emits PR lifecycle events (hc-4ni.1)
+	prPollInterval               time.Duration    // tick cadence for PR polling; clamped to prPollMinInterval
+	prPollJitter                 time.Duration    // upper bound on per-tick uniform random jitter; 0 disables
+	prPollInFlight               atomic.Bool      // guards against overlapping PR poll cycles
+	prRateLimitProbe             PRRateLimitProbe // optional probe that surfaces gh API headroom for logging
+	prPollRateLimitLogEvery      int              // emit an INFO heartbeat every N successful ticks; 0 disables INFO heartbeats (DEBUG and threshold-WARN logging are unaffected)
+	prPollRateLimitHeadroomFloor int              // explicit floor for the threshold WARN; 0 means "auto" — derived as max(100, 0.02*limit) at probe time
+	prPollRateLimitWarned        bool             // true when the broker has already emitted a low-headroom WARN; reset on recovery (one-shot hysteresis so the WARN can't spam each tick while remaining stays under the floor)
+	prPollTickCount              int              // number of ticks fired since broker start (for log cadence)
+	prPollRand                   *rand.Rand       // deterministic-in-test source for jitter; lazy-initialised
+	internalEvents               chan BrokerEvent // internal loop signal for EventRunComplete
+	autoCleanup                  bool             // if true, auto-emit EventRunComplete on final stage approval (for tests)
+	doneCh                       chan struct{}    // closed when Run() returns; unblocks internalEvents senders after shutdown
+	runStarted                   atomic.Bool      // guards against a second Run() call; see ErrBrokerAlreadyRun
+	daemon                       bool             // if true, Run() does not exit when the task map empties — it waits for more Submit calls
 }
 
 // PRRateLimitProbe surfaces the broker-visible portion of GitHub's
@@ -576,6 +578,26 @@ func (b *Broker) WithPRPollRateLimitLogEvery(n int) *Broker {
 // tests inject a fake to assert log-cadence behaviour.
 func (b *Broker) WithPRPollProbe(p PRRateLimitProbe) *Broker {
 	b.prRateLimitProbe = p
+	return b
+}
+
+// WithPRPollRateLimitHeadroomFloor sets an explicit minimum-token
+// floor for the threshold-triggered WARN. When the probe reports
+// Remaining < n, the broker emits a one-shot WARN ("pr poll
+// rate-limit headroom low") and clears the warned flag only when
+// Remaining recovers back above the floor — so the WARN fires once
+// per downward crossing rather than every tick while quota stays low.
+//
+// n=0 (the default) selects automatic mode: the floor is derived from
+// the observed bucket size as max(100, 0.02 * Limit). 100 is the
+// floor floor — small custom buckets shouldn't have us wait until 2
+// tokens to warn; 2% of 5000 is 100, the same as the GitHub default.
+// Negative values are coerced to 0 (auto).
+func (b *Broker) WithPRPollRateLimitHeadroomFloor(n int) *Broker {
+	if n < 0 {
+		n = 0
+	}
+	b.prPollRateLimitHeadroomFloor = n
 	return b
 }
 
@@ -2218,18 +2240,36 @@ func (b *Broker) runPRPoll(ctx context.Context) {
 	b.maybeLogRateLimit(ctx)
 }
 
-// maybeLogRateLimit surfaces the GitHub API headroom every N ticks
-// (where N is prPollRateLimitLogEvery). N=0 disables the heartbeat.
-// The probe call is bounded by a short context timeout so a slow
-// `gh api rate_limit` doesn't block the broker's polling cadence.
-// Probe failures are logged at WARN — they are not fatal because the
-// real polling work in this tick already succeeded; the heartbeat is
-// purely informational.
+// maybeLogRateLimit surfaces the GitHub API headroom on every tick
+// when a probe is configured. The probe call is bounded by a short
+// context timeout so a slow `gh api rate_limit` doesn't block the
+// broker's polling cadence. Probe failures are logged at WARN —
+// they are not fatal because the real polling work in this tick
+// already succeeded; the heartbeat is purely informational.
+//
+// Three log surfaces, layered:
+//
+//   - DEBUG (every tick): the routine "pr poll rate-limit" record.
+//     Useful when an operator turns up verbosity to diagnose poller
+//     behaviour, but not visible at the default INFO level — so the
+//     heartbeat doesn't drown the broker log on a healthy install.
+//   - INFO (every prPollRateLimitLogEvery ticks): the same record
+//     promoted to INFO when a non-zero cadence is configured. Zero
+//     (the default) keeps the heartbeat off INFO entirely. This is
+//     the legacy knob preserved for operators who want a periodic
+//     INFO trace at high cadence (e.g. dashboards scraping logs).
+//   - WARN (one-shot per downward crossing): "pr poll rate-limit
+//     headroom low" when Remaining drops below the floor. The
+//     prPollRateLimitWarned latch suppresses repeats until Remaining
+//     recovers above the floor — so a sustained low-quota window
+//     produces one WARN, not a WARN per tick. The floor is taken
+//     from prPollRateLimitHeadroomFloor when set; otherwise it is
+//     auto-derived as max(100, 0.02 * Limit) so a custom small
+//     bucket still gets a sensible warning point and the GitHub
+//     default 5000-token bucket warns at 100 (matching GitHub's own
+//     low-quota policy).
 func (b *Broker) maybeLogRateLimit(ctx context.Context) {
-	if b.prRateLimitProbe == nil || b.prPollRateLimitLogEvery <= 0 {
-		return
-	}
-	if b.prPollTickCount%b.prPollRateLimitLogEvery != 0 {
+	if b.prRateLimitProbe == nil {
 		return
 	}
 	logger := hclog.FromContext(ctx)
@@ -2241,12 +2281,65 @@ func (b *Broker) maybeLogRateLimit(ctx context.Context) {
 			hclog.KeyError, err)
 		return
 	}
-	logger.InfoContext(ctx, "pr poll rate-limit",
+
+	// DEBUG heartbeat: always emitted on a successful probe so an
+	// operator who enables debug logging can see headroom every tick
+	// without re-deriving it from the gh CLI.
+	logger.DebugContext(ctx, "pr poll rate-limit",
 		"resource", limit.Resource,
 		"remaining", limit.Remaining,
 		"limit", limit.Limit,
 		"reset_at", limit.ResetAt.Format(time.RFC3339),
 	)
+
+	// INFO heartbeat: legacy cadence-based emission. Only fires when
+	// the cadence is non-zero AND this tick lands on a multiple of
+	// the cadence. The default (0) keeps INFO logs free of the
+	// heartbeat — the WARN below is the operator's signal of
+	// trouble, not the routine "all is well" line.
+	if b.prPollRateLimitLogEvery > 0 && b.prPollTickCount%b.prPollRateLimitLogEvery == 0 {
+		logger.InfoContext(ctx, "pr poll rate-limit",
+			"resource", limit.Resource,
+			"remaining", limit.Remaining,
+			"limit", limit.Limit,
+			"reset_at", limit.ResetAt.Format(time.RFC3339),
+		)
+	}
+
+	// Threshold WARN: one-shot per downward crossing. floor=0 means
+	// auto-derive as max(100, 2% of Limit) — chosen so the GitHub
+	// default 5000-token bucket warns at the same 100-token mark
+	// the GitHub docs themselves call out as "near depletion", and
+	// custom small buckets get the static 100 floor rather than a
+	// vanishingly small percentage. A non-positive Limit (which the
+	// gh API shouldn't return but we guard against anyway) suppresses
+	// the warning entirely so we don't divide-by-zero or warn against
+	// a zero floor.
+	floor := b.prPollRateLimitHeadroomFloor
+	if floor <= 0 {
+		if limit.Limit <= 0 {
+			return
+		}
+		floor = max(limit.Limit/50, 100) // max(2% of Limit, 100)
+	}
+	if limit.Remaining < floor {
+		if !b.prPollRateLimitWarned {
+			logger.WarnContext(ctx, "pr poll rate-limit headroom low",
+				"resource", limit.Resource,
+				"remaining", limit.Remaining,
+				"limit", limit.Limit,
+				"headroom_floor", floor,
+				"reset_at", limit.ResetAt.Format(time.RFC3339),
+			)
+			b.prPollRateLimitWarned = true
+		}
+		return
+	}
+	// Recovered: clear the latch so a future downward crossing
+	// emits a fresh WARN. Without this, the broker would warn once
+	// across its entire lifetime even if the bucket cycled below
+	// the floor multiple times.
+	b.prPollRateLimitWarned = false
 }
 
 // nextPollDelay returns the duration to wait before the next PR poll.
