@@ -878,15 +878,19 @@ func (a *PRCommentsAgent) Run(ctx context.Context) error {
 			}
 			return ctx.Err()
 		case <-flushC:
-			// Timer path flushes triage only. The apply-batching
-			// flush stays anchored to EventPRPollerTick because its
-			// downstream effect is a git push — coupling that to a
-			// per-comment safety-net timer would multiply pushes
-			// per minute on a long-stalled poller. Any APPLY
-			// verdicts the triage flush surfaces stay buffered for
-			// the next tick (or the next timer cycle, after the
-			// poller catches up).
+			// Safety-net timer fires when the poller has stalled
+			// past triageBatchTimeout. Flush triage AND any apply
+			// verdicts the triage pass surfaces — without the
+			// follow-on apply flush, an APPLY comment would sit in
+			// the apply buffer until the poller resumes, defeating
+			// the safety-net contract. The timer only re-arms when
+			// triage has pending entries (see earliestTriageDeadline),
+			// so a fully-idle poller still does not multiply pushes:
+			// no triage backlog → no timer → no apply flush.
 			a.flushTriageBatches(ctx, "timeout")
+			if a.applyBatching {
+				a.flushBatches(ctx)
+			}
 		case e, ok := <-events:
 			if flushTimer != nil {
 				flushTimer.Stop()
@@ -1315,11 +1319,18 @@ func (a *PRCommentsAgent) requeueTriageBatch(batch *triageBatch) {
 // upstream timeout cannot silently swallow reviewer feedback.
 //
 // Per-entry dispatch failures (handleApply / handleReply / handleDefer
-// returning err) keep the existing per-comment retry posture: the
-// entry is logged + emitted via EventDispatchFailed, but NOT marked
-// processed, so the translator's next cycle still has a path to
-// re-emit it for an INDIVIDUAL retry. Only the all-or-nothing
-// TriageBatch failure mode requires the explicit re-queue.
+// returning err) follow the SAME at-least-once contract: the failed
+// entry is logged + emitted via EventDispatchFailed AND re-buffered
+// via requeueTriageBatch so the next poller tick / safety-net timer
+// re-triages and re-dispatches it. The translator's seen-set is
+// persisted by the poller on the same pass that emitted the comment
+// (prpoller.go: Notify upserts `next` after emit), so handleEvent
+// will NOT re-fire the same comment naturally — without the in-agent
+// re-queue, a transient reply-post or ticket-open failure on the
+// batched path would silently drop reviewer feedback. Re-triaging on
+// retry is acceptable: the verdict is idempotent for our routing,
+// and skipping the LLM round-trip would require a parallel pending-
+// dispatch queue with its own restart durability story.
 func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logger, batch *triageBatch, trigger string) {
 	if batch == nil || len(batch.entries) == 0 {
 		return
@@ -1351,6 +1362,18 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 		a.requeueTriageBatch(batch)
 		return
 	}
+
+	// failedEntries collects entries whose per-entry dispatch
+	// (handleApply / handleReply / handleDefer) returned an error so
+	// they can be re-buffered after the loop. The translator dedups
+	// by snapshot ID and the poller short-circuits unchanged
+	// snapshots, so without this re-queue a transient dispatch
+	// failure (e.g. gh API timeout posting a reply) would silently
+	// strand the entry. APPLY entries routed to a.bufferApply do NOT
+	// land here — flushOneBatch owns their failure recovery. Pre-
+	// allocate to len(batch.entries) so the slice doesn't grow under
+	// a worst-case all-fail batch.
+	var failedEntries []triageBatchEntry
 
 	// Look up the run record once per batch — every entry shares
 	// (RunID), so a single Get covers them all. We re-fetch per
@@ -1404,15 +1427,21 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 
 		ref, err := a.dispatch(ctx, entry.req, v)
 		if err != nil {
-			logger.WarnContext(ctx, "pr comments: dispatch failed",
+			logger.WarnContext(ctx, "pr comments: dispatch failed; re-queueing entry for retry on next tick",
 				"action", string(v.Action),
 				"comment_id", entry.eventID,
 				hclog.KeyError, err)
 			a.emitEvent(eventEnvelope, EventDispatchFailed, func(ev *BrokerEvent) {
 				ev.Action = strings.ToLower(string(v.Action))
 				ev.Error = truncate(err.Error(), 200)
-				ev.Recoverable = false
+				// Recoverable=true because the entry is re-buffered
+				// for retry on the next poller tick / safety-net
+				// timer; the in-agent re-queue is the only thing
+				// that prevents the upstream snapshot dedup from
+				// stranding this comment forever.
+				ev.Recoverable = true
 			})
+			failedEntries = append(failedEntries, entry)
 			continue
 		}
 
@@ -1456,6 +1485,24 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 			logger.WarnContext(ctx, "pr comments: bump iteration failed",
 				hclog.KeyError, err, "comment_id", entry.eventID)
 		}
+	}
+
+	// Re-buffer dispatch-failed entries so the next poller tick (or
+	// safety-net timer) retries them. requeueTriageBatch handles the
+	// merge with any parallel batch handleEvent may have created
+	// while this flush was in flight, so a transient gh / ticket-
+	// creator error cannot strand reviewer feedback once the
+	// translator has marked the originating ID as seen.
+	if len(failedEntries) > 0 {
+		retry := &triageBatch{
+			runID:     batch.runID,
+			ticketID:  batch.ticketID,
+			branch:    batch.branch,
+			prNumber:  batch.prNumber,
+			createdAt: batch.createdAt,
+			entries:   failedEntries,
+		}
+		a.requeueTriageBatch(retry)
 	}
 }
 

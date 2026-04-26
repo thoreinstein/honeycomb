@@ -699,8 +699,15 @@ func TestPRCommentsAgent_ApplyAction(t *testing.T) {
 //     the new AppendSeenCommentIDs path.
 //   - One EventApplyBatchDispatched fired with BatchCount == 3.
 func TestPRCommentsAgent_ApplyBatching_FlushesOnTick(t *testing.T) {
+	// Long triage timeout pins the test to the tick-driven flush
+	// path: the safety-net timer flushes BOTH triage AND apply when
+	// it fires (see TimeoutFlushesApplyBatches), but this test must
+	// observe the buffer staying populated between triage and the
+	// tick. Without the override, setupCommentAgent's compact 50 ms
+	// safety-net would drain apply before the test injects the tick.
 	fx := setupCommentAgent(t,
 		WithPRCommentsApplyBatching(0), // 0 → default cap (10)
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
 	)
 	fx.seedRun("run-batch", "hc-batch")
 	// Per-event verdicts so each comment carries a distinct fix
@@ -721,19 +728,28 @@ func TestPRCommentsAgent_ApplyBatching_FlushesOnTick(t *testing.T) {
 	fx.observer.ch <- newInlineCmtEvent("run-batch", "PRRC_kwDO_b", "", 1002, 0, "b.go", 20)
 	fx.observer.ch <- newInlineCmtEvent("run-batch", "PRRC_kwDO_c", "", 1003, 0, "c.go", 30)
 
-	// Wait for triage to settle on all three so the buffer is
-	// fully populated. The triager is the synchronous handoff to
-	// bufferApply; once it's seen three requests, the buffer holds
-	// three entries.
+	// Wait for the triage buffer to fully populate before ticking.
+	// The long triage timeout (10 s above) keeps the safety-net
+	// timer dormant during the assertion window, so the only path
+	// from buffer to fixer is the explicit tick injected below —
+	// which is the contract this test is pinning. Pre-this-change
+	// the test waited on triager.requests == 3 because the compact
+	// 50 ms safety-net drove an early triage flush; that no longer
+	// holds because the timer also drains the apply buffer (see
+	// TimeoutFlushesApplyBatches), which would race the
+	// "fixer must not run before tick" assertion below.
 	waitFor(t, func() bool {
-		fx.triager.mu.Lock()
-		defer fx.triager.mu.Unlock()
-		return len(fx.triager.requests) == 3
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-batch", 42)]
+		return ok && len(b.entries) == 3
 	})
 
-	// Pre-tick assertion: NO fixer call has happened yet. The
-	// buffer must hold the entries; immediate dispatch would
-	// surface as a non-empty fx.fixer.calls.
+	// Pre-tick assertion: NO fixer call has happened yet. With the
+	// long triage timeout the safety-net timer is suppressed, so
+	// the only path that could call the fixer is the tick injected
+	// below — an unexpected fixer call here would mean handleEvent
+	// is dispatching inline (the very regression this test pins).
 	fx.fixer.mu.Lock()
 	require.Empty(t, fx.fixer.calls, "fixer must not run before the tick boundary fires")
 	fx.fixer.mu.Unlock()
@@ -2071,7 +2087,18 @@ func TestPRCommentsAgent_Instrumentation(t *testing.T) {
 	})
 
 	t.Run("defer failure", func(t *testing.T) {
-		fx := setupCommentAgent(t)
+		// Long triage timeout pins the test to a single safety-net
+		// flush — without this, the dispatch-failure re-queue (the
+		// at-least-once retry contract that prevents stranded
+		// reviewer feedback) would re-trigger the triage flush
+		// every 50 ms and inflate the event slice past the
+		// expected length-2 assertion. The instrumentation
+		// contract under test is "one triage verdict + one
+		// dispatch-failed event per dispatch attempt", and a
+		// single attempt is enough to verify it.
+		fx := setupCommentAgent(t,
+			WithPRCommentsTriageBatchTimeout(10*time.Second),
+		)
 		fx.seedRun("run-fail", "hc-2")
 		fx.triager.defaultV = TriageVerdict{
 			Action:     TriageDefer,
@@ -2085,6 +2112,10 @@ func TestPRCommentsAgent_Instrumentation(t *testing.T) {
 		defer cancel()
 
 		fx.observer.ch <- cmtEvent("run-fail", "IC_2")
+		// Drive the single triage flush via an explicit tick so the
+		// long-timeout safety-net never fires during the assertion
+		// window.
+		fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
 
 		waitFor(t, func() bool {
 			fx.mu.Lock()
@@ -3202,4 +3233,188 @@ func (r *triageBatchRecorder) batchSizes() []int {
 		out = append(out, len(b))
 	}
 	return out
+}
+
+// TestPRCommentsAgent_TriageBatching_TimeoutFlushesApplyBatches pins
+// the safety-net contract for APPLY verdicts: when no
+// EventPRPollerTick fires within triageBatchTimeout AND the agent is
+// configured with WithPRCommentsApplyBatching, the timer-driven flush
+// must drain BOTH the triage buffer AND the apply buffer. Without the
+// follow-on flushBatches call an APPLY comment surfaced by the timer-
+// driven triage flush would sit in the apply buffer until the poller
+// catches up, which on a stalled poller means indefinitely — that
+// breaks the safety-net contract the timeout is supposed to provide.
+func TestPRCommentsAgent_TriageBatching_TimeoutFlushesApplyBatches(t *testing.T) {
+	// Short triage timeout so the timer fires inside waitFor's
+	// deadline. WithPRCommentsApplyBatching is required because the
+	// inline APPLY path (applyBatching=false) dispatches CodeFixer.Fix
+	// directly during triage flush — only the batched path routes the
+	// verdict through the apply buffer that the safety-net timer must
+	// drain.
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(75*time.Millisecond),
+		WithPRCommentsApplyBatching(0),
+	)
+	fx.seedRun("run-timeout-apply", "hc-timeout-apply")
+
+	// APPLY verdict so the triage flush populates the apply buffer.
+	// Without the timer-driven flushBatches call, this verdict would
+	// sit in a.applyBatches until the next EventPRPollerTick.
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageApply,
+		FixPrompt: "fix this",
+	}
+	fx.fixer.result = CodeFixResult{CommitSHA: "deadbeef1234567890"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-timeout-apply", "PRRC_to_apply", "", 1, 0, "a.go", 10)
+
+	// No EventPRPollerTick is sent. With the fixed safety-net the
+	// timer flushes triage AND apply; the fixer must see exactly one
+	// invocation carrying the buffered APPLY verdict. Pre-fix this
+	// assertion would time out because flushBatches stayed gated on
+	// EventPRPollerTick and the buffered APPLY entry would sit
+	// indefinitely while the comment ID was already marked seen by
+	// the translator.
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+	fx.fixer.mu.Lock()
+	require.Len(t, fx.fixer.calls, 1,
+		"safety-net timer must flush apply batches when applyBatching is enabled")
+	call := fx.fixer.calls[0]
+	fx.fixer.mu.Unlock()
+	require.Len(t, call.Fixes, 1)
+	assert.Equal(t, "a.go", call.Fixes[0].CommentPath)
+	assert.Contains(t, call.Fixes[0].FixPrompt, "fix this")
+
+	// The reply that follows the fix must also land — the apply-batch
+	// flush owns the "post commit-SHA reply" step, and it only runs
+	// when flushBatches actually executes on the timer wakeup.
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+}
+
+// TestPRCommentsAgent_TriageBatching_DispatchFailureRequeuesEntry
+// pins the per-entry at-least-once contract: when the dispatch helper
+// (handleApply / handleReply / handleDefer) returns an error after a
+// successful triage, the agent must re-buffer the failed entry so the
+// next poller tick / safety-net timer retries it. The translator
+// dedups by snapshot ID (translator.go) and the poller persists the
+// `next` seen-set on the same Notify pass that emitted the comment
+// (prpoller.go), so handleEvent will NOT re-fire the same comment
+// naturally — without the in-agent re-queue, a transient gh-API
+// timeout while posting the reply would silently strand the entry
+// forever even though the LLM already produced a valid verdict.
+func TestPRCommentsAgent_TriageBatching_DispatchFailureRequeuesEntry(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-dispatch-fail", "hc-dispatch-fail")
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	// First reply post errors so the agent observes an in-flight
+	// dispatch failure on a verdict that triaged successfully. Pre-fix
+	// this would land in EventDispatchFailed and `continue` without
+	// re-queueing — the translator would mark the comment seen on the
+	// poller's same pass and the next snapshot diff would skip it,
+	// silently dropping reviewer feedback.
+	fx.replier.err = errors.New("gh: 502 bad gateway")
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-dispatch-fail", "PRRC_df", "", 1, 0, "a.go", 10)
+
+	// Wait for the entry to land in the buffer before ticking so the
+	// flush sees a non-empty batch.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-dispatch-fail", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	// First tick: triage runs, dispatch returns the gh error. The
+	// failed entry MUST stay buffered for retry — that's the load-
+	// bearing assertion.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for the failed reply attempt to be observed so we know
+	// the dispatch path ran before checking the re-queue.
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	// Re-queue assertion: the failed entry must remain in the triage
+	// buffer so the next tick / timer re-triages and re-dispatches it.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-dispatch-fail", 42)]
+		return ok && len(b.entries) == 1 && b.entries[0].eventID == "PRRC_df"
+	})
+
+	// Persist contract: a dispatch failure MUST NOT mark the comment
+	// ID seen on PRState, otherwise a process restart would still
+	// strand the failed entry. The successful-dispatch path persists
+	// via persistSeenForDispatch; the failed path skips it.
+	fx.store.mu.Lock()
+	rec := fx.store.records["run-dispatch-fail"]
+	gotSeen := append([]string(nil), rec.PRState.SeenCommentIDs...)
+	fx.store.mu.Unlock()
+	assert.NotContains(t, gotSeen, "PRRC_df",
+		"dispatch failure must not persist the seen-id; otherwise the next pass would strand the failed entry")
+
+	// Second tick: clear the gh error so the retry succeeds. The
+	// re-buffered entry triages a second time (re-triage on retry is
+	// acceptable: the verdict is idempotent for our routing) and the
+	// reply finally lands.
+	fx.replier.mu.Lock()
+	fx.replier.err = nil
+	fx.replier.mu.Unlock()
+
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 2
+	})
+
+	fx.replier.mu.Lock()
+	require.Len(t, fx.replier.calls, 2,
+		"successful retry must invoke AddReply a second time (the first attempt errored)")
+	assert.Contains(t, fx.replier.calls[1].Body, "ack")
+	fx.replier.mu.Unlock()
+
+	// Buffer must drain after the successful retry so subsequent
+	// ticks are no-ops.
+	fx.agent.triageMu.Lock()
+	_, stillBuffered := fx.agent.triageBatches[triageBatchKey("run-dispatch-fail", 42)]
+	fx.agent.triageMu.Unlock()
+	assert.False(t, stillBuffered,
+		"buffer must drain after the successful retry; a lingering entry would re-fire on every subsequent tick")
+
+	// Successful retry must persist the seen-id so a restart can't
+	// re-fire the now-handled comment.
+	fx.store.mu.Lock()
+	rec = fx.store.records["run-dispatch-fail"]
+	gotSeen = append([]string(nil), rec.PRState.SeenCommentIDs...)
+	fx.store.mu.Unlock()
+	assert.Contains(t, gotSeen, "PRRC_df",
+		"successful retry must persist the seen-id; otherwise a restart would re-fire the recovered comment")
 }
