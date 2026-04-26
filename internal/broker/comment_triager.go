@@ -944,7 +944,7 @@ func appendBatchTriageContext(rendered string, data BatchTriagePromptData) strin
 // JSON object with a `verdicts` array whose entries match the same
 // shape TriageJSONParser accepts. Each verdict is validated with the
 // SAME rules as the single-comment parser; one malformed verdict
-// rejects the WHOLE batch (the agent's flush helper then deferrs
+// rejects the WHOLE batch (the agent's flush helper then defers
 // every entry, opening tickets for manual intervention).
 func BatchTriageJSONParser(raw string) ([]TriageVerdict, error) {
 	text := strings.TrimSpace(raw)

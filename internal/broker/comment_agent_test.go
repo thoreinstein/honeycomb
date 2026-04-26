@@ -3707,7 +3707,7 @@ func TestPRCommentsAgent_TriageBatching_RequeueResetsCreatedAtForBackoff(t *test
 //     reviewer sees the bot acknowledged but couldn't auto-apply.
 //   - The seen-id was persisted via AppendSeenCommentIDs so a
 //     restart cannot re-fire the same fallback (the comment is now
-//     dedupd via the persisted SeenCommentIDs slice).
+//     deduped via the persisted SeenCommentIDs slice).
 func TestPRCommentsAgent_ApplyBatching_EmptyFixPromptFallsBackToDefer(t *testing.T) {
 	// Long triage timeout pins the test to the explicit poller tick
 	// so the safety-net timer can't drive a stray flush before the
@@ -3997,7 +3997,7 @@ func TestPRCommentsAgent_TriageBatching_PartialApplyPersistFailureRetriedOnNextT
 //
 // Without this contract, a transient store outage at the post-Fix
 // persist step would leave every batched comment as "in-memory only"
-// dedupd, so a restart would re-fire all N entries → duplicate
+// deduped, so a restart would re-fire all N entries → duplicate
 // commit covering every reviewer comment in the batch.
 func TestPRCommentsAgent_ApplyBatching_BatchPersistFailureQueuedForRetry(t *testing.T) {
 	fx := setupCommentAgent(t,
