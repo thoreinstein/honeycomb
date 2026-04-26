@@ -250,6 +250,65 @@ func TestMemoryStore_LoadRejectsMalformedSidecar(t *testing.T) {
 				]
 			}`,
 		},
+		{
+			// Regression cover for the load-time gap that allowed a
+			// header with dimension 0 plus entries to slip past
+			// validation — the per-entry dimension check used to be
+			// gated on `f.Dimension != 0`, so any vector shape was
+			// accepted into s.entries. A subsequent Search then
+			// panicked in cosine() when the query was longer than the
+			// stored vector. Loading must reject this shape outright.
+			name: "header dimension 0 with non-empty entries",
+			content: `{
+				"version": 1,
+				"dimension": 0,
+				"entries": [
+					{"Article": {"MessageID": "<a@honeycomb.local>", "KnowledgeType": "Pattern"}, "Vector": [1, 0, 0]}
+				]
+			}`,
+		},
+		{
+			// The companion to the case above: a missing "dimension"
+			// key in the JSON unmarshals to the Go zero value (0), and
+			// the loader must apply the same rejection regardless of
+			// whether the key was absent or explicitly set to 0.
+			name: "missing dimension field with non-empty entries",
+			content: `{
+				"version": 1,
+				"entries": [
+					{"Article": {"MessageID": "<b@honeycomb.local>", "KnowledgeType": "Pattern"}, "Vector": [1, 0]}
+				]
+			}`,
+		},
+		{
+			// A negative dimension is structurally impossible for a
+			// well-formed sidecar (Upsert clamps via len(entry.Vector)
+			// which is always >= 0). Reject defensively rather than
+			// risk a downstream calculation that assumes a valid
+			// dimension count.
+			name: "negative header dimension",
+			content: `{
+				"version": 1,
+				"dimension": -1,
+				"entries": []
+			}`,
+		},
+		{
+			// Empty stored vector against a positive header dimension
+			// is the file-format equivalent of the ErrEmptyVector check
+			// Upsert performs at write time. Without this rejection,
+			// cosine() against an empty vector divides by zero and the
+			// dimension-mismatch path would only fire if header
+			// validation were skipped entirely.
+			name: "entry with empty vector but positive header dimension",
+			content: `{
+				"version": 1,
+				"dimension": 2,
+				"entries": [
+					{"Article": {"MessageID": "<empty@honeycomb.local>", "KnowledgeType": "Pattern"}, "Vector": []}
+				]
+			}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

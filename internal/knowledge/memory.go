@@ -170,13 +170,19 @@ func (s *MemoryStore) Len() int {
 // if the sidecar is absent — the caller treats that as "fresh start".
 //
 // Any structurally invalid entry (empty MessageID, vector whose
-// dimension disagrees with the file header) is fatal: the function
-// returns an ErrMalformedSidecar-wrapped error and does not populate
-// s.entries. Silently dropping rows would mean an operator boots
-// "successfully" with strictly less knowledge than the file claims —
-// the exact failure mode the doc on NewMemoryStore promises to
-// avoid. Operators who need to recover from a corrupted sidecar
-// should delete it and let the next compound run re-index.
+// dimension disagrees with the file header, or — critically — a
+// header that claims dimension 0 while carrying entries) is fatal:
+// the function returns an ErrMalformedSidecar-wrapped error and
+// does not populate s.entries. Silently dropping rows OR loading
+// rows whose dimension can't be validated would both mean an
+// operator boots "successfully" with a store that later panics in
+// cosine() when Search reaches an entry whose vector is shorter
+// than the query. Persist always writes a positive dimension when
+// entries exist (the dimension is captured on first Upsert), so a
+// dimension == 0 file with entries can only come from corruption,
+// hand-edited JSON, or a partially-written sidecar from an older
+// implementation. Operators who need to recover should delete the
+// file and let the next compound run re-index.
 func (s *MemoryStore) load() error {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
@@ -192,6 +198,20 @@ func (s *MemoryStore) load() error {
 	if f.Version != memoryStoreFileVersion {
 		return fmt.Errorf("%w: unsupported version %d (want %d); delete the file to re-index", ErrMalformedSidecar, f.Version, memoryStoreFileVersion)
 	}
+	if f.Dimension < 0 {
+		return fmt.Errorf("%w: header dimension %d is invalid", ErrMalformedSidecar, f.Dimension)
+	}
+	// A header dimension of 0 is only valid when the file is empty —
+	// the persist path captures the dimension on the first Upsert, so
+	// any persisted file with rows must carry a positive dimension.
+	// Without this guard, the per-entry dimension check below
+	// short-circuits (the previous `f.Dimension != 0` gate) and
+	// arbitrarily-shaped vectors flow into s.entries, where Search
+	// later panics in cosine() when the query is longer than the
+	// stored vector.
+	if f.Dimension == 0 && len(f.Entries) > 0 {
+		return fmt.Errorf("%w: header dimension is 0 but file declares %d entries; delete the file to re-index", ErrMalformedSidecar, len(f.Entries))
+	}
 	// Validate every entry up front; only commit to s.entries once we
 	// know the whole file is well-formed, so a partial load can't leave
 	// the store in a half-populated state on the error return.
@@ -200,7 +220,11 @@ func (s *MemoryStore) load() error {
 		if strings.TrimSpace(e.Article.MessageID) == "" {
 			return fmt.Errorf("%w: entry %d has empty message id", ErrMalformedSidecar, i)
 		}
-		if f.Dimension != 0 && len(e.Vector) != f.Dimension {
+		// f.Dimension is guaranteed positive here (the dimension==0
+		// guard above rejected files with entries); any vector whose
+		// length disagrees is rejected — including the empty-vector
+		// case Upsert already rejects in fresh writes.
+		if len(e.Vector) != f.Dimension {
 			return fmt.Errorf("%w: entry %d %q has vector dimension %d, header dimension %d", ErrMalformedSidecar, i, e.Article.MessageID, len(e.Vector), f.Dimension)
 		}
 		if _, dup := loaded[e.Article.MessageID]; dup {

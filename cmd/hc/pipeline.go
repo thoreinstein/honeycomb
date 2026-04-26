@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -762,8 +763,22 @@ func buildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher brok
 	}
 	store, err := knowledge.NewMemoryStore(storePath)
 	if err != nil {
-		logger.WarnContext(ctx, "knowledge indexer disabled: open vector store failed",
-			"path", storePath, hclog.KeyError, err)
+		// Branch on ErrMalformedSidecar so corruption produces an
+		// operator-actionable log line ("delete the file to re-index")
+		// distinct from a generic open failure (permissions, missing
+		// directory, disk full). Both paths still return nil and
+		// disable the indexer — the pipeline boots with recency-based
+		// prior art rather than refusing to start — but a malformed
+		// sidecar is a one-shot recovery (rm vectors.json) while an
+		// open failure needs the operator to investigate the
+		// filesystem.
+		if errors.Is(err, knowledge.ErrMalformedSidecar) {
+			logger.WarnContext(ctx, "knowledge indexer disabled: vector store sidecar is malformed; delete the file and re-run compound to rebuild",
+				"path", storePath, hclog.KeyError, err)
+		} else {
+			logger.WarnContext(ctx, "knowledge indexer disabled: open vector store failed",
+				"path", storePath, hclog.KeyError, err)
+		}
 		return nil, nil, ""
 	}
 

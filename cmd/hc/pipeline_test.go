@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,7 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/theappiary/honeycomb/internal/broker"
+	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/config"
+	"github.com/theappiary/honeycomb/internal/knowledge"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/ticket/beads"
 	"github.com/theappiary/honeycomb/internal/ticket/github"
@@ -1025,4 +1028,178 @@ func TestBuildMergeCleanupAgent_NilFetcher_BuildsWithDisabledCloser(t *testing.T
 	require.NotNil(t, agent, "agent must still build without a ticket closer")
 	require.NotNil(t, observer)
 	assert.Equal(t, "none", desc)
+}
+
+// newKnowledgeBrokerForTest constructs a minimal *broker.Broker
+// suitable as the side-effect target of buildKnowledgeIndexer. The
+// helper does not start the broker — buildKnowledgeIndexer only
+// invokes WithKnowledgeSearcher on it, which is a pure setter.
+func newKnowledgeBrokerForTest(t *testing.T) *broker.Broker {
+	t.Helper()
+	return broker.NewBroker(process.NewManager(), []protocol.Stage{
+		protocol.StageRefine, protocol.StageImplement, protocol.StageCompound,
+	})
+}
+
+// TestBuildKnowledgeIndexer_DisabledWhenModelUnset pins the opt-in
+// shape: the indexer is off by default, even when a fetcher and a
+// data dir are supplied. Operators who haven't configured an
+// embedder model expect prior-art retrieval to stay on the
+// recency-based fetch — surprising them with a half-wired indexer
+// that immediately fails on the first compound event would be a
+// regression on a deployment that's been running fine without it.
+func TestBuildKnowledgeIndexer_DisabledWhenModelUnset(t *testing.T) {
+	cfg := &config.Config{
+		DataDir:   t.TempDir(),
+		Knowledge: config.KnowledgeConfig{}, // EmbedderModel intentionally empty
+	}
+	b := newKnowledgeBrokerForTest(t)
+
+	indexer, observer, desc := buildKnowledgeIndexer(
+		context.Background(), cfg, pipelineFakeFetcher{}, b,
+	)
+	assert.Nil(t, indexer, "no embedder model means no indexer")
+	assert.Nil(t, observer, "observer must not be wired without an indexer")
+	assert.Empty(t, desc)
+}
+
+// TestBuildKnowledgeIndexer_DisabledWhenFetcherNil mirrors the
+// disabled-by-config case for the dependency that the broker would
+// otherwise inject. Without a fetcher there is no path from a
+// compound-stage event Message-ID to an article body to embed; the
+// helper must short-circuit rather than build a half-wired indexer
+// that would fail every event at runtime.
+func TestBuildKnowledgeIndexer_DisabledWhenFetcherNil(t *testing.T) {
+	cfg := &config.Config{
+		DataDir: t.TempDir(),
+		Knowledge: config.KnowledgeConfig{
+			EmbedderModel: "nomic-embed-text",
+		},
+	}
+	b := newKnowledgeBrokerForTest(t)
+
+	indexer, observer, desc := buildKnowledgeIndexer(
+		context.Background(), cfg, nil, b,
+	)
+	assert.Nil(t, indexer)
+	assert.Nil(t, observer)
+	assert.Empty(t, desc)
+}
+
+// TestBuildKnowledgeIndexer_WiresIndexerObserverAndSearcher is the
+// happy-path coverage the prior review flagged as missing: when an
+// embedder model is configured and the sidecar opens cleanly, the
+// helper must (a) return a non-nil indexer + observer the caller can
+// attach to the broker and (b) install a knowledge.Searcher on the
+// supplied broker so the retrieval-side dispatch path has a backend.
+// Splitting these — wiring the indexer without the searcher, or
+// vice versa — would let a deployment populate a store nothing
+// reads from, which the helper's doc-comment promises to prevent.
+//
+// We don't actually invoke Ollama here: NewOllamaEmbedder defers
+// the HTTP call until Embed() is called, so construction stays
+// hermetic. The descriptor string is asserted to surface both the
+// model and the resolved sidecar path so the startup log carries
+// the operator-actionable info.
+func TestBuildKnowledgeIndexer_WiresIndexerObserverAndSearcher(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := &config.Config{
+		DataDir: dataDir,
+		Knowledge: config.KnowledgeConfig{
+			EmbedderModel: "nomic-embed-text",
+		},
+	}
+	b := newKnowledgeBrokerForTest(t)
+
+	indexer, observer, desc := buildKnowledgeIndexer(
+		context.Background(), cfg, pipelineFakeFetcher{}, b,
+	)
+	require.NotNil(t, indexer, "happy path must wire an indexer")
+	require.NotNil(t, observer, "happy path must wire the companion observer")
+	assert.Contains(t, desc, "model=nomic-embed-text",
+		"descriptor must surface the embedder model so the startup log identifies the wiring")
+	assert.Contains(t, desc, "store=",
+		"descriptor must surface the resolved sidecar path for operator debuggability")
+	assert.Contains(t, desc, dataDir,
+		"descriptor must reflect the resolved DataDir-relative sidecar path")
+}
+
+// TestBuildKnowledgeIndexer_DisabledOnMalformedSidecar is the
+// regression cover for the review finding that the helper used to
+// log every NewMemoryStore failure with the same generic phrasing.
+// A corrupted sidecar (header dimension 0 with non-empty entries —
+// the exact loader gap the companion fix in memory.go closes) must
+// surface as a distinct branch so operators see "delete the file"
+// guidance in the startup log instead of an opaque "open failed"
+// line they'd waste cycles diagnosing as a permission or path
+// issue. The helper still returns nil, nil, "" because the indexer
+// can't run against a corrupt store; it does NOT panic and does NOT
+// install a Searcher on the broker.
+func TestBuildKnowledgeIndexer_DisabledOnMalformedSidecar(t *testing.T) {
+	dataDir := t.TempDir()
+	storePath := filepath.Join(dataDir, "knowledge", "vectors.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(storePath), 0o755))
+	// dimension==0 with a non-empty entry list — exactly the shape
+	// the loader fix now rejects via ErrMalformedSidecar.
+	malformed := `{
+		"version": 1,
+		"dimension": 0,
+		"entries": [
+			{"Article": {"MessageID": "<a@honeycomb.local>", "KnowledgeType": "Pattern"}, "Vector": [1, 0, 0]}
+		]
+	}`
+	require.NoError(t, os.WriteFile(storePath, []byte(malformed), 0o600))
+
+	// Sanity check: NewMemoryStore must report ErrMalformedSidecar so
+	// the helper has the sentinel to branch on. If this assertion ever
+	// flips, the helper's branch becomes dead code and this test no
+	// longer pins the wiring.
+	if _, err := knowledge.NewMemoryStore(storePath); !errors.Is(err, knowledge.ErrMalformedSidecar) {
+		t.Fatalf("expected ErrMalformedSidecar from NewMemoryStore, got %v", err)
+	}
+
+	cfg := &config.Config{
+		DataDir: dataDir,
+		Knowledge: config.KnowledgeConfig{
+			EmbedderModel: "nomic-embed-text",
+		},
+	}
+	b := newKnowledgeBrokerForTest(t)
+
+	indexer, observer, desc := buildKnowledgeIndexer(
+		context.Background(), cfg, pipelineFakeFetcher{}, b,
+	)
+	assert.Nil(t, indexer, "malformed sidecar must disable the indexer")
+	assert.Nil(t, observer)
+	assert.Empty(t, desc)
+}
+
+// TestBuildKnowledgeIndexer_RespectsExplicitStoreFile pins the
+// override path: when cfg.Knowledge.StoreFile is set explicitly, the
+// helper must use it instead of synthesising one under DataDir. A
+// regression here would silently re-route the index to a path the
+// operator didn't configure, and the next compound run would fail to
+// find the stored vectors.
+func TestBuildKnowledgeIndexer_RespectsExplicitStoreFile(t *testing.T) {
+	dataDir := t.TempDir()
+	overrideDir := t.TempDir()
+	override := filepath.Join(overrideDir, "explicit.json")
+	cfg := &config.Config{
+		DataDir: dataDir,
+		Knowledge: config.KnowledgeConfig{
+			EmbedderModel: "nomic-embed-text",
+			StoreFile:     override,
+		},
+	}
+	b := newKnowledgeBrokerForTest(t)
+
+	indexer, observer, desc := buildKnowledgeIndexer(
+		context.Background(), cfg, pipelineFakeFetcher{}, b,
+	)
+	require.NotNil(t, indexer)
+	require.NotNil(t, observer)
+	assert.Contains(t, desc, "store="+override,
+		"descriptor must reference the explicit StoreFile path, not the DataDir-derived default")
+	assert.NotContains(t, desc, dataDir,
+		"explicit StoreFile must NOT be silently joined under DataDir")
 }
