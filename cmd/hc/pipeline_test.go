@@ -20,6 +20,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/knowledge"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/ticket/beads"
 	"github.com/theappiary/honeycomb/internal/ticket/github"
 	"github.com/theappiary/honeycomb/internal/worktree"
@@ -1070,7 +1071,7 @@ func TestBuildKnowledgeIndexer_DisabledWhenModelUnset(t *testing.T) {
 	}
 	b := newKnowledgeBrokerForTest(t)
 
-	indexer, observer, desc := buildKnowledgeIndexer(
+	indexer, observer, _, desc := buildKnowledgeIndexer(
 		context.Background(), cfg, pipelineFakeFetcher{}, b,
 	)
 	assert.Nil(t, indexer, "no embedder model means no indexer")
@@ -1093,7 +1094,7 @@ func TestBuildKnowledgeIndexer_DisabledWhenFetcherNil(t *testing.T) {
 	}
 	b := newKnowledgeBrokerForTest(t)
 
-	indexer, observer, desc := buildKnowledgeIndexer(
+	indexer, observer, _, desc := buildKnowledgeIndexer(
 		context.Background(), cfg, nil, b,
 	)
 	assert.Nil(t, indexer)
@@ -1126,7 +1127,7 @@ func TestBuildKnowledgeIndexer_WiresIndexerObserverAndSearcher(t *testing.T) {
 	}
 	b := newKnowledgeBrokerForTest(t)
 
-	indexer, observer, desc := buildKnowledgeIndexer(
+	indexer, observer, _, desc := buildKnowledgeIndexer(
 		context.Background(), cfg, pipelineFakeFetcher{}, b,
 	)
 	require.NotNil(t, indexer, "happy path must wire an indexer")
@@ -1181,7 +1182,7 @@ func TestBuildKnowledgeIndexer_DisabledOnMalformedSidecar(t *testing.T) {
 	}
 	b := newKnowledgeBrokerForTest(t)
 
-	indexer, observer, desc := buildKnowledgeIndexer(
+	indexer, observer, _, desc := buildKnowledgeIndexer(
 		context.Background(), cfg, pipelineFakeFetcher{}, b,
 	)
 	assert.Nil(t, indexer, "malformed sidecar must disable the indexer")
@@ -1208,7 +1209,7 @@ func TestBuildKnowledgeIndexer_RespectsExplicitStoreFile(t *testing.T) {
 	}
 	b := newKnowledgeBrokerForTest(t)
 
-	indexer, observer, desc := buildKnowledgeIndexer(
+	indexer, observer, _, desc := buildKnowledgeIndexer(
 		context.Background(), cfg, pipelineFakeFetcher{}, b,
 	)
 	require.NotNil(t, indexer)
@@ -1307,4 +1308,56 @@ func TestResolveEmbedderEndpoint(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestSetupPipeline_ClosesKnowledgeStoreOnCleanup verifies that the
+// knowledge store returned by buildKnowledgeIndexer is properly closed
+// when the pipeline's Cleanup function is invoked. This is the regression
+// cover for the VectorStore lifecycle cleanup requirement.
+func TestSetupPipeline_ClosesKnowledgeStoreOnCleanup(t *testing.T) {
+	// Swap the knowledge indexer builder with a stub that returns our mock store.
+	prev := buildKnowledgeIndexer
+	defer func() { buildKnowledgeIndexer = prev }()
+
+	mockStore := &mockVectorStore{}
+	buildKnowledgeIndexer = func(ctx context.Context, cfg *config.Config, fetcher broker.NNTPFetcher, b *broker.Broker) (*broker.KnowledgeIndexer, *broker.Observer, knowledge.VectorStore, string) {
+		// Return a non-nil indexer so SetupPipelineWithDeps treats it as enabled
+		// and captures the store in its cleanup closure.
+		indexer, _ := broker.NewKnowledgeIndexer(broker.NewObserver(1), pipelineFakeFetcher{}, &knowledge.FakeEmbedder{}, mockStore)
+		return indexer, broker.NewObserver(1), mockStore, "mock"
+	}
+
+	cfg := &config.Config{
+		DataDir: t.TempDir(),
+		Knowledge: config.KnowledgeConfig{
+			EmbedderModel: "mock",
+		},
+	}
+
+	// Minimal substrates for SetupPipelineWithDeps.
+	mgr := substrate.NewManager(cfg)
+	store := &broker.NoopRunStore{}
+	poster := &brokerPoster{}
+
+	setup, err := SetupPipelineWithDeps(context.Background(), cfg, mgr, nil, store, poster, poster)
+	require.NoError(t, err)
+
+	// Trigger cleanup and verify the store was closed.
+	setup.Cleanup()
+	assert.Equal(t, 1, mockStore.closeCalls, "VectorStore.Close() must be called exactly once during pipeline cleanup")
+}
+
+type mockVectorStore struct {
+	knowledge.VectorStore
+	closeCalls int
+}
+
+func (m *mockVectorStore) Close() error {
+	m.closeCalls++
+	return nil
+}
+
+func (m *mockVectorStore) Upsert(context.Context, knowledge.Entry) error { return nil }
+func (m *mockVectorStore) Search(context.Context, knowledge.Vector, int, []string) ([]knowledge.SearchResult, error) {
+	return nil, nil
 }
