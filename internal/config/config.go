@@ -81,13 +81,7 @@ type KnowledgeConfig struct {
 	// EmbedderAPIKeyHelper is also set the helper takes precedence;
 	// see KnowledgeConfig's package doc for the resolution order.
 	EmbedderAPIKey string
-	// EmbedderAPIKeyHelper is an absolute path to a command that, when
-	// executed, prints the API key to stdout. The embedder runs the
-	// helper at construction time so rotating tokens stay fresh
-	// without restarts of long-running provider sessions; an empty
-	// helper falls back to EmbedderAPIKey. The helper's stdout is
-	// trimmed of trailing whitespace before use, so a `gh auth token`
-	// or `echo $TOKEN` style command works unchanged.
+	// EmbedderAPIKeyHelper is a shell command string used to obtain the API key. The embedder executes it once at construction time via sh -c <string> and trims trailing whitespace from stdout before use. This expects a POSIX-style shell environment; an empty helper falls back to EmbedderAPIKey. Because the helper is only evaluated once, rotated or expiring credentials are not refreshed automatically; refreshing requires restarting the process or changing the implementation. Helper output overrides the static key.
 	EmbedderAPIKeyHelper string
 	// StoreFile is the absolute path to the vector store's JSON
 	// sidecar. Empty resolves to <DataDir>/knowledge/vectors.json.
