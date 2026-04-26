@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 // Register creates and registers the observability and action tools with
@@ -29,11 +31,19 @@ import (
 //     the chatter recognizes as a ToolProposal and surfaces to the TUI
 //     for human confirmation. Side effects happen only after the user
 //     confirms in the TUI.
-func Register(g *genkit.Genkit, store broker.RunStore, fetcher broker.NNTPFetcher, ring *log.RingHandler) *coordinator.ToolSet {
+//
+// wtMgr and worktreeStages are used by get_run to compute the
+// resurrectable flag — the model uses that flag to decide whether to
+// propose a retry/reroute on a terminal-failed run, or to direct the
+// operator to /run instead. Both may be nil; with no worktree manager
+// or stage map wired, the helper conservatively reports every failed
+// run as resurrectable, mirroring the broker's own short-circuit when
+// its manager is unconfigured.
+func Register(g *genkit.Genkit, store broker.RunStore, fetcher broker.NNTPFetcher, ring *log.RingHandler, wtMgr *worktree.Manager, worktreeStages map[protocol.Stage]bool) *coordinator.ToolSet {
 	return &coordinator.ToolSet{
 		Tools: []ai.Tool{
 			defineListRuns(g, store),
-			defineGetRun(g, store),
+			defineGetRun(g, store, wtMgr, worktreeStages),
 			defineGetStageOutput(g, store, fetcher),
 			defineGetGateVerdict(g, store),
 			defineTailLogs(g, ring),
@@ -129,17 +139,28 @@ type getRunInput struct {
 }
 
 // runDetails is the payload shape for get_run, per the hc-2uj.3 contract:
-// {state, stage, elapsed, started, stage_history}. Elapsed is rendered as
-// a Go duration string (e.g. "5m30s") so the model gets a human-readable
-// span without having to subtract timestamps itself. "started" uses the
-// run's CreatedAt; when a run is still in flight, "elapsed" is computed
-// against time.Now(), otherwise against UpdatedAt.
+// {state, stage, elapsed, started, stage_history, resurrectable}.
+// Elapsed is rendered as a Go duration string (e.g. "5m30s") so the
+// model gets a human-readable span without having to subtract timestamps
+// itself. "started" uses the run's CreatedAt; when a run is still in
+// flight, "elapsed" is computed against time.Now(), otherwise against
+// UpdatedAt.
+//
+// Resurrectable is the coordinator's gate for proposing retry / reroute
+// against a terminal-failed run. It is true only when the persisted
+// state is StateFailed AND — for stages that operate inside a worktree
+// — the conventional branch directory still exists on disk. The model
+// must NOT propose a state-changing action against a run whose
+// resurrectable is false; instead it should direct the operator to
+// `/run <ticket_id>` to start a fresh run. See chat.prompt for the full
+// proposal-gating rule.
 type runDetails struct {
-	State        string               `json:"state"`
-	Stage        string               `json:"stage"`
-	Started      time.Time            `json:"started"`
-	Elapsed      string               `json:"elapsed"`
-	StageHistory []broker.StageRecord `json:"stage_history"`
+	State         string               `json:"state"`
+	Stage         string               `json:"stage"`
+	Started       time.Time            `json:"started"`
+	Elapsed       string               `json:"elapsed"`
+	StageHistory  []broker.StageRecord `json:"stage_history"`
+	Resurrectable bool                 `json:"resurrectable"`
 }
 
 // isTerminal reports whether a task state is a terminal one. Mirrors the
@@ -153,8 +174,41 @@ func isTerminal(s task.State) bool {
 	return false
 }
 
-func defineGetRun(g *genkit.Genkit, store broker.RunStore) ai.Tool {
-	return genkit.DefineTool(g, "get_run", "Get the current state, stage, elapsed time, and execution history of a specific run.",
+// computeResurrectable predicts whether broker.AdoptRunByID would accept
+// this run, mirroring its strict-resurrection contract:
+//
+//   - The persisted state must be StateFailed. Only failed runs are
+//     candidates; completed / cancelled runs are intentionally
+//     non-resurrectable so the operator starts a fresh run instead.
+//   - For stages registered as worktree stages, the conventional branch
+//     directory (honeycomb/<run_id>) must exist on disk. A reaped or
+//     manually-removed worktree means resurrection cannot reuse the
+//     prior work-in-progress and the broker would refuse adoption.
+//
+// When wtMgr or worktreeStages is nil, the check skips the worktree
+// step and returns true for any failed run — this matches the broker's
+// own short-circuit when its worktree manager / stage map is
+// unconfigured (e.g. in tests), so the coordinator's hint and the
+// broker's actual behaviour stay consistent.
+func computeResurrectable(rec broker.RunRecord, wtMgr *worktree.Manager, worktreeStages map[protocol.Stage]bool) bool {
+	if rec.State != task.StateFailed {
+		return false
+	}
+	if wtMgr == nil || worktreeStages == nil {
+		return true
+	}
+	if !worktreeStages[rec.Stage] {
+		return true
+	}
+	branch := fmt.Sprintf("honeycomb/%s", rec.RunID)
+	if _, err := os.Stat(wtMgr.Path(branch)); err != nil {
+		return false
+	}
+	return true
+}
+
+func defineGetRun(g *genkit.Genkit, store broker.RunStore, wtMgr *worktree.Manager, worktreeStages map[protocol.Stage]bool) ai.Tool {
+	return genkit.DefineTool(g, "get_run", "Get the current state, stage, elapsed time, execution history, and resurrectable flag for a specific run. Resurrectable indicates whether the broker can re-attach a terminal-failed run for retry — when false, the coordinator must direct the user to /run <ticket_id> rather than propose retry / reroute.",
 		func(ctx *ai.ToolContext, in *getRunInput) (any, error) {
 			rec, err := store.Get(ctx.Context, in.RunID)
 			if err != nil {
@@ -176,11 +230,12 @@ func defineGetRun(g *genkit.Genkit, store broker.RunStore) ai.Tool {
 			}
 
 			return okResult(&runDetails{
-				State:        string(rec.State),
-				Stage:        string(rec.Stage),
-				Started:      rec.CreatedAt,
-				Elapsed:      elapsed.Round(time.Second).String(),
-				StageHistory: history,
+				State:         string(rec.State),
+				Stage:         string(rec.Stage),
+				Started:       rec.CreatedAt,
+				Elapsed:       elapsed.Round(time.Second).String(),
+				StageHistory:  history,
+				Resurrectable: computeResurrectable(rec, wtMgr, worktreeStages),
 			}), nil
 		},
 	)

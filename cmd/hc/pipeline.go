@@ -41,6 +41,14 @@ type PipelineSetup struct {
 	// boot-time tasks (e.g. rehydration) without calling back through
 	// the broker.
 	Store broker.RunStore
+	// WTMgr is the worktree.Manager wired into the Broker, exposed so
+	// callers (TUI, control poller) can probe worktree existence
+	// without holding a broker reference. Specifically, the
+	// coordinator's get_run tool reads it to compute the resurrectable
+	// flag and the TUI's terminal-run handlers query it before
+	// attempting AdoptRunByID. Always non-nil after a successful
+	// SetupPipelineWithDeps; the manager points at <cwd>/.worktrees.
+	WTMgr *worktree.Manager
 	// Repo is the validated newsgroup-safe repo slug derived from the
 	// invocation cwd (filepath.Base(os.Getwd())). Provisioning of every
 	// pipeline newsgroup uses this exact slug, so any consumer that
@@ -400,6 +408,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		Config:   pc,
 		NNTPAddr: nntpAddr,
 		Store:    store,
+		WTMgr:    wtMgr,
 		Repo:     repo,
 		Cleanup:  cleanup,
 	}, nil

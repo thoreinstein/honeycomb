@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 // envelope captures the standard tool response shape: exactly one of
@@ -198,7 +200,7 @@ func TestGetRun(t *testing.T) {
 	ctx := context.Background()
 	g := genkit.Init(ctx)
 	store := new(MockRunStore)
-	tool := defineGetRun(g, store)
+	tool := defineGetRun(g, store, nil, nil)
 
 	// Terminal run so elapsed is deterministic off UpdatedAt, not wall time.
 	started := time.Date(2026, 4, 19, 12, 0, 0, 0, time.UTC)
@@ -246,7 +248,7 @@ func TestGetRun_ElapsedForActiveRun(t *testing.T) {
 	ctx := context.Background()
 	g := genkit.Init(ctx)
 	store := new(MockRunStore)
-	tool := defineGetRun(g, store)
+	tool := defineGetRun(g, store, nil, nil)
 
 	started := time.Now().Add(-2 * time.Minute)
 	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{
@@ -279,7 +281,7 @@ func TestGetRun_NotFound(t *testing.T) {
 	ctx := context.Background()
 	g := genkit.Init(ctx)
 	store := new(MockRunStore)
-	tool := defineGetRun(g, store)
+	tool := defineGetRun(g, store, nil, nil)
 
 	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{}, broker.ErrRunNotFound)
 
@@ -297,7 +299,7 @@ func TestGetRun_StageHistoryError(t *testing.T) {
 	ctx := context.Background()
 	g := genkit.Init(ctx)
 	store := new(MockRunStore)
-	tool := defineGetRun(g, store)
+	tool := defineGetRun(g, store, nil, nil)
 
 	store.On("Get", mock.Anything, "R1").Return(broker.RunRecord{RunID: "R1"}, nil)
 	store.On("StageHistory", mock.Anything, "R1").
@@ -309,6 +311,139 @@ func TestGetRun_StageHistoryError(t *testing.T) {
 	msg := assertErrorEnvelope(t, res)
 	assert.Contains(t, msg, "stage history")
 	assert.Contains(t, msg, "boom")
+}
+
+// TestGetRun_Resurrectable pins the proposal-gating contract: get_run
+// returns a resurrectable=true ONLY for failed runs whose worktree
+// (when the stage requires one) actually exists on disk. The
+// coordinator's chat prompt keys retry/reroute proposals on this flag,
+// so a regression here either lets the model propose a doomed retry
+// against a reaped worktree or — worse — refuses to propose retry on
+// a perfectly-resurrectable failed run on a non-worktree stage.
+func TestGetRun_Resurrectable(t *testing.T) {
+	cases := []struct {
+		name           string
+		state          task.State
+		stage          protocol.Stage
+		worktreeStages map[protocol.Stage]bool
+		// preCreate, when true, materialises the conventional worktree
+		// dir before the tool is invoked, so the on-disk check succeeds.
+		preCreate bool
+		want      bool
+	}{
+		{
+			name:           "failed worktree-stage with worktree on disk → resurrectable",
+			state:          task.StateFailed,
+			stage:          protocol.StageImplement,
+			worktreeStages: map[protocol.Stage]bool{protocol.StageImplement: true},
+			preCreate:      true,
+			want:           true,
+		},
+		{
+			name:           "failed worktree-stage with worktree missing → not resurrectable",
+			state:          task.StateFailed,
+			stage:          protocol.StageImplement,
+			worktreeStages: map[protocol.Stage]bool{protocol.StageImplement: true},
+			preCreate:      false,
+			want:           false,
+		},
+		{
+			name:           "failed non-worktree stage → resurrectable regardless of disk",
+			state:          task.StateFailed,
+			stage:          protocol.StageRefine,
+			worktreeStages: map[protocol.Stage]bool{protocol.StageImplement: true},
+			preCreate:      false,
+			want:           true,
+		},
+		{
+			name:           "completed run is never resurrectable",
+			state:          task.StateCompleted,
+			stage:          protocol.StageImplement,
+			worktreeStages: map[protocol.Stage]bool{protocol.StageImplement: true},
+			preCreate:      true,
+			want:           false,
+		},
+		{
+			name:           "running run is never resurrectable",
+			state:          task.StateRunning,
+			stage:          protocol.StageImplement,
+			worktreeStages: map[protocol.Stage]bool{protocol.StageImplement: true},
+			preCreate:      true,
+			want:           false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			g := genkit.Init(ctx)
+			store := new(MockRunStore)
+
+			repoRoot := t.TempDir()
+			mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+				func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+					return nil, nil
+				},
+			))
+			runID := "R-resurrect"
+			if tc.preCreate {
+				require.NoError(t, os.MkdirAll(mgr.Path("honeycomb/"+runID), 0o755))
+			}
+
+			tool := defineGetRun(g, store, mgr, tc.worktreeStages)
+
+			created := time.Now().Add(-time.Minute)
+			store.On("Get", mock.Anything, runID).Return(broker.RunRecord{
+				RunID:     runID,
+				State:     tc.state,
+				Stage:     tc.stage,
+				CreatedAt: created,
+				UpdatedAt: created,
+			}, nil)
+			store.On("StageHistory", mock.Anything, runID).Return([]broker.StageRecord(nil), nil)
+
+			res, err := tool.RunRaw(ctx, getRunInput{RunID: runID})
+			require.NoError(t, err)
+
+			raw := assertResultEnvelope(t, res)
+			var details struct {
+				Resurrectable bool `json:"resurrectable"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &details))
+			assert.Equal(t, tc.want, details.Resurrectable)
+		})
+	}
+}
+
+// TestGetRun_Resurrectable_NilDeps documents the conservative
+// short-circuit: when the worktree manager or stage map is unwired,
+// every failed run is reported as resurrectable. The broker's
+// AdoptRunByID short-circuits the same way (no manager → no on-disk
+// check), so the coordinator's hint stays consistent with what the
+// broker will actually accept.
+func TestGetRun_Resurrectable_NilDeps(t *testing.T) {
+	ctx := context.Background()
+	g := genkit.Init(ctx)
+	store := new(MockRunStore)
+	tool := defineGetRun(g, store, nil, nil)
+
+	store.On("Get", mock.Anything, "R-nil").Return(broker.RunRecord{
+		RunID: "R-nil",
+		State: task.StateFailed,
+		Stage: protocol.StageImplement,
+	}, nil)
+	store.On("StageHistory", mock.Anything, "R-nil").Return([]broker.StageRecord(nil), nil)
+
+	res, err := tool.RunRaw(ctx, getRunInput{RunID: "R-nil"})
+	require.NoError(t, err)
+
+	raw := assertResultEnvelope(t, res)
+	var details struct {
+		Resurrectable bool `json:"resurrectable"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &details))
+	assert.True(t, details.Resurrectable,
+		"with no worktree manager wired, failed runs must be reported as resurrectable so the prompt's gate stays consistent with the broker's nil-manager short-circuit")
 }
 
 func TestGetStageOutput(t *testing.T) {
@@ -881,7 +1016,7 @@ func TestActionTools_RejectEmptyRequiredArgs(t *testing.T) {
 func TestRegister_ActionToolsPresent(t *testing.T) {
 	ctx := context.Background()
 	g := genkit.Init(ctx)
-	ts := Register(g, new(MockRunStore), new(MockNNTPFetcher), log.NewRingHandler(slog.Default().Handler(), 10))
+	ts := Register(g, new(MockRunStore), new(MockNNTPFetcher), log.NewRingHandler(slog.Default().Handler(), 10), nil, nil)
 
 	got := map[string]bool{}
 	for _, tool := range ts.Tools {

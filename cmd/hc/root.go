@@ -24,10 +24,12 @@ import (
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/coordinator/tools"
+	"github.com/theappiary/honeycomb/internal/engine"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
 	"github.com/theappiary/honeycomb/internal/tui"
+	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 var (
@@ -185,6 +187,38 @@ func cmdTUI(ctx context.Context) error {
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
 	poster := &brokerPoster{addr: nntpAddr}
 
+	// Resolve the worktree manager + the per-stage worktree map up front
+	// so the coordinator's get_run tool can compute the resurrectable
+	// flag against the SAME inputs the broker's AdoptRunByID will use at
+	// retry time. Both are stable for the TUI's lifetime: the worktree
+	// base directory is derived from the invocation cwd, and the
+	// pipeline config is read from .honeycomb/pipeline.toml once.
+	//
+	// Failures here are non-fatal: a working directory we can't read is
+	// already a deeper problem the substrate boot would have surfaced,
+	// and a missing or malformed pipeline config falls back to nil maps
+	// — the resurrectable helper conservatively reports failed runs as
+	// resurrectable when the stage map is unknown, mirroring the broker
+	// short-circuit.
+	var (
+		wtMgr          *worktree.Manager
+		worktreeStages map[protocol.Stage]bool
+	)
+	workDir, wdErr := os.Getwd()
+	if wdErr != nil {
+		logger.WarnContext(ctx, "could not determine working directory; resurrectable flag will be unconditionally true",
+			hclog.KeyError, wdErr)
+	} else {
+		wtMgr = worktree.NewManager(workDir)
+		eng := engine.New(cfg)
+		if pc, resolveErr := eng.Resolve(workDir); resolveErr != nil {
+			logger.WarnContext(ctx, "could not resolve pipeline config for tools.Register; resurrectable flag will be unconditionally true",
+				hclog.KeyError, resolveErr)
+		} else {
+			worktreeStages = eng.WorktreeStages(pc)
+		}
+	}
+
 	if cfg.Coordinator.Model != "" {
 		apiKey := cfg.Coordinator.APIKey
 		if apiKey == "" && cfg.Coordinator.Endpoint != "" {
@@ -223,7 +257,7 @@ func cmdTUI(ctx context.Context) error {
 
 		// Register observability tools for the coordinator.
 		// These tools provide read-only visibility into runs, history, outputs, and logs.
-		toolSet = tools.Register(g, store, poster, ring)
+		toolSet = tools.Register(g, store, poster, ring, wtMgr, worktreeStages)
 
 		logger.InfoContext(ctx, "chat coordinator enabled", "model", cfg.Coordinator.Model)
 	}
