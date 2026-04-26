@@ -1627,3 +1627,282 @@ func TestPRCommentsAgent_Instrumentation(t *testing.T) {
 		assert.Contains(t, fx.events[1].Error, "beads down")
 	})
 }
+
+// TestBaselineCutoffGate_TableDriven exercises the gate as a pure
+// function. The four cases the spec (hc-4ni.20) lists are:
+//
+//   - cohort + old:     dropped
+//   - cohort + new:     kept
+//   - non-cohort + old: kept
+//   - non-cohort + new: kept
+//
+// Plus the window-disabled escape hatch: window=0 returns "kept"
+// regardless of cohort/age. The gate is pure (no agent state, no
+// I/O), so a table test is the right shape — the agent-level
+// integration test below pins the wiring.
+func TestBaselineCutoffGate_TableDriven(t *testing.T) {
+	processStart := time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)
+	window := time.Hour
+
+	cases := []struct {
+		name      string
+		event     BrokerEvent
+		window    time.Duration
+		wantDrop  bool
+		reasonHas string
+	}{
+		{
+			name: "cohort + old (predates start by > window) → drop",
+			event: BrokerEvent{
+				Type:                EventPRCommented,
+				PRCommentID:         "IC_old",
+				BaselineResetCohort: true,
+				Timestamp:           processStart.Add(-2 * time.Hour),
+			},
+			window:    window,
+			wantDrop:  true,
+			reasonHas: "baseline-reset cohort event older than cutoff",
+		},
+		{
+			name: "cohort + new (within window) → keep",
+			event: BrokerEvent{
+				Type:                EventPRCommented,
+				PRCommentID:         "IC_new",
+				BaselineResetCohort: true,
+				Timestamp:           processStart.Add(-30 * time.Minute),
+			},
+			window:   window,
+			wantDrop: false,
+		},
+		{
+			name: "cohort event after process start → keep (long-offline catch-up)",
+			event: BrokerEvent{
+				Type:                EventPRCommented,
+				PRCommentID:         "IC_future",
+				BaselineResetCohort: true,
+				Timestamp:           processStart.Add(5 * time.Minute),
+			},
+			window:   window,
+			wantDrop: false,
+		},
+		{
+			name: "non-cohort + old → keep (genuinely-new activity must not be filtered)",
+			event: BrokerEvent{
+				Type:                EventPRCommented,
+				PRCommentID:         "IC_genuine",
+				BaselineResetCohort: false,
+				Timestamp:           processStart.Add(-2 * time.Hour),
+			},
+			window:   window,
+			wantDrop: false,
+		},
+		{
+			name: "non-cohort + new → keep",
+			event: BrokerEvent{
+				Type:                EventPRCommented,
+				PRCommentID:         "IC_new_genuine",
+				BaselineResetCohort: false,
+				Timestamp:           processStart.Add(-1 * time.Minute),
+			},
+			window:   window,
+			wantDrop: false,
+		},
+		{
+			name: "window=0 disables the gate (cohort + old still kept)",
+			event: BrokerEvent{
+				Type:                EventPRCommented,
+				PRCommentID:         "IC_disabled",
+				BaselineResetCohort: true,
+				Timestamp:           processStart.Add(-24 * time.Hour),
+			},
+			window:   0,
+			wantDrop: false,
+		},
+		{
+			name: "window<0 disables the gate (defensive against bad config)",
+			event: BrokerEvent{
+				Type:                EventPRCommented,
+				PRCommentID:         "IC_negative",
+				BaselineResetCohort: true,
+				Timestamp:           processStart.Add(-24 * time.Hour),
+			},
+			window:   -time.Hour,
+			wantDrop: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := baselineCutoffGate(processStart, tc.window)
+			dropped, reason := gate(tc.event)
+			assert.Equal(t, tc.wantDrop, dropped, "drop result mismatch (reason=%q)", reason)
+			if tc.reasonHas != "" {
+				assert.Contains(t, reason, tc.reasonHas)
+			}
+		})
+	}
+}
+
+// TestPRCommentsAgent_BaselineCutoffGate_DropsOldCohort drives the
+// gate through the full agent path: an event flagged
+// BaselineResetCohort with a timestamp older than the configured
+// window must be dropped before the triager runs and the event ID
+// must be persisted into the per-PR seen-id slice so a subsequent
+// poll doesn't re-emit it. Mirrors the self-author gate's
+// integration test posture so the assertions stay symmetrical.
+func TestPRCommentsAgent_BaselineCutoffGate_DropsOldCohort(t *testing.T) {
+	// Pin "now" so the gate's processStartTime is deterministic.
+	frozen := time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return frozen }
+
+	fx := setupCommentAgent(t,
+		WithPRCommentsClock(clock),
+		WithPRCommentsBaselineCutoffWindow(time.Hour),
+	)
+	fx.seedRun("run-cohort-old", "hc-cohort")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "should never run"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	old := cmtEvent("run-cohort-old", "IC_kwDO_cohort_old")
+	old.BaselineResetCohort = true
+	old.Timestamp = frozen.Add(-2 * time.Hour) // outside the 1h window
+	fx.observer.ch <- old
+
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		rec := fx.store.records["run-cohort-old"]
+		return len(rec.PRState.SeenCommentIDs) == 1
+	})
+
+	fx.triager.mu.Lock()
+	assert.Empty(t, fx.triager.requests,
+		"old cohort event must not invoke the triager")
+	fx.triager.mu.Unlock()
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls, "old cohort event must not post a reply")
+	fx.replier.mu.Unlock()
+
+	fx.store.mu.Lock()
+	rec := fx.store.records["run-cohort-old"]
+	fx.store.mu.Unlock()
+	assert.Equal(t, []string{"IC_kwDO_cohort_old"}, rec.PRState.SeenCommentIDs,
+		"dropped cohort event must be persisted into the per-PR seen-id slice so the next poll doesn't re-emit it")
+
+	fx.agent.mu.Lock()
+	assert.True(t, fx.agent.processed[dedupKey("run-cohort-old", "IC_kwDO_cohort_old")],
+		"in-memory dedup must record the dropped cohort event")
+	fx.agent.mu.Unlock()
+}
+
+// TestPRCommentsAgent_BaselineCutoffGate_PassesNewCohort: a cohort
+// event that is younger than the window — i.e. genuine activity
+// landed during a baseline-reset poll — flows through the gate and
+// reaches the triager. This is the case the spec (hc-4ni.20) calls
+// out as "the timestamp gate keeps long-offline restart catch-up
+// working" and pins the inverse of the drop case above.
+func TestPRCommentsAgent_BaselineCutoffGate_PassesNewCohort(t *testing.T) {
+	frozen := time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return frozen }
+
+	fx := setupCommentAgent(t,
+		WithPRCommentsClock(clock),
+		WithPRCommentsBaselineCutoffWindow(time.Hour),
+	)
+	fx.seedRun("run-cohort-new", "hc-cohort")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ack"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fresh := cmtEvent("run-cohort-new", "IC_kwDO_cohort_fresh")
+	fresh.BaselineResetCohort = true
+	fresh.Timestamp = frozen.Add(-30 * time.Minute) // inside the 1h window
+	fx.observer.ch <- fresh
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	fx.triager.mu.Lock()
+	assert.Len(t, fx.triager.requests, 1,
+		"recent cohort event (within window) must reach the triager")
+	fx.triager.mu.Unlock()
+}
+
+// TestPRCommentsAgent_BaselineCutoffGate_NonCohortAlwaysPasses
+// confirms the gate never drops genuine non-cohort events even when
+// the timestamp predates process start by more than the window —
+// without this, the gate would silently swallow legitimate reviewer
+// activity on long-running daemons whose clock drifted or whose
+// poller delivered an out-of-order timestamp.
+func TestPRCommentsAgent_BaselineCutoffGate_NonCohortAlwaysPasses(t *testing.T) {
+	frozen := time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return frozen }
+
+	fx := setupCommentAgent(t,
+		WithPRCommentsClock(clock),
+		WithPRCommentsBaselineCutoffWindow(time.Hour),
+	)
+	fx.seedRun("run-noncohort", "hc-noncohort")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ack"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	old := cmtEvent("run-noncohort", "IC_kwDO_real")
+	old.BaselineResetCohort = false // explicit for clarity
+	old.Timestamp = frozen.Add(-2 * time.Hour)
+	fx.observer.ch <- old
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	fx.triager.mu.Lock()
+	assert.Len(t, fx.triager.requests, 1,
+		"non-cohort event must reach the triager regardless of age — only cohort events are filtered by the cutoff gate")
+	fx.triager.mu.Unlock()
+}
+
+// TestPRCommentsAgent_BaselineCutoffGate_ZeroWindowDisablesGate
+// pins the operator escape hatch: setting window=0 must let every
+// cohort event through, even very old ones, so a long-offline
+// daemon can fully catch up after the operator opts in. This is
+// the spec's "set BaselineCutoffWindow=0 to fully disable" path.
+func TestPRCommentsAgent_BaselineCutoffGate_ZeroWindowDisablesGate(t *testing.T) {
+	frozen := time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return frozen }
+
+	fx := setupCommentAgent(t,
+		WithPRCommentsClock(clock),
+		WithPRCommentsBaselineCutoffWindow(0),
+	)
+	fx.seedRun("run-zero", "hc-zero")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ack"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	old := cmtEvent("run-zero", "IC_kwDO_zero")
+	old.BaselineResetCohort = true
+	old.Timestamp = frozen.Add(-72 * time.Hour) // far older than any sensible window
+	fx.observer.ch <- old
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	fx.triager.mu.Lock()
+	assert.Len(t, fx.triager.requests, 1,
+		"window=0 must disable the cutoff gate so a long-offline catch-up can re-process cohort events")
+	fx.triager.mu.Unlock()
+}

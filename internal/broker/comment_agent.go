@@ -260,6 +260,30 @@ type PRCommentsAgent struct {
 	// the API returns).
 	selfLogin string
 
+	// processStartTime is the agent's wall-clock instant of
+	// construction (or the WithPRCommentsClock-supplied "now" at
+	// construction). The baseline-cutoff gate compares it against
+	// each cohort event's Timestamp to decide whether the activity
+	// predates the agent's process by more than baselineCutoff. A
+	// process restart resets this, which is the intended posture —
+	// each new agent lifetime gets a fresh "what's recent" frame so
+	// long-offline daemons catch up against their actual restart
+	// time, not the prior process's start. See hc-4ni.20.
+	processStartTime time.Time
+
+	// baselineCutoff is the maximum age (relative to processStartTime)
+	// a BaselineResetCohort event may carry before the cutoff gate
+	// drops it. Zero disables the gate entirely so an operator can
+	// opt cohort events back into full processing. Negative values
+	// are coerced to zero by WithPRCommentsBaselineCutoffWindow.
+	baselineCutoff time.Duration
+
+	// nowFunc lets tests inject a deterministic clock for the cutoff
+	// gate's "current time" lookup; production uses time.Now. Same
+	// posture as Translator.now — a single clock source per agent so
+	// the gate's age math is internally consistent.
+	nowFunc func() time.Time
+
 	// maxIterations is the per-thread ceiling on automated responses.
 	// Defaults to defaultMaxCommentIterations.
 	maxIterations int
@@ -355,6 +379,77 @@ func selfAuthorGate(login string) CommentGate {
 	}
 }
 
+// WithPRCommentsBaselineCutoffWindow installs the cohort-cutoff gate
+// (hc-4ni.20). When window > 0 the gate drops any event whose
+// `BaselineResetCohort` is true AND whose Timestamp predates the
+// agent's process-start by more than window — i.e. activity the
+// translator surfaced as part of a baseline-reset cohort that
+// nonetheless predates the current agent lifetime by enough to
+// suggest it has already been handled (or overtaken by subsequent
+// commits) on a prior run. Non-cohort events flow through the gate
+// unchanged so a genuinely-new comment that happens to land at the
+// same poll cadence is never dropped.
+//
+// A zero or negative window disables the gate entirely; the agent
+// processes every cohort event regardless of age. This is the
+// "operator wants to catch up the full backlog" escape hatch.
+func WithPRCommentsBaselineCutoffWindow(window time.Duration) PRCommentsAgentOption {
+	return func(a *PRCommentsAgent) {
+		if window <= 0 {
+			a.baselineCutoff = 0
+			return
+		}
+		a.baselineCutoff = window
+	}
+}
+
+// WithPRCommentsClock injects a deterministic clock source for the
+// agent's age math. Tests use this to pin processStartTime / "now"
+// without sleeping; production callers should leave it at the
+// default time.Now. The supplied function is called both at
+// construction (to capture processStartTime) and from the cutoff
+// gate (to compute event_age). A nil function is a no-op so the
+// option can be conditionally applied without nil-guard ceremony.
+func WithPRCommentsClock(now func() time.Time) PRCommentsAgentOption {
+	return func(a *PRCommentsAgent) {
+		if now == nil {
+			return
+		}
+		a.nowFunc = now
+	}
+}
+
+// baselineCutoffGate returns a CommentGate that drops cohort-flagged
+// events whose Timestamp predates the agent's process-start by more
+// than window. When window <= 0 the gate is a no-op so the option
+// stays composable: WithPRCommentsBaselineCutoffWindow(0) installs
+// no filtering. Non-cohort events always pass through. The gate
+// reports the dropped reason with the event's age in seconds (rounded
+// to a whole second) so the audit log carries operator-actionable
+// context without needing a second log line.
+func baselineCutoffGate(processStart time.Time, window time.Duration) CommentGate {
+	return func(e BrokerEvent) (bool, string) {
+		if window <= 0 {
+			return false, ""
+		}
+		if !e.BaselineResetCohort {
+			return false, ""
+		}
+		// processStart - event.Timestamp == "how much earlier the
+		// activity is than the agent's lifetime". A negative or zero
+		// value means the activity is at or after process start, so
+		// the gate does NOT drop it — that's the "long-offline
+		// restart catching up on activity it missed" case the spec
+		// (hc-4ni.20) explicitly preserves.
+		age := processStart.Sub(e.Timestamp)
+		if age <= window {
+			return false, ""
+		}
+		return true, fmt.Sprintf("baseline-reset cohort event older than cutoff (age=%ds, window=%ds)",
+			int64(age/time.Second), int64(window/time.Second))
+	}
+}
+
 // NewPRCommentsAgent wires the agent. All eight dependencies are
 // required — a nil in any slot would silently degrade to a different
 // failure mode at runtime (e.g. no triager → infinite loops, no
@@ -402,11 +497,22 @@ func NewPRCommentsAgent(
 		fixer:         fixer,
 		emit:          emit,
 		repo:          repo,
+		nowFunc:       time.Now,
 		maxIterations: defaultMaxCommentIterations,
 		processed:     make(map[string]bool),
 	}
 	for _, o := range opts {
 		o(a)
+	}
+	// Capture process-start AFTER options have applied so a
+	// WithPRCommentsClock injection takes effect for the gate's age
+	// math. Installing the cutoff gate at construction (rather than
+	// inside WithPRCommentsBaselineCutoffWindow) means the option
+	// order doesn't matter — clock vs. window can be set in either
+	// sequence and the gate still binds the right "now".
+	a.processStartTime = a.nowFunc()
+	if a.baselineCutoff > 0 {
+		a.gates = append(a.gates, baselineCutoffGate(a.processStartTime, a.baselineCutoff))
 	}
 	return a, nil
 }
@@ -420,7 +526,10 @@ func NewPRCommentsAgent(
 func (a *PRCommentsAgent) Run(ctx context.Context) error {
 	logger := hclog.FromContext(ctx)
 	logger.InfoContext(ctx, "pr comments agent starting",
-		"repo", a.repo, "max_iterations", a.maxIterations)
+		"repo", a.repo,
+		"max_iterations", a.maxIterations,
+		"baseline_cutoff_window_seconds", int64(a.baselineCutoff/time.Second),
+	)
 	defer logger.InfoContext(ctx, "pr comments agent stopped")
 
 	events := a.observer.Events()
@@ -498,11 +607,21 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	// through the poller and re-fire the comment loop. Gates emit
 	// INFO with the event author and reason so operators can audit
 	// drops without enabling DEBUG.
+	//
+	// Cohort drops add structured metadata required by hc-4ni.20:
+	// run_id / ticket_id / pr_number / event_type are already
+	// present, so we attach event_age_seconds and the cohort flag so
+	// an operator scanning INFO logs can confirm exactly which
+	// activity the gate dropped without having to cross-reference
+	// the poller's snapshot dump.
 	if dropped, reason := a.applyGates(e); dropped {
 		logger.InfoContext(ctx, "pr comments: gate dropped event",
 			"event_id", eventID,
 			"reason", reason,
 			"author", commentAuthorFor(e),
+			"pr_number", e.PRNumber,
+			"baseline_reset_cohort", e.BaselineResetCohort,
+			"event_age_seconds", int64(a.nowFunc().Sub(e.Timestamp)/time.Second),
 		)
 		a.mu.Lock()
 		a.processed[key] = true
