@@ -243,11 +243,13 @@ type BrokerEvent struct {
 	Recoverable  bool   // true if the dispatch failure is considered retryable
 
 	// BatchCount and BatchCommentIDs populate on
-	// EventApplyBatchDispatched. BatchCount is the number of comments
-	// included in the dispatched batch; BatchCommentIDs lists their
-	// thread-root IDs in the order they were buffered. Both fields
-	// are zero/nil on every other event so an observer can filter on
-	// BatchCount > 0 without consulting the event type.
+	// EventApplyBatchDispatched and EventDispatchFailed. BatchCount
+	// is the number of comments included in the dispatched batch;
+	// BatchCommentIDs lists their activity IDs (PRCommentID /
+	// PRReviewID) in the order they were buffered, not the
+	// thread-root IDs. Both fields are zero/nil on every other event
+	// so an observer can filter on BatchCount > 0 without consulting
+	// the event type.
 	BatchCount      int
 	BatchCommentIDs []string
 
