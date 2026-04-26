@@ -2775,20 +2775,25 @@ func TestPRCommentsAgent_TriageBatching_OverflowRollsOver(t *testing.T) {
 }
 
 // TestPRCommentsAgent_TriageBatching_TriageErrorRetriesOnNextTick
-// pins the failure contract: when triager.TriageBatch returns a
-// non-nil error, the agent does NOT mark any entry processed; on
-// the next poller tick the buffer (which the flush helper left
-// alone) re-triages. The plan describes count-mismatch as the
-// canonical failure mode but the same mechanism handles any
-// triager error.
+// pins the at-least-once failure contract: when triager.TriageBatch
+// returns a non-nil error, the agent must (a) NOT mark any entry
+// processed, (b) re-buffer the failed entries so the next poller
+// tick retries them, and (c) succeed on the retry once the upstream
+// recovers, dispatching the originally-buffered comment exactly
+// once. The translator dedups comments by snapshot ID and the
+// poller short-circuits unchanged PR snapshots, so we cannot rely
+// on handleEvent re-emitting the same comment naturally — the
+// in-agent re-queue is the only thing that prevents review
+// feedback from being silently dropped on a transient LLM error.
 func TestPRCommentsAgent_TriageBatching_TriageErrorRetriesOnNextTick(t *testing.T) {
 	fx := setupCommentAgent(t,
 		WithPRCommentsTriageBatchTimeout(10*time.Second),
 	)
 	fx.seedRun("run-retry", "hc-retry")
 
-	// First call errors; subsequent calls succeed. Use a hook so
-	// the recorder can model "fail once, then recover".
+	// First batched call errors; subsequent calls succeed. The
+	// hook fires once per request inside TriageBatch, so a single
+	// pre-buffered comment produces one hook invocation per flush.
 	var callCount atomic.Int32
 	fx.triager.triageHook = func(_ TriageRequest) (TriageVerdict, error) {
 		if callCount.Add(1) <= 1 {
@@ -2812,23 +2817,141 @@ func TestPRCommentsAgent_TriageBatching_TriageErrorRetriesOnNextTick(t *testing.
 		return ok && len(b.entries) == 1
 	})
 
-	// First tick: TriageBatch errors. The replier must not see a
-	// call (no successful dispatch happened). The buffer should
-	// also be drained — flushOneTriage doesn't re-buffer; it
-	// silently leaves the originating event unprocessed so the
-	// translator's NEXT poller cycle re-emits it.
+	// First tick: TriageBatch errors. No reply must post (the
+	// dispatch never ran), and the entry MUST remain buffered for
+	// retry. Asserting on buffer presence after the failed flush
+	// is the load-bearing check — without the in-agent re-queue
+	// the upstream dedup chain would strand this comment.
 	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
 
-	// Wait for the failed triage to settle (the hook ran and
-	// returned an error).
 	waitFor(t, func() bool {
 		return callCount.Load() >= 1
 	})
-	time.Sleep(30 * time.Millisecond) // allow flush to complete the no-op path
+
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-retry", 42)]
+		return ok && len(b.entries) == 1 && b.entries[0].eventID == "PRRC_retry"
+	})
+
 	fx.replier.mu.Lock()
 	assert.Empty(t, fx.replier.calls,
 		"triage failure must NOT post any reply — the dispatch never ran")
 	fx.replier.mu.Unlock()
+
+	// Second tick: the upstream has recovered. The re-buffered
+	// entry triages successfully, dispatch posts the reply, and
+	// the buffer drains. This is the at-least-once guarantee:
+	// transient LLM errors do not cost reviewer feedback.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	fx.replier.mu.Lock()
+	require.Len(t, fx.replier.calls, 1,
+		"successful retry must post exactly one reply — no double-fire on the recovered tick")
+	assert.Contains(t, fx.replier.calls[0].Body, "ack")
+	fx.replier.mu.Unlock()
+
+	fx.agent.triageMu.Lock()
+	_, stillBuffered := fx.agent.triageBatches[triageBatchKey("run-retry", 42)]
+	fx.agent.triageMu.Unlock()
+	assert.False(t, stillBuffered,
+		"buffer must drain after the successful retry so subsequent ticks are no-ops")
+}
+
+// TestPRCommentsAgent_TriageBatching_CountMismatchRequeuesEntries
+// pins the same re-queue contract for the count-mismatch failure
+// mode. A custom Triager that returns the wrong number of verdicts
+// (e.g. an LLM produced N-1 entries because it fenced the last
+// verdict inside a thinking block) is treated identically to a
+// non-nil error: the entries stay buffered for the next tick.
+func TestPRCommentsAgent_TriageBatching_CountMismatchRequeuesEntries(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-mismatch", "hc-mismatch")
+
+	// Wrap the triager so we can return a deliberately short
+	// verdict slice without modifying fakeTriager. The wrapper
+	// is swapped out after the first call so the retry sees a
+	// well-formed response.
+	var callCount atomic.Int32
+	mismatch := &mismatchTriager{
+		inner: fx.triager,
+		hook: func(reqs []TriageRequest) ([]TriageVerdict, error, bool) {
+			n := callCount.Add(1)
+			if n == 1 {
+				// Return one fewer verdict than requested.
+				return []TriageVerdict{}, nil, true
+			}
+			return nil, nil, false
+		},
+	}
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "ack"}
+	fx.agent.triager = mismatch
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-mismatch", "PRRC_mm", "", 1, 0, "a.go", 10)
+
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-mismatch", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	// First tick: count mismatch. Buffer must stay populated.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		return callCount.Load() >= 1
+	})
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-mismatch", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls, "count-mismatch failure must not dispatch")
+	fx.replier.mu.Unlock()
+
+	// Second tick: well-formed response, dispatch fires.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+}
+
+// mismatchTriager wraps an inner Triager so a test can selectively
+// return a wrong-length verdict slice (count mismatch) on chosen
+// invocations. When hook returns (verdicts, err, true) the wrapper
+// returns those values; (..., false) delegates to the inner triager.
+type mismatchTriager struct {
+	inner Triager
+	hook  func(reqs []TriageRequest) ([]TriageVerdict, error, bool)
+}
+
+func (m *mismatchTriager) TriageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	if m.hook != nil {
+		v, err, override := m.hook(reqs)
+		if override {
+			return v, err
+		}
+	}
+	return m.inner.TriageBatch(ctx, reqs)
 }
 
 // TestPRCommentsAgent_TriageBatching_BufferedCommentsBypassTriagerInline

@@ -1217,20 +1217,85 @@ func splitTriageEntries(entries []triageBatchEntry, cap int) (take, leftover []t
 	return entries[:cap], entries[cap:]
 }
 
+// requeueTriageBatch puts a failed flush's entries back into
+// a.triageBatches so the next poller tick (or safety-net timer)
+// retries them. Required because the upstream poller / translator
+// dedups by snapshot ID, so a comment whose triage failed will NOT
+// be re-emitted through handleEvent on its own — without this
+// re-queue, a transient upstream error would silently drop reviewer
+// feedback.
+//
+// Merge semantics: if a parallel batch was created by handleEvent
+// while the failed flush was in flight (e.g. a new comment arrived
+// between the flush dequeue and the LLM error), the failed entries
+// are spliced back in at the FRONT (oldest-first), and any new
+// arrivals stay at their original positions. eventID dedup prevents
+// double-buffering when the translator happened to re-emit the
+// same comment in the meantime. createdAt is set to the OLDER of
+// the two so the safety-net timer continues to tick from the
+// original arrival rather than resetting on the failure.
+func (a *PRCommentsAgent) requeueTriageBatch(batch *triageBatch) {
+	if batch == nil || len(batch.entries) == 0 {
+		return
+	}
+	a.triageMu.Lock()
+	defer a.triageMu.Unlock()
+	bkey := triageBatchKey(batch.runID, batch.prNumber)
+	existing, ok := a.triageBatches[bkey]
+	if !ok {
+		// No parallel batch: restore wholesale, preserving the
+		// original createdAt so the timer cadence is unaffected
+		// by the failure.
+		a.triageBatches[bkey] = &triageBatch{
+			runID:     batch.runID,
+			ticketID:  batch.ticketID,
+			branch:    batch.branch,
+			prNumber:  batch.prNumber,
+			createdAt: batch.createdAt,
+			entries:   append([]triageBatchEntry(nil), batch.entries...),
+		}
+		return
+	}
+	seen := make(map[string]struct{}, len(existing.entries))
+	for _, e := range existing.entries {
+		seen[e.eventID] = struct{}{}
+	}
+	merged := make([]triageBatchEntry, 0, len(batch.entries)+len(existing.entries))
+	for _, e := range batch.entries {
+		if _, dup := seen[e.eventID]; dup {
+			continue
+		}
+		seen[e.eventID] = struct{}{}
+		merged = append(merged, e)
+	}
+	merged = append(merged, existing.entries...)
+	existing.entries = merged
+	if batch.createdAt.Before(existing.createdAt) {
+		existing.createdAt = batch.createdAt
+	}
+}
+
 // flushOneTriage dispatches a single triage batch via the configured
 // Triager.TriageBatch, then routes each verdict to the appropriate
 // dispatch helper (handleApply / handleReply / handleDefer or the
 // APPLY-batching buffer when enabled). Per-entry iteration bump and
 // seen-mark happen on success, mirroring the inline path's posture.
 //
-// A TriageBatch error or an unexpected verdict count is treated as a
-// per-entry failure: every entry's originating event is left
-// unprocessed so the next poller tick re-queues them. This is the
-// "mismatched count → entire batch deferred" contract the spec
-// describes — the Triager itself is expected to translate count
-// mismatches into N DEFER verdicts before returning, but the agent
-// also tolerates a non-nil error from a custom Triager and re-tries
-// rather than silently dropping comments.
+// A TriageBatch error or an unexpected verdict count must NOT drop
+// comments: the translator dedups by snapshot ID and the poller
+// short-circuits unchanged PR snapshots, so a failed flush will not
+// be re-emitted "naturally" on the next tick. Instead the agent
+// re-buffers the failed batch via requeueTriageBatch so the next
+// poller tick (or safety-net timer) drives the retry. This is the
+// at-least-once contract: a transient LLM 5xx, parse failure, or
+// upstream timeout cannot silently swallow reviewer feedback.
+//
+// Per-entry dispatch failures (handleApply / handleReply / handleDefer
+// returning err) keep the existing per-comment retry posture: the
+// entry is logged + emitted via EventDispatchFailed, but NOT marked
+// processed, so the translator's next cycle still has a path to
+// re-emit it for an INDIVIDUAL retry. Only the all-or-nothing
+// TriageBatch failure mode requires the explicit re-queue.
 func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logger, batch *triageBatch, trigger string) {
 	if batch == nil || len(batch.entries) == 0 {
 		return
@@ -1250,14 +1315,16 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 	}
 	verdicts, err := a.triager.TriageBatch(ctx, reqs)
 	if err != nil {
-		logger.WarnContext(ctx, "pr comments: triage batch failed; entries will retry on next tick",
+		logger.WarnContext(ctx, "pr comments: triage batch failed; re-queueing entries for retry on next tick",
 			hclog.KeyError, err)
+		a.requeueTriageBatch(batch)
 		return
 	}
 	if len(verdicts) != len(reqs) {
-		logger.WarnContext(ctx, "pr comments: triage batch returned wrong verdict count; entries will retry on next tick",
+		logger.WarnContext(ctx, "pr comments: triage batch returned wrong verdict count; re-queueing entries for retry on next tick",
 			"expected", len(reqs),
 			"got", len(verdicts))
+		a.requeueTriageBatch(batch)
 		return
 	}
 
