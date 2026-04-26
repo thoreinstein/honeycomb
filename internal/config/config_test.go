@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,6 +24,78 @@ func TestResolve_Defaults(t *testing.T) {
 	assert.Equal(t, 3307, cfg.DoltPort)
 	assert.NotEmpty(t, cfg.User)
 	assert.Contains(t, cfg.DataDir, ".honeycomb")
+	// hc-4ni.20 default: an hour is short enough to suppress the
+	// "every comment ever" replay after a parser fix and long enough
+	// to forgive a brief restart that might genuinely have missed
+	// activity. Operators can override per-repo via TOML or env.
+	assert.Equal(t, time.Hour, cfg.PRComments.BaselineCutoffWindow,
+		"baseline-cutoff window should default to 1h")
+}
+
+func TestResolve_PRCommentsBaselineCutoffEnvOverride(t *testing.T) {
+	// Operators tuning the cohort gate via env should be able to set
+	// any non-negative duration string parseable by time.ParseDuration.
+	// "0" disables the gate explicitly; this test pins both branches.
+	t.Run("explicit duration", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW" {
+				return "30m"
+			}
+			return ""
+		}
+		cfg, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, 30*time.Minute, cfg.PRComments.BaselineCutoffWindow)
+	})
+	t.Run("zero disables gate", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW" {
+				return "0"
+			}
+			return ""
+		}
+		cfg, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, time.Duration(0), cfg.PRComments.BaselineCutoffWindow,
+			"explicit zero must override the 1h default so operators can disable the gate")
+	})
+	t.Run("invalid value errors", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW" {
+				return "garbage"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW")
+	})
+	t.Run("negative rejected", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW" {
+				return "-5m"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+	})
 }
 
 func TestResolve_EnvOverrides(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -295,6 +296,63 @@ nntp_port = 8888
 	)
 	require.NoError(t, err)
 	assert.Equal(t, 5555, cfg.NNTPPort, "env overrides TOML")
+}
+
+func TestMergeFromTOML_PRComments(t *testing.T) {
+	// hc-4ni.20: operators set the baseline-cutoff window via a Go
+	// duration string so "1h"/"30m"/"0" all work without an integer
+	// encoding gotcha. Negative or unparseable values are rejected at
+	// the cascade boundary so the agent never sees a sentinel that
+	// silently disables the gate.
+	t.Run("happy path", func(t *testing.T) {
+		content := `
+[pr_comments]
+baseline_cutoff_window = "30m"
+`
+		path := filepath.Join(t.TempDir(), "config.toml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		cfg := &Config{PRComments: PRCommentsConfig{BaselineCutoffWindow: time.Hour}}
+		require.NoError(t, mergeFromTOML(cfg, path))
+		assert.Equal(t, 30*time.Minute, cfg.PRComments.BaselineCutoffWindow)
+	})
+	t.Run("zero disables", func(t *testing.T) {
+		content := `
+[pr_comments]
+baseline_cutoff_window = "0"
+`
+		path := filepath.Join(t.TempDir(), "config.toml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		cfg := &Config{PRComments: PRCommentsConfig{BaselineCutoffWindow: time.Hour}}
+		require.NoError(t, mergeFromTOML(cfg, path))
+		assert.Equal(t, time.Duration(0), cfg.PRComments.BaselineCutoffWindow)
+	})
+	t.Run("invalid duration errors", func(t *testing.T) {
+		content := `
+[pr_comments]
+baseline_cutoff_window = "garbage"
+`
+		path := filepath.Join(t.TempDir(), "config.toml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		cfg := &Config{}
+		err := mergeFromTOML(cfg, path)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "baseline_cutoff_window")
+	})
+	t.Run("negative rejected", func(t *testing.T) {
+		content := `
+[pr_comments]
+baseline_cutoff_window = "-1h"
+`
+		path := filepath.Join(t.TempDir(), "config.toml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		cfg := &Config{}
+		err := mergeFromTOML(cfg, path)
+		require.Error(t, err)
+	})
 }
 
 // TestResolve_GitHubRateLimitLogEveryDefault pins the default

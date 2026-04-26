@@ -233,6 +233,25 @@ type BrokerEvent struct {
 	FallbackError  string
 	FallbackType   string
 
+	// BaselineResetCohort marks an event the translator emitted while
+	// `baselineReset == true` — the cold-start, PR-retarget, or
+	// LegacyIDFormat path where the SeenCommentIDs / SeenReviewIDs sets
+	// are empty (or about to be replaced) and every snapshot ID looks
+	// "new". Without this flag, hc-4ni.17's gh-id parser fix would
+	// silently re-emit every historical comment / review on the first
+	// successful poll after a restart, flooding the agent with weeks of
+	// already-handled feedback.
+	//
+	// The flag is purely a routing hint: it travels on the in-process
+	// BrokerEvent envelope and is never persisted to NNTP, Dolt, or any
+	// downstream observer's snapshot. The PRCommentsAgent's baseline-
+	// cutoff gate combines it with the event's Timestamp (the comment's
+	// CreatedAt / review's SubmittedAt) and the agent's process-start
+	// time to drop events older than the configured
+	// BaselineCutoffWindow while letting genuinely-new activity that
+	// happened to land during the same poll through. See hc-4ni.20.
+	BaselineResetCohort bool
+
 	Timestamp time.Time
 }
 

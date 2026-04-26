@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 // CoordinatorConfig holds settings for the coordinator LLM.
@@ -46,6 +47,25 @@ type GitHubConfig struct {
 	RateLimitLogEvery int
 }
 
+// PRCommentsConfig holds settings for the PR Comments Agent's intake
+// gates. Today only the baseline-cutoff gate is configurable; future
+// per-repo knobs (max iterations, label allow-lists) can extend this
+// section without renaming.
+type PRCommentsConfig struct {
+	// BaselineCutoffWindow caps how far back a baseline-reset cohort
+	// event may reach before the agent drops it on intake. Events
+	// flagged BaselineResetCohort whose Timestamp predates the agent's
+	// process start by more than this window are skipped with an INFO
+	// log; non-cohort events and cohort events newer than the window
+	// are unaffected. Zero disables the gate entirely (every cohort
+	// event flows through), which an operator can opt into when they
+	// want the agent to catch up after a long offline period. See
+	// hc-4ni.20 for the production motivation: hc-4ni.17's gh-id
+	// parser fix made the first successful poll re-emit every
+	// historical comment on every still-tracked run.
+	BaselineCutoffWindow time.Duration
+}
+
 // Config holds all settings for honeycomb services.
 type Config struct {
 	DataDir  string // Base directory for runtime data (~/.honeycomb)
@@ -61,6 +81,7 @@ type Config struct {
 	RepoRoot    string
 	Coordinator CoordinatorConfig
 	GitHub      GitHubConfig
+	PRComments  PRCommentsConfig
 }
 
 // EnsureDataDirs creates the runtime data directory tree.
@@ -165,6 +186,14 @@ func Resolve(opts ...Option) (*Config, error) {
 	// install. Operators who want a periodic INFO trace (e.g. for
 	// dashboards scraping logs) can opt in via TOML or env override.
 	cfg.GitHub.RateLimitLogEvery = 0
+	// Baseline-cutoff defaults to one hour: long enough to forgive a
+	// brief operator-initiated restart (the agent catches up on
+	// activity it missed while down) but short enough to suppress the
+	// "every comment ever made on every still-tracked PR" replay that
+	// the hc-4ni.17 parser fix surfaced on Jim's box. Operators who
+	// want a longer catch-up window override via TOML / env, and
+	// setting the value to zero disables the gate entirely.
+	cfg.PRComments.BaselineCutoffWindow = time.Hour
 
 	// Layer 2: User config (~/.config/honeycomb/config.toml).
 	userConfigPath := filepath.Join(home, ".config", "honeycomb", "config.toml")
@@ -237,6 +266,16 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 	}
 	if v := getenv("HONEYCOMB_COORDINATOR_API_KEY"); v != "" {
 		cfg.Coordinator.APIKey = v
+	}
+	if v := getenv("HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW: invalid duration %q: %w", v, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW: %s must be >= 0", v)
+		}
+		cfg.PRComments.BaselineCutoffWindow = d
 	}
 	return nil
 }

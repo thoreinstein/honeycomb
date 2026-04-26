@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
 )
@@ -14,6 +15,7 @@ type tomlConfig struct {
 	Substrate   *tomlSubstrate   `toml:"substrate"`
 	Coordinator *tomlCoordinator `toml:"coordinator"`
 	GitHub      *tomlGitHub      `toml:"github"`
+	PRComments  *tomlPRComments  `toml:"pr_comments"`
 }
 
 type tomlSubstrate struct {
@@ -39,6 +41,16 @@ type tomlGitHub struct {
 	PollIntervalSeconds *int `toml:"poll_interval_seconds"`
 	JitterSeconds       *int `toml:"jitter_seconds"`
 	RateLimitLogEvery   *int `toml:"rate_limit_log_every"`
+}
+
+// tomlPRComments backs the [pr_comments] section of the cascade. The
+// only knob today is the baseline-cutoff window — see
+// PRCommentsConfig.BaselineCutoffWindow for the operator-facing
+// rationale. Values are parsed as Go duration strings (e.g. "1h",
+// "30m", "0") so an operator can disable the gate with "0" without
+// hunting for the right integer encoding.
+type tomlPRComments struct {
+	BaselineCutoffWindow *string `toml:"baseline_cutoff_window"`
 }
 
 // mergeFromTOML reads a TOML file and merges non-nil fields into cfg.
@@ -102,6 +114,20 @@ func mergeFromTOML(cfg *Config, path string) error {
 		}
 		if g.RateLimitLogEvery != nil {
 			cfg.GitHub.RateLimitLogEvery = *g.RateLimitLogEvery
+		}
+	}
+
+	if tc.PRComments != nil {
+		p := tc.PRComments
+		if p.BaselineCutoffWindow != nil {
+			d, err := time.ParseDuration(*p.BaselineCutoffWindow)
+			if err != nil {
+				return fmt.Errorf("parse %s pr_comments.baseline_cutoff_window: %w", path, err)
+			}
+			if d < 0 {
+				return fmt.Errorf("parse %s pr_comments.baseline_cutoff_window: must be >= 0", path)
+			}
+			cfg.PRComments.BaselineCutoffWindow = d
 		}
 	}
 
