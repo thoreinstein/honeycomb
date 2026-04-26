@@ -39,6 +39,17 @@ type Model struct {
 	stageIndex  int    // 1-based index of the current stage
 	totalStages int
 
+	// PR pseudo-stage state. When prSubstate is non-empty the centre
+	// section switches into "<ticket>  pr/<substate> [#N]" mode instead
+	// of the standard "<ticket>  Refine (1/5)" stage progress. This
+	// keeps post-pipeline activity (PR open, triage, apply, merge)
+	// visible in the persistent status row even after every configured
+	// stage has completed. The status bar trusts the caller — the root
+	// TUI — to clear the field when the PR phase ends if it wants to
+	// fall back to a plain ticket id.
+	prSubstate string
+	prNumber   int
+
 	// Right section.
 	coordinatorModel string
 	services         []substrate.ServiceStatus
@@ -80,6 +91,19 @@ func (m Model) SetPipeline(ticketID, stageLabel string, stageIndex, totalStages 
 	m.stageLabel = stageLabel
 	m.stageIndex = stageIndex
 	m.totalStages = totalStages
+	return m
+}
+
+// SetPR updates the PR pseudo-stage state. A non-empty substate
+// switches the centre section into "<ticket>  pr/<substate> [#N]" mode
+// (replacing the stage progress counter). Passing the empty string
+// clears the override and the centre falls back to the standard stage
+// progress render. number is rendered as "#N" only when greater than
+// zero — the post-push, pre-open window has no PR number to show yet
+// so the bar reads as "<ticket>  pr/pushed".
+func (m Model) SetPR(substate string, number int) Model {
+	m.prSubstate = substate
+	m.prNumber = number
 	return m
 }
 
@@ -138,20 +162,40 @@ func (m Model) renderHints() string {
 // renderPipeline returns the centre-section content. Shape depends on which
 // fields are populated: "ticket-42  Refine (1/5)" when running, just the
 // ticket id when no stage is active, and empty when nothing is running.
+// When prSubstate is set, the stage progress is replaced with
+// "pr/<substate> [#N]" — that's the post-pipeline phase the pseudo-row
+// in the Pipeline panel is tracking, and the operator wants the same
+// signal in the persistent status row.
 //
 // Narrow mode drops the ticket id so a long id can't push the centre
 // section past the row width — the stage progress is the more time-
 // sensitive piece in narrow layouts, where the operator typically opens
 // /history if they need to recover the ticket id.
 func (m Model) renderPipeline() string {
-	if m.ticketID == "" && m.totalStages == 0 {
+	if m.ticketID == "" && m.totalStages == 0 && m.prSubstate == "" {
 		return ""
 	}
 	var b strings.Builder
 	if m.ticketID != "" && !m.narrow {
 		b.WriteString(m.ticketID)
 	}
-	if m.stageLabel != "" && m.totalStages > 0 {
+	// PR pseudo-stage takes precedence over stage progress: once the
+	// pipeline has finished and the PR phase is active, the stage
+	// progress would just read "(N/N)" forever, which is uninformative.
+	// Showing the substate (and PR number when known) is the more
+	// time-sensitive signal.
+	switch {
+	case m.prSubstate != "":
+		if b.Len() > 0 {
+			b.WriteString("  ")
+		}
+		b.WriteString("pr/")
+		b.WriteString(m.prSubstate)
+		if m.prNumber > 0 {
+			b.WriteString(" #")
+			b.WriteString(strconv.Itoa(m.prNumber))
+		}
+	case m.stageLabel != "" && m.totalStages > 0:
 		if b.Len() > 0 {
 			b.WriteString("  ")
 		}

@@ -1494,6 +1494,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pipeline.Close()
 		}
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
+		// Hydrate the synthetic PR pseudo-stage from the persisted PRState
+		// so a TUI restart that re-attaches to a run with an already-open
+		// PR shows the row immediately, before any live event lands. The
+		// runstore is optional (nil in tests) and Get is best-effort —
+		// hydration failure means the row stays hidden until the next
+		// live PR event, not a fatal panel error.
+		p = hydratePRStateFromStore(runCtx, m.runStore, run.TaskID, p)
 		m.pipeline = &p
 		m.pipeVisible = true
 		// Initialize pipeline state for coordinator, independent of UI panel.
@@ -1811,6 +1818,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// /run path, so stale events don't bleed across task boundaries.
 		m.events = m.events.Clear()
 		p := pipeline.New(msg.Config, msg.RunID, msg.TicketID, msg.NNTPAddr, msg.Observer)
+		// Mirror the /run path's PR-state hydration so coordinator-driven
+		// starts that re-adopt an in-flight run also surface the PR row
+		// immediately. Best-effort — see the other call site for the
+		// rationale.
+		p = hydratePRStateFromStore(context.Background(), m.runStore, msg.RunID, p)
 		m.pipeline = &p
 		m.pipeVisible = true
 		m.focus = FocusPipeline
@@ -2655,7 +2667,60 @@ func (m Model) deriveStatusBar() statusbar.Model {
 
 	ticketID, stageLabel, stageIndex, total := m.derivePipelineProgress()
 	bar = bar.SetPipeline(ticketID, stageLabel, stageIndex, total)
+
+	// When the pipeline has reached the post-pipeline PR phase, surface
+	// the substate in the centre section. The pipeline model only
+	// allocates m.pr after the first PR-lifecycle event (or
+	// HydratePRState on adoption), so this stays empty during pre-PR
+	// runs and the bar falls back to the standard stage progress.
+	if m.pipeline != nil {
+		if pr, ok := m.pipeline.PRState(); ok {
+			bar = bar.SetPR(string(pr.Substate), pr.PRNumber)
+		} else {
+			bar = bar.SetPR("", 0)
+		}
+	} else {
+		bar = bar.SetPR("", 0)
+	}
 	return bar
+}
+
+// hydratePRStateFromStore reads the run record from the runstore and
+// seeds the pipeline panel's synthetic PR pseudo-stage from any
+// already-observed PR. Used at adoption time so a TUI restart that
+// re-attaches to a run with an open or merged PR shows the row
+// immediately, before any live event lands.
+//
+// Best-effort: a nil runstore (tests, no-store deployments) or a Get
+// error (transient Dolt outage, ErrRunNotFound) silently returns the
+// untouched panel. The next live PR-lifecycle event will allocate
+// m.pr if the run actually has a PR, so a hydration miss is at most
+// a "row appears one event late" UX issue, not a panel error.
+//
+// The hydration ctx is bounded by the caller — runCtx during /run,
+// context.Background for coordinator-driven PipelineStartMsg paths
+// (which arrive on the Bubble Tea event loop without a per-run
+// cancellable context handy). A short-lived dolt query here can't
+// hang the TUI thread either way.
+func hydratePRStateFromStore(ctx context.Context, store broker.RunStore, runID string, p pipeline.Model) pipeline.Model {
+	if store == nil || runID == "" {
+		return p
+	}
+	rec, err := store.Get(ctx, runID)
+	if err != nil {
+		// ErrRunNotFound is the common "fresh run, no row yet" case —
+		// don't log at WARN. Other errors (Dolt outage, decode failure)
+		// are surfaced at DEBUG so an operator looking for "why did the
+		// PR row not appear" has a breadcrumb without polluting the
+		// default-INFO event log.
+		slog.Debug("PR-state hydration: runstore Get failed",
+			"run_id", runID, "err", err)
+		return p
+	}
+	if rec.PRState.IsZero() {
+		return p
+	}
+	return p.HydratePRState(rec.PRState.PRNumber, rec.PRState.LastState, "", time.Now())
 }
 
 // deriveHints builds the keybinding-hint list for the current focus and

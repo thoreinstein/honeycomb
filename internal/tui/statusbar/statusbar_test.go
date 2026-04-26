@@ -239,3 +239,77 @@ func TestSetNarrow_FalseRestoresFullRendering(t *testing.T) {
 	assert.Contains(t, got, "gpt-4o-mini",
 		"flipping SetNarrow back to false must restore the coordinator model on the right")
 }
+
+// TestSetPR_ShowsSubstateAndNumber covers the post-pipeline rendering:
+// once the pipeline finishes and the PR phase begins, the centre
+// section switches to "<ticket>  pr/<substate> #<n>" so the operator
+// keeps a continuous progress signal in the status row.
+func TestSetPR_ShowsSubstateAndNumber(t *testing.T) {
+	m := New().
+		SetWidth(120).
+		SetPipeline("ticket-42", "compound", 5, 5).
+		SetPR("triaging", 99)
+
+	got := visible(m)
+	assert.Contains(t, got, "ticket-42",
+		"ticket id must remain visible while the PR phase is active")
+	assert.Contains(t, got, "pr/triaging",
+		"PR substate must replace the stage progress in the centre section")
+	assert.Contains(t, got, "#99",
+		"PR number must surface alongside the substate when known")
+	assert.NotContains(t, got, "compound (5/5)",
+		"stage progress must be suppressed once the PR phase is active")
+}
+
+// TestSetPR_NoNumberOmitsHash exercises the post-push, pre-open window
+// where the branch is on origin but `gh pr create` hasn't completed
+// yet. The bar should still surface "pr/pushed" without a "#0" that
+// would imply a real PR exists.
+func TestSetPR_NoNumberOmitsHash(t *testing.T) {
+	m := New().
+		SetWidth(120).
+		SetPipeline("ticket-42", "compound", 5, 5).
+		SetPR("pushed", 0)
+
+	got := visible(m)
+	assert.Contains(t, got, "pr/pushed",
+		"PR substate must surface even when the PR number is unknown")
+	assert.NotContains(t, got, "#0",
+		"a zero PR number must NOT render as #0 — that would imply a real PR exists")
+}
+
+// TestSetPR_EmptySubstateRestoresStageProgress: clearing SetPR with the
+// empty substate must restore the standard stage progress render. This
+// is the path taken when the panel adopts a fresh run and the prior
+// PR-phase state needs to be wiped.
+func TestSetPR_EmptySubstateRestoresStageProgress(t *testing.T) {
+	m := New().
+		SetWidth(120).
+		SetPipeline("ticket-42", "Refine", 1, 5).
+		SetPR("triaging", 99).
+		SetPR("", 0)
+
+	got := visible(m)
+	assert.Contains(t, got, "Refine (1/5)",
+		"clearing PR substate must fall back to the standard stage progress render")
+	assert.NotContains(t, got, "pr/",
+		"clearing PR substate must remove every pr/ marker from the bar")
+}
+
+// TestSetPR_NarrowDropsTicketKeepsSubstate: in narrow mode the ticket
+// id drops as before, but the PR substate must remain — that's the
+// time-sensitive signal in a constrained layout, just like stage
+// progress is in the standard render.
+func TestSetPR_NarrowDropsTicketKeepsSubstate(t *testing.T) {
+	m := New().
+		SetWidth(60).
+		SetPipeline("ticket-with-very-long-id", "compound", 5, 5).
+		SetPR("merged", 7).
+		SetNarrow(true)
+
+	got := visible(m)
+	assert.NotContains(t, got, "ticket-with-very-long-id",
+		"narrow mode must drop the ticket id even when a PR substate is active")
+	assert.Contains(t, got, "pr/merged",
+		"narrow mode must keep the PR substate — that's the actionable piece")
+}
