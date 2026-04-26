@@ -842,7 +842,7 @@ func buildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher brok
 }
 
 // resolveEmbedderEndpoint normalises the operator-supplied endpoint
-// into the full URL the OpenAI-compatible embedder POSTs to. Two
+// into the full URL the OpenAI-compatible embedder POSTs to. Four
 // shapes are accepted:
 //
 //   - Empty: defaults to a local listener on the conventional Ollama
@@ -853,12 +853,18 @@ func buildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher brok
 //   - Host-only (e.g. "http://127.0.0.1:11434" or
 //     "https://api.openai.com"): the standard "/v1/embeddings" path
 //     is appended so operators don't have to memorise the suffix.
+//   - Versioned base (e.g. "https://api.openai.com/v1"): only
+//     "/embeddings" is appended. This is the canonical OpenAI base
+//     URL shape — the `OPENAI_BASE_URL` env var most clients export
+//     already includes "/v1" — and naively appending the standard
+//     suffix would produce "/v1/v1/embeddings", which every
+//     OpenAI-compatible host returns 404 for.
 //   - Full path (anything containing "/embeddings"): used verbatim,
 //     so operators behind a reverse proxy or a non-standard route
 //     can encode the full URL once and have it honoured exactly.
 //
 // Trailing slashes are trimmed before composition so the
-// concatenation never produces "//v1/embeddings".
+// concatenation never produces "//v1/embeddings" or "/v1/".
 func resolveEmbedderEndpoint(endpoint string) string {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
@@ -867,6 +873,13 @@ func resolveEmbedderEndpoint(endpoint string) string {
 	endpoint = strings.TrimRight(endpoint, "/")
 	if strings.Contains(endpoint, "/embeddings") {
 		return endpoint
+	}
+	// Detect the versioned-base shape ("…/v1") so we don't double up
+	// the version segment. HasSuffix on "/v1" matches the canonical
+	// OpenAI base URL while leaving host-only URLs (no "/v1" segment)
+	// to fall through to the full-suffix branch below.
+	if strings.HasSuffix(endpoint, "/v1") {
+		return endpoint + "/embeddings"
 	}
 	return endpoint + "/v1/embeddings"
 }

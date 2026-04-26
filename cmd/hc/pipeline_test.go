@@ -1218,3 +1218,93 @@ func TestBuildKnowledgeIndexer_RespectsExplicitStoreFile(t *testing.T) {
 	assert.NotContains(t, desc, dataDir,
 		"explicit StoreFile must NOT be silently joined under DataDir")
 }
+
+// TestResolveEmbedderEndpoint pins the operator-supplied endpoint
+// normalisation contract. It exists because the prior shape of this
+// helper rewrote any non-/embeddings URL by appending "/v1/embeddings"
+// verbatim, which silently produced "https://api.openai.com/v1/v1/embeddings"
+// for the canonical OpenAI base URL — the exact shape `OPENAI_BASE_URL`
+// already exports. That regression slipped through review precisely
+// because the helper itself was untested, so the table below
+// enumerates every accepted shape (empty, host-only, versioned base,
+// full path) plus the whitespace and trailing-slash trims that
+// sanitise operator config before composition.
+//
+// Each case names the operator-facing intent rather than the literal
+// transformation, so a future maintainer who breaks the contract sees
+// "OpenAI versioned base must not double the /v1 segment" in the
+// failure output instead of an opaque diff.
+func TestResolveEmbedderEndpoint(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty defaults to local Ollama OpenAI-compat URL",
+			in:   "",
+			want: "http://127.0.0.1:11434/v1/embeddings",
+		},
+		{
+			name: "whitespace-only is treated as empty",
+			in:   "   \t\n",
+			want: "http://127.0.0.1:11434/v1/embeddings",
+		},
+		{
+			name: "host-only Ollama URL gets full /v1/embeddings suffix",
+			in:   "http://127.0.0.1:11434",
+			want: "http://127.0.0.1:11434/v1/embeddings",
+		},
+		{
+			name: "host-only OpenAI URL gets full /v1/embeddings suffix",
+			in:   "https://api.openai.com",
+			want: "https://api.openai.com/v1/embeddings",
+		},
+		{
+			name: "host-only with trailing slash trims before suffix",
+			in:   "https://api.openai.com/",
+			want: "https://api.openai.com/v1/embeddings",
+		},
+		{
+			name: "OpenAI versioned base must not double the /v1 segment",
+			in:   "https://api.openai.com/v1",
+			want: "https://api.openai.com/v1/embeddings",
+		},
+		{
+			name: "OpenAI versioned base with trailing slash still appends only /embeddings",
+			in:   "https://api.openai.com/v1/",
+			want: "https://api.openai.com/v1/embeddings",
+		},
+		{
+			name: "Fireworks-style versioned base must not double the /v1 segment",
+			in:   "https://api.fireworks.ai/inference/v1",
+			want: "https://api.fireworks.ai/inference/v1/embeddings",
+		},
+		{
+			name: "fully qualified /v1/embeddings is used verbatim",
+			in:   "https://api.openai.com/v1/embeddings",
+			want: "https://api.openai.com/v1/embeddings",
+		},
+		{
+			name: "fully qualified /v1/embeddings with trailing slash trims the slash",
+			in:   "https://api.openai.com/v1/embeddings/",
+			want: "https://api.openai.com/v1/embeddings",
+		},
+		{
+			name: "non-standard /embeddings path is honoured verbatim for reverse-proxy setups",
+			in:   "https://proxy.internal/embeddings",
+			want: "https://proxy.internal/embeddings",
+		},
+		{
+			name: "leading and trailing whitespace on a versioned base is trimmed before normalisation",
+			in:   "  https://api.openai.com/v1  ",
+			want: "https://api.openai.com/v1/embeddings",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveEmbedderEndpoint(tc.in)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
