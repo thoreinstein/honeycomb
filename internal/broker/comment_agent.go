@@ -626,16 +626,22 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	// gates on processStart.Sub(e.Timestamp). Using nowFunc() here
 	// caused the audit log to disagree with the gate's reason string
 	// after the agent had been up for any non-zero time (review
-	// feedback on hc-4ni.20). For non-cohort drops the value is still
-	// meaningful: "how stale was the event relative to agent start".
+	// feedback on hc-4ni.20). Clamp negative values to 0 for
+	// real-time events whose timestamps are after agent startup so the
+	// operator-facing field remains a non-negative "age" while staying
+	// consistent with the gate's processStartTime-based math.
 	if dropped, reason := a.applyGates(e); dropped {
+		eventAge := a.processStartTime.Sub(e.Timestamp)
+		if eventAge < 0 {
+			eventAge = 0
+		}
 		logger.InfoContext(ctx, "pr comments: gate dropped event",
 			"event_id", eventID,
 			"reason", reason,
 			"author", commentAuthorFor(e),
 			"pr_number", e.PRNumber,
 			"baseline_reset_cohort", e.BaselineResetCohort,
-			"event_age_seconds", int64(a.processStartTime.Sub(e.Timestamp)/time.Second),
+			"event_age_seconds", int64(eventAge/time.Second),
 		)
 		a.mu.Lock()
 		a.processed[key] = true
