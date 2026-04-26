@@ -21,6 +21,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/config"
 	"github.com/theappiary/honeycomb/internal/coordinator"
 	"github.com/theappiary/honeycomb/internal/engine"
+	"github.com/theappiary/honeycomb/internal/knowledge"
 	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 	"github.com/theappiary/honeycomb/internal/substrate"
@@ -333,6 +334,26 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		hclog.FromContext(ctx).InfoContext(ctx, "merge cleanup agent enabled", "repo", agentDesc)
 	}
 
+	// Wire the knowledge indexer + semantic searcher when the operator
+	// has configured a knowledge.embedder_model in their config
+	// cascade. The features are linked: the indexer populates the
+	// store the searcher reads from, so disabling either disables the
+	// other. A missing model leaves Broker.knowledgeSearcher nil and
+	// the broker's prior-art path defaults to the recency-based fetch.
+	var knowledgeIndexerCancel context.CancelFunc
+	var knowledgeIndexerDone chan struct{}
+	if indexer, observer, indexerDesc := buildKnowledgeIndexer(ctx, cfg, fetcher, b); indexer != nil {
+		b = b.WithObserver(observer)
+		idxCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		knowledgeIndexerCancel = cancel
+		knowledgeIndexerDone = make(chan struct{})
+		go func() {
+			defer close(knowledgeIndexerDone)
+			_ = indexer.Run(idxCtx)
+		}()
+		hclog.FromContext(ctx).InfoContext(ctx, "knowledge indexer enabled", "config", indexerDesc)
+	}
+
 	cleanup := func() {
 		// Stop background goroutines cleanly so their "stopped" log
 		// lines fire in order and shutdown stays predictable. Each
@@ -356,6 +377,10 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		if mergeCleanupCancel != nil {
 			mergeCleanupCancel()
 			<-mergeCleanupDone
+		}
+		if knowledgeIndexerCancel != nil {
+			knowledgeIndexerCancel()
+			<-knowledgeIndexerDone
 		}
 	}
 
@@ -695,6 +720,88 @@ func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broke
 	}
 	_ = cfg // reserved: future per-repo overrides (e.g., skip-ticket-close for read-only trackers)
 	return agent, observer, closerDesc
+}
+
+// buildKnowledgeIndexer wires a broker.KnowledgeIndexer + companion
+// Observer when the operator has configured semantic prior-art
+// retrieval (cfg.Knowledge.EmbedderModel != ""). The indexer
+// subscribes to compound-stage completion events; alongside it the
+// helper also installs a knowledge.Searcher onto the broker so the
+// retrieval-side dispatch path has a backend to call.
+//
+// Returns (nil, nil, "") when:
+//   - No EmbedderModel is configured (the feature is opt-in).
+//   - The vector store sidecar fails to open (logged at WARN; the
+//     pipeline boots without semantic retrieval rather than refusing
+//     to start).
+//
+// The third return is a human-readable descriptor of the wired
+// configuration for the startup log.
+//
+// Side effect: when this returns a non-nil indexer, it ALSO calls
+// b.WithKnowledgeSearcher(...) on the supplied broker so the
+// retrieval path is wired in lockstep with the indexer. Splitting
+// these would let an operator end up with an indexer that populates
+// a store nothing reads from, or a searcher pointed at an empty
+// store — both observably broken.
+func buildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher broker.NNTPFetcher, b *broker.Broker) (*broker.KnowledgeIndexer, *broker.Observer, string) {
+	logger := hclog.FromContext(ctx)
+
+	if strings.TrimSpace(cfg.Knowledge.EmbedderModel) == "" {
+		logger.InfoContext(ctx, "knowledge indexer disabled: knowledge.embedder_model not set")
+		return nil, nil, ""
+	}
+	if fetcher == nil {
+		logger.InfoContext(ctx, "knowledge indexer disabled: no NNTPFetcher configured")
+		return nil, nil, ""
+	}
+
+	storePath := cfg.Knowledge.StoreFile
+	if storePath == "" {
+		storePath = filepath.Join(cfg.DataDir, "knowledge", "vectors.json")
+	}
+	store, err := knowledge.NewMemoryStore(storePath)
+	if err != nil {
+		logger.WarnContext(ctx, "knowledge indexer disabled: open vector store failed",
+			"path", storePath, hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	embOpts := []knowledge.OllamaOption{
+		knowledge.WithOllamaModel(cfg.Knowledge.EmbedderModel),
+	}
+	if cfg.Knowledge.EmbedderEndpoint != "" {
+		embOpts = append(embOpts, knowledge.WithOllamaEndpoint(cfg.Knowledge.EmbedderEndpoint))
+	}
+	embedder := knowledge.NewOllamaEmbedder(embOpts...)
+
+	observer := broker.NewObserver(64)
+	indexer, err := broker.NewKnowledgeIndexer(observer, fetcher, embedder, store)
+	if err != nil {
+		// NewKnowledgeIndexer only returns errors on nil deps, all of
+		// which we've validated above; log defensively and bail.
+		logger.WarnContext(ctx, "knowledge indexer disabled: construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	searcher, err := knowledge.NewSearcher(embedder, store)
+	if err == nil {
+		b.WithKnowledgeSearcher(searcher)
+	} else {
+		// Same nil-dep guards apply; if construction fails the indexer
+		// still works (operators get the populated store back the
+		// next time they upgrade to a deployment that wires a
+		// searcher), so don't refuse to start the indexer either.
+		logger.WarnContext(ctx, "knowledge searcher construction failed; semantic retrieval disabled",
+			hclog.KeyError, err)
+	}
+
+	desc := fmt.Sprintf("model=%s store=%s", cfg.Knowledge.EmbedderModel, storePath)
+	if cfg.Knowledge.EmbedderEndpoint != "" {
+		desc += " endpoint=" + cfg.Knowledge.EmbedderEndpoint
+	}
+	return indexer, observer, desc
 }
 
 // pickTicketCloser returns the TicketCloser paired with the given

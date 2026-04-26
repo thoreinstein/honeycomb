@@ -47,6 +47,34 @@ type GitHubConfig struct {
 	RateLimitLogEvery int
 }
 
+// KnowledgeConfig holds substrate-level settings for the
+// semantic-similarity prior-art retrieval feature. The per-stage
+// "method" / "limit" / "types" knobs live in pipeline.toml; this
+// section governs the substrate-shared embedding service and vector
+// store location, which are not stage-specific.
+//
+// All fields are optional — an empty KnowledgeConfig leaves semantic
+// retrieval disabled and the broker continues to use the recency
+// path. Setting Endpoint and Model alone is enough to enable Ollama
+// embeddings; StoreFile defaults to a sidecar under DataDir.
+type KnowledgeConfig struct {
+	// EmbedderEndpoint is the HTTP base URL of the embedding service.
+	// Empty means "no embedder configured" — the searcher is not
+	// constructed and semantic-method stages fall back to recency.
+	// Defaults to Ollama's local listener (http://127.0.0.1:11434)
+	// when an EmbedderModel is set without a custom endpoint.
+	EmbedderEndpoint string
+	// EmbedderModel is the embedding model name (e.g.
+	// "nomic-embed-text"). Empty disables the searcher even when an
+	// endpoint is configured — operators must opt into a specific
+	// model so a deployment never silently picks one up the runtime
+	// happens to expose.
+	EmbedderModel string
+	// StoreFile is the absolute path to the vector store's JSON
+	// sidecar. Empty resolves to <DataDir>/knowledge/vectors.json.
+	StoreFile string
+}
+
 // PRCommentsConfig holds settings for the PR Comments Agent's intake
 // gates. Today only the baseline-cutoff gate is configurable; future
 // per-repo knobs (max iterations, label allow-lists) can extend this
@@ -82,6 +110,7 @@ type Config struct {
 	Coordinator CoordinatorConfig
 	GitHub      GitHubConfig
 	PRComments  PRCommentsConfig
+	Knowledge   KnowledgeConfig
 }
 
 // EnsureDataDirs creates the runtime data directory tree.
@@ -276,6 +305,15 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 			return fmt.Errorf("HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW: %s must be >= 0", v)
 		}
 		cfg.PRComments.BaselineCutoffWindow = d
+	}
+	if v := getenv("HONEYCOMB_KNOWLEDGE_EMBEDDER_ENDPOINT"); v != "" {
+		cfg.Knowledge.EmbedderEndpoint = v
+	}
+	if v := getenv("HONEYCOMB_KNOWLEDGE_EMBEDDER_MODEL"); v != "" {
+		cfg.Knowledge.EmbedderModel = v
+	}
+	if v := getenv("HONEYCOMB_KNOWLEDGE_STORE_FILE"); v != "" {
+		cfg.Knowledge.StoreFile = v
 	}
 	return nil
 }

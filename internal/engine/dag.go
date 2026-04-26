@@ -89,6 +89,14 @@ type KnowledgeConfig struct {
 	Enabled bool
 	Types   []string
 	Limit   int
+	// Method is the retrieval strategy: "recency" (default, the legacy
+	// path) walks the knowledge newsgroup newest-first; "semantic"
+	// embeds the ticket body and queries the configured vector store
+	// for the top-k similar articles. Empty preserves recency
+	// behaviour exactly. The broker's KnowledgeMethod* constants
+	// pin the wire vocabulary; toml.decodeKnowledge rejects unknown
+	// values at parse time.
+	Method string
 }
 
 // GateConfig defines an optional review gate for a stage.

@@ -243,6 +243,12 @@ func resolveKnowledgeConfig(stage string, kt *knowledgeTOML) KnowledgeConfig {
 		// defensively so the caller doesn't alias TOML state.
 		cfg.Types = append([]string(nil), kt.Types...)
 	}
+	if kt.Method != "" {
+		// kt.Method is already validated against the canonical token
+		// set in decodeKnowledge — empty here means "inherit", any
+		// non-empty value is one of "recency" or "semantic".
+		cfg.Method = kt.Method
+	}
 	return cfg
 }
 
@@ -801,6 +807,7 @@ func (e *Engine) StageKnowledge(pc *PipelineConfig) func(protocol.Stage) broker.
 			Enabled: sc.Knowledge.Enabled,
 			Types:   types,
 			Limit:   sc.Knowledge.Limit,
+			Method:  sc.Knowledge.Method,
 		}
 	}
 }

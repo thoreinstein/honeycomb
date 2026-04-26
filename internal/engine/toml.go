@@ -117,6 +117,13 @@ type knowledgeTOML struct {
 	Enabled *bool    `toml:"enabled"`
 	Types   []string `toml:"types"`
 	Limit   *int     `toml:"limit"`
+	// Method is the retrieval strategy: "recency" (default) walks the
+	// knowledge newsgroup newest-first; "semantic" embeds the ticket
+	// body and queries the vector store for the top-k similar articles.
+	// Empty string preserves the legacy recency behaviour. Unknown
+	// values are rejected at parse time so a typo doesn't silently
+	// disable injection.
+	Method string `toml:"method"`
 	// typesSet is true when the TOML explicitly supplied a `types` key
 	// (including an empty array). Without this flag we can't distinguish
 	// "author deliberately asked for all types" from "author omitted the
@@ -451,6 +458,21 @@ func decodeKnowledge(v interface{}) (*knowledgeTOML, error) {
 			}
 			k.Types = types
 			k.typesSet = true
+		case "method":
+			s, ok := val.(string)
+			if !ok {
+				return nil, fmt.Errorf("method: expected string, got %T", val)
+			}
+			// Reject unknown values at parse time so a typo doesn't
+			// silently fall through to the default recency path. The
+			// empty string is "inherit"; both canonical lowercase
+			// tokens are accepted.
+			switch s {
+			case "", "recency", "semantic":
+				k.Method = s
+			default:
+				return nil, fmt.Errorf("method: unknown value %q (want \"\", \"recency\", or \"semantic\")", s)
+			}
 		default:
 			return nil, fmt.Errorf("unknown knowledge field %q", key)
 		}

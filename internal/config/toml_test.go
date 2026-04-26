@@ -36,6 +36,29 @@ dolt_bin = "/opt/dolt"
 	assert.Equal(t, "/opt/dolt", cfg.DoltBin)
 }
 
+// TestMergeFromTOML_KnowledgeFields pins the [knowledge] cascade
+// section: every field is decoded into Config.Knowledge so the
+// pipeline's knowledge indexer / searcher build path can wire
+// Ollama with the right endpoint, model, and sidecar location.
+// Pointer fields on tomlKnowledge let an unset key inherit defaults
+// rather than zero out the upstream layer's value.
+func TestMergeFromTOML_KnowledgeFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+[knowledge]
+embedder_endpoint = "http://localhost:9999"
+embedder_model = "nomic-embed-text"
+store_file = "/srv/honeycomb/vectors.json"
+`), 0600))
+
+	cfg := &Config{}
+	require.NoError(t, mergeFromTOML(cfg, path))
+	assert.Equal(t, "http://localhost:9999", cfg.Knowledge.EmbedderEndpoint)
+	assert.Equal(t, "nomic-embed-text", cfg.Knowledge.EmbedderModel)
+	assert.Equal(t, "/srv/honeycomb/vectors.json", cfg.Knowledge.StoreFile)
+}
+
 func TestMergeFromTOML_PartialOverride(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")

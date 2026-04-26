@@ -16,6 +16,7 @@ type tomlConfig struct {
 	Coordinator *tomlCoordinator `toml:"coordinator"`
 	GitHub      *tomlGitHub      `toml:"github"`
 	PRComments  *tomlPRComments  `toml:"pr_comments"`
+	Knowledge   *tomlKnowledge   `toml:"knowledge"`
 }
 
 type tomlSubstrate struct {
@@ -41,6 +42,14 @@ type tomlGitHub struct {
 	PollIntervalSeconds *int `toml:"poll_interval_seconds"`
 	JitterSeconds       *int `toml:"jitter_seconds"`
 	RateLimitLogEvery   *int `toml:"rate_limit_log_every"`
+}
+
+// tomlKnowledge backs the [knowledge] section of the cascade. Names
+// stay in TOML's snake_case so the file shape mirrors other sections.
+type tomlKnowledge struct {
+	EmbedderEndpoint *string `toml:"embedder_endpoint"`
+	EmbedderModel    *string `toml:"embedder_model"`
+	StoreFile        *string `toml:"store_file"`
 }
 
 // tomlPRComments backs the [pr_comments] section of the cascade. The
@@ -128,6 +137,19 @@ func mergeFromTOML(cfg *Config, path string) error {
 				return fmt.Errorf("parse %s pr_comments.baseline_cutoff_window: must be >= 0", path)
 			}
 			cfg.PRComments.BaselineCutoffWindow = d
+		}
+	}
+
+	if tc.Knowledge != nil {
+		k := tc.Knowledge
+		if k.EmbedderEndpoint != nil {
+			cfg.Knowledge.EmbedderEndpoint = *k.EmbedderEndpoint
+		}
+		if k.EmbedderModel != nil {
+			cfg.Knowledge.EmbedderModel = *k.EmbedderModel
+		}
+		if k.StoreFile != nil {
+			cfg.Knowledge.StoreFile = *k.StoreFile
 		}
 	}
 

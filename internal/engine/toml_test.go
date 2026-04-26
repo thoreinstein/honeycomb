@@ -765,6 +765,61 @@ limit = 0
 	})
 }
 
+// TestParsePipelineFile_KnowledgeMethod pins the new method field on
+// the [knowledge] block: empty string and the canonical "recency"/
+// "semantic" tokens decode cleanly; an unknown value surfaces at parse
+// time so a typo doesn't silently fall through to the default recency
+// path.
+func TestParsePipelineFile_KnowledgeMethod(t *testing.T) {
+	t.Run("recency parses", func(t *testing.T) {
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.a.knowledge]
+method = "recency"
+`)
+		cfg, err := parsePipelineFile(data)
+		require.NoError(t, err)
+		assert.Equal(t, "recency", cfg.Stages["a"].Knowledge.Method)
+	})
+
+	t.Run("semantic parses", func(t *testing.T) {
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.a.knowledge]
+method = "semantic"
+`)
+		cfg, err := parsePipelineFile(data)
+		require.NoError(t, err)
+		assert.Equal(t, "semantic", cfg.Stages["a"].Knowledge.Method)
+	})
+
+	t.Run("unknown value rejected", func(t *testing.T) {
+		data := []byte(`
+[pipeline]
+entry = "a"
+
+[stages.a]
+command = "/bin/true"
+
+[stages.a.knowledge]
+method = "fuzzy"
+`)
+		_, err := parsePipelineFile(data)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "method")
+	})
+}
+
 func TestParsePipelineFile_StageKind(t *testing.T) {
 	t.Run("kind defaults to empty (agent semantics)", func(t *testing.T) {
 		data := []byte(`
