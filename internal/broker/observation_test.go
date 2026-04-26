@@ -245,6 +245,15 @@ func TestRun_ObservationStage_TerminalStageReachesPendingMerge(t *testing.T) {
 	b := NewBroker(procMgr, stages).
 		WithSuccessors(successors).
 		WithObserver(obs).
+		// WithRunStore(non-Noop) keeps the broker's autoCleanup flag at
+		// its zero value: the Run() startup auto-flip only triggers when
+		// the store is *NoopRunStore (or the prPoller is nil), so wiring
+		// any non-Noop store opts the test out of the "auto-complete on
+		// final-stage approval" shortcut. That short-circuit collapses
+		// PendingMerge → Completed in the same event-loop tick and
+		// makes the durable PendingMerge state this test asserts on
+		// unobservable.
+		WithRunStore(&mockRunStore{}).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
@@ -278,15 +287,11 @@ func TestRun_ObservationStage_TerminalStageReachesPendingMerge(t *testing.T) {
 	})
 
 	// Wait for the task to land in StatePendingMerge (terminal-observation
-	// final-stage special case in Task.Transition). 5s mirrors the outer
-	// ctx deadline — 2s was tight enough that a busy CI runner with
-	// parallel tests scheduled on the same core could miss it; the
-	// transition itself happens in microseconds, so the longer ceiling
-	// only changes failure timing, not steady-state behaviour.
+	// final-stage special case in Task.Transition).
 	require.Eventually(t, func() bool {
 		tasks := b.Tasks()
 		return len(tasks) == 1 && tasks[0].State == task.StatePendingMerge
-	}, 5*time.Second, 10*time.Millisecond,
+	}, 2*time.Second, 10*time.Millisecond,
 		"task must reach StatePendingMerge after the observation stage's event fires on the terminal stage")
 
 	// Now signal cleanup completion the way the MergeCleanupAgent would.
