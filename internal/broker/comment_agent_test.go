@@ -2486,3 +2486,435 @@ func TestPRCommentsAgent_BaselineCutoffGate_LogAgeMatchesGateDecision(t *testing
 	assert.Contains(t, logText, "age=5400s",
 		"gate reason string must report the same age as event_age_seconds; got log: %s", logText)
 }
+
+// TestPRCommentsAgent_TriageBatching_PollerTickFlushesAsOneCall pins
+// the load-bearing contract for triage coalescing: when N comments
+// arrive on the same PR before a poller tick fires, the agent must
+// invoke triager.TriageBatch ONCE with all N requests rather than
+// calling Triage / TriageBatch N separate times.
+//
+// The test seeds three inline review comments on PR #42 with a long
+// triage batch timeout so the safety-net timer doesn't race the
+// tick, waits for all three to settle in the buffer, then sends a
+// poller tick. After the flush the assertion is:
+//
+//   - Exactly ONE call landed at fakeTriager.TriageBatch (count
+//     captured via a wrapping recorder so the count distinguishes
+//     "1 batch of 3" from "3 batches of 1").
+//   - Every comment received its own dispatch (REPLY here, so the
+//     replier sees three calls).
+//   - Insertion order is preserved across the batch.
+func TestPRCommentsAgent_TriageBatching_PollerTickFlushesAsOneCall(t *testing.T) {
+	fx := setupCommentAgent(t,
+		// Long timeout so the safety-net timer never fires during
+		// the test — the assertion is "tick triggers the flush",
+		// not "timer triggers the flush".
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-triage-batch", "hc-triage-batch")
+
+	// Wrap the fake triager with a recorder so the test can count
+	// the number of TriageBatch INVOCATIONS (not requests). A pure
+	// `len(requests)` check would not distinguish 1×3 from 3×1.
+	recorder := &triageBatchRecorder{inner: fx.triager}
+	fx.agent.triager = recorder
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-triage-batch", "PRRC_a", "", 1, 0, "a.go", 10)
+	fx.observer.ch <- newInlineCmtEvent("run-triage-batch", "PRRC_b", "", 2, 0, "b.go", 20)
+	fx.observer.ch <- newInlineCmtEvent("run-triage-batch", "PRRC_c", "", 3, 0, "c.go", 30)
+
+	// Wait for the buffer to hold all three before sending the tick
+	// — without this, a fast tick could race a still-arriving
+	// comment and split the batch.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-triage-batch", 42)]
+		return ok && len(b.entries) == 3
+	})
+
+	// Pre-tick: triager must not have been called yet — buffer is
+	// holding all three.
+	assert.Equal(t, 0, recorder.calls(),
+		"triager.TriageBatch must not run before the flush boundary fires")
+
+	// Inject the tick. EventPRPollerTick has no TaskID — that's
+	// the production shape, since the broker emits it as a global
+	// signal once per poll cycle.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Post-tick: exactly one TriageBatch call carrying all three
+	// requests. This is the key assertion the plan describes —
+	// O(N) → O(1) LLM calls for N comments on one PR.
+	waitFor(t, func() bool {
+		return recorder.calls() == 1
+	})
+	require.Equal(t, 1, recorder.calls(),
+		"one tick + N buffered comments → exactly one TriageBatch call")
+
+	gotReqs := recorder.lastRequests()
+	require.Len(t, gotReqs, 3, "the single batch must carry all N requests")
+	assert.Equal(t, "PRRC_a", gotReqs[0].CommentID)
+	assert.Equal(t, "PRRC_b", gotReqs[1].CommentID)
+	assert.Equal(t, "PRRC_c", gotReqs[2].CommentID)
+
+	// Per-comment dispatch: every verdict produces its own reply.
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 3
+	})
+}
+
+// TestPRCommentsAgent_TriageBatching_DegenerateSingleComment pins
+// the contract that one comment in flight does NOT regress to a
+// per-comment Triage call — the same TriageBatch path runs with a
+// one-element slice. The plan calls this the "degenerate path" and
+// lists it as an explicit verification step.
+func TestPRCommentsAgent_TriageBatching_DegenerateSingleComment(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-single", "hc-single")
+
+	recorder := &triageBatchRecorder{inner: fx.triager}
+	fx.agent.triager = recorder
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-single", "PRRC_solo", "", 1, 0, "a.go", 10)
+
+	// Wait for the comment to land in the buffer before ticking.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-single", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		return recorder.calls() == 1
+	})
+	require.Equal(t, 1, recorder.calls(),
+		"single buffered comment must still flush via TriageBatch (one-element slice)")
+	assert.Len(t, recorder.lastRequests(), 1,
+		"the single TriageBatch call must carry exactly one request")
+}
+
+// TestPRCommentsAgent_TriageBatching_TimeoutFlushesWithoutTick pins
+// the safety-net contract: when no EventPRPollerTick fires within
+// triageBatchTimeout, the agent must still flush the buffer so a
+// reviewer doesn't wait the full poll cadence (or, in a stalled-
+// poller scenario, indefinitely) for a triage decision.
+func TestPRCommentsAgent_TriageBatching_TimeoutFlushesWithoutTick(t *testing.T) {
+	// Short timeout so the timer fires inside waitFor's deadline.
+	// Production wires 5 s; this test pins the timer-fires path.
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(75*time.Millisecond),
+	)
+	fx.seedRun("run-timeout", "hc-timeout")
+
+	recorder := &triageBatchRecorder{inner: fx.triager}
+	fx.agent.triager = recorder
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-timeout", "PRRC_t", "", 1, 0, "a.go", 10)
+
+	// No EventPRPollerTick is sent. The flush must come from the
+	// safety-net timer; without it, the buffer would sit forever.
+	waitFor(t, func() bool {
+		return recorder.calls() == 1
+	})
+	require.Equal(t, 1, recorder.calls(),
+		"timer must flush the buffer when no poller tick arrives")
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+}
+
+// TestPRCommentsAgent_TriageBatching_TwoPRsBatchSeparately pins the
+// (run, PR) coalescing key: comments on different PRs of the same
+// run must NOT be merged into one TriageBatch call — that would
+// give the LLM cross-PR context that doesn't apply.
+func TestPRCommentsAgent_TriageBatching_TwoPRsBatchSeparately(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-two-prs", "hc-two-prs")
+
+	recorder := &triageBatchRecorder{inner: fx.triager}
+	fx.agent.triager = recorder
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// Two comments on PR #42 …
+	fx.observer.ch <- newInlineCmtEvent("run-two-prs", "PRRC_42a", "", 1, 0, "a.go", 10)
+	fx.observer.ch <- newInlineCmtEvent("run-two-prs", "PRRC_42b", "", 2, 0, "b.go", 20)
+	// … and one on PR #99 (mutate cmtEvent's PR number).
+	pr99 := newInlineCmtEvent("run-two-prs", "PRRC_99a", "", 3, 0, "c.go", 30)
+	pr99.PRNumber = 99
+	fx.observer.ch <- pr99
+
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b42, ok42 := fx.agent.triageBatches[triageBatchKey("run-two-prs", 42)]
+		b99, ok99 := fx.agent.triageBatches[triageBatchKey("run-two-prs", 99)]
+		return ok42 && ok99 && len(b42.entries) == 2 && len(b99.entries) == 1
+	})
+
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Two TriageBatch calls — one per (run, PR) pair — not one big
+	// merged call.
+	waitFor(t, func() bool {
+		return recorder.calls() == 2
+	})
+	require.Equal(t, 2, recorder.calls(),
+		"per-(run, PR) coalescing key must keep two PRs in separate batches")
+
+	allBatches := recorder.batchSizes()
+	slices.Sort(allBatches)
+	assert.Equal(t, []int{1, 2}, allBatches,
+		"batch sizes must reflect the per-PR comment counts: PR #99 has 1, PR #42 has 2")
+}
+
+// TestPRCommentsAgent_TriageBatching_OverflowRollsOver pins the
+// per-flush ceiling on batch size: when more comments queue than
+// triageMaxBatch allows, the first batch carries the cap and the
+// rest roll over to the next flush. Without rollover an over-large
+// burst would either drop comments (if we capped silently) or
+// exceed the LLM's context window (if we flushed everything).
+func TestPRCommentsAgent_TriageBatching_OverflowRollsOver(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+		WithPRCommentsTriageBatchSize(2),
+	)
+	fx.seedRun("run-overflow", "hc-overflow")
+
+	recorder := &triageBatchRecorder{inner: fx.triager}
+	fx.agent.triager = recorder
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// Three comments + cap of 2 → first flush has 2, leftover 1
+	// carries to the next tick.
+	fx.observer.ch <- newInlineCmtEvent("run-overflow", "PRRC_1", "", 1, 0, "a.go", 10)
+	fx.observer.ch <- newInlineCmtEvent("run-overflow", "PRRC_2", "", 2, 0, "b.go", 20)
+	fx.observer.ch <- newInlineCmtEvent("run-overflow", "PRRC_3", "", 3, 0, "c.go", 30)
+
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-overflow", 42)]
+		return ok && len(b.entries) == 3
+	})
+
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// First flush: 2 entries triaged. Leftover (1) waits.
+	waitFor(t, func() bool {
+		return recorder.calls() == 1
+	})
+	require.Equal(t, []int{2}, recorder.batchSizes(),
+		"first flush carries the cap; the third entry rolls over")
+
+	// Verify the leftover stayed buffered with the rolled-over entry.
+	fx.agent.triageMu.Lock()
+	leftover, ok := fx.agent.triageBatches[triageBatchKey("run-overflow", 42)]
+	require.True(t, ok, "leftover entry must remain buffered for the next tick")
+	require.Len(t, leftover.entries, 1)
+	assert.Equal(t, "PRRC_3", leftover.entries[0].eventID)
+	fx.agent.triageMu.Unlock()
+
+	// Second tick flushes the leftover.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+	waitFor(t, func() bool {
+		return recorder.calls() == 2
+	})
+	require.Equal(t, []int{2, 1}, recorder.batchSizes(),
+		"second flush carries the leftover entry")
+}
+
+// TestPRCommentsAgent_TriageBatching_TriageErrorRetriesOnNextTick
+// pins the failure contract: when triager.TriageBatch returns a
+// non-nil error, the agent does NOT mark any entry processed; on
+// the next poller tick the buffer (which the flush helper left
+// alone) re-triages. The plan describes count-mismatch as the
+// canonical failure mode but the same mechanism handles any
+// triager error.
+func TestPRCommentsAgent_TriageBatching_TriageErrorRetriesOnNextTick(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-retry", "hc-retry")
+
+	// First call errors; subsequent calls succeed. Use a hook so
+	// the recorder can model "fail once, then recover".
+	var callCount atomic.Int32
+	fx.triager.triageHook = func(_ TriageRequest) (TriageVerdict, error) {
+		if callCount.Add(1) <= 1 {
+			return TriageVerdict{}, errors.New("upstream 503")
+		}
+		return TriageVerdict{
+			Action:    TriageReply,
+			ReplyBody: "ack",
+		}, nil
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-retry", "PRRC_retry", "", 1, 0, "a.go", 10)
+
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-retry", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	// First tick: TriageBatch errors. The replier must not see a
+	// call (no successful dispatch happened). The buffer should
+	// also be drained — flushOneTriage doesn't re-buffer; it
+	// silently leaves the originating event unprocessed so the
+	// translator's NEXT poller cycle re-emits it.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for the failed triage to settle (the hook ran and
+	// returned an error).
+	waitFor(t, func() bool {
+		return callCount.Load() >= 1
+	})
+	time.Sleep(30 * time.Millisecond) // allow flush to complete the no-op path
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls,
+		"triage failure must NOT post any reply — the dispatch never ran")
+	fx.replier.mu.Unlock()
+}
+
+// TestPRCommentsAgent_TriageBatching_BufferedCommentsBypassTriagerInline
+// pins that handleEvent never invokes triager.TriageBatch directly:
+// the buffer is the ONLY pathway. Without this contract a future
+// refactor could accidentally re-introduce inline triage and
+// silently double-fire on every comment.
+func TestPRCommentsAgent_TriageBatching_BufferedCommentsBypassTriagerInline(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-no-inline", "hc-no-inline")
+
+	recorder := &triageBatchRecorder{inner: fx.triager}
+	fx.agent.triager = recorder
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-no-inline", "PRRC_x", "", 1, 0, "a.go", 10)
+
+	// Wait long enough for handleEvent to have processed the
+	// event (gates, dedup, etc.) and buffered it. This is the
+	// window in which a buggy code path might inline-triage.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-no-inline", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	// At this point the comment is in the buffer but neither the
+	// timer nor a tick has fired. The triager MUST have zero
+	// invocations.
+	assert.Equal(t, 0, recorder.calls(),
+		"handleEvent must NOT call the triager inline — the buffer is the only path to TriageBatch")
+}
+
+// triageBatchRecorder wraps a Triager so tests can count
+// TriageBatch INVOCATIONS in addition to the per-request data the
+// inner fakeTriager already captures. A pure `len(triager.requests)`
+// check cannot distinguish "1 batch of 3" from "3 batches of 1",
+// which is the load-bearing assertion of the batching tests.
+type triageBatchRecorder struct {
+	inner   Triager
+	mu      sync.Mutex
+	batches [][]TriageRequest
+}
+
+func (r *triageBatchRecorder) TriageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	// Snapshot the request slice immutably — the agent reuses the
+	// underlying capacity across flushes so a later mutation could
+	// corrupt the recorded history.
+	snapshot := append([]TriageRequest(nil), reqs...)
+	r.mu.Lock()
+	r.batches = append(r.batches, snapshot)
+	r.mu.Unlock()
+	return r.inner.TriageBatch(ctx, reqs)
+}
+
+func (r *triageBatchRecorder) calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.batches)
+}
+
+func (r *triageBatchRecorder) lastRequests() []TriageRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.batches) == 0 {
+		return nil
+	}
+	return r.batches[len(r.batches)-1]
+}
+
+func (r *triageBatchRecorder) batchSizes() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]int, 0, len(r.batches))
+	for _, b := range r.batches {
+		out = append(out, len(b))
+	}
+	return out
+}

@@ -952,3 +952,244 @@ func TestTruncateFallbackError_Multibyte(t *testing.T) {
 	assert.Equal(t, fits, truncateFallbackError(fits),
 		"multibyte input within the rune cap must pass through verbatim, even when byte length exceeds the cap")
 }
+
+func TestBatchTriageJSONParser_Happy(t *testing.T) {
+	raw := `{"verdicts":[
+		{"action":"APPLY","reason":"typo","fix_prompt":"Rename Configurtion to Configuration"},
+		{"action":"REPLY","reply_body":"The design uses X because of Y."},
+		{"action":"DEFER","defer_title":"Revisit cache","reply_body":"Tracking as follow-up."}
+	]}`
+	got, err := BatchTriageJSONParser(raw)
+	require.NoError(t, err)
+	require.Len(t, got, 3, "every input verdict must round-trip")
+	assert.Equal(t, TriageApply, got[0].Action)
+	assert.Equal(t, TriageReply, got[1].Action)
+	assert.Equal(t, TriageDefer, got[2].Action)
+	assert.Contains(t, got[0].FixPrompt, "Configuration")
+	assert.Equal(t, "The design uses X because of Y.", got[1].ReplyBody)
+	assert.Equal(t, "Revisit cache", got[2].DeferTitle)
+}
+
+func TestBatchTriageJSONParser_StripsFences(t *testing.T) {
+	// LLMs occasionally emit ```json fences despite the prompt's "no
+	// fences" instruction. The parser must strip a single matching
+	// pair so the response still parses.
+	raw := "```json\n" + `{"verdicts":[{"action":"REPLY","reply_body":"ok"}]}` + "\n```"
+	got, err := BatchTriageJSONParser(raw)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageReply, got[0].Action)
+}
+
+func TestBatchTriageJSONParser_HandlesTrailingCommentary(t *testing.T) {
+	// Same posture as TriageJSONParser_HandlesTrailingCommentary —
+	// trailing chatter after the JSON object must not break the parser.
+	raw := `{"verdicts":[{"action":"REPLY","reply_body":"ok"}]}
+
+Note: This was a single comment so I returned a single verdict.`
+	got, err := BatchTriageJSONParser(raw)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+}
+
+func TestBatchTriageJSONParser_EmptyResponseErrors(t *testing.T) {
+	_, err := BatchTriageJSONParser("  ")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty")
+}
+
+func TestBatchTriageJSONParser_MissingVerdictsArrayErrors(t *testing.T) {
+	// A response without the `verdicts` key (e.g. the LLM regressed
+	// to the single-comment shape) must be rejected so the agent's
+	// fallback opens N tickets rather than silently dropping comments.
+	_, err := BatchTriageJSONParser(`{"action":"REPLY","reply_body":"oops"}`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "verdicts")
+}
+
+func TestBatchTriageJSONParser_OneMalformedVerdictRejectsBatch(t *testing.T) {
+	// One APPLY without a fix_prompt is enough to fail the entire
+	// batch — partial parsing would leave the agent dispatching some
+	// verdicts and dropping others, which is harder to reason about
+	// than "all or nothing → fall back to N DEFERs".
+	raw := `{"verdicts":[
+		{"action":"REPLY","reply_body":"ok"},
+		{"action":"APPLY","reason":"missing prompt"}
+	]}`
+	_, err := BatchTriageJSONParser(raw)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "APPLY missing fix_prompt")
+}
+
+func TestBatchTriageJSONParser_UnknownActionRejectsBatch(t *testing.T) {
+	raw := `{"verdicts":[{"action":"bogus","reply_body":"x"}]}`
+	_, err := BatchTriageJSONParser(raw)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown action")
+}
+
+func TestBatchTriageJSONParser_EmptyVerdictsArray(t *testing.T) {
+	// An empty `verdicts: []` is a syntactically valid response. The
+	// parser returns an empty slice so the caller (GenkitTriager
+	// .triageBatch) can decide how to handle the count mismatch.
+	got, err := BatchTriageJSONParser(`{"verdicts":[]}`)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestGenkitTriager_TriageBatch_Happy(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse(`{"verdicts":[
+			{"action":"REPLY","reply_body":"first"},
+			{"action":"DEFER","defer_title":"second","reply_body":"tracking"}
+		]}`), nil
+	})
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1, CommentBody: "first comment"},
+		{RunID: "r", PRNumber: 1, CommentBody: "second comment"},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, TriageReply, got[0].Action)
+	assert.Equal(t, "first", got[0].ReplyBody)
+	assert.Equal(t, TriageDefer, got[1].Action)
+	assert.Equal(t, "second", got[1].DeferTitle)
+	assert.Equal(t, 0, fallback.Calls(),
+		"fallback must not fire on a well-formed batch response")
+}
+
+func TestGenkitTriager_TriageBatch_FallsBackOnCountMismatch(t *testing.T) {
+	// The plan calls this out explicitly: when the LLM returns the
+	// wrong number of verdicts the entire batch is deferred (via
+	// the fallback) so the agent opens follow-up tickets for every
+	// comment rather than dispatching a partial result.
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse(`{"verdicts":[
+			{"action":"REPLY","reply_body":"only one verdict"}
+		]}`), nil
+	})
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1, CommentBody: "first"},
+		{RunID: "r", PRNumber: 1, CommentBody: "second"},
+	})
+	require.NoError(t, err, "fallback wrapper must swallow count-mismatch errors")
+	require.Len(t, got, 2, "fallback returns one verdict per request")
+	for _, v := range got {
+		assert.Equal(t, TriageDefer, v.Action,
+			"recordingFallback default is DEFER — every comment ends up tracked as a follow-up")
+	}
+	assert.Equal(t, 2, fallback.Calls(),
+		"the fallback must see every request from the failed batch (one call per request)")
+}
+
+func TestGenkitTriager_TriageBatch_FallsBackOnLLMError(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return nil, errors.New("upstream 503")
+	})
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1},
+		{RunID: "r", PRNumber: 1},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, 2, fallback.Calls())
+}
+
+func TestGenkitTriager_TriageBatch_FallsBackOnInvalidJSON(t *testing.T) {
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return triagerTextResponse("this is not json at all"), nil
+	})
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDefer, got[0].Action)
+}
+
+func TestGenkitTriager_TriageBatch_EmptyBatchShortCircuits(t *testing.T) {
+	// Empty input short-circuits without invoking the LLM —
+	// flushOneTriage holds an empty slot only briefly during the
+	// flush split, and the wrapper must not bill the LLM for nothing.
+	tr := newTestTriager(t, "", nil, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		t.Fatal("model must not be called on an empty batch")
+		return nil, nil
+	})
+	got, err := tr.TriageBatch(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestGenkitTriager_TriageBatch_EmitsEventOnFallback(t *testing.T) {
+	// Mirrors TestGenkitTriager_EmitsEventOnFallback for the batch
+	// path: a failed batch must surface as a single
+	// EventTriagerFallback so the Events Log can show the failure
+	// alongside stage events.
+	var captured []BrokerEvent
+	fallback := &recordingFallback{}
+	tr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
+		return nil, errors.New("upstream 503")
+	})
+	tr.Emit = func(e BrokerEvent) {
+		captured = append(captured, e)
+	}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "run-emit", TicketID: "t-emit", PRNumber: 17},
+		{RunID: "run-emit", TicketID: "t-emit", PRNumber: 17},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+
+	require.Equal(t, 1, len(captured),
+		"a single EventTriagerFallback must fire per failed batch (not one per request)")
+	e := captured[0]
+	assert.Equal(t, EventTriagerFallback, e.Type)
+	assert.Equal(t, "t-emit", e.TicketID)
+	assert.Equal(t, 17, e.PRNumber)
+	assert.Equal(t, "llm error", e.FallbackReason,
+		"upstream errors must surface as 'llm error' so operators can route the alert")
+	assert.Equal(t, 2, e.BatchCount,
+		"BatchCount must reflect the failed batch size for operator triage")
+}
+
+func TestGenkitTriager_TriageBatch_RendersAllCommentsInPrompt(t *testing.T) {
+	// The batch prompt must enumerate every comment so the LLM has
+	// the per-entry text it needs to triage. Without this the LLM
+	// would be asked to return N verdicts with no idea what they
+	// were about — equivalent to a silent "what do these comments
+	// say?" with zero context.
+	var captured atomic.Value
+	tr := newTestTriager(t, "", nil, func(req *ai.ModelRequest) (*ai.ModelResponse, error) {
+		var buf strings.Builder
+		for _, m := range req.Messages {
+			for _, p := range m.Content {
+				if p.IsText() {
+					buf.WriteString(p.Text)
+				}
+			}
+		}
+		captured.Store(buf.String())
+		return triagerTextResponse(`{"verdicts":[
+			{"action":"REPLY","reply_body":"a"},
+			{"action":"REPLY","reply_body":"b"},
+			{"action":"REPLY","reply_body":"c"}
+		]}`), nil
+	})
+	_, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 42, CommentAuthor: "alice", CommentBody: "first comment SENTINEL_A"},
+		{RunID: "r", PRNumber: 42, CommentAuthor: "bob", CommentBody: "second comment SENTINEL_B"},
+		{RunID: "r", PRNumber: 42, CommentAuthor: "carol", CommentBody: "third comment SENTINEL_C"},
+	})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, "SENTINEL_A", "first comment body must appear in the prompt")
+	assert.Contains(t, got, "SENTINEL_B", "second comment body must appear in the prompt")
+	assert.Contains(t, got, "SENTINEL_C", "third comment body must appear in the prompt")
+	assert.Contains(t, got, "alice", "first comment author must appear in the prompt")
+	assert.Contains(t, got, "Comment 1 of 3", "comments must be numbered for ordered verdict matching")
+	assert.Contains(t, got, "Comment 3 of 3", "all comments must carry their position in the batch")
+}
