@@ -843,10 +843,28 @@ func (a *PRCommentsAgent) Run(ctx context.Context) error {
 		// batch's createdAt + triageBatchTimeout; an empty buffer
 		// returns ok=false and leaves flushC nil so the select blocks
 		// only on ctx / events.
+		//
+		// The delay is computed against a.nowFunc() rather than
+		// time.Now / time.Until so the agent stays in a single clock
+		// domain: createdAt was stamped with a.nowFunc() in
+		// bufferTriage / flushTriageBatches's rollover path, so
+		// subtracting a.nowFunc() yields a delay consistent with that
+		// stamp. Using time.Until() here would mix wall-clock against
+		// the (possibly injected) batch clock, breaking
+		// WithPRCommentsClock's deterministic-clock contract — under a
+		// frozen clock pointing into the past, time.Until would return
+		// a large positive value and the timer would oversleep; under
+		// a clock pointing into the future, it would return a
+		// negative and fire immediately. The actual time.NewTimer
+		// still ticks on the real wall clock — production callers
+		// leave nowFunc at time.Now so wall and batch clock are
+		// identical, and tests that inject a frozen clock drive
+		// timeouts via real-wall-clock waits with a small
+		// triageBatchTimeout so the timer remains observable.
 		var flushC <-chan time.Time
 		var flushTimer *time.Timer
 		if dl, ok := a.earliestTriageDeadline(); ok {
-			delay := time.Until(dl)
+			delay := dl.Sub(a.nowFunc())
 			if delay < 0 {
 				delay = 0
 			}
@@ -1278,8 +1296,14 @@ func (a *PRCommentsAgent) requeueTriageBatch(batch *triageBatch) {
 // flushOneTriage dispatches a single triage batch via the configured
 // Triager.TriageBatch, then routes each verdict to the appropriate
 // dispatch helper (handleApply / handleReply / handleDefer or the
-// APPLY-batching buffer when enabled). Per-entry iteration bump and
-// seen-mark happen on success, mirroring the inline path's posture.
+// APPLY-batching buffer when enabled). On success per entry the
+// agent bumps the per-thread iteration counter, marks the comment
+// dedupKey in the in-memory `processed` map, AND persists the
+// originating eventID into the matching SeenCommentIDs /
+// SeenReviewIDs slice on PRState so a process restart or baseline
+// reset cannot re-fire the just-handled verdict. APPLY verdicts
+// routed to the apply buffer (applyBatching=true) skip the persist
+// here because flushOneBatch owns that path's persist call.
 //
 // A TriageBatch error or an unexpected verdict count must NOT drop
 // comments: the translator dedups by snapshot ID and the poller
@@ -1401,6 +1425,21 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 		a.processed[entry.dedupKey] = true
 		a.mu.Unlock()
 
+		// Persistent seen-mark for the dispatched entry. Split by
+		// originating event type so EventPRCommented IDs land in
+		// SeenCommentIDs and EventPRReviewed IDs land in
+		// SeenReviewIDs — the translator's per-namespace dedup keys
+		// on the right slice only when each setter writes to its
+		// matching column. Without this persist step a process
+		// restart or baseline reset would re-fire the just-handled
+		// REPLY / DEFER (and inline-dispatched APPLY) verdict because
+		// the in-memory `processed` map is process-local, just like
+		// the APPLY-batch path persists seen IDs in flushOneBatch.
+		// The applyBatching APPLY branch above SKIPS this section
+		// (continue) so flushOneBatch keeps owning that path's
+		// persist call exclusively.
+		a.persistSeenForDispatch(ctx, logger, entry)
+
 		// Re-fetch the run record per entry so concurrent poller
 		// writes against PRState are not clobbered. Same posture
 		// as the prior inline path's per-entry bumpIteration.
@@ -1416,6 +1455,32 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 		if err := a.bumpIteration(ctx, fresh, entry.iterKey); err != nil {
 			logger.WarnContext(ctx, "pr comments: bump iteration failed",
 				hclog.KeyError, err, "comment_id", entry.eventID)
+		}
+	}
+}
+
+// persistSeenForDispatch writes the entry's eventID into the
+// per-namespace seen slice on PRState (SeenCommentIDs for
+// EventPRCommented, SeenReviewIDs for EventPRReviewed). Called from
+// the triage-flush success path to make non-batched APPLY, REPLY and
+// DEFER verdicts durable across restarts — without this, a process
+// restart between dispatch and the next poll would re-fire the
+// already-handled comment because in-memory dedup is reset. Persist
+// failures are logged at WARN but don't abort: the in-memory
+// `processed` map already stops the agent from re-dispatching within
+// the current process lifetime, and the next poller tick can retry
+// the persist if the underlying store recovers.
+func (a *PRCommentsAgent) persistSeenForDispatch(ctx context.Context, logger *slog.Logger, entry triageBatchEntry) {
+	switch entry.eventType {
+	case EventPRCommented:
+		if err := a.store.AppendSeenCommentIDs(ctx, entry.req.RunID, []string{entry.eventID}); err != nil {
+			logger.WarnContext(ctx, "pr comments: triage flush persist seen-comment-ids failed",
+				hclog.KeyError, err, "comment_id", entry.eventID)
+		}
+	case EventPRReviewed:
+		if err := a.store.AppendSeenReviewIDs(ctx, entry.req.RunID, []string{entry.eventID}); err != nil {
+			logger.WarnContext(ctx, "pr comments: triage flush persist seen-review-ids failed",
+				hclog.KeyError, err, "review_id", entry.eventID)
 		}
 	}
 }

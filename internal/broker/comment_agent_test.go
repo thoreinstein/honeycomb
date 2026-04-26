@@ -2995,6 +2995,168 @@ func TestPRCommentsAgent_TriageBatching_BufferedCommentsBypassTriagerInline(t *t
 		"handleEvent must NOT call the triager inline — the buffer is the only path to TriageBatch")
 }
 
+// TestPRCommentsAgent_TriageBatching_PersistsSeenIDsForReplyAndDefer
+// pins that a successful triage flush persists each entry's eventID
+// into the matching seen-id slice on PRState (SeenCommentIDs for
+// EventPRCommented, SeenReviewIDs for EventPRReviewed) for REPLY and
+// DEFER verdicts — not just the in-memory dedup map. Without this
+// persist step a process restart or baseline reset would re-fire the
+// already-handled comment because the in-memory `processed` map is
+// process-local. The APPLY-batch path in flushOneBatch already had
+// this contract; the regression test pins the triage-flush path to
+// the same behavior so a future refactor can't silently drop it.
+func TestPRCommentsAgent_TriageBatching_PersistsSeenIDsForReplyAndDefer(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-persist", "hc-persist")
+
+	// Per-comment verdicts so REPLY and DEFER both run through the
+	// seen-mark path. The fake triager keys verdicts off CommentID,
+	// so the override map covers each event's intended verdict.
+	fx.triager.verdicts = map[string]TriageVerdict{
+		"PRRC_reply": {Action: TriageReply, ReplyBody: "ack-reply"},
+		"PRRC_defer": {
+			Action:     TriageDefer,
+			DeferTitle: "follow-up",
+			ReplyBody:  "deferred — see ticket",
+			Reason:     "follow up",
+		},
+		"PRR_review_def": {
+			Action:     TriageDefer,
+			DeferTitle: "review follow-up",
+			ReplyBody:  "deferred — see ticket",
+			Reason:     "review defer",
+		},
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// One inline comment that triages to REPLY (EventPRCommented).
+	fx.observer.ch <- newInlineCmtEvent("run-persist", "PRRC_reply", "", 1, 0, "a.go", 10)
+	// One inline comment that triages to DEFER (EventPRCommented).
+	fx.observer.ch <- newInlineCmtEvent("run-persist", "PRRC_defer", "", 2, 0, "b.go", 20)
+	// One review comment that triages to DEFER (EventPRReviewed) so
+	// SeenReviewIDs is exercised on the same flush.
+	review := BrokerEvent{
+		Type:          EventPRReviewed,
+		TaskID:        "run-persist",
+		TicketID:      "hc-1",
+		Stage:         protocol.StageImplement,
+		State:         task.StateRunning,
+		PRNumber:      42,
+		PRReviewID:    "PRR_review_def",
+		PRReviewState: "COMMENTED",
+		PRReviewBody:  "needs follow-up",
+		Timestamp:     time.Now(),
+	}
+	fx.observer.ch <- review
+
+	// Wait for all three to land in the buffer before ticking — the
+	// per-(run, PR) coalescing puts them all under the same key.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-persist", 42)]
+		return ok && len(b.entries) == 3
+	})
+
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for the seen-id slices to settle. The two EventPRCommented
+	// IDs go to SeenCommentIDs; the EventPRReviewed ID goes to
+	// SeenReviewIDs. Without the persist call this assertion would
+	// time out.
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		rec := fx.store.records["run-persist"]
+		return len(rec.PRState.SeenCommentIDs) == 2 && len(rec.PRState.SeenReviewIDs) == 1
+	})
+
+	fx.store.mu.Lock()
+	rec := fx.store.records["run-persist"]
+	gotComments := append([]string(nil), rec.PRState.SeenCommentIDs...)
+	gotReviews := append([]string(nil), rec.PRState.SeenReviewIDs...)
+	fx.store.mu.Unlock()
+
+	slices.Sort(gotComments)
+	slices.Sort(gotReviews)
+	assert.Equal(t, []string{"PRRC_defer", "PRRC_reply"}, gotComments,
+		"REPLY and DEFER on EventPRCommented entries must persist into SeenCommentIDs so a restart cannot re-fire them")
+	assert.Equal(t, []string{"PRR_review_def"}, gotReviews,
+		"DEFER on EventPRReviewed must persist into SeenReviewIDs (not SeenCommentIDs); the translator's per-namespace dedup keys on the matching slice")
+	// Crucially: the review ID must NOT also appear in
+	// SeenCommentIDs. Mixing namespaces would mark the review against
+	// the wrong slice and break the next poll's review dedup.
+	assert.NotContains(t, gotComments, "PRR_review_def",
+		"review IDs must not leak into the SeenCommentIDs namespace")
+}
+
+// TestPRCommentsAgent_TriageBatching_TimeoutFlushUsesInjectedClock
+// pins the timer-and-clock contract: when WithPRCommentsClock pins
+// nowFunc to a deterministic value, the timeout-driven flush must
+// compute its delay against the SAME clock the buffer used to stamp
+// createdAt. Without this consistency the Run loop's mixed-clock bug
+// (`time.Until` against wall clock vs. createdAt set with
+// `a.nowFunc()`) made the timer either fire immediately (when the
+// injected clock pointed into the past) or oversleep (when into the
+// future). The test pins the deterministic-clock contract by
+// injecting a frozen clock and asserting the timer-driven flush
+// still completes within a bounded real-wall window — proof that
+// `delay = dl.Sub(a.nowFunc())` keeps both endpoints in the injected
+// domain.
+func TestPRCommentsAgent_TriageBatching_TimeoutFlushUsesInjectedClock(t *testing.T) {
+	// Frozen clock 24 h in the past relative to wall time. Under the
+	// pre-fix scheduler this would cause `time.Until(createdAt + 75ms)`
+	// to evaluate to a large NEGATIVE duration (≈ -24h + 75ms), the
+	// `delay < 0 → 0` clamp would then fire the timer immediately on
+	// the very first iteration BEFORE the agent even buffered the
+	// comment, so this test would also pass against the bug. To
+	// actually pin the bug, the frozen clock instead sits in the
+	// FUTURE so pre-fix `time.Until` would oversleep by ~24h and the
+	// recorder would never see a call inside waitFor's 2 s deadline.
+	frozen := time.Now().Add(24 * time.Hour)
+	clock := func() time.Time { return frozen }
+
+	fx := setupCommentAgent(t,
+		WithPRCommentsClock(clock),
+		WithPRCommentsTriageBatchTimeout(75*time.Millisecond),
+	)
+	fx.seedRun("run-clock-timeout", "hc-clock-timeout")
+
+	recorder := &triageBatchRecorder{inner: fx.triager}
+	fx.agent.triager = recorder
+
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageReply,
+		ReplyBody: "ack",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// Override Timestamp so the baseline-cutoff gate path doesn't
+	// trip on the frozen clock pointing into the future.
+	ev := newInlineCmtEvent("run-clock-timeout", "PRRC_clk", "", 1, 0, "a.go", 10)
+	ev.Timestamp = frozen
+	fx.observer.ch <- ev
+
+	// No EventPRPollerTick is sent. With `delay = dl.Sub(a.nowFunc())`
+	// the timer fires ~75 ms of real wall time after the comment is
+	// buffered (because both endpoints live in the same frozen
+	// domain), so the flush completes inside waitFor's 2 s deadline.
+	// Pre-fix: delay = time.Until(frozen + 75ms) ≈ +24h, the timer
+	// would oversleep and recorder.calls() stays at 0 — assertion
+	// fails.
+	waitFor(t, func() bool {
+		return recorder.calls() == 1
+	})
+	require.Equal(t, 1, recorder.calls(),
+		"timer-driven flush must complete under WithPRCommentsClock — delay must be computed against a.nowFunc() so frozen+timeout-relative arithmetic stays in the injected domain")
+}
+
 // triageBatchRecorder wraps a Triager so tests can count
 // TriageBatch INVOCATIONS in addition to the per-request data the
 // inner fakeTriager already captures. A pure `len(triager.requests)`
