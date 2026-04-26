@@ -147,10 +147,19 @@ func (f *fakeFixer) Fix(_ context.Context, req CodeFixRequest) (CodeFixResult, e
 // commentAgentRunStore extends fakeRunStore with a RunRecord map
 // keyed by runID so Get/Upsert round-trip PRState, which the loop
 // guard depends on.
+//
+// appendSeenHook lets a test intercept every AppendSeenCommentIDs /
+// AppendSeenReviewIDs call so failure modes (transient store outage,
+// quota error, etc.) can be exercised deterministically. The hook is
+// passed (slice, runID, ids); if it returns a non-nil error the
+// underlying merge is skipped and the error is surfaced verbatim. A
+// nil hook keeps the legacy "always succeed" posture so existing tests
+// continue to pass without modification.
 type commentAgentRunStore struct {
 	fakeRunStore
-	mu      sync.Mutex
-	records map[string]RunRecord
+	mu             sync.Mutex
+	records        map[string]RunRecord
+	appendSeenHook func(slice string, runID string, ids []string) error
 }
 
 func newCommentAgentRunStore() *commentAgentRunStore {
@@ -180,10 +189,17 @@ func (s *commentAgentRunStore) Upsert(_ context.Context, record RunRecord) error
 // AppendSeenCommentIDs mirrors the DoltStore narrow-setter contract:
 // merge the supplied IDs into the run record's PRState.SeenCommentIDs
 // (sorted, deduped). A missing run surfaces ErrRunNotFound so the
-// agent's batch flush can probe the failure mode under test.
+// agent's batch flush can probe the failure mode under test. When
+// appendSeenHook is set, it runs first and a non-nil return short-
+// circuits the merge so tests can simulate transient store outages.
 func (s *commentAgentRunStore) AppendSeenCommentIDs(_ context.Context, runID string, ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.appendSeenHook != nil {
+		if err := s.appendSeenHook("comment", runID, ids); err != nil {
+			return err
+		}
+	}
 	r, ok := s.records[runID]
 	if !ok {
 		return ErrRunNotFound
@@ -211,10 +227,17 @@ func (s *commentAgentRunStore) AppendSeenCommentIDs(_ context.Context, runID str
 
 // AppendSeenReviewIDs mirrors AppendSeenCommentIDs against the
 // SeenReviewIDs slice so tests can assert that EventPRReviewed batch
-// entries land in the review namespace, not the comment one.
+// entries land in the review namespace, not the comment one. When
+// appendSeenHook is set, it runs first and a non-nil return short-
+// circuits the merge so tests can simulate transient store outages.
 func (s *commentAgentRunStore) AppendSeenReviewIDs(_ context.Context, runID string, ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.appendSeenHook != nil {
+		if err := s.appendSeenHook("review", runID, ids); err != nil {
+			return err
+		}
+	}
 	r, ok := s.records[runID]
 	if !ok {
 		return ErrRunNotFound
@@ -3660,4 +3683,414 @@ func TestPRCommentsAgent_TriageBatching_RequeueResetsCreatedAtForBackoff(t *test
 	assert.True(t, requeuedCreatedAt.Equal(advanced),
 		"requeue MUST re-stamp createdAt to a.nowFunc() so the safety-net timer applies a full backoff window; got %v want %v",
 		requeuedCreatedAt, advanced)
+}
+
+// TestPRCommentsAgent_ApplyBatching_EmptyFixPromptFallsBackToDefer
+// pins the load-bearing contract that the batched-APPLY path must
+// NEVER silently drop a verdict when the LLM returns Action=APPLY
+// with an empty FixPrompt. The pre-fix code logged the verdict and
+// `continue`d, leaving the comment stranded — the upstream snapshot
+// dedup advances when the translator emits the event, so this code
+// is the only chance to act on it. A silently-dropped APPLY means
+// the reviewer's feedback never produced a ticket, never produced a
+// reply, and never produced any visible signal.
+//
+// The fix routes empty-FixPrompt APPLY through a synthesized DEFER
+// verdict so handleDefer opens a follow-up ticket and posts an
+// in-thread acknowledgement. The test seeds an APPLY verdict with
+// no FixPrompt under WithPRCommentsApplyBatching and asserts:
+//
+//   - The fixer was NEVER called (empty FixPrompt cannot drive Fix).
+//   - A ticket was created with a "Manual review needed" title and
+//     the original CommentPath:Line anchor in the title.
+//   - A reply was posted in-thread referencing the ticket ID so the
+//     reviewer sees the bot acknowledged but couldn't auto-apply.
+//   - The seen-id was persisted via AppendSeenCommentIDs so a
+//     restart cannot re-fire the same fallback (the comment is now
+//     dedupd via the persisted SeenCommentIDs slice).
+func TestPRCommentsAgent_ApplyBatching_EmptyFixPromptFallsBackToDefer(t *testing.T) {
+	// Long triage timeout pins the test to the explicit poller tick
+	// so the safety-net timer can't drive a stray flush before the
+	// assertion windows below.
+	fx := setupCommentAgent(t,
+		WithPRCommentsApplyBatching(0),
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-empty-prompt", "hc-empty-prompt")
+	// APPLY with empty FixPrompt — the malformed-verdict shape this
+	// test pins the fallback for. Reason is non-empty so the test
+	// can also assert the synthesized DEFER preserves the LLM's
+	// rationale in the ticket body.
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageApply,
+		FixPrompt: "",
+		Reason:    "could not infer concrete instruction",
+	}
+	fx.tickets.returnID = "hc-fallback-1"
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-empty-prompt", "PRRC_empty", "", 7777, 0, "foo.go", 13)
+
+	// Wait for the entry to land in the triage buffer before ticking
+	// so the flush sees it.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-empty-prompt", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	// Drive the flush. The triage returns APPLY/empty-FixPrompt;
+	// pre-fix this would log + continue and the rest of the test
+	// would see no ticket, no reply, no seen-id.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for the DEFER fallback's side effects: one ticket created
+	// AND one reply posted. Both must land for the comment to be
+	// considered acknowledged — partial coverage (ticket but no
+	// reply, or reply but no ticket) defeats the spec.
+	waitFor(t, func() bool {
+		fx.tickets.mu.Lock()
+		defer fx.tickets.mu.Unlock()
+		return len(fx.tickets.calls) == 1
+	})
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	// Load-bearing assertion: CodeFixer.Fix MUST NOT have been
+	// called. Empty FixPrompt cannot drive a meaningful Fix — the
+	// fallback path's whole point is to route AROUND the fixer.
+	fx.fixer.mu.Lock()
+	require.Empty(t, fx.fixer.calls,
+		"empty-FixPrompt APPLY MUST NOT invoke CodeFixer.Fix; the fallback opens a ticket instead of attempting a malformed Fix")
+	fx.fixer.mu.Unlock()
+
+	// Ticket assertion: the synthesized DEFER carries the file/line
+	// anchor in the title so the manual reviewer can locate the
+	// comment without spelunking the PR thread.
+	fx.tickets.mu.Lock()
+	require.Len(t, fx.tickets.calls, 1)
+	ticketReq := fx.tickets.calls[0]
+	fx.tickets.mu.Unlock()
+	assert.Contains(t, ticketReq.Title, "foo.go:13",
+		"fallback ticket title MUST anchor on the comment's file:line so an operator can find the comment")
+	assert.Contains(t, ticketReq.Title, "Manual review needed",
+		"fallback ticket title MUST signal the manual-review intent")
+	assert.Contains(t, ticketReq.Body, "could not infer concrete instruction",
+		"fallback ticket body MUST preserve the LLM's original Reason so the operator sees what the classifier was trying to do")
+	assert.Equal(t, "hc-empty-prompt", ticketReq.ParentID,
+		"fallback ticket MUST link back to the originating run's ticket so cross-references stay intact")
+	assert.Contains(t, ticketReq.Labels, "pr-comment-fallback",
+		"fallback ticket MUST be labeled so operators can filter the manual-triage backlog")
+
+	// Reply assertion: the in-thread reply references the new ticket
+	// so the reviewer sees the bot acknowledged + tracked the comment.
+	fx.replier.mu.Lock()
+	require.Len(t, fx.replier.calls, 1)
+	replyBody := fx.replier.calls[0].Body
+	fx.replier.mu.Unlock()
+	assert.Contains(t, replyBody, "couldn't auto-apply",
+		"fallback reply MUST acknowledge the auto-apply failure to the reviewer")
+	assert.Contains(t, replyBody, "hc-fallback-1",
+		"fallback reply MUST reference the new ticket ID so the reviewer can follow up")
+
+	// Seen-id assertion: the comment MUST be persisted as seen so a
+	// process restart cannot re-fire the same fallback (which would
+	// open a duplicate ticket and post a duplicate reply).
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		return slices.Contains(fx.store.records["run-empty-prompt"].PRState.SeenCommentIDs, "PRRC_empty")
+	})
+
+	// Buffer-drain assertion: the fallback path MUST NOT requeue the
+	// entry. A stray triage batch here would re-fire the fallback on
+	// the next tick and produce duplicate tickets/replies.
+	fx.agent.triageMu.Lock()
+	_, stillBuffered := fx.agent.triageBatches[triageBatchKey("run-empty-prompt", 42)]
+	fx.agent.triageMu.Unlock()
+	assert.False(t, stillBuffered,
+		"empty-FixPrompt fallback MUST drain the triage buffer; a lingering entry would re-fire the fallback on the next tick and duplicate the ticket")
+}
+
+// TestPRCommentsAgent_TriageBatching_PartialApplyPersistFailureRetriedOnNextTick
+// pins the durable-persistence contract: when AppendSeenCommentIDs
+// fails after a partial-success APPLY (Fix landed, AddReply failed),
+// the seen-id MUST land in a pending-persist queue that the next
+// tick drains. Without the queue, the in-memory `processed` map is
+// the only barrier between a transient store outage and a duplicate
+// commit on restart — exactly the failure mode the previous review
+// flagged.
+//
+// Test scenario:
+//
+//  1. Tick 1 fires triage → APPLY → CodeFixer.Fix lands → AddReply
+//     fails → partial-success contract activates → persist seen-id
+//     attempts AppendSeenCommentIDs → store rejects (injected
+//     transient error).
+//  2. Tick 2 arrives. drainPendingPersist runs FIRST and the store
+//     accepts the retry (hook lifted) → SeenCommentIDs gets the
+//     entry. The triage flush that follows finds no pending entries
+//     so CodeFixer.Fix stays at one invocation.
+//
+// Load-bearing assertions:
+//   - Fix called exactly ONCE across both ticks (no duplicate
+//     commit after persist recovery).
+//   - SeenCommentIDs eventually contains the entry (durable).
+//   - pendingPersist queue is empty after the second tick (the drain
+//     actually removes successful entries).
+//   - A non-recoverable EventDispatchFailed (action="persist_drift")
+//     fires on tick 1 so operators see the cross-restart risk before
+//     the agent recovers from it.
+func TestPRCommentsAgent_TriageBatching_PartialApplyPersistFailureRetriedOnNextTick(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-persist-retry", "hc-persist-retry")
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageApply,
+		FixPrompt: "rename Foo to Bar in foo.go",
+		Reason:    "obvious typo",
+	}
+	fx.fixer.result = CodeFixResult{CommitSHA: "abadcafe1234"}
+	fx.replier.err = errors.New("gh: 502 bad gateway") // forces *applyReplyError
+
+	// Inject a persist failure that lifts after the first attempt so
+	// the next tick's drain succeeds. Using atomic.Int64 keeps the
+	// hook free of locks (we cannot acquire the store's own lock from
+	// inside its setter — the store holds it for the duration of the
+	// hook call).
+	var persistAttempts atomic.Int64
+	fx.store.appendSeenHook = func(slice string, runID string, ids []string) error {
+		// Only intercept the partial-success APPLY's persist; once
+		// the queue drains successfully on tick 2 the hook returns
+		// nil and the underlying merge proceeds.
+		if persistAttempts.Add(1) == 1 {
+			return errors.New("dolt: connection reset")
+		}
+		return nil
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-persist-retry", "PRRC_retry", "", 9090, 0, "foo.go", 7)
+
+	// Wait for the entry to buffer.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-persist-retry", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	// Tick 1: triage → APPLY → Fix lands → AddReply fails → persist
+	// fails → entry queued in pendingPersist.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for Fix + AddReply to be observed so the dispatch path is
+	// fully unwound before assertions about the queue state.
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	// The pending-persist queue MUST contain the failed write so the
+	// next tick can retry it. Pre-fix this assertion would fail (the
+	// queue did not exist).
+	waitFor(t, func() bool {
+		fx.agent.pendingPersistMu.Lock()
+		defer fx.agent.pendingPersistMu.Unlock()
+		for _, p := range fx.agent.pendingPersist {
+			if p.runID == "run-persist-retry" && p.eventID == "PRRC_retry" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// SeenCommentIDs MUST NOT contain the entry yet — the tick-1
+	// persist failed.
+	fx.store.mu.Lock()
+	preDrainSeen := append([]string(nil), fx.store.records["run-persist-retry"].PRState.SeenCommentIDs...)
+	fx.store.mu.Unlock()
+	assert.NotContains(t, preDrainSeen, "PRRC_retry",
+		"first-tick persist failure MUST leave SeenCommentIDs untouched (the queued retry is what eventually lands the write)")
+
+	// Cross-restart-risk visibility: a non-recoverable
+	// EventDispatchFailed with action="persist_drift" MUST have
+	// fired so the operator-facing TUI surfaces the residual risk
+	// before the next tick drains the queue.
+	fx.mu.Lock()
+	var persistDriftEvents []BrokerEvent
+	for _, e := range fx.events {
+		if e.Type == EventDispatchFailed && e.Action == "persist_drift" {
+			persistDriftEvents = append(persistDriftEvents, e)
+		}
+	}
+	fx.mu.Unlock()
+	require.GreaterOrEqual(t, len(persistDriftEvents), 1,
+		"persist failure on partial-success APPLY MUST emit a non-recoverable EventDispatchFailed(action=persist_drift) so operators see the cross-restart risk before any restart can replay the apply")
+	assert.False(t, persistDriftEvents[0].Recoverable,
+		"persist_drift MUST be Recoverable=false; the apply commit has already landed and the dispatch path is not retriable")
+	assert.Contains(t, persistDriftEvents[0].Error, "connection reset",
+		"persist_drift MUST surface the underlying store error so operators can diagnose")
+
+	// Tick 2: drainPendingPersist runs FIRST. The hook now returns
+	// nil so the merge proceeds and SeenCommentIDs gets the entry.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for the drain to land. Asserting on SeenCommentIDs (rather
+	// than the queue's emptiness alone) is what proves the durable
+	// path actually wrote.
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		return slices.Contains(fx.store.records["run-persist-retry"].PRState.SeenCommentIDs, "PRRC_retry")
+	})
+
+	// pendingPersist MUST now be empty — drainPendingPersist removes
+	// successfully-persisted entries from the queue.
+	waitFor(t, func() bool {
+		fx.agent.pendingPersistMu.Lock()
+		defer fx.agent.pendingPersistMu.Unlock()
+		return len(fx.agent.pendingPersist) == 0
+	})
+
+	// Load-bearing assertion: Fix MUST stay at exactly one
+	// invocation across both ticks. Pre-fix, a process restart
+	// before tick 2 would have cleared `processed` and the next
+	// poll would have re-fired Fix → duplicate commit. The drain
+	// closes that window for any same-process recovery.
+	fx.fixer.mu.Lock()
+	require.Len(t, fx.fixer.calls, 1,
+		"second tick MUST NOT trigger a duplicate CodeFixer.Fix call after the persist drain succeeds; the partial-success path must keep the apply at exactly one commit")
+	fx.fixer.mu.Unlock()
+
+	// AddReply also MUST stay at one invocation — the partial-
+	// success contract does not retry replies (the commit has
+	// landed; operators post the missing reply manually).
+	fx.replier.mu.Lock()
+	require.Len(t, fx.replier.calls, 1,
+		"second tick MUST NOT retry the failed AddReply; the partial-success contract treats the reply as a manual operator follow-up")
+	fx.replier.mu.Unlock()
+}
+
+// TestPRCommentsAgent_ApplyBatching_BatchPersistFailureQueuedForRetry
+// extends the persist-retry contract to the apply-batching path. A
+// successful CodeFixer.Fix on a buffered batch followed by a failing
+// AppendSeenCommentIDs MUST queue the seen-ids onto pendingPersist so
+// the next tick's drain retries the write — same restart-window
+// closure as the partial-success path, but for the batched flow
+// where N comments share the single landed commit.
+//
+// Without this contract, a transient store outage at the post-Fix
+// persist step would leave every batched comment as "in-memory only"
+// dedupd, so a restart would re-fire all N entries → duplicate
+// commit covering every reviewer comment in the batch.
+func TestPRCommentsAgent_ApplyBatching_BatchPersistFailureQueuedForRetry(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsApplyBatching(0),
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-batch-persist", "hc-batch-persist")
+	fx.triager.verdicts = map[string]TriageVerdict{
+		"PRRC_b1": {Action: TriageApply, FixPrompt: "fix one"},
+		"PRRC_b2": {Action: TriageApply, FixPrompt: "fix two"},
+	}
+	fx.fixer.result = CodeFixResult{CommitSHA: "feedface00112233"}
+
+	// Persist hook: fail every "comment" call until lifted. The test
+	// flips the gate before tick 2 so the drain succeeds. atomic.Bool
+	// keeps the hook lock-free relative to the store mutex.
+	var persistFailing atomic.Bool
+	persistFailing.Store(true)
+	fx.store.appendSeenHook = func(slice string, runID string, ids []string) error {
+		if slice == "comment" && persistFailing.Load() {
+			return errors.New("dolt: deadlock")
+		}
+		return nil
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-batch-persist", "PRRC_b1", "", 5001, 0, "a.go", 1)
+	fx.observer.ch <- newInlineCmtEvent("run-batch-persist", "PRRC_b2", "", 5002, 0, "b.go", 2)
+
+	// Wait for both entries to buffer.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-batch-persist", 42)]
+		return ok && len(b.entries) == 2
+	})
+
+	// Tick 1: triage flushes → APPLY → buffered into apply batch →
+	// flushBatches runs → CodeFixer.Fix lands → AppendSeenCommentIDs
+	// fails → both seen-ids queue in pendingPersist.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+
+	// Both seen-ids MUST land in the queue. Pre-fix the batch flush
+	// only logged the persist failure; the entries vanished.
+	waitFor(t, func() bool {
+		fx.agent.pendingPersistMu.Lock()
+		defer fx.agent.pendingPersistMu.Unlock()
+		var foundB1, foundB2 bool
+		for _, p := range fx.agent.pendingPersist {
+			if p.eventID == "PRRC_b1" {
+				foundB1 = true
+			}
+			if p.eventID == "PRRC_b2" {
+				foundB2 = true
+			}
+		}
+		return foundB1 && foundB2
+	})
+
+	// Lift the persist failure so the next drain succeeds.
+	persistFailing.Store(false)
+
+	// Tick 2: drainPendingPersist runs FIRST → both writes land →
+	// SeenCommentIDs has both entries.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		seen := fx.store.records["run-batch-persist"].PRState.SeenCommentIDs
+		return slices.Contains(seen, "PRRC_b1") && slices.Contains(seen, "PRRC_b2")
+	})
+
+	// pendingPersist MUST drain to empty.
+	waitFor(t, func() bool {
+		fx.agent.pendingPersistMu.Lock()
+		defer fx.agent.pendingPersistMu.Unlock()
+		return len(fx.agent.pendingPersist) == 0
+	})
+
+	// Fix MUST stay at one invocation across both ticks — this is
+	// the load-bearing duplicate-commit-prevention claim for the
+	// batched path.
+	fx.fixer.mu.Lock()
+	require.Len(t, fx.fixer.calls, 1,
+		"second tick MUST NOT trigger a duplicate CodeFixer.Fix call after the batch-persist drain succeeds; the apply must stay at exactly one commit covering all batched comments")
+	fx.fixer.mu.Unlock()
 }

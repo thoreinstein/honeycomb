@@ -436,6 +436,50 @@ type PRCommentsAgent struct {
 	triageMaxBatch     int
 	triageMu           sync.Mutex
 	triageBatches      map[string]*triageBatch
+
+	// pendingPersist holds seen-id writes whose AppendSeenCommentIDs /
+	// AppendSeenReviewIDs call failed after a dispatch had already
+	// produced an irreversible side effect (a partial-success APPLY's
+	// landed commit, or a flushed apply-batch's landed commit). Each
+	// tick (poller or safety-net timeout) drains this queue BEFORE
+	// running new triage so a transient store outage that recovers
+	// gets the persist applied while the agent is still alive.
+	//
+	// Closing the duplicate-commit risk: without this queue, a persist
+	// failure left the agent's in-memory `processed` map as the only
+	// dedup line. A process restart would clear that map and the next
+	// poll would re-fire the same APPLY → CodeFixer.Fix runs again →
+	// duplicate commit on the same review comment. Draining
+	// pendingPersist on every tick eliminates the in-process window;
+	// for the (much narrower) cross-restart window the agent emits a
+	// non-recoverable EventDispatchFailed with action="persist_drift"
+	// so operators see the residual risk before any restart.
+	//
+	// The queue is a single slice across all runs (rather than a per-
+	// run map) because draining is O(N) regardless and the typical
+	// pending count is in the single digits — keeping the structure
+	// flat avoids a second locking layer when the apply-batch path
+	// shares the same enqueue helper.
+	pendingPersistMu sync.Mutex
+	pendingPersist   []pendingPersistEntry
+}
+
+// pendingPersistEntry is a deferred AppendSeenCommentIDs /
+// AppendSeenReviewIDs write that the dispatch path could not land
+// inline. The PRCommentsAgent retries each entry on every tick until
+// the underlying RunStore accepts it. firstFailure / lastAttempt let
+// the operator-facing log line surface how long an entry has been
+// stuck, which is the load-bearing signal that the cross-restart
+// duplicate-commit risk is open.
+type pendingPersistEntry struct {
+	runID        string
+	eventType    BrokerEventType
+	eventID      string
+	ticketID     string
+	prNumber     int
+	firstFailure time.Time
+	lastAttempt  time.Time
+	attempts     int
 }
 
 // applyBatch is the per-(run, PR) buffer of pending APPLY verdicts.
@@ -879,14 +923,18 @@ func (a *PRCommentsAgent) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-flushC:
 			// Safety-net timer fires when the poller has stalled
-			// past triageBatchTimeout. Flush triage AND any apply
-			// verdicts the triage pass surfaces — without the
-			// follow-on apply flush, an APPLY comment would sit in
-			// the apply buffer until the poller resumes, defeating
-			// the safety-net contract. The timer only re-arms when
-			// triage has pending entries (see earliestTriageDeadline),
-			// so a fully-idle poller still does not multiply pushes:
-			// no triage backlog → no timer → no apply flush.
+			// past triageBatchTimeout. Drain pendingPersist FIRST so
+			// a partial-success APPLY's seen-id is durable before any
+			// new triage work re-enters the dispatch path, then flush
+			// triage AND any apply verdicts the triage pass surfaces —
+			// without the follow-on apply flush, an APPLY comment
+			// would sit in the apply buffer until the poller resumes,
+			// defeating the safety-net contract. The timer only
+			// re-arms when triage has pending entries (see
+			// earliestTriageDeadline), so a fully-idle poller still
+			// does not multiply pushes: no triage backlog → no timer
+			// → no apply flush.
+			a.drainPendingPersist(ctx)
 			a.flushTriageBatches(ctx, "timeout")
 			if a.applyBatching {
 				a.flushBatches(ctx)
@@ -899,6 +947,14 @@ func (a *PRCommentsAgent) Run(ctx context.Context) error {
 				return nil
 			}
 			if e.Type == EventPRPollerTick {
+				// Drain pendingPersist FIRST so any persist that
+				// failed last tick (partial-success APPLY, batched
+				// apply) gets retried before new triage work runs.
+				// Without this ordering, a flapping store could leave
+				// the dedup state behind for an unbounded number of
+				// ticks and the cross-restart duplicate-commit window
+				// would stay wider than necessary.
+				a.drainPendingPersist(ctx)
 				a.flushTriageBatches(ctx, "poller_tick")
 				if a.applyBatching {
 					a.flushBatches(ctx)
@@ -1434,14 +1490,41 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 		// pass so multiple APPLY verdicts on the same PR land in a
 		// single CodeFixer.Fix invocation. REPLY / DEFER stay
 		// inline because they have no commit + push step.
+		//
+		// Empty-FixPrompt fallback: an APPLY verdict with no fix
+		// instruction can't be coalesced into a CodeFixer.Fix call
+		// (the runner has nothing to do), but silently dropping it
+		// would strand the reviewer's comment — the upstream
+		// snapshot dedup advances when the translator emits the
+		// event, so this code is the only chance to act on it.
+		// Synthesize a DEFER verdict so the comment opens a follow-
+		// up ticket and gets an in-thread acknowledgement, then
+		// fall through to the inline dispatch path below.
 		if v.Action == TriageApply && a.applyBatching {
 			if strings.TrimSpace(v.FixPrompt) == "" {
-				logger.WarnContext(ctx, "pr comments: APPLY verdict has empty fix prompt; dropping",
-					"comment_id", entry.eventID)
+				logger.WarnContext(ctx, "pr comments: APPLY verdict has empty fix prompt; falling back to DEFER so the comment opens a follow-up ticket instead of being dropped",
+					"comment_id", entry.eventID,
+					"thread_root", entry.req.ThreadRoot,
+				)
+				v = deferFallbackForEmptyApply(entry.req, v)
+				// Re-emit the triage verdict so the Events Log
+				// surfaces the fallback decision — operators
+				// auditing why a "DEFER" appeared on an APPLY
+				// comment can correlate with this second
+				// EventTriageVerdict line.
+				a.emitEvent(eventEnvelope, EventTriageVerdict, func(ev *BrokerEvent) {
+					ev.TriageAction = string(v.Action)
+					ev.ThreadRoot = entry.req.ThreadRoot
+					ev.Reason = truncate(v.Reason, 200)
+				})
+				// Fall through to dispatch (handleDefer) below;
+				// the DEFER path has no commit/push step so it is
+				// safe to dispatch inline regardless of the
+				// applyBatching flag.
+			} else {
+				a.bufferApply(eventEnvelope, entry.req, v, entry.iterKey, entry.eventID)
 				continue
 			}
-			a.bufferApply(eventEnvelope, entry.req, v, entry.iterKey, entry.eventID)
-			continue
 		}
 
 		ref, err := a.dispatch(ctx, entry.req, v)
@@ -1563,23 +1646,259 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 // the triage-flush success path to make non-batched APPLY, REPLY and
 // DEFER verdicts durable across restarts — without this, a process
 // restart between dispatch and the next poll would re-fire the
-// already-handled comment because in-memory dedup is reset. Persist
-// failures are logged at WARN but don't abort: the in-memory
-// `processed` map already stops the agent from re-dispatching within
-// the current process lifetime, and the next poller tick can retry
-// the persist if the underlying store recovers.
+// already-handled comment because in-memory dedup is reset.
+//
+// On persist failure the entry is enqueued onto a.pendingPersist so
+// the next tick (poller or safety-net timer) retries the write. This
+// is load-bearing for the partial-success APPLY path: the commit has
+// already landed on the remote, and re-running CodeFixer.Fix would
+// duplicate it. The in-memory `processed` map prevents same-process
+// re-dispatch; the pendingPersist drain closes the cross-tick window
+// before any restart could clear that map. Operators are notified
+// via a non-recoverable EventDispatchFailed (action="persist_drift")
+// so the residual cross-restart risk stays observable.
 func (a *PRCommentsAgent) persistSeenForDispatch(ctx context.Context, logger *slog.Logger, entry triageBatchEntry) {
-	switch entry.eventType {
+	err := a.persistSeenOnce(ctx, entry.req.RunID, entry.eventType, entry.eventID)
+	if err == nil {
+		return
+	}
+	logger.WarnContext(ctx, "pr comments: triage flush persist seen-id failed; queued for retry on next tick",
+		hclog.KeyError, err,
+		"event_id", entry.eventID,
+		"event_type", string(entry.eventType),
+	)
+	a.enqueuePendingPersist(pendingPersistEntry{
+		runID:     entry.req.RunID,
+		eventType: entry.eventType,
+		eventID:   entry.eventID,
+		ticketID:  entry.req.TicketID,
+		prNumber:  entry.req.PRNumber,
+	})
+	a.emitEvent(BrokerEvent{
+		TaskID:   entry.req.RunID,
+		RunID:    entry.req.RunID,
+		TicketID: entry.req.TicketID,
+		PRNumber: entry.req.PRNumber,
+	}, EventDispatchFailed, func(ev *BrokerEvent) {
+		ev.Action = "persist_drift"
+		ev.Error = truncate(err.Error(), 200)
+		// Recoverable=false because the dispatch side effect (commit
+		// or reply) has already landed; the only remaining risk is
+		// a process restart before the pendingPersist drain succeeds.
+		// Surface the non-recoverable shape so the operator-facing TUI
+		// flags it for action rather than treating it as a routine
+		// retry.
+		ev.Recoverable = false
+	})
+}
+
+// persistSeenOnce attempts a single AppendSeen* write and returns the
+// underlying RunStore error. Split out so persistSeenForDispatch and
+// drainPendingPersist share the same per-namespace dispatch — keeping
+// the namespace switch in one place prevents EventPRCommented IDs
+// from leaking into the SeenReviewIDs column on a future event-type
+// addition.
+func (a *PRCommentsAgent) persistSeenOnce(ctx context.Context, runID string, eventType BrokerEventType, eventID string) error {
+	switch eventType {
 	case EventPRCommented:
-		if err := a.store.AppendSeenCommentIDs(ctx, entry.req.RunID, []string{entry.eventID}); err != nil {
-			logger.WarnContext(ctx, "pr comments: triage flush persist seen-comment-ids failed",
-				hclog.KeyError, err, "comment_id", entry.eventID)
-		}
+		return a.store.AppendSeenCommentIDs(ctx, runID, []string{eventID})
 	case EventPRReviewed:
-		if err := a.store.AppendSeenReviewIDs(ctx, entry.req.RunID, []string{entry.eventID}); err != nil {
-			logger.WarnContext(ctx, "pr comments: triage flush persist seen-review-ids failed",
-				hclog.KeyError, err, "review_id", entry.eventID)
+		return a.store.AppendSeenReviewIDs(ctx, runID, []string{eventID})
+	default:
+		// Unknown event type — treat as a no-op rather than a hard
+		// error so a future event addition cannot crash the agent's
+		// dispatch loop. The seen-id will simply not be persisted,
+		// matching the prior behaviour for unhandled event types.
+		return nil
+	}
+}
+
+// enqueuePendingPersist adds an entry to the pendingPersist queue,
+// deduping against existing entries so a flapping store does not
+// grow the queue past one slot per (runID, eventType, eventID).
+// firstFailure is preserved across requeues so the operator-facing
+// log line surfaces the true age of the stuck entry.
+func (a *PRCommentsAgent) enqueuePendingPersist(entry pendingPersistEntry) {
+	a.pendingPersistMu.Lock()
+	defer a.pendingPersistMu.Unlock()
+	for _, existing := range a.pendingPersist {
+		if existing.runID == entry.runID &&
+			existing.eventType == entry.eventType &&
+			existing.eventID == entry.eventID {
+			// Already queued — leave the existing entry in place so
+			// firstFailure / attempts continue to accumulate.
+			return
 		}
+	}
+	now := a.nowFunc()
+	if entry.firstFailure.IsZero() {
+		entry.firstFailure = now
+	}
+	a.pendingPersist = append(a.pendingPersist, entry)
+}
+
+// drainPendingPersist retries every queued AppendSeen* write. Called
+// at the top of every tick handler (poller_tick and safety-net
+// timeout) so a transient store outage that recovers gets the
+// persist applied while the agent is still alive — closing the
+// in-process duplicate-commit window for partial-success APPLY and
+// batched APPLY whose persist had failed on a previous tick.
+//
+// Entries that still fail are re-queued; firstFailure is preserved
+// so the next drain's WARN log can surface how long the entry has
+// been stuck. The drain takes a snapshot under the lock, releases
+// it, then re-acquires only if any entry needs requeueing — keeping
+// the lock window narrow so a slow store doesn't block enqueue
+// callers from the dispatch path.
+func (a *PRCommentsAgent) drainPendingPersist(ctx context.Context) {
+	a.pendingPersistMu.Lock()
+	if len(a.pendingPersist) == 0 {
+		a.pendingPersistMu.Unlock()
+		return
+	}
+	pending := a.pendingPersist
+	a.pendingPersist = nil
+	a.pendingPersistMu.Unlock()
+
+	logger := hclog.FromContext(ctx)
+	now := a.nowFunc()
+	var stillFailing []pendingPersistEntry
+	for _, p := range pending {
+		p.attempts++
+		p.lastAttempt = now
+		err := a.persistSeenOnce(ctx, p.runID, p.eventType, p.eventID)
+		if err == nil {
+			logger.InfoContext(ctx, "pr comments: pending persist drained",
+				hclog.KeyRunID, p.runID,
+				"event_id", p.eventID,
+				"event_type", string(p.eventType),
+				"attempts", p.attempts,
+				"queued_for", now.Sub(p.firstFailure).String(),
+			)
+			continue
+		}
+		logger.WarnContext(ctx, "pr comments: pending persist still failing; will retry on next tick",
+			hclog.KeyError, err,
+			hclog.KeyRunID, p.runID,
+			"event_id", p.eventID,
+			"event_type", string(p.eventType),
+			"attempts", p.attempts,
+			"queued_for", now.Sub(p.firstFailure).String(),
+		)
+		stillFailing = append(stillFailing, p)
+	}
+	if len(stillFailing) == 0 {
+		return
+	}
+	a.pendingPersistMu.Lock()
+	defer a.pendingPersistMu.Unlock()
+	// Prepend stillFailing so the oldest entries stay at the front of
+	// the queue even if a parallel persist failure (from a triage
+	// flush running between drain release and reacquire) added new
+	// tail entries. Dedup against the new tail so a parallel enqueue
+	// of the SAME (runID, eventType, eventID) does not double the
+	// slot count.
+	tail := a.pendingPersist
+	merged := make([]pendingPersistEntry, 0, len(stillFailing)+len(tail))
+	seen := make(map[string]struct{}, len(stillFailing))
+	for _, p := range stillFailing {
+		key := pendingPersistKey(p.runID, p.eventType, p.eventID)
+		seen[key] = struct{}{}
+		merged = append(merged, p)
+	}
+	for _, p := range tail {
+		key := pendingPersistKey(p.runID, p.eventType, p.eventID)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		merged = append(merged, p)
+	}
+	a.pendingPersist = merged
+}
+
+// pendingPersistKey builds the dedup key used by enqueuePendingPersist
+// and drainPendingPersist's merge step. Collapsing to a single string
+// keeps the dedup hash trivially comparable without sacrificing the
+// per-namespace separation between SeenCommentIDs and SeenReviewIDs.
+func pendingPersistKey(runID string, eventType BrokerEventType, eventID string) string {
+	return fmt.Sprintf("%s#%s#%s", runID, string(eventType), eventID)
+}
+
+// enqueuePendingPersistForBatch queues every eventID in ids onto
+// pendingPersist under the given event type, then emits a single
+// non-recoverable EventDispatchFailed (action="persist_drift") so
+// the operator-facing TUI surfaces the cross-restart risk for the
+// whole batch in one event. Used by flushOneBatch when the
+// AppendSeen* call after a successful CodeFixer.Fix fails — the
+// commit has already landed on the remote, so re-running Fix would
+// duplicate it; the queue + drain closes the in-process window.
+func (a *PRCommentsAgent) enqueuePendingPersistForBatch(batch *applyBatch, eventType BrokerEventType, ids []string, persistErr error) {
+	if len(ids) == 0 {
+		return
+	}
+	for _, id := range ids {
+		a.enqueuePendingPersist(pendingPersistEntry{
+			runID:     batch.runID,
+			eventType: eventType,
+			eventID:   id,
+			ticketID:  batch.ticketID,
+			prNumber:  batch.prNumber,
+		})
+	}
+	a.emitEvent(BrokerEvent{
+		TaskID:   batch.runID,
+		RunID:    batch.runID,
+		TicketID: batch.ticketID,
+		PRNumber: batch.prNumber,
+	}, EventDispatchFailed, func(ev *BrokerEvent) {
+		ev.Action = "persist_drift"
+		ev.Error = truncate(persistErr.Error(), 200)
+		// Recoverable=false because the apply commit has already
+		// landed on the remote — the residual risk is a process
+		// restart before the pendingPersist drain succeeds, not a
+		// retry of the dispatch itself.
+		ev.Recoverable = false
+		ev.BatchCount = len(ids)
+		ev.BatchCommentIDs = append([]string(nil), ids...)
+	})
+}
+
+// deferFallbackForEmptyApply synthesizes a DEFER verdict from an
+// APPLY verdict whose FixPrompt the LLM left empty. The reviewer's
+// feedback is captured in a follow-up ticket (so it isn't stranded)
+// and acknowledged in-thread (so the reviewer knows the bot saw the
+// comment but couldn't auto-apply). The original Reason is preserved
+// in the ticket body so an operator picking up the ticket sees what
+// the classifier was trying to do.
+//
+// Without this fallback the batched APPLY path silently dropped any
+// APPLY verdict with an empty FixPrompt — the upstream snapshot
+// dedup would have advanced past the comment, so it could never be
+// surfaced again. Routing through DEFER keeps the at-least-once
+// dispatch contract intact for the malformed-verdict edge case.
+func deferFallbackForEmptyApply(req TriageRequest, original TriageVerdict) TriageVerdict {
+	title := fmt.Sprintf("Manual review needed: PR #%d comment", req.PRNumber)
+	if path := strings.TrimSpace(req.CommentPath); path != "" {
+		if req.CommentLine > 0 {
+			title = fmt.Sprintf("Manual review needed: %s:%d", path, req.CommentLine)
+		} else {
+			title = fmt.Sprintf("Manual review needed: %s", path)
+		}
+	}
+	reason := strings.TrimSpace(original.Reason)
+	if reason == "" {
+		reason = "Triage classifier returned APPLY but no FixPrompt; the comment cannot be auto-applied without a concrete instruction."
+	} else {
+		reason = fmt.Sprintf("Triage classifier returned APPLY but no FixPrompt (classifier reason: %q); the comment cannot be auto-applied without a concrete instruction.", reason)
+	}
+	reply := "I couldn't auto-apply this suggestion (the triage classifier didn't produce a fix instruction). I've opened a follow-up ticket so a human can take a look."
+	return TriageVerdict{
+		Action:      TriageDefer,
+		Reason:      reason,
+		ReplyBody:   reply,
+		DeferTitle:  title,
+		DeferLabels: []string{"pr-comment-fallback", "needs-triage"},
 	}
 }
 
@@ -1808,17 +2127,26 @@ func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger
 	// the two namespaces leaves review activity unmarked and
 	// re-fires it on every poll. See review feedback on the
 	// previous attempt.
+	//
+	// Persist failures route through enqueuePendingPersistForBatch so
+	// the next tick's drainPendingPersist retries the writes. Without
+	// the queue, a transient store outage at this point would leave
+	// the in-memory `processed` map as the only dedup line — and a
+	// process restart before the next successful poll would clear
+	// that map, re-fire the same APPLY entries, and produce a
+	// duplicate commit (the apply commit is already on the remote at
+	// this point because CodeFixer.Fix has returned successfully).
 	ids := batchEntryIDs(batch.entries)
 	commentIDs, reviewIDs := splitBatchIDsByEvent(batch.entries)
 	if err := a.store.AppendSeenCommentIDs(ctx, batch.runID, commentIDs); err != nil {
-		logger.WarnContext(ctx, "pr comments: apply batch persist seen-comment-ids failed",
+		logger.WarnContext(ctx, "pr comments: apply batch persist seen-comment-ids failed; queued for retry on next tick",
 			hclog.KeyError, err, "comment_ids", commentIDs)
-		// Don't abort: the in-memory dedup map below still prevents
-		// double-fire inside this process lifetime.
+		a.enqueuePendingPersistForBatch(batch, EventPRCommented, commentIDs, err)
 	}
 	if err := a.store.AppendSeenReviewIDs(ctx, batch.runID, reviewIDs); err != nil {
-		logger.WarnContext(ctx, "pr comments: apply batch persist seen-review-ids failed",
+		logger.WarnContext(ctx, "pr comments: apply batch persist seen-review-ids failed; queued for retry on next tick",
 			hclog.KeyError, err, "review_ids", reviewIDs)
+		a.enqueuePendingPersistForBatch(batch, EventPRReviewed, reviewIDs, err)
 	}
 
 	// Per-entry iteration bump and in-memory dedup. The fresh Get
