@@ -36,11 +36,13 @@ func basePRSnapshot() github.PRSnapshot {
 	}
 }
 
-func TestTranslator_ColdStart_EmitsOpenedOnly(t *testing.T) {
-	// On cold-start the translator must emit exactly one
-	// EventPROpened. Historical comments and reviews on the PR are
-	// captured as the baseline (so they don't fire later) without
-	// spamming per-item events on the first observation.
+func TestTranslator_ColdStart_EmitsLifecycleAndCohort(t *testing.T) {
+	// On cold-start the translator emits EventPROpened plus a cohort-
+	// flagged event per snapshot comment / review. Status-check events
+	// stay suppressed (the cutoff gate doesn't generalise to check
+	// rollups). Every emitted event carries `BaselineResetCohort=true`
+	// so the agent's cutoff gate can decide whether to drop them by
+	// age — see hc-4ni.20.
 	translator, now := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Comments = []github.PRComment{{ID: "IC_1", Author: "x"}}
@@ -49,12 +51,22 @@ func TestTranslator_ColdStart_EmitsOpenedOnly(t *testing.T) {
 
 	events, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
 
-	require.Len(t, events, 1)
+	// Expect EventPROpened + one comment + one review; no status-check.
+	require.Len(t, events, 3)
 	assert.Equal(t, EventPROpened, events[0].Type)
 	assert.Equal(t, "run-abc", events[0].TaskID)
 	assert.Equal(t, 42, events[0].PRNumber)
 	assert.Equal(t, "https://example/pull/42", events[0].PRURL)
 	assert.True(t, now.Equal(events[0].Timestamp))
+	assert.True(t, events[0].BaselineResetCohort,
+		"lifecycle event on baseline reset must carry the cohort flag for consistency across the pass")
+
+	for _, ev := range events {
+		assert.NotEqual(t, EventPRStatusCheck, ev.Type,
+			"status-check events stay suppressed on baseline reset")
+		assert.True(t, ev.BaselineResetCohort,
+			"every event emitted during a baseline-reset pass must carry the cohort flag (event=%s)", ev.Type)
+	}
 
 	// Baseline must include every existing comment / review / check so
 	// future polls don't mistakenly re-emit them as fresh activity.
@@ -444,10 +456,16 @@ func TestTranslator_StatusCheck_CompletedAtZeroFallsBackToNow(t *testing.T) {
 		"zero CompletedAt must fall back to the clock for stable event ordering")
 }
 
-func TestTranslator_BaselineReset_SuppressesActivityEvents(t *testing.T) {
+func TestTranslator_BaselineReset_FlagsAndCapturesCohort(t *testing.T) {
 	// Cold-start with comments / reviews / checks already present:
-	// only EventPROpened fires; per-item events are suppressed so
-	// observers aren't flooded with historical activity on restart.
+	// hc-4ni.20 changed the contract — the translator now emits
+	// per-item events for the snapshot's existing comments/reviews
+	// with `BaselineResetCohort = true` (the agent's cutoff gate
+	// decides whether to drop them by age) and the lifecycle event
+	// also carries the flag for consistency. Status-check events stay
+	// suppressed because the cutoff-gate doesn't generalise to check
+	// rollups. The dedup baseline captures every snapshot ID
+	// regardless so future polls aren't poisoned by the cohort.
 	translator, _ := fixedClock(t)
 	snap := basePRSnapshot()
 	snap.Comments = []github.PRComment{{ID: "IC_1"}, {ID: "IC_2"}}
@@ -457,13 +475,94 @@ func TestTranslator_BaselineReset_SuppressesActivityEvents(t *testing.T) {
 	}
 
 	events, next := translator.Translate("run-abc", github.PRPersistedState{}, snap)
-	require.Len(t, events, 1)
+
+	// Lifecycle + 2 comments + 1 review; no status-check event.
+	require.Len(t, events, 4)
 	assert.Equal(t, EventPROpened, events[0].Type)
+	for _, ev := range events {
+		assert.True(t, ev.BaselineResetCohort,
+			"every event emitted during baseline reset must carry the cohort flag (event=%s)", ev.Type)
+		assert.NotEqual(t, EventPRStatusCheck, ev.Type,
+			"status-check events stay suppressed on baseline reset")
+	}
 
 	// But the baseline still captures everything so future polls dedup.
 	assert.Equal(t, []string{"IC_1", "IC_2"}, next.SeenCommentIDs)
 	assert.Equal(t, []string{"PRR_100"}, next.SeenReviewIDs)
 	assert.Equal(t, []string{"build"}, next.CompletedCheckNames)
+}
+
+// TestTranslator_BaselineReset_PropagatesActivityTimestamp pins the
+// timestamp posture: cohort-flagged comment events use PRComment.CreatedAt
+// (and review events use PRReview.SubmittedAt) as the wire timestamp, not
+// the translator clock, so the agent's cutoff gate can compare the
+// activity's actual age against its process start. A zero CreatedAt /
+// SubmittedAt — gh occasionally omits these for very old payloads —
+// falls back to the translator clock so the gate still has a usable
+// timestamp; the cohort flag does the routing.
+func TestTranslator_BaselineReset_PropagatesActivityTimestamp(t *testing.T) {
+	translator, now := fixedClock(t)
+	snap := basePRSnapshot()
+	commentTs := time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)
+	reviewTs := time.Date(2026, 4, 2, 9, 0, 0, 0, time.UTC)
+	snap.Comments = []github.PRComment{
+		{ID: "IC_1", Author: "x", CreatedAt: commentTs},
+		{ID: "IC_zero"}, // missing CreatedAt → fall back to translator clock
+	}
+	snap.Reviews = []github.PRReview{
+		{ID: "PRR_100", Author: "y", State: github.PRReviewApproved, SubmittedAt: reviewTs},
+		{ID: "PRR_zero", State: github.PRReviewCommented}, // missing SubmittedAt
+	}
+
+	events, _ := translator.Translate("run-abc", github.PRPersistedState{}, snap)
+
+	commentByID := make(map[string]BrokerEvent)
+	reviewByID := make(map[string]BrokerEvent)
+	for _, ev := range events {
+		switch ev.Type {
+		case EventPRCommented:
+			commentByID[ev.PRCommentID] = ev
+		case EventPRReviewed:
+			reviewByID[ev.PRReviewID] = ev
+		}
+	}
+
+	require.Contains(t, commentByID, "IC_1")
+	assert.True(t, commentTs.Equal(commentByID["IC_1"].Timestamp),
+		"cohort comment event Timestamp must be PRComment.CreatedAt")
+	assert.True(t, now.Equal(commentByID["IC_zero"].Timestamp),
+		"cohort comment without CreatedAt falls back to translator clock")
+
+	require.Contains(t, reviewByID, "PRR_100")
+	assert.True(t, reviewTs.Equal(reviewByID["PRR_100"].Timestamp),
+		"cohort review event Timestamp must be PRReview.SubmittedAt")
+	assert.True(t, now.Equal(reviewByID["PRR_zero"].Timestamp),
+		"cohort review without SubmittedAt falls back to translator clock")
+}
+
+// TestTranslator_NormalPolls_DoNotFlagCohort pins the inverse contract:
+// outside a baseline-reset pass, comment / review events MUST NOT carry
+// the cohort flag — otherwise the agent would drop genuinely-new
+// activity that happened to land at the same poll cadence.
+func TestTranslator_NormalPolls_DoNotFlagCohort(t *testing.T) {
+	translator, _ := fixedClock(t)
+	snap := basePRSnapshot()
+	snap.Comments = []github.PRComment{{ID: "IC_2", Author: "alice"}}
+	snap.Reviews = []github.PRReview{{ID: "PRR_200", Author: "bob", State: github.PRReviewApproved}}
+	prior := github.PRPersistedState{
+		PRNumber:       snap.Number,
+		LastState:      snap.State,
+		SeenCommentIDs: []string{"IC_1"},
+		SeenReviewIDs:  []string{"PRR_100"},
+	}
+
+	events, _ := translator.Translate("run-abc", prior, snap)
+	require.NotEmpty(t, events)
+	for _, ev := range events {
+		assert.False(t, ev.BaselineResetCohort,
+			"non-reset polls must not flag events as cohort (event=%s id=%s)",
+			ev.Type, ev.PRCommentID+ev.PRReviewID)
+	}
 }
 
 func TestTranslator_LegacyIDFormat_TriggersBaselineReset(t *testing.T) {
@@ -510,10 +609,18 @@ func TestTranslator_LegacyIDFormat_TriggersBaselineReset(t *testing.T) {
 
 	events, next := translator.Translate("run-abc", prior, snap)
 
-	// Exactly one EventPROpened, no per-item events.
-	require.Len(t, events, 1, "legacy-format reset must emit a single lifecycle event, not historical replays")
+	// Lifecycle + per-item cohort events. Status-check stays
+	// suppressed. Every event carries the cohort flag so the
+	// downstream gate can decide by age.
+	require.NotEmpty(t, events)
 	assert.Equal(t, EventPROpened, events[0].Type,
 		"baseline reset always surfaces as EventPROpened regardless of cause")
+	for _, ev := range events {
+		assert.True(t, ev.BaselineResetCohort,
+			"legacy-format reset events must carry the cohort flag (event=%s)", ev.Type)
+		assert.NotEqual(t, EventPRStatusCheck, ev.Type,
+			"status-check events stay suppressed on baseline reset")
+	}
 
 	// New dedup baseline reflects the snapshot's node-IDs, NOT the
 	// prior numeric strings.
@@ -557,9 +664,15 @@ func TestTranslator_RetargetsToDifferentPR(t *testing.T) {
 
 	events, next := translator.Translate("run-abc", prior, snap)
 
-	require.Len(t, events, 1, "retarget must emit exactly one EventPROpened")
+	require.NotEmpty(t, events)
 	assert.Equal(t, EventPROpened, events[0].Type)
 	assert.Equal(t, 99, events[0].PRNumber, "opened event must carry the NEW PR number")
+	for _, ev := range events {
+		assert.True(t, ev.BaselineResetCohort,
+			"retarget events must carry the cohort flag (event=%s)", ev.Type)
+		assert.NotEqual(t, EventPRStatusCheck, ev.Type,
+			"status-check events stay suppressed on baseline reset")
+	}
 
 	assert.Equal(t, 99, next.PRNumber)
 	assert.Equal(t, []string{"IC_1", "IC_5"}, next.SeenCommentIDs,

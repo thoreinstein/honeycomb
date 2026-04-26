@@ -51,11 +51,19 @@ func (t *Translator) WithClock(now func() time.Time) *Translator {
 // Baseline reset: on cold-start (prior.IsZero), when the run's
 // branch now tracks a different PR number than prior.PRNumber, or
 // when the prior state was decoded from a legacy int64-keyed row
-// (prior.LegacyIDFormat), only a single EventPROpened is emitted and
-// every comment / review / terminal-check is captured as the dedup
-// baseline. This suppresses the "flood of historical activity" that
-// would otherwise fire every time the broker restarts, retargets a
-// branch, or adopts a row written by the pre-hc-4ni.17 broker.
+// (prior.LegacyIDFormat), every comment and review the snapshot
+// surfaces is emitted with `BaselineResetCohort = true` and the
+// activity's own creation time (PRComment.CreatedAt /
+// PRReview.SubmittedAt) as the event Timestamp. The lifecycle
+// surfaces as a single EventPROpened that also carries the cohort
+// flag. Status-check events stay suppressed on baseline reset
+// because they are emitted only on terminal-conclusion transitions
+// — the cohort age signal does not generalise to a check-rollup
+// without also reasoning about partial reruns, and the comment-
+// agent is the only consumer that needs the routing hint today.
+// Every snapshot ID is still captured as the dedup baseline so the
+// next poll's diff is correct; the cohort flag is the agent's cue
+// to filter the event stream by age before any LLM work fires.
 //
 // The LegacyIDFormat reset is the migration counterpart to the
 // PRState.UnmarshalJSON shim: stringifying `[101]` to `["101"]` lets
@@ -79,7 +87,12 @@ func (t *Translator) Translate(runID string, prior github.PRPersistedState, snap
 		events = append(events, lifecycle)
 	}
 
-	// Comments: diff IDs against the prior seen set.
+	// Comments: diff IDs against the prior seen set. On baseline
+	// reset the prior set is empty, so every snapshot comment looks
+	// "new"; the events are emitted with `BaselineResetCohort = true`
+	// and the comment's CreatedAt as the Timestamp so the agent's
+	// cutoff gate can reason about age. Non-reset polls continue to
+	// fire one event per genuinely-new ID at the translator clock.
 	seenComments := dedupSet(baselineReset, prior.SeenCommentIDs)
 	for _, c := range snapshot.Comments {
 		if c.ID == "" {
@@ -92,13 +105,13 @@ func (t *Translator) Translate(runID string, prior github.PRPersistedState, snap
 		if _, ok := seenComments[c.ID]; ok {
 			continue
 		}
-		if !baselineReset {
-			events = append(events, commentEvent(runID, snapshot, c, now))
-		}
+		events = append(events, commentEvent(runID, snapshot, c, now, baselineReset))
 		seenComments[c.ID] = struct{}{}
 	}
 
-	// Reviews: diff IDs against the prior seen set.
+	// Reviews: diff IDs against the prior seen set. Same baseline-
+	// cohort posture as comments — every reset-emitted event carries
+	// the flag plus PRReview.SubmittedAt as Timestamp.
 	seenReviews := dedupSet(baselineReset, prior.SeenReviewIDs)
 	for _, r := range snapshot.Reviews {
 		if r.ID == "" {
@@ -109,9 +122,7 @@ func (t *Translator) Translate(runID string, prior github.PRPersistedState, snap
 		if _, ok := seenReviews[r.ID]; ok {
 			continue
 		}
-		if !baselineReset {
-			events = append(events, reviewEvent(runID, snapshot, r, now))
-		}
+		events = append(events, reviewEvent(runID, snapshot, r, now, baselineReset))
 		seenReviews[r.ID] = struct{}{}
 	}
 
@@ -160,12 +171,22 @@ func (t *Translator) clock() time.Time {
 // translateLifecycle computes the single lifecycle event (if any) for
 // a given (prior, snapshot) pair. Returns (zero, false) when no arc
 // applies — same state, or an impossible transition like MERGED→OPEN.
+//
+// Baseline-reset lifecycle events carry `BaselineResetCohort = true`
+// so observers that gate on the cohort hint (the PRCommentsAgent's
+// cutoff gate is the only consumer today) see a consistent flag
+// across every event the translator emits during the same pass. The
+// agent itself ignores EventPROpened, so the flag is informational
+// for the lifecycle event — but keeping it consistent across the
+// pass means a future observer that does care about lifecycle
+// cohort routing doesn't have to re-derive baselineReset.
 func translateLifecycle(baselineReset bool, prior github.PRPersistedState, snapshot github.PRSnapshot, runID string, now time.Time) (BrokerEvent, bool) {
 	base := BrokerEvent{
-		TaskID:    runID,
-		PRNumber:  snapshot.Number,
-		PRURL:     snapshot.URL,
-		Timestamp: now,
+		TaskID:              runID,
+		PRNumber:            snapshot.Number,
+		PRURL:               snapshot.URL,
+		BaselineResetCohort: baselineReset,
+		Timestamp:           now,
 	}
 	switch {
 	case baselineReset:
@@ -200,16 +221,32 @@ func translateLifecycle(baselineReset bool, prior github.PRPersistedState, snaps
 // verbatim so the PR Comments Agent's LLM-backed triager has the
 // reviewer's text to classify against; without them the triager
 // would be classifying an empty body and degrade to DEFER every time.
-func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, now time.Time) BrokerEvent {
+//
+// On baseline reset (baselineCohort=true) the event Timestamp is set
+// to the comment's own CreatedAt so the agent's cutoff gate can
+// reason about the activity's age rather than the translator's
+// observation time. A zero CreatedAt — gh occasionally omits it for
+// very old comments — falls back to the translator clock so the
+// gate has a usable timestamp; the cohort flag is what tells the
+// agent to filter, and a missing CreatedAt simply means "treat as
+// recent". Non-cohort events keep using the translator clock as
+// before so steady-state polls don't perturb the on-the-wire
+// timestamp ordering observers already depend on.
+func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, now time.Time, baselineCohort bool) BrokerEvent {
+	ts := now
+	if baselineCohort && !c.CreatedAt.IsZero() {
+		ts = c.CreatedAt
+	}
 	ev := BrokerEvent{
-		Type:            EventPRCommented,
-		TaskID:          runID,
-		PRNumber:        snapshot.Number,
-		PRURL:           snapshot.URL,
-		PRCommentID:     c.ID,
-		PRCommentAuthor: c.Author,
-		PRCommentBody:   c.Body,
-		Timestamp:       now,
+		Type:                EventPRCommented,
+		TaskID:              runID,
+		PRNumber:            snapshot.Number,
+		PRURL:               snapshot.URL,
+		PRCommentID:         c.ID,
+		PRCommentAuthor:     c.Author,
+		PRCommentBody:       c.Body,
+		BaselineResetCohort: baselineCohort,
+		Timestamp:           ts,
 	}
 	if c.Path != "" {
 		ev.PRCommentPath = c.Path
@@ -233,17 +270,30 @@ func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, 
 // summary text to classify against; the body is often empty on
 // reviews whose signal lives in attached inline comments, but when
 // present it's the reviewer's framing of the overall review.
-func reviewEvent(runID string, snapshot github.PRSnapshot, r github.PRReview, now time.Time) BrokerEvent {
+//
+// Baseline-cohort posture mirrors commentEvent: when baselineCohort
+// is true the event Timestamp is set to PRReview.SubmittedAt so the
+// agent's cutoff gate can compare the activity's submission time
+// against its process start. Zero SubmittedAt falls back to the
+// translator clock — the cohort flag still routes the event into
+// the cutoff gate, and a missing timestamp degrades to "treat as
+// recent" rather than dropping the event silently.
+func reviewEvent(runID string, snapshot github.PRSnapshot, r github.PRReview, now time.Time, baselineCohort bool) BrokerEvent {
+	ts := now
+	if baselineCohort && !r.SubmittedAt.IsZero() {
+		ts = r.SubmittedAt
+	}
 	return BrokerEvent{
-		Type:           EventPRReviewed,
-		TaskID:         runID,
-		PRNumber:       snapshot.Number,
-		PRURL:          snapshot.URL,
-		PRReviewID:     r.ID,
-		PRReviewState:  string(r.State),
-		PRReviewAuthor: r.Author,
-		PRReviewBody:   r.Body,
-		Timestamp:      now,
+		Type:                EventPRReviewed,
+		TaskID:              runID,
+		PRNumber:            snapshot.Number,
+		PRURL:               snapshot.URL,
+		PRReviewID:          r.ID,
+		PRReviewState:       string(r.State),
+		PRReviewAuthor:      r.Author,
+		PRReviewBody:        r.Body,
+		BaselineResetCohort: baselineCohort,
+		Timestamp:           ts,
 	}
 }
 
