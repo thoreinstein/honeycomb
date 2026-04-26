@@ -46,10 +46,15 @@ type tomlGitHub struct {
 
 // tomlKnowledge backs the [knowledge] section of the cascade. Names
 // stay in TOML's snake_case so the file shape mirrors other sections.
+// EmbedderAPIKey / EmbedderAPIKeyHelper enable hosted OpenAI-compatible
+// providers without baking a key into the repo: prefer the helper for
+// rotating tokens, fall back to the static key for development.
 type tomlKnowledge struct {
-	EmbedderEndpoint *string `toml:"embedder_endpoint"`
-	EmbedderModel    *string `toml:"embedder_model"`
-	StoreFile        *string `toml:"store_file"`
+	EmbedderEndpoint     *string `toml:"embedder_endpoint"`
+	EmbedderModel        *string `toml:"embedder_model"`
+	EmbedderAPIKey       *string `toml:"embedder_api_key"`
+	EmbedderAPIKeyHelper *string `toml:"embedder_api_key_helper"`
+	StoreFile            *string `toml:"store_file"`
 }
 
 // tomlPRComments backs the [pr_comments] section of the cascade. The
@@ -147,6 +152,12 @@ func mergeFromTOML(cfg *Config, path string) error {
 		}
 		if k.EmbedderModel != nil {
 			cfg.Knowledge.EmbedderModel = *k.EmbedderModel
+		}
+		if k.EmbedderAPIKey != nil {
+			cfg.Knowledge.EmbedderAPIKey = *k.EmbedderAPIKey
+		}
+		if k.EmbedderAPIKeyHelper != nil {
+			cfg.Knowledge.EmbedderAPIKeyHelper = *k.EmbedderAPIKeyHelper
 		}
 		if k.StoreFile != nil {
 			cfg.Knowledge.StoreFile = *k.StoreFile

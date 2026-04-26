@@ -38,10 +38,11 @@ dolt_bin = "/opt/dolt"
 
 // TestMergeFromTOML_KnowledgeFields pins the [knowledge] cascade
 // section: every field is decoded into Config.Knowledge so the
-// pipeline's knowledge indexer / searcher build path can wire
-// Ollama with the right endpoint, model, and sidecar location.
-// Pointer fields on tomlKnowledge let an unset key inherit defaults
-// rather than zero out the upstream layer's value.
+// pipeline's knowledge indexer / searcher build path can wire the
+// OpenAI-compatible embedder with the right endpoint, model, API
+// credentials, and sidecar location. Pointer fields on tomlKnowledge
+// let an unset key inherit defaults rather than zero out the upstream
+// layer's value.
 func TestMergeFromTOML_KnowledgeFields(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
@@ -49,6 +50,8 @@ func TestMergeFromTOML_KnowledgeFields(t *testing.T) {
 [knowledge]
 embedder_endpoint = "http://localhost:9999"
 embedder_model = "nomic-embed-text"
+embedder_api_key = "sk-test-static"
+embedder_api_key_helper = "/usr/local/bin/print-token"
 store_file = "/srv/honeycomb/vectors.json"
 `), 0600))
 
@@ -56,7 +59,30 @@ store_file = "/srv/honeycomb/vectors.json"
 	require.NoError(t, mergeFromTOML(cfg, path))
 	assert.Equal(t, "http://localhost:9999", cfg.Knowledge.EmbedderEndpoint)
 	assert.Equal(t, "nomic-embed-text", cfg.Knowledge.EmbedderModel)
+	assert.Equal(t, "sk-test-static", cfg.Knowledge.EmbedderAPIKey)
+	assert.Equal(t, "/usr/local/bin/print-token", cfg.Knowledge.EmbedderAPIKeyHelper)
 	assert.Equal(t, "/srv/honeycomb/vectors.json", cfg.Knowledge.StoreFile)
+}
+
+// TestResolve_KnowledgeAPIKeyEnvOverrides pins the env-cascade for the
+// new credential knobs. Operators commonly prefer to set hosted-provider
+// keys via env (avoiding TOML / git history) so this exercises both
+// HONEYCOMB_KNOWLEDGE_EMBEDDER_API_KEY and the helper variant.
+func TestResolve_KnowledgeAPIKeyEnvOverrides(t *testing.T) {
+	envMap := map[string]string{
+		"HONEYCOMB_KNOWLEDGE_EMBEDDER_API_KEY":        "sk-from-env",
+		"HONEYCOMB_KNOWLEDGE_EMBEDDER_API_KEY_HELPER": "/opt/honeycomb/print-token.sh",
+	}
+	envFunc := func(key string) string { return envMap[key] }
+
+	cfg, err := Resolve(
+		WithHomeDir(t.TempDir()),
+		WithWorkDir(t.TempDir()),
+		WithEnvFunc(envFunc),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-from-env", cfg.Knowledge.EmbedderAPIKey)
+	assert.Equal(t, "/opt/honeycomb/print-token.sh", cfg.Knowledge.EmbedderAPIKeyHelper)
 }
 
 func TestMergeFromTOML_PartialOverride(t *testing.T) {

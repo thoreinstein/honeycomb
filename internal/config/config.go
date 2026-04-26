@@ -55,21 +55,40 @@ type GitHubConfig struct {
 //
 // All fields are optional — an empty KnowledgeConfig leaves semantic
 // retrieval disabled and the broker continues to use the recency
-// path. Setting Endpoint and Model alone is enough to enable Ollama
-// embeddings; StoreFile defaults to a sidecar under DataDir.
+// path. Setting Endpoint and Model alone is enough to enable an
+// OpenAI-compatible embedder (Ollama, LM Studio, OpenAI, Fireworks,
+// …); StoreFile defaults to a sidecar under DataDir.
 type KnowledgeConfig struct {
 	// EmbedderEndpoint is the HTTP base URL of the embedding service.
 	// Empty means "no embedder configured" — the searcher is not
 	// constructed and semantic-method stages fall back to recency.
-	// Defaults to Ollama's local listener (http://127.0.0.1:11434)
-	// when an EmbedderModel is set without a custom endpoint.
+	// The pipeline wiring appends the standard "/v1/embeddings" path
+	// when the operator supplies a host-only base URL (e.g.
+	// "http://127.0.0.1:11434"); operators who need a non-standard
+	// path can encode it directly in the URL and the embedder will
+	// honour it verbatim.
 	EmbedderEndpoint string
 	// EmbedderModel is the embedding model name (e.g.
-	// "nomic-embed-text"). Empty disables the searcher even when an
-	// endpoint is configured — operators must opt into a specific
-	// model so a deployment never silently picks one up the runtime
-	// happens to expose.
+	// "nomic-embed-text", "text-embedding-3-small"). Empty disables
+	// the searcher even when an endpoint is configured — operators
+	// must opt into a specific model so a deployment never silently
+	// picks one up the runtime happens to expose.
 	EmbedderModel string
+	// EmbedderAPIKey is the static bearer token sent in the
+	// Authorization header on every embedding request. Optional:
+	// local backends (Ollama, LM Studio) typically ignore the header,
+	// while hosted providers (OpenAI, Fireworks) require it. When
+	// EmbedderAPIKeyHelper is also set the helper takes precedence;
+	// see KnowledgeConfig's package doc for the resolution order.
+	EmbedderAPIKey string
+	// EmbedderAPIKeyHelper is an absolute path to a command that, when
+	// executed, prints the API key to stdout. The embedder runs the
+	// helper at construction time so rotating tokens stay fresh
+	// without restarts of long-running provider sessions; an empty
+	// helper falls back to EmbedderAPIKey. The helper's stdout is
+	// trimmed of trailing whitespace before use, so a `gh auth token`
+	// or `echo $TOKEN` style command works unchanged.
+	EmbedderAPIKeyHelper string
 	// StoreFile is the absolute path to the vector store's JSON
 	// sidecar. Empty resolves to <DataDir>/knowledge/vectors.json.
 	StoreFile string
@@ -311,6 +330,12 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 	}
 	if v := getenv("HONEYCOMB_KNOWLEDGE_EMBEDDER_MODEL"); v != "" {
 		cfg.Knowledge.EmbedderModel = v
+	}
+	if v := getenv("HONEYCOMB_KNOWLEDGE_EMBEDDER_API_KEY"); v != "" {
+		cfg.Knowledge.EmbedderAPIKey = v
+	}
+	if v := getenv("HONEYCOMB_KNOWLEDGE_EMBEDDER_API_KEY_HELPER"); v != "" {
+		cfg.Knowledge.EmbedderAPIKeyHelper = v
 	}
 	if v := getenv("HONEYCOMB_KNOWLEDGE_STORE_FILE"); v != "" {
 		cfg.Knowledge.StoreFile = v
