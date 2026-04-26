@@ -1494,14 +1494,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pipeline.Close()
 		}
 		p := pipeline.New(run.Config, run.TaskID, run.TicketID, run.NNTPAddr, run.Observer)
+		m.pipeline = &p
 		// Hydrate the synthetic PR pseudo-stage from the persisted PRState
 		// so a TUI restart that re-attaches to a run with an already-open
 		// PR shows the row immediately, before any live event lands. The
-		// runstore is optional (nil in tests) and Get is best-effort —
-		// hydration failure means the row stays hidden until the next
-		// live PR event, not a fatal panel error.
-		p = hydratePRStateFromStore(runCtx, m.runStore, run.TaskID, p)
-		m.pipeline = &p
+		// fetch is async (see hydratePRStateCmd) so a stalled Dolt read
+		// can't block the Bubble Tea update path during adoption — the
+		// row materialises a beat late if the store is slow rather than
+		// freezing the TUI. The runstore is optional (nil in tests); the
+		// cmd returns nil in that case, which tea.Batch tolerates.
+		hydrateCmd := hydratePRStateCmd(m.runStore, run.TaskID)
 		m.pipeVisible = true
 		// Initialize pipeline state for coordinator, independent of UI panel.
 		var initStages []coordinator.StageStatus
@@ -1526,7 +1528,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.focus = FocusPipeline
 		m.recalcSizes()
 		m.chat.Blur()
-		return m, tea.Batch(m.pipeline.Init(), runPipelineCmd(runCtx, run))
+		return m, tea.Batch(m.pipeline.Init(), runPipelineCmd(runCtx, run), hydrateCmd)
 
 	case chat.PipelineCommandMsg:
 		if m.pipeline == nil {
@@ -1818,18 +1820,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// /run path, so stale events don't bleed across task boundaries.
 		m.events = m.events.Clear()
 		p := pipeline.New(msg.Config, msg.RunID, msg.TicketID, msg.NNTPAddr, msg.Observer)
+		m.pipeline = &p
 		// Mirror the /run path's PR-state hydration so coordinator-driven
 		// starts that re-adopt an in-flight run also surface the PR row
-		// immediately. Best-effort — see the other call site for the
-		// rationale.
-		p = hydratePRStateFromStore(context.Background(), m.runStore, msg.RunID, p)
-		m.pipeline = &p
+		// immediately. Async via tea.Cmd so a stalled Dolt read can't
+		// freeze the Bubble Tea update loop on adoption — see
+		// hydratePRStateCmd for the bounded-timeout rationale.
+		hydrateCmd := hydratePRStateCmd(m.runStore, msg.RunID)
 		m.pipeVisible = true
 		m.focus = FocusPipeline
 		m.recalcSizes()
 		m.chat.Blur()
-		cmd := m.pipeline.Init()
-		return m, cmd
+		return m, tea.Batch(m.pipeline.Init(), hydrateCmd)
+
+	case prHydrationFetchedMsg:
+		// Hydration result from a background runstore.Get fired during
+		// pipeline adoption. applyPRHydration drops the result if the
+		// pipeline was replaced or torn down between issuing the fetch
+		// and the message arriving so PR state from a prior run can't
+		// bleed into the active panel.
+		m = m.applyPRHydration(msg)
+		return m, nil
 
 	case pipeline.PipelineDismissMsg:
 		m.pipeVisible = false
@@ -2685,42 +2696,98 @@ func (m Model) deriveStatusBar() statusbar.Model {
 	return bar
 }
 
-// hydratePRStateFromStore reads the run record from the runstore and
-// seeds the pipeline panel's synthetic PR pseudo-stage from any
-// already-observed PR. Used at adoption time so a TUI restart that
-// re-attaches to a run with an open or merged PR shows the row
-// immediately, before any live event lands.
+// prHydrationTimeout bounds a single RunStore.Get call made for PR-row
+// hydration. 2s is generous for a local Dolt query and short enough that
+// a wedged store surfaces an error quickly rather than leaving the
+// hydration goroutine pinned. The fetch already runs off the Bubble Tea
+// update path, so this is defense-in-depth: it caps how long the
+// background goroutine lives, not whether the UI blocks.
+const prHydrationTimeout = 2 * time.Second
+
+// prHydrationFetchedMsg carries the result of an asynchronous PR-state
+// hydration fetch back to the root model's Update loop. RunID is the
+// run the fetch was issued for; the Update handler compares it against
+// the currently-attached pipeline before applying the hydration so a
+// late result for a replaced run can't bleed PR state into the new
+// panel. PRNumber and LastState carry the persisted PRState fields;
+// when both are zero/empty the message is a no-op (the run has no
+// observed PR yet, which is normal for fresh runs).
+type prHydrationFetchedMsg struct {
+	RunID     string
+	PRNumber  int
+	LastState string
+}
+
+// hydratePRStateCmd returns a tea.Cmd that fetches the run record from
+// the runstore in a background goroutine and emits a
+// prHydrationFetchedMsg with the persisted PRState (if any). Used at
+// adoption time so a TUI restart that re-attaches to a run with an
+// open or merged PR shows the row immediately, before any live event
+// lands.
 //
-// Best-effort: a nil runstore (tests, no-store deployments) or a Get
-// error (transient Dolt outage, ErrRunNotFound) silently returns the
-// untouched panel. The next live PR-lifecycle event will allocate
-// m.pr if the run actually has a PR, so a hydration miss is at most
-// a "row appears one event late" UX issue, not a panel error.
+// Async by design: a stalled Dolt connection would otherwise block the
+// Bubble Tea update loop during pipeline adoption — see the bounded
+// timeout below for the goroutine-lifetime cap. The /run path's
+// runCtx isn't threaded into the cmd because the fetch is independent
+// of the pipeline's lifecycle (a cancelled run still benefits from a
+// successful late hydration if the operator re-adopts it; conversely,
+// if the run is replaced before the fetch returns, the Update handler
+// drops the stale result via run-ID match).
 //
-// The hydration ctx is bounded by the caller — runCtx during /run,
-// context.Background for coordinator-driven PipelineStartMsg paths
-// (which arrive on the Bubble Tea event loop without a per-run
-// cancellable context handy). A short-lived dolt query here can't
-// hang the TUI thread either way.
-func hydratePRStateFromStore(ctx context.Context, store broker.RunStore, runID string, p pipeline.Model) pipeline.Model {
+// Best-effort: a nil runstore (tests, no-store deployments), an empty
+// run ID, or a Get error (transient Dolt outage, ErrRunNotFound)
+// silently emits a zero-valued message. The next live PR-lifecycle
+// event will allocate m.pr if the run actually has a PR, so a
+// hydration miss is at most a "row appears one event late" UX issue,
+// not a panel error.
+func hydratePRStateCmd(store broker.RunStore, runID string) tea.Cmd {
 	if store == nil || runID == "" {
-		return p
+		return nil
 	}
-	rec, err := store.Get(ctx, runID)
-	if err != nil {
-		// ErrRunNotFound is the common "fresh run, no row yet" case —
-		// don't log at WARN. Other errors (Dolt outage, decode failure)
-		// are surfaced at DEBUG so an operator looking for "why did the
-		// PR row not appear" has a breadcrumb without polluting the
-		// default-INFO event log.
-		slog.Debug("PR-state hydration: runstore Get failed",
-			"run_id", runID, "err", err)
-		return p
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), prHydrationTimeout)
+		defer cancel()
+		rec, err := store.Get(ctx, runID)
+		if err != nil {
+			// ErrRunNotFound is the common "fresh run, no row yet" case —
+			// don't log at WARN. Other errors (Dolt outage, decode failure,
+			// timeout) are surfaced at DEBUG so an operator looking for
+			// "why did the PR row not appear" has a breadcrumb without
+			// polluting the default-INFO event log.
+			slog.Debug("PR-state hydration: runstore Get failed",
+				"run_id", runID, "err", err)
+			return prHydrationFetchedMsg{RunID: runID}
+		}
+		if rec.PRState.IsZero() {
+			return prHydrationFetchedMsg{RunID: runID}
+		}
+		return prHydrationFetchedMsg{
+			RunID:     runID,
+			PRNumber:  rec.PRState.PRNumber,
+			LastState: rec.PRState.LastState,
+		}
 	}
-	if rec.PRState.IsZero() {
-		return p
+}
+
+// applyPRHydration folds a prHydrationFetchedMsg into the active
+// pipeline panel. Guards against stale results: if the panel was
+// replaced (different run ID) or torn down between issuing the fetch
+// and the message arriving, the result is dropped so PR state from
+// run A can't bleed into run B. A zero-valued message (empty PR number
+// and last state) is also a no-op — see hydratePRStateCmd for why.
+func (m Model) applyPRHydration(msg prHydrationFetchedMsg) Model {
+	if m.pipeline == nil {
+		return m
 	}
-	return p.HydratePRState(rec.PRState.PRNumber, rec.PRState.LastState, "", time.Now())
+	if msg.RunID == "" || m.pipeline.TaskID() != msg.RunID {
+		return m
+	}
+	if msg.PRNumber == 0 && msg.LastState == "" {
+		return m
+	}
+	updated := m.pipeline.HydratePRState(msg.PRNumber, msg.LastState, "", time.Now())
+	m.pipeline = &updated
+	return m
 }
 
 // deriveHints builds the keybinding-hint list for the current focus and

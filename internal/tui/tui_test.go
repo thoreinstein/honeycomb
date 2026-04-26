@@ -3338,3 +3338,207 @@ func TestBrokerEvent_FallbackUsesWarningSeverity(t *testing.T) {
 	assert.Contains(t, msg, "PR #42",
 		"toast text must reference the PR so the operator can correlate the failure")
 }
+
+// fakePRRunStore is a minimal broker.RunStore used by hydration tests.
+// It embeds broker.NoopRunStore to inherit the rest of the interface so
+// only Get carries meaningful behaviour. getCh, when non-nil, blocks Get
+// until the channel is closed (or the bounded ctx fires) — used by the
+// cancellation test to assert hydration cmds don't pin the Update loop.
+type fakePRRunStore struct {
+	broker.NoopRunStore
+	rec    broker.RunRecord
+	getErr error
+	getCh  chan struct{}
+}
+
+func (f *fakePRRunStore) Get(ctx context.Context, runID string) (broker.RunRecord, error) {
+	if f.getCh != nil {
+		select {
+		case <-f.getCh:
+		case <-ctx.Done():
+			return broker.RunRecord{}, ctx.Err()
+		}
+	}
+	if f.getErr != nil {
+		return broker.RunRecord{}, f.getErr
+	}
+	if f.rec.RunID != "" && f.rec.RunID != runID {
+		return broker.RunRecord{}, broker.ErrRunNotFound
+	}
+	return f.rec, nil
+}
+
+// TestHydratePRStateCmd_NilStoreReturnsNilCmd pins the no-op contract:
+// when the store is nil (test deployments, no-store configurations) the
+// helper must return a nil tea.Cmd so tea.Batch silently drops it
+// instead of dispatching a goroutine that does nothing.
+func TestHydratePRStateCmd_NilStoreReturnsNilCmd(t *testing.T) {
+	assert.Nil(t, hydratePRStateCmd(nil, "run-1"),
+		"nil store must return nil cmd — tea.Batch drops nil entries cleanly")
+	assert.Nil(t, hydratePRStateCmd(&fakePRRunStore{}, ""),
+		"empty run id must return nil cmd — there's nothing to look up")
+}
+
+// TestHydratePRStateCmd_ReturnsPersistedPRState pins the happy path:
+// when the store has a record with a populated PRState, the cmd emits
+// a prHydrationFetchedMsg carrying the PR number and last state so the
+// Update loop can fold it into the panel.
+func TestHydratePRStateCmd_ReturnsPersistedPRState(t *testing.T) {
+	store := &fakePRRunStore{
+		rec: broker.RunRecord{
+			RunID: "run-7",
+			PRState: broker.PRState{
+				PRNumber:  42,
+				LastState: "open",
+			},
+		},
+	}
+	cmd := hydratePRStateCmd(store, "run-7")
+	require.NotNil(t, cmd, "non-nil store + run id must produce a cmd")
+
+	out, ok := cmd().(prHydrationFetchedMsg)
+	require.True(t, ok, "cmd must return prHydrationFetchedMsg")
+	assert.Equal(t, "run-7", out.RunID)
+	assert.Equal(t, 42, out.PRNumber)
+	assert.Equal(t, "open", out.LastState)
+}
+
+// TestHydratePRStateCmd_NoPRStateZeroMessage pins the empty-record
+// path: a run row that exists but has never observed a PR returns a
+// zero-PR message with the run id preserved. applyPRHydration treats
+// this as a no-op so the panel waits for a live event instead of
+// fabricating an "opened" row from nothing.
+func TestHydratePRStateCmd_NoPRStateZeroMessage(t *testing.T) {
+	store := &fakePRRunStore{rec: broker.RunRecord{RunID: "run-9"}}
+	cmd := hydratePRStateCmd(store, "run-9")
+	require.NotNil(t, cmd)
+
+	out, ok := cmd().(prHydrationFetchedMsg)
+	require.True(t, ok)
+	assert.Equal(t, "run-9", out.RunID)
+	assert.Zero(t, out.PRNumber, "no observed PR must not synthesise a number")
+	assert.Empty(t, out.LastState, "no observed PR must leave LastState blank")
+}
+
+// TestHydratePRStateCmd_GetErrorIsBestEffort pins the degraded path:
+// a store that returns an error (Dolt outage, decode failure,
+// timeout) must not crash the cmd; it returns a zero message with the
+// run id so applyPRHydration can no-op.
+func TestHydratePRStateCmd_GetErrorIsBestEffort(t *testing.T) {
+	store := &fakePRRunStore{getErr: errors.New("dolt down")}
+	cmd := hydratePRStateCmd(store, "run-13")
+	require.NotNil(t, cmd)
+
+	out, ok := cmd().(prHydrationFetchedMsg)
+	require.True(t, ok, "errored Get must still produce a message — the Update loop expects one back")
+	assert.Equal(t, "run-13", out.RunID)
+	assert.Zero(t, out.PRNumber)
+	assert.Empty(t, out.LastState)
+}
+
+// TestHydratePRStateCmd_TimeoutBoundsGoroutine pins the
+// "can't-pin-the-update-loop" contract: a stalled store can't keep the
+// cmd's goroutine alive forever — the bounded ctx surfaces a
+// DeadlineExceeded error within the timeout and the cmd returns a
+// zero-PR message so the Update loop stays drained. This is the
+// review-blocker fix: previously hydration ran on the Bubble Tea
+// update path with the caller's ctx, so a wedged Dolt query would
+// freeze the TUI during pipeline adoption.
+func TestHydratePRStateCmd_TimeoutBoundsGoroutine(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real timeout takes >2s; rely on the unit-style cancellation test instead")
+	}
+	// getCh is never closed — Get blocks until the bounded ctx fires.
+	store := &fakePRRunStore{getCh: make(chan struct{})}
+	cmd := hydratePRStateCmd(store, "run-stalled")
+	require.NotNil(t, cmd)
+
+	done := make(chan tea.Msg, 1)
+	go func() { done <- cmd() }()
+
+	select {
+	case raw := <-done:
+		out, ok := raw.(prHydrationFetchedMsg)
+		require.True(t, ok)
+		assert.Equal(t, "run-stalled", out.RunID)
+		assert.Zero(t, out.PRNumber, "timeout must not invent PR state")
+	case <-time.After(prHydrationTimeout + 2*time.Second):
+		t.Fatalf("hydratePRStateCmd should return within %s on a stalled store; the bounded timeout is the only thing keeping a wedged Dolt query off the Update loop", prHydrationTimeout)
+	}
+}
+
+// TestApplyPRHydration_NilPipelineDrops pins the "no panel" guard:
+// late hydration arriving after the panel was dismissed must not
+// allocate a new pipeline model. Without this check the message would
+// dereference a nil pipeline and panic the TUI.
+func TestApplyPRHydration_NilPipelineDrops(t *testing.T) {
+	m := sizeModel(New())
+	require.Nil(t, m.pipeline, "precondition: no active pipeline")
+
+	out := m.applyPRHydration(prHydrationFetchedMsg{
+		RunID:     "run-1",
+		PRNumber:  7,
+		LastState: "open",
+	})
+
+	assert.Nil(t, out.pipeline,
+		"nil pipeline must stay nil — late hydration can't resurrect a dismissed panel")
+}
+
+// TestApplyPRHydration_StaleRunIDDrops pins the cross-run safety
+// guard: a hydration result for run A arriving after run B replaced
+// it must not bleed PR state into run B's panel. This is the race
+// the async refactor introduces — without the run-ID check, a slow
+// Get for an old run could populate the pipeline panel with the
+// wrong PR number.
+func TestApplyPRHydration_StaleRunIDDrops(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+	require.Equal(t, "run-tui-test", m.pipeline.TaskID(),
+		"precondition: panel attached for run-tui-test")
+
+	out := m.applyPRHydration(prHydrationFetchedMsg{
+		RunID:     "different-run",
+		PRNumber:  99,
+		LastState: "merged",
+	})
+
+	_, hasPR := out.pipeline.PRState()
+	assert.False(t, hasPR,
+		"hydration for a different run must not leak PR state into the active panel")
+}
+
+// TestApplyPRHydration_AppliesMatchingResult pins the happy path: a
+// hydration message whose run id matches the active panel populates
+// the synthetic PR row so the operator sees the persisted PR
+// immediately on adoption. Without this, the row stays hidden until
+// the next live event lands.
+func TestApplyPRHydration_AppliesMatchingResult(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	out := m.applyPRHydration(prHydrationFetchedMsg{
+		RunID:     "run-tui-test",
+		PRNumber:  42,
+		LastState: "open",
+	})
+
+	pr, ok := out.pipeline.PRState()
+	require.True(t, ok, "matching run id must allocate the PR pseudo-stage")
+	assert.Equal(t, 42, pr.PRNumber, "hydrated PR number must reach the panel")
+}
+
+// TestApplyPRHydration_ZeroMessageNoOp pins the empty-result path: a
+// fresh run with no persisted PR returns a zero-valued message; the
+// panel must stay PR-row-free so the row only appears once a real PR
+// event lands.
+func TestApplyPRHydration_ZeroMessageNoOp(t *testing.T) {
+	m := sizeModel(New())
+	m = attachPipeline(m)
+
+	out := m.applyPRHydration(prHydrationFetchedMsg{RunID: "run-tui-test"})
+
+	_, ok := out.pipeline.PRState()
+	assert.False(t, ok,
+		"zero-valued hydration result must leave the panel untouched — the row appears on the next live PR event instead")
+}
