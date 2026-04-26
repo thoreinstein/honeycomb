@@ -313,7 +313,7 @@ func commitMessageFor(prompt, path string, line int) string {
 // commitMessageForBatch picks the right commit subject for an N-fix
 // batch. A one-element slice keeps the historical pr-fix(<file>:<line>):
 // shape so single-comment APPLY behaviour is unchanged; a multi-element
-// slice produces a "pr-fix: applied N pr review comments" subject —
+// slice produces a "pr-fix: applied N pr comments" subject —
 // privileging any one comment in the message would be misleading and
 // the per-comment detail lives in the PR replies anyway.
 func commitMessageForBatch(fixes []FixContext) string {
@@ -327,5 +327,5 @@ func commitMessageForBatch(fixes []FixContext) string {
 		f := fixes[0]
 		return commitMessageFor(f.FixPrompt, f.CommentPath, f.CommentLine)
 	}
-	return fmt.Sprintf("pr-fix: applied %d pr review comments", len(fixes))
+	return fmt.Sprintf("pr-fix: applied %d pr comments", len(fixes))
 }
