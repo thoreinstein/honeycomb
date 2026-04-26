@@ -2323,6 +2323,13 @@ func (b *Broker) runPRPoll(ctx context.Context) {
 		logger.WarnContext(ctx, "pr poll tick failed", hclog.KeyError, err)
 	}
 	b.maybeLogRateLimit(ctx)
+	// Emit the tick boundary AFTER Poll(ctx) returns and the rate-
+	// limit heartbeat lands so the PRCommentsAgent's APPLY-batch
+	// flush sees the same cohort the poll just emitted. Fired even on
+	// poll failure: a transient gh outage must not stall pending
+	// APPLY batches indefinitely. TaskID/RunID intentionally empty —
+	// the tick is a global signal, not a per-run one.
+	b.emit(BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()})
 }
 
 // maybeLogRateLimit surfaces the GitHub API headroom on every tick

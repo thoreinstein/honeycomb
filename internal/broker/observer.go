@@ -77,6 +77,28 @@ const (
 	// EventDispatchFailed fires when PRCommentsAgent fails to dispatch an action.
 	EventDispatchFailed BrokerEventType = "dispatch_failed"
 
+	// EventPRPollerTick fires once per completed PR poller cycle,
+	// after Poll(ctx) returns. The PRCommentsAgent uses it as the
+	// flush boundary for its APPLY-batching buffer: every triage
+	// verdict surfaced during the same poll tick is held until this
+	// event arrives, then flushed as a single subagent invocation.
+	// TaskID/RunID are intentionally empty — the tick is a global
+	// signal, not a per-run one — and observers that key off TaskID
+	// can ignore it without filtering. Emitted regardless of whether
+	// the underlying Poll succeeded; a failed tick still bounds the
+	// triage cohort so a transient gh outage does not stall
+	// pending APPLY batches indefinitely.
+	EventPRPollerTick BrokerEventType = "pr_poller_tick"
+
+	// EventApplyBatchDispatched fires once per APPLY batch the
+	// PRCommentsAgent flushes. RunID/TicketID/PRNumber identify the
+	// batch's PR; ArtifactRef carries the resulting commit SHA (empty
+	// when the subagent reported no changes). The batch's Count and
+	// CommentIDs populate the corresponding event fields so a TUI can
+	// render "applied N comments in <sha>" without re-deriving the
+	// list from the dispatch trail.
+	EventApplyBatchDispatched BrokerEventType = "apply_batch_dispatched"
+
 	// EventTriagerFallback fires when an LLM-backed Triager (today,
 	// GenkitTriager) errors out and the wrapper delegates to its
 	// configured fallback Triager. Surfaces the upstream failure to
@@ -219,6 +241,15 @@ type BrokerEvent struct {
 	ArtifactRef  string // Commit SHA (APPLY) or Ticket ID (DEFER)
 	Error        string // truncated error message on dispatch failure
 	Recoverable  bool   // true if the dispatch failure is considered retryable
+
+	// BatchCount and BatchCommentIDs populate on
+	// EventApplyBatchDispatched. BatchCount is the number of comments
+	// included in the dispatched batch; BatchCommentIDs lists their
+	// thread-root IDs in the order they were buffered. Both fields
+	// are zero/nil on every other event so an observer can filter on
+	// BatchCount > 0 without consulting the event type.
+	BatchCount      int
+	BatchCommentIDs []string
 
 	// FallbackReason, FallbackError, FallbackType populate on
 	// EventTriagerFallback when an LLM-backed Triager delegates to
