@@ -448,10 +448,10 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 //
 // The CodeFixer wires claudeCodeFixRunner — a production
 // CodeFixRunner that shells out to the `claude` CLI with `-p
-// --dangerously-skip-permissions --bare` and requires a clean
-// worktree before spawning the subagent. See the runner's doc-
-// comment for the clean-worktree invariant and how the scoped
-// prompt is built from the PR comment's file/line context.
+// --dangerously-skip-permissions` and requires a clean worktree
+// before spawning the subagent. See the runner's doc-comment for
+// the clean-worktree invariant and how the scoped prompt is built
+// from the PR comment's file/line context.
 //
 // APPLY verdicts from the GenkitTriager flow through to
 // claudeCodeFixRunner end-to-end: the previous DisableApplyTriager
@@ -771,12 +771,14 @@ var (
 // commit and pushed under the subagent's name — attributing
 // unrelated edits to a PR reply is both surprising and incorrect.
 //
-// The subagent is invoked non-interactively via `-p` (print mode),
+// The subagent is invoked non-interactively via `-p` (print mode)
 // with `--dangerously-skip-permissions` (required for headless use
 // inside the pipeline, where there is no operator to click through
-// permission prompts) and `--bare` to skip hooks, LSP, plugin sync,
-// and CLAUDE.md auto-discovery that would otherwise run on every
-// invocation and add seconds of startup cost per comment.
+// permission prompts). The flag set deliberately mirrors the stage
+// agents (see buildAgentCommand) so the runner shares the same
+// keychain-OAuth auth path: `--bare` is NOT used because it
+// explicitly skips keychain reads and forces ANTHROPIC_API_KEY /
+// apiKeyHelper auth, which the daemon's environment does not carry.
 //
 // The prompt is scoped to the comment's file + line when available
 // so the subagent does not have to search the repo for the edit
@@ -987,7 +989,6 @@ func defaultRunClaudeFix(ctx context.Context, dir, prompt string) error {
 	cmd := exec.CommandContext(ctx, "claude",
 		"-p",
 		"--dangerously-skip-permissions",
-		"--bare",
 		prompt,
 	)
 	cmd.Dir = dir
