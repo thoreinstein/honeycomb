@@ -245,15 +245,18 @@ func TestRun_ObservationStage_TerminalStageReachesPendingMerge(t *testing.T) {
 	b := NewBroker(procMgr, stages).
 		WithSuccessors(successors).
 		WithObserver(obs).
-		// WithRunStore(non-Noop) keeps the broker's autoCleanup flag at
-		// its zero value: the Run() startup auto-flip only triggers when
-		// the store is *NoopRunStore (or the prPoller is nil), so wiring
-		// any non-Noop store opts the test out of the "auto-complete on
-		// final-stage approval" shortcut. That short-circuit collapses
-		// PendingMerge → Completed in the same event-loop tick and
-		// makes the durable PendingMerge state this test asserts on
-		// unobservable.
+		// WithRunStore(non-Noop) AND WithPRPoller(non-nil) together keep
+		// the broker's autoCleanup flag at its zero value: the Run()
+		// startup auto-flip triggers when storeIsNoop OR prPoller==nil
+		// (either condition), so both have to be defeated. Without
+		// both, the broker applies "auto-complete on final-stage
+		// approval" and emits EventRunComplete in a goroutine the
+		// instant the gate approves with State=PendingMerge — which
+		// collapses PendingMerge → Completed in the same event-loop
+		// tick and makes the durable PendingMerge state this test
+		// asserts on unobservable.
 		WithRunStore(&mockRunStore{}).
+		WithPRPoller(&stubPRPoller{}).
 		WithStageCommand(func(stage protocol.Stage, taskID string) (string, []string) {
 			return "true", nil
 		}).
