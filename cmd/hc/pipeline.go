@@ -927,6 +927,9 @@ func claudeCodeFixRunner(ctx context.Context, args broker.CodeFixRunnerArgs) err
 	if strings.TrimSpace(args.Dir) == "" {
 		return fmt.Errorf("claude code fix runner: dir is required")
 	}
+	if len(args.Fixes) == 0 {
+		return fmt.Errorf("claude code fix runner: at least one fix is required")
+	}
 
 	// Invariant check MUST come before any edit attempt. Otherwise the
 	// blind `git add -A` in DefaultCommitRunner sweeps pre-existing
@@ -936,16 +939,17 @@ func claudeCodeFixRunner(ctx context.Context, args broker.CodeFixRunnerArgs) err
 	}
 
 	prompt := buildClaudeFixPrompt(args)
+	// INFO log carries metadata only — count + first anchor — never
+	// the prompt body. Comments can carry reviewer-supplied snippets
+	// operators haven't chosen to publish; keep bodies at DEBUG.
+	first := args.Fixes[0]
 	logger.InfoContext(ctx, "claude code fix runner: invoking subagent",
 		"dir", args.Dir,
-		"path", args.CommentPath,
-		"line", args.CommentLine,
+		"fixes", len(args.Fixes),
+		"first_path", first.CommentPath,
+		"first_line", first.CommentLine,
 	)
-	// Prompts can carry reviewer-supplied code snippets operators
-	// haven't chosen to publish. Keep the body at DEBUG while the
-	// INFO line above only names the location.
 	logger.DebugContext(ctx, "claude code fix runner: prompt body",
-		"prompt", args.Prompt,
 		"scoped_prompt", prompt,
 	)
 
@@ -956,16 +960,49 @@ func claudeCodeFixRunner(ctx context.Context, args broker.CodeFixRunnerArgs) err
 }
 
 // buildClaudeFixPrompt composes the prompt passed to the `claude`
-// CLI. When the PR comment identifies a file (and optionally a
-// line), the prompt names them explicitly so the subagent does not
-// have to search the repo to find the edit site. When neither is
-// available the reviewer prompt flows through verbatim.
+// CLI. A one-fix batch keeps the original phrasing so single-comment
+// behaviour is unchanged. A multi-fix batch produces a numbered list
+// — one item per FixContext — under a "Apply the following fixes"
+// header so the LLM sees every instruction in a single session and
+// produces one coherent edit. Each item names the file + line when
+// the originating comment carried an anchor, falling back to the
+// prompt body alone when it didn't.
 func buildClaudeFixPrompt(args broker.CodeFixRunnerArgs) string {
-	body := strings.TrimSpace(args.Prompt)
-	path := strings.TrimSpace(args.CommentPath)
+	if len(args.Fixes) == 0 {
+		return ""
+	}
+	if len(args.Fixes) == 1 {
+		return buildClaudeFixPromptSingle(args.Fixes[0])
+	}
+	var sb strings.Builder
+	sb.WriteString("Apply the following fixes:\n\n")
+	for i, f := range args.Fixes {
+		body := strings.TrimSpace(f.FixPrompt)
+		path := strings.TrimSpace(f.CommentPath)
+		fmt.Fprintf(&sb, "%d. ", i+1)
+		switch {
+		case path != "" && f.CommentLine > 0:
+			fmt.Fprintf(&sb, "In %s at line %d: %s", path, f.CommentLine, body)
+		case path != "":
+			fmt.Fprintf(&sb, "In %s: %s", path, body)
+		default:
+			sb.WriteString(body)
+		}
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+// buildClaudeFixPromptSingle keeps the historical single-comment
+// phrasing — "Fix the issue in <path> at line <line>: <body>" — so
+// existing fixtures and operator expectations stay intact when the
+// agent dispatches a one-element batch.
+func buildClaudeFixPromptSingle(f broker.FixContext) string {
+	body := strings.TrimSpace(f.FixPrompt)
+	path := strings.TrimSpace(f.CommentPath)
 	switch {
-	case path != "" && args.CommentLine > 0:
-		return fmt.Sprintf("Fix the issue in %s at line %d: %s", path, args.CommentLine, body)
+	case path != "" && f.CommentLine > 0:
+		return fmt.Sprintf("Fix the issue in %s at line %d: %s", path, f.CommentLine, body)
 	case path != "":
 		return fmt.Sprintf("Fix the issue in %s: %s", path, body)
 	default:

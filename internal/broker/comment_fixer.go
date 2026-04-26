@@ -19,24 +19,28 @@ import (
 // commit/push is centralised in SubagentCodeFixer so every fixer
 // goes through the same code path.
 //
-// The dir argument is the absolute path to the worktree. The prompt
-// carries the Triager's FixPrompt verbatim plus a short system
-// header the subagent can use to orient itself. When CommentPath /
-// CommentLine are non-empty, the runner is expected to read the
-// referenced file before editing.
+// The dir argument is the absolute path to the worktree. Fixes
+// carries 1+ FixContext entries — a single-comment APPLY produces a
+// one-element slice; a batched APPLY flush produces multiple. The
+// runner is responsible for composing the prompt the subagent sees
+// (typically a numbered list when len(Fixes) > 1) and reading any
+// referenced files before editing.
 type CodeFixRunner func(ctx context.Context, args CodeFixRunnerArgs) error
 
 // CodeFixRunnerArgs is the payload handed to a CodeFixRunner. Kept
-// as a struct so additional fields (e.g. CommentPath, CommentLine,
-// model override) can be added without breaking callers.
+// as a struct so additional fields (e.g. model override) can be
+// added without breaking callers.
 type CodeFixRunnerArgs struct {
-	Dir         string
-	Prompt      string
-	CommentPath string
-	CommentLine int
-	RunID       string
-	TicketID    string
-	Branch      string
+	Dir      string
+	RunID    string
+	TicketID string
+	Branch   string
+	// Fixes is the batch of comment-driven instructions the runner
+	// must apply in a single subagent invocation. Length is always
+	// >= 1 because SubagentCodeFixer.Fix rejects empty batches at
+	// the boundary; a single-comment APPLY is just a one-element
+	// slice so runners don't have to special-case len(1) vs len(N).
+	Fixes []FixContext
 }
 
 // CodeFixGitClient is the narrow git contract the SubagentCodeFixer
@@ -159,6 +163,12 @@ func NewSubagentCodeFixer(git CodeFixGitClient, runner CodeFixRunner, commit Com
 
 // Fix runs the subagent against the worktree and pushes the
 // resulting commit. See SubagentCodeFixer for the step sequence.
+//
+// req.Fixes carries one or more FixContext entries. A single-comment
+// APPLY produces a one-element slice; the PRCommentsAgent's batch
+// flush produces multiples. The runner sees the whole slice at once
+// so the LLM can apply every instruction in a single session,
+// producing one commit and one push for the whole batch.
 func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFixResult, error) {
 	logger := hclog.FromContext(ctx).With(
 		hclog.KeyRunID, req.RunID, hclog.KeyTicketID, req.TicketID,
@@ -168,8 +178,13 @@ func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFi
 	if strings.TrimSpace(req.Branch) == "" {
 		return CodeFixResult{}, errors.New("subagent fixer: branch is required")
 	}
-	if strings.TrimSpace(req.Prompt) == "" {
-		return CodeFixResult{}, errors.New("subagent fixer: prompt is required")
+	if len(req.Fixes) == 0 {
+		return CodeFixResult{}, errors.New("subagent fixer: fixes is required")
+	}
+	for i, fc := range req.Fixes {
+		if strings.TrimSpace(fc.FixPrompt) == "" {
+			return CodeFixResult{}, fmt.Errorf("subagent fixer: fix %d: prompt is required", i)
+		}
 	}
 
 	dir := f.git.Path(req.Branch)
@@ -185,24 +200,27 @@ func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFi
 	totalCtx, totalCancel := context.WithTimeout(ctx, f.timeout)
 	defer totalCancel()
 
-	logger.InfoContext(ctx, "subagent fixer: running", "dir", dir)
+	logger.InfoContext(ctx, "subagent fixer: running",
+		"dir", dir, "fixes", len(req.Fixes))
 	err := f.runner(totalCtx, CodeFixRunnerArgs{
-		Dir:         dir,
-		Prompt:      req.Prompt,
-		CommentPath: req.CommentPath,
-		CommentLine: req.CommentLine,
-		RunID:       req.RunID,
-		TicketID:    req.TicketID,
-		Branch:      req.Branch,
+		Dir:      dir,
+		RunID:    req.RunID,
+		TicketID: req.TicketID,
+		Branch:   req.Branch,
+		Fixes:    req.Fixes,
 	})
 	if err != nil {
 		return CodeFixResult{}, fmt.Errorf("subagent fixer: run: %w", err)
 	}
 
 	// Commit whatever the subagent left in the worktree. The commit
-	// message echoes a truncated prompt so `git log` reads naturally;
+	// message echoes a truncated subject so `git log` reads naturally;
 	// a longer body goes into the PR reply rather than the commit.
-	message := commitMessageFor(req.Prompt, req.CommentPath, req.CommentLine)
+	// Single-fix batches keep the historical pr-fix(<file>:<line>):
+	// shape; multi-fix batches use a synthetic "applied N pr review
+	// comments" subject so the SHA is searchable in `git log` without
+	// privileging one comment over another.
+	message := commitMessageForBatch(req.Fixes)
 	commitCtx, commitCancel := context.WithTimeout(totalCtx, 60*time.Second)
 	cr, err := f.commit(commitCtx, dir, message)
 	commitCancel()
@@ -223,7 +241,7 @@ func (f *SubagentCodeFixer) Fix(ctx context.Context, req CodeFixRequest) (CodeFi
 		return CodeFixResult{}, fmt.Errorf("subagent fixer: push: %w", err)
 	}
 
-	logger.InfoContext(ctx, "subagent fixer: pushed", "sha", cr.SHA)
+	logger.InfoContext(ctx, "subagent fixer: pushed", "sha", cr.SHA, "fixes", len(req.Fixes))
 	return CodeFixResult{CommitSHA: cr.SHA}, nil
 }
 
@@ -290,4 +308,24 @@ func commitMessageFor(prompt, path string, line int) string {
 		prefix = fmt.Sprintf("pr-fix(%s): ", path)
 	}
 	return prefix + subject
+}
+
+// commitMessageForBatch picks the right commit subject for an N-fix
+// batch. A one-element slice keeps the historical pr-fix(<file>:<line>):
+// shape so single-comment APPLY behaviour is unchanged; a multi-element
+// slice produces a "pr-fix: applied N pr review comments" subject —
+// privileging any one comment in the message would be misleading and
+// the per-comment detail lives in the PR replies anyway.
+func commitMessageForBatch(fixes []FixContext) string {
+	if len(fixes) == 0 {
+		// Defensive: SubagentCodeFixer.Fix rejects empty batches at
+		// the boundary, so this only fires if a future caller bypasses
+		// validation. Return a generic subject rather than crashing.
+		return "pr-fix: (no fixes provided)"
+	}
+	if len(fixes) == 1 {
+		f := fixes[0]
+		return commitMessageFor(f.FixPrompt, f.CommentPath, f.CommentLine)
+	}
+	return fmt.Sprintf("pr-fix: applied %d pr review comments", len(fixes))
 }

@@ -98,12 +98,15 @@ func TestSubagentCodeFixer_SuccessCommitsAndPushes(t *testing.T) {
 	require.NoError(t, err)
 
 	out, err := fixer.Fix(t.Context(), CodeFixRequest{
-		RunID:       "run-1",
-		TicketID:    "hc-1",
-		Branch:      "honeycomb/run-1",
-		Prompt:      "Rename Foo to Bar",
-		CommentPath: "pkg/foo.go",
-		CommentLine: 10,
+		RunID:    "run-1",
+		TicketID: "hc-1",
+		Branch:   "honeycomb/run-1",
+		Fixes: []FixContext{{
+			CommentID:   "IC_1",
+			FixPrompt:   "Rename Foo to Bar",
+			CommentPath: "pkg/foo.go",
+			CommentLine: 10,
+		}},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "deadbeef", out.CommitSHA)
@@ -115,9 +118,10 @@ func TestSubagentCodeFixer_SuccessCommitsAndPushes(t *testing.T) {
 	a := runner.args[0]
 	runner.mu.Unlock()
 	assert.Equal(t, "/repos/honeycomb/run-1", a.Dir)
-	assert.Equal(t, "pkg/foo.go", a.CommentPath)
-	assert.Equal(t, 10, a.CommentLine)
-	assert.Contains(t, a.Prompt, "Rename Foo")
+	require.Len(t, a.Fixes, 1)
+	assert.Equal(t, "pkg/foo.go", a.Fixes[0].CommentPath)
+	assert.Equal(t, 10, a.Fixes[0].CommentLine)
+	assert.Contains(t, a.Fixes[0].FixPrompt, "Rename Foo")
 
 	// Commit saw the scoped dir and a pr-fix message.
 	commit.mu.Lock()
@@ -149,7 +153,7 @@ func TestSubagentCodeFixer_NoChangesSkipsPush(t *testing.T) {
 	out, err := fixer.Fix(t.Context(), CodeFixRequest{
 		RunID:  "run-noop",
 		Branch: "honeycomb/run-noop",
-		Prompt: "Clean up imports",
+		Fixes:  []FixContext{{CommentID: "IC_noop", FixPrompt: "Clean up imports"}},
 	})
 	require.NoError(t, err)
 	assert.True(t, out.NoChange)
@@ -169,7 +173,7 @@ func TestSubagentCodeFixer_RunnerFailureAborts(t *testing.T) {
 
 	_, err = fixer.Fix(t.Context(), CodeFixRequest{
 		Branch: "honeycomb/run-err",
-		Prompt: "x",
+		Fixes:  []FixContext{{CommentID: "IC_err", FixPrompt: "x"}},
 	})
 	require.Error(t, err)
 
@@ -190,7 +194,7 @@ func TestSubagentCodeFixer_PushFailureSurfacesError(t *testing.T) {
 
 	_, err = fixer.Fix(t.Context(), CodeFixRequest{
 		Branch: "honeycomb/run-push",
-		Prompt: "x",
+		Fixes:  []FixContext{{CommentID: "IC_push", FixPrompt: "x"}},
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "push")
@@ -203,11 +207,29 @@ func TestSubagentCodeFixer_RejectsEmptyInputs(t *testing.T) {
 	fixer, err := NewSubagentCodeFixer(git, runner.Run, commit.Run)
 	require.NoError(t, err)
 
-	_, err = fixer.Fix(t.Context(), CodeFixRequest{Branch: "  ", Prompt: "x"})
+	// Whitespace-only branch must surface a "branch" error before
+	// the runner is touched.
+	_, err = fixer.Fix(t.Context(), CodeFixRequest{
+		Branch: "  ",
+		Fixes:  []FixContext{{CommentID: "IC_1", FixPrompt: "x"}},
+	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "branch")
 
-	_, err = fixer.Fix(t.Context(), CodeFixRequest{Branch: "honeycomb/run-1", Prompt: " "})
+	// Empty Fixes slice — a caller bug — surfaces a "fixes" error.
+	_, err = fixer.Fix(t.Context(), CodeFixRequest{
+		Branch: "honeycomb/run-1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fixes")
+
+	// A whitespace-only prompt inside a non-empty batch surfaces a
+	// per-fix "prompt is required" error so the agent can't smuggle
+	// an empty fix past the boundary.
+	_, err = fixer.Fix(t.Context(), CodeFixRequest{
+		Branch: "honeycomb/run-1",
+		Fixes:  []FixContext{{CommentID: "IC_blank", FixPrompt: " "}},
+	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "prompt")
 }

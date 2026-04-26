@@ -189,17 +189,58 @@ type CodeFixer interface {
 	Fix(ctx context.Context, req CodeFixRequest) (CodeFixResult, error)
 }
 
-// CodeFixRequest is the payload handed to CodeFixer.Fix.
+// CodeFixRequest is the payload handed to CodeFixer.Fix. A single
+// Fix invocation may carry one OR many FixContext entries — the
+// PRCommentsAgent's APPLY-batching flush coalesces every APPLY
+// triage verdict surfaced during a single PR poller tick into a
+// single subagent invocation, producing one git commit and one push
+// for the whole batch.
+//
+// Fixes must be non-empty. Per-fix anchor metadata (CommentPath /
+// CommentLine) lets the runner ground its prompt against the right
+// file without searching the repo; empty Path on any element means
+// "decide for yourself".
 type CodeFixRequest struct {
 	RunID    string
 	TicketID string
 	Branch   string
-	Prompt   string
-	// CommentPath / CommentLine echo the originating comment's
-	// anchor when present so the subagent can read the correct file
-	// before editing. Empty Path means "decide for yourself".
+	// Fixes is the ordered list of comment-driven instructions the
+	// runner must apply atomically. The agent buffers these per
+	// (run, PR) and flushes on the EventPRPollerTick boundary; the
+	// SubagentCodeFixer hands the whole slice to the runner so the
+	// LLM sees every instruction in one prompt.
+	Fixes []FixContext
+}
+
+// FixContext is the per-comment payload bundled into a CodeFixRequest.
+// Originally per-comment (one CodeFixRequest carried one FixContext);
+// the batch flush groups these by (RunID, PRNumber) so the subagent
+// can apply N fixes in a single invocation.
+type FixContext struct {
+	// CommentID is the GraphQL node-ID of the originating comment /
+	// review thread root. The agent uses it to (a) mark the comment
+	// as seen via AppendSeenCommentIDs once the batch lands, (b)
+	// reply individually to each comment with the batch commit SHA,
+	// and (c) bump CommentIterations under the right loop-guard key.
+	CommentID string
+	// FixPrompt is the Triager-drafted instruction the subagent
+	// executes. Carries reviewer-supplied snippets verbatim — log
+	// at DEBUG, never INFO.
+	FixPrompt string
+	// CommentPath / CommentLine anchor the fix at a specific file +
+	// line when present. Empty path means the prompt is self-
+	// contained or refers to a non-file concern (e.g. a top-level
+	// PR comment about overall design).
 	CommentPath string
 	CommentLine int
+	// ReplyInReplyToCommentID is the legacy numeric REST `comment_id`
+	// the agent passes to PRCommentReplier.AddReply when posting the
+	// batch's per-comment confirmation. Mirrors the field on
+	// TriageRequest with the same wire-only / loop-guard split:
+	// ThreadRoot (GraphQL) is the dedup key, this int is the REST id
+	// the v3 replies endpoint accepts. Zero for issue-style comments
+	// and review summaries.
+	ReplyInReplyToCommentID int64
 }
 
 // CodeFixResult is CodeFixer.Fix's outcome. CommitSHA is the SHA of
@@ -789,21 +830,27 @@ func (a *PRCommentsAgent) dispatch(ctx context.Context, req TriageRequest, v Tri
 	}
 }
 
-// handleApply drives the CodeFixer and posts a confirmation reply.
-// Full wiring (subagent spawn, worktree checks, push retry) lives in
-// Phase 4; this stub wires the interface so the Phase 2 event loop
-// is end-to-end testable.
+// handleApply drives the CodeFixer for a single APPLY verdict and
+// posts a confirmation reply. Phase 4 wires the agent's per-tick
+// batching path on top of CodeFixer.Fix so a flush of N buffered
+// APPLY verdicts produces a single commit + push; this single-fix
+// helper remains as the inline path when the agent has not been
+// configured to coalesce on the tick boundary.
 func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v TriageVerdict) (string, error) {
 	if strings.TrimSpace(v.FixPrompt) == "" {
 		return "", errors.New("apply: fix prompt is empty")
 	}
 	fixReq := CodeFixRequest{
-		RunID:       req.RunID,
-		TicketID:    req.TicketID,
-		Branch:      req.Branch,
-		Prompt:      v.FixPrompt,
-		CommentPath: req.CommentPath,
-		CommentLine: req.CommentLine,
+		RunID:    req.RunID,
+		TicketID: req.TicketID,
+		Branch:   req.Branch,
+		Fixes: []FixContext{{
+			CommentID:               req.ThreadRoot,
+			FixPrompt:               v.FixPrompt,
+			CommentPath:             req.CommentPath,
+			CommentLine:             req.CommentLine,
+			ReplyInReplyToCommentID: req.ReplyInReplyToCommentID,
+		}},
 	}
 	result, err := a.fixer.Fix(ctx, fixReq)
 	if err != nil {

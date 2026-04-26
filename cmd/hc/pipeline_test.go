@@ -332,22 +332,30 @@ func TestBuildClaudeFixPrompt_ScopesByPathAndLine(t *testing.T) {
 	}{
 		{
 			name: "path and line",
-			args: broker.CodeFixRunnerArgs{Prompt: "Rename Foo to Bar", CommentPath: "pkg/foo.go", CommentLine: 42},
+			args: broker.CodeFixRunnerArgs{Fixes: []broker.FixContext{{
+				FixPrompt: "Rename Foo to Bar", CommentPath: "pkg/foo.go", CommentLine: 42,
+			}}},
 			want: "Fix the issue in pkg/foo.go at line 42: Rename Foo to Bar",
 		},
 		{
 			name: "path without line",
-			args: broker.CodeFixRunnerArgs{Prompt: "Inline this helper", CommentPath: "pkg/foo.go"},
+			args: broker.CodeFixRunnerArgs{Fixes: []broker.FixContext{{
+				FixPrompt: "Inline this helper", CommentPath: "pkg/foo.go",
+			}}},
 			want: "Fix the issue in pkg/foo.go: Inline this helper",
 		},
 		{
 			name: "path with zero line falls back to path-only",
-			args: broker.CodeFixRunnerArgs{Prompt: "Inline this helper", CommentPath: "pkg/foo.go", CommentLine: 0},
+			args: broker.CodeFixRunnerArgs{Fixes: []broker.FixContext{{
+				FixPrompt: "Inline this helper", CommentPath: "pkg/foo.go", CommentLine: 0,
+			}}},
 			want: "Fix the issue in pkg/foo.go: Inline this helper",
 		},
 		{
 			name: "no path returns the prompt verbatim",
-			args: broker.CodeFixRunnerArgs{Prompt: "  Add a regression test  "},
+			args: broker.CodeFixRunnerArgs{Fixes: []broker.FixContext{{
+				FixPrompt: "  Add a regression test  ",
+			}}},
 			want: "Add a regression test",
 		},
 	}
@@ -502,8 +510,8 @@ func TestClaudeCodeFixRunner_DirtyWorktreeAborts(t *testing.T) {
 	})
 
 	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
-		Dir:    dir,
-		Prompt: "fix it",
+		Dir:   dir,
+		Fixes: []broker.FixContext{{FixPrompt: "fix it"}},
 	})
 	require.Error(t, err, "dirty worktree must abort before the subagent runs")
 	assert.False(t, invoked, "claude must NOT be invoked when the worktree is dirty")
@@ -522,8 +530,8 @@ func TestClaudeCodeFixRunner_SubagentErrorPropagates(t *testing.T) {
 	})
 
 	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
-		Dir:    dir,
-		Prompt: "rename Foo",
+		Dir:   dir,
+		Fixes: []broker.FixContext{{FixPrompt: "rename Foo"}},
 	})
 	require.Error(t, err, "subagent failures must surface to the caller")
 	assert.Contains(t, err.Error(), "claude code fix runner",
@@ -547,10 +555,12 @@ func TestClaudeCodeFixRunner_PassesScopedPromptToExec(t *testing.T) {
 	})
 
 	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
-		Dir:         dir,
-		Prompt:      "Rename Foo to Bar",
-		CommentPath: "pkg/foo.go",
-		CommentLine: 42,
+		Dir: dir,
+		Fixes: []broker.FixContext{{
+			FixPrompt:   "Rename Foo to Bar",
+			CommentPath: "pkg/foo.go",
+			CommentLine: 42,
+		}},
 	})
 	require.NoError(t, err, "happy path must succeed when worktree is clean and exec returns nil")
 	assert.Equal(t, dir, gotDir,
@@ -566,7 +576,9 @@ func TestClaudeCodeFixRunner_PassesScopedPromptToExec(t *testing.T) {
 // the test's CWD.
 func TestClaudeCodeFixRunner_EmptyDirRejected(t *testing.T) {
 	withClaudeExecStub(t, func(context.Context, string, string) error { return nil })
-	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{Prompt: "x"})
+	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
+		Fixes: []broker.FixContext{{FixPrompt: "x"}},
+	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "dir is required")
 }
@@ -596,8 +608,8 @@ func TestClaudeCodeFixRunner_FailureDiagnostics(t *testing.T) {
 	})
 
 	err := claudeCodeFixRunner(context.Background(), broker.CodeFixRunnerArgs{
-		Dir:    dir,
-		Prompt: "fix this",
+		Dir:   dir,
+		Fixes: []broker.FixContext{{FixPrompt: "fix this"}},
 	})
 	require.Error(t, err, "subagent failure must surface to the caller")
 	msg := err.Error()
@@ -715,7 +727,10 @@ func TestClaudeCodeFixRunner_CancelledContextAborts(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel before invoking
 
-	err := claudeCodeFixRunner(ctx, broker.CodeFixRunnerArgs{Dir: dir, Prompt: "x"})
+	err := claudeCodeFixRunner(ctx, broker.CodeFixRunnerArgs{
+		Dir:   dir,
+		Fixes: []broker.FixContext{{FixPrompt: "x"}},
+	})
 	require.Error(t, err, "a cancelled context must surface as an error from the runner")
 	assert.False(t, invoked, "the subagent must not run when the context is already cancelled")
 }

@@ -545,9 +545,10 @@ func TestPRCommentsAgent_ApplyAction(t *testing.T) {
 	fx.fixer.mu.Unlock()
 	assert.Equal(t, "run-apply", call.RunID)
 	assert.Equal(t, "honeycomb/run-apply", call.Branch)
-	assert.Equal(t, "foo.go", call.CommentPath)
-	assert.Equal(t, 10, call.CommentLine)
-	assert.Contains(t, call.Prompt, "Rename Configur")
+	require.Len(t, call.Fixes, 1)
+	assert.Equal(t, "foo.go", call.Fixes[0].CommentPath)
+	assert.Equal(t, 10, call.Fixes[0].CommentLine)
+	assert.Contains(t, call.Fixes[0].FixPrompt, "Rename Configur")
 
 	// Confirmation reply fires after the fix.
 	waitFor(t, func() bool {
