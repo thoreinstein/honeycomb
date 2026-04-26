@@ -1310,6 +1310,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Overlay dismiss: close overlay and return focus to underlying panels.
 	case overlay.OverlayDismissMsg:
+		// Debug-level lifecycle trace — pairs with the Ctrl+L "overlay
+		// assigned" log so the open/close edges are both visible under
+		// --verbose without flooding the default log.
+		slog.Debug("overlay dismissed",
+			"had_overlay", m.overlay != nil,
+		)
 		m.overlay = nil
 		// Lift the dim treatment off the workspace panels now that the
 		// overlay is gone — recalcSizes re-reads m.overlay and pushes
