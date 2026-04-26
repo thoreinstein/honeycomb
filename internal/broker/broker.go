@@ -1146,11 +1146,13 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 //   - Strict on state: the persisted record MUST be in task.StateFailed.
 //     Resurrection of completed / cancelled runs is not a supported
 //     contract — the operator should start a new run instead.
-//   - Strict on worktree: when the persisted stage requires a worktree
-//     (per b.worktreeStages), the conventional branch directory MUST
-//     exist on disk. A missing worktree returns a structured error so
-//     the TUI can surface a "start a new run" hint rather than silently
-//     succeeding into a re-dispatch whose cmd.Dir points at nowhere.
+//   - Strict on worktree when configured: if the persisted stage is
+//     worktree-backed (per b.worktreeStages) AND b.worktreeMgr is
+//     available, the conventional branch directory MUST exist on disk.
+//     A missing worktree returns a structured error so the TUI can
+//     surface a "start a new run" hint rather than silently succeeding
+//     into a re-dispatch whose cmd.Dir points at nowhere. If no
+//     worktree manager is configured, this existence check is skipped.
 //   - Emits EventRunResurrected once the adoption commits so observers
 //     (TUI / Events Log) see the rehydration land BEFORE any follow-up
 //     retry transitions fire.
