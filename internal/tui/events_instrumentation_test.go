@@ -124,6 +124,23 @@ func TestBrokerEventStatusMessage_Instrumentation(t *testing.T) {
 			},
 			"PR creation failed: honeycomb/run-fail",
 		},
+		{
+			"run resurrected with stage",
+			broker.BrokerEvent{
+				Type:  broker.EventRunResurrected,
+				RunID: "run-abc123",
+				Stage: "implement",
+			},
+			"run resurrected: run-abc123 (stage implement)",
+		},
+		{
+			"run resurrected without stage",
+			broker.BrokerEvent{
+				Type:  broker.EventRunResurrected,
+				RunID: "run-abc123",
+			},
+			"run resurrected: run-abc123",
+		},
 	}
 
 	for _, tt := range tests {

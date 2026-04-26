@@ -1336,8 +1336,12 @@ func TestExecuteProposalCmd_RetryStage_MissingStageFailsFast(t *testing.T) {
 
 // TestExecuteProposalCmd_RetryStage_NoPipeline pins the defensive path:
 // the coordinator can propose a retry, but if the pipeline has since
-// torn down (or never started), there's no broker callback to invoke
-// and the command should report that plainly rather than panic.
+// torn down (or never started), there's no broker callback to invoke.
+// The error must point the operator at /run rather than emit the
+// historical opaque "no pipeline running" string — terminal-run
+// resurrection happens at the broker layer (AdoptRunByID via
+// RetryStage) but is only reachable from a daemon, not from this
+// in-process TUI session whose broker has already been torn down.
 func TestExecuteProposalCmd_RetryStage_NoPipeline(t *testing.T) {
 	proposal := &coordinator.ToolProposal{
 		Action:      "retry_stage",
@@ -1349,7 +1353,29 @@ func TestExecuteProposalCmd_RetryStage_NoPipeline(t *testing.T) {
 
 	result := msg.(ToolResultMsg)
 	require.Error(t, result.Err)
-	assert.Contains(t, result.Err.Error(), "no pipeline running")
+	assert.Contains(t, result.Err.Error(), "run is terminal",
+		"error must call out the terminal-run cause so the operator's next move is unambiguous")
+	assert.Contains(t, result.Err.Error(), "/run",
+		"error must point the operator at /run as the supported next step")
+}
+
+// TestExecuteProposalCmd_Reroute_NoPipeline mirrors retry: a confirmed
+// reroute proposal against a torn-down pipeline must surface the
+// resurrection-aware error envelope, not the opaque "no pipeline
+// running" string.
+func TestExecuteProposalCmd_Reroute_NoPipeline(t *testing.T) {
+	proposal := &coordinator.ToolProposal{
+		Action:      "reroute",
+		Params:      map[string]string{"stage": "refine"},
+		Description: "Reroute to refine",
+	}
+
+	msg := executeProposalCmd(nil, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "run is terminal")
+	assert.Contains(t, result.Err.Error(), "/run")
 }
 
 // TestExecuteProposalCmd_Reroute_CallsBrokerCallback mirrors the retry
@@ -1566,7 +1592,7 @@ func TestPipelineCancelRequestedMsg_NoPipelineRunning(t *testing.T) {
 	assert.Nil(t, cmd)
 	assert.Equal(t, -1, m.toolPlaceholderAt)
 	last := m.chat.LastMessageForTest()
-	assert.Contains(t, last.Content, "no pipeline running",
+	assert.Contains(t, last.Content, "no active pipeline to cancel",
 		"idle-pipeline cancellation should surface the cause plainly instead of claiming success")
 	assert.Equal(t, beforeToasts, m.toasts.Count(),
 		"no toast should fire when the cancellation was a no-op against an idle pipeline")
