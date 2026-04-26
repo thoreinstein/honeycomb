@@ -60,6 +60,28 @@ type NNTPFetcher interface {
 	FetchRecentKnowledge(ctx context.Context, repo string, limit int, typeFilters []string) ([]protocol.Article, error)
 }
 
+// KnowledgeSearcher is the broker's narrow contract for semantic
+// prior-art retrieval. The cmd/hc binary constructs the production
+// implementation by composing a knowledge.Embedder with a
+// knowledge.VectorStore; tests inject a fake that returns a scripted
+// slice for a given query string.
+//
+// The contract:
+//
+//   - Search returns up to `limit` articles ranked by relevance to
+//     query (highest first). The query is typically the ticket body
+//     for the run being dispatched; the searcher is expected to embed
+//     it internally.
+//   - typeFilters mirrors NNTPFetcher.FetchRecentKnowledge: nil or
+//     empty matches all types, otherwise the union of matching
+//     KnowledgeType values.
+//   - An empty / unseeded index returns (nil, nil) — semantic
+//     retrieval is advisory, the same way the recency path is, so a
+//     fresh repo with no compound output yet does not fail dispatch.
+type KnowledgeSearcher interface {
+	Search(ctx context.Context, query string, limit int, typeFilters []string) ([]protocol.Article, error)
+}
+
 // TicketContent holds the structured metadata for a ticket.
 type TicketContent struct {
 	ID                 string
@@ -146,6 +168,7 @@ type Broker struct {
 	substrateConfig              SubstrateConfig                      // repo scope for stage/gate newsgroup derivation
 	poster                       NNTPPoster                           // optional NNTP poster for initial task articles
 	fetcher                      NNTPFetcher                          // optional NNTP fetcher for verdict-aware routing
+	knowledgeSearcher            KnowledgeSearcher                    // optional semantic-similarity prior-art searcher
 	ticketFetcher                TicketFetcher                        // optional ticket metadata fetcher
 	maxRetries                   func(protocol.Stage) int             // optional: max gate retries per stage
 	gateResultIDs                map[string]string                    // taskID → pre-generated result message-ID for current gate
@@ -247,11 +270,28 @@ const prPollDefaultInterval = 30 * time.Second
 // a misconfigured stage can't silently post with no prior art when the
 // author thought they'd enabled it. Types is a canonical slice of
 // protocol.KnowledgeType* tokens (or nil for "all types").
+//
+// Method selects between the recency-based fetch (the only behaviour
+// before this field was introduced) and a semantic-similarity fetch
+// against the knowledge VectorStore. Empty / "recency" preserves the
+// legacy path; "semantic" routes through the configured
+// KnowledgeSearcher and falls back to recency if no searcher is
+// wired (so a config that requests semantic on a deployment without
+// an embedder degrades gracefully rather than dropping prior art).
 type StageKnowledge struct {
 	Enabled bool
 	Types   []string
 	Limit   int
+	Method  string
 }
+
+// Knowledge methods. Use protocol-grade lowercase tokens because they
+// flow through pipeline.toml verbatim; case-insensitive comparison
+// happens at the resolution boundary (engine).
+const (
+	KnowledgeMethodRecency  = "recency"
+	KnowledgeMethodSemantic = "semantic"
+)
 
 // defaultReapInterval is the default tick cadence of the automated worktree reaper.
 const defaultReapInterval = 10 * time.Minute
@@ -379,6 +419,16 @@ func (b *Broker) WithNNTPPoster(p NNTPPoster) *Broker {
 // WithNNTPFetcher sets the NNTP fetcher used to retrieve articles for verdict checking.
 func (b *Broker) WithNNTPFetcher(f NNTPFetcher) *Broker {
 	b.fetcher = f
+	return b
+}
+
+// WithKnowledgeSearcher sets the semantic-similarity searcher used by
+// the prior-art injection path when a stage's knowledge.method is
+// "semantic". Optional: when nil, semantic-method stages fall back to
+// the recency-based path so a deployment without an embedder still
+// gets prior art.
+func (b *Broker) WithKnowledgeSearcher(s KnowledgeSearcher) *Broker {
+	b.knowledgeSearcher = s
 	return b
 }
 
@@ -1346,9 +1396,15 @@ const priorArtFetchTimeout = 10 * time.Second
 // non-fatal: the assignment still posts, just without prior art.
 // Warnings are logged so operators can diagnose a misbehaving
 // knowledge substrate.
+//
+// Method dispatch: when StageKnowledge.Method is "semantic" AND a
+// KnowledgeSearcher is wired, the broker embeds the ticket body and
+// queries the vector store for the top-k similar articles. Any other
+// method value (or "semantic" without a searcher) falls back to the
+// recency-based NNTPFetcher path.
 func (b *Broker) fetchPriorArt(ctx context.Context, t *task.Task) string {
 	// Feature not wired — preserve legacy behaviour.
-	if b.stageKnowledge == nil || b.fetcher == nil {
+	if b.stageKnowledge == nil {
 		return ""
 	}
 	cfg := b.stageKnowledge(t.Stage)
@@ -1371,18 +1427,47 @@ func (b *Broker) fetchPriorArt(ctx context.Context, t *task.Task) string {
 	fetchCtx, cancel := context.WithTimeout(ctx, priorArtFetchTimeout)
 	defer cancel()
 
-	arts, err := b.fetcher.FetchRecentKnowledge(fetchCtx, b.substrateConfig.Repo, cfg.Limit, cfg.Types)
-	if err != nil {
-		hclog.FromContext(ctx).WarnContext(ctx, "prior-art fetch failed; proceeding without injection",
-			hclog.KeyRunID, t.ID,
-			hclog.KeyStage, t.Stage,
-			hclog.KeyError, err)
-		return ""
-	}
+	arts := b.fetchPriorArtArticles(fetchCtx, t, cfg)
 	if len(arts) == 0 {
 		return ""
 	}
 	return formatPriorArt(arts)
+}
+
+// fetchPriorArtArticles dispatches to the configured retrieval method
+// (semantic or recency) and returns the matching articles. A failure
+// in semantic mode falls back to recency rather than dropping prior
+// art entirely — the operator may have configured semantic without
+// realising the embedder isn't reachable, and graceful degradation
+// is preferable to a silent regression on a previously-working stage.
+func (b *Broker) fetchPriorArtArticles(ctx context.Context, t *task.Task, cfg StageKnowledge) []protocol.Article {
+	logger := hclog.FromContext(ctx).With(
+		hclog.KeyRunID, t.ID, hclog.KeyStage, t.Stage)
+
+	// Semantic path. We require BOTH the searcher AND a non-empty
+	// ticket body — embedding an empty string would hand the searcher
+	// a query with no signal, which the embedder layer rejects but
+	// the cost of getting there is a wasted round-trip.
+	if cfg.Method == KnowledgeMethodSemantic && b.knowledgeSearcher != nil && strings.TrimSpace(t.TicketBody) != "" {
+		arts, err := b.knowledgeSearcher.Search(ctx, t.TicketBody, cfg.Limit, cfg.Types)
+		if err == nil {
+			return arts
+		}
+		logger.WarnContext(ctx, "semantic prior-art search failed; falling back to recency",
+			hclog.KeyError, err)
+		// Fall through to recency.
+	}
+
+	if b.fetcher == nil {
+		return nil
+	}
+	arts, err := b.fetcher.FetchRecentKnowledge(ctx, b.substrateConfig.Repo, cfg.Limit, cfg.Types)
+	if err != nil {
+		logger.WarnContext(ctx, "prior-art fetch failed; proceeding without injection",
+			hclog.KeyError, err)
+		return nil
+	}
+	return arts
 }
 
 // formatPriorArt renders a slice of knowledge articles (newest-first)

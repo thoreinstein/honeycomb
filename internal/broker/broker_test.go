@@ -2094,6 +2094,156 @@ func TestPostAssignment_PriorArtFetchErrorIsAdvisory(t *testing.T) {
 	assert.Contains(t, poster.posted, "# Title")
 }
 
+// fakeSearcher is a scripted KnowledgeSearcher for the broker's
+// semantic-prior-art path. It records the query string and returns
+// a prepared slice of articles.
+type fakeSearcher struct {
+	articles  []protocol.Article
+	err       error
+	called    bool
+	lastQuery string
+	lastLimit int
+	lastTypes []string
+}
+
+func (f *fakeSearcher) Search(_ context.Context, query string, limit int, typeFilters []string) ([]protocol.Article, error) {
+	f.called = true
+	f.lastQuery = query
+	f.lastLimit = limit
+	f.lastTypes = append([]string(nil), typeFilters...)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.articles, nil
+}
+
+// TestPostAssignment_SemanticMethodUsesSearcher pins the dispatch
+// branch: when StageKnowledge.Method == "semantic" AND a searcher is
+// wired, the broker queries the searcher (with the ticket body as
+// the query) instead of FetchRecentKnowledge.
+func TestPostAssignment_SemanticMethodUsesSearcher(t *testing.T) {
+	poster := &mockPoster{}
+	recencyFetcher := &priorArtFetcher{
+		articles: []protocol.Article{
+			{Subject: "Pattern: stale recency", MessageID: "<recency@honeycomb.local>", Body: "should not appear"},
+		},
+	}
+	searcher := &fakeSearcher{
+		articles: []protocol.Article{
+			{Subject: "Pattern: relevant", MessageID: "<sem-1@honeycomb.local>", KnowledgeType: protocol.KnowledgeTypePattern, Body: "semantic body"},
+		},
+	}
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
+		WithRepo("myrepo").
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(recencyFetcher).
+		WithKnowledgeSearcher(searcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/p.md" }).
+		WithStageKnowledge(func(_ protocol.Stage) StageKnowledge {
+			return StageKnowledge{
+				Enabled: true,
+				Limit:   3,
+				Types:   []string{protocol.KnowledgeTypePattern},
+				Method:  KnowledgeMethodSemantic,
+			}
+		})
+
+	tsk := task.NewTask("run-9", "t-9", protocol.StageImplement, defaultStages, nil)
+	tsk.TicketBody = "# Title\n\nthe ticket body\n"
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.True(t, searcher.called, "semantic method must consult the searcher")
+	assert.False(t, recencyFetcher.called, "semantic method must not also fall through to recency on the happy path")
+	assert.Equal(t, tsk.TicketBody, searcher.lastQuery, "ticket body must be the search query")
+	assert.Equal(t, 3, searcher.lastLimit)
+	assert.Equal(t, []string{protocol.KnowledgeTypePattern}, searcher.lastTypes)
+
+	assert.Contains(t, poster.posted, "Pattern: relevant")
+	assert.NotContains(t, poster.posted, "stale recency")
+}
+
+// TestPostAssignment_SemanticFallsBackToRecency pins the resilience
+// path: when the searcher returns an error, the broker falls back to
+// the recency-based fetch instead of dropping prior art entirely.
+// Operators who configured semantic but whose embedder is offline
+// still get the recency view rather than a silent regression.
+func TestPostAssignment_SemanticFallsBackToRecency(t *testing.T) {
+	poster := &mockPoster{}
+	recencyFetcher := &priorArtFetcher{
+		articles: []protocol.Article{
+			{Subject: "Pattern: backup", MessageID: "<recency@honeycomb.local>", KnowledgeType: protocol.KnowledgeTypePattern, Body: "recency body"},
+		},
+	}
+	searcher := &fakeSearcher{
+		err: fmt.Errorf("ollama unreachable"),
+	}
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
+		WithRepo("myrepo").
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(recencyFetcher).
+		WithKnowledgeSearcher(searcher).
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/p.md" }).
+		WithStageKnowledge(func(_ protocol.Stage) StageKnowledge {
+			return StageKnowledge{
+				Enabled: true,
+				Limit:   2,
+				Method:  KnowledgeMethodSemantic,
+			}
+		})
+
+	tsk := task.NewTask("run-x", "t-x", protocol.StageImplement, defaultStages, nil)
+	tsk.TicketBody = "body"
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.True(t, searcher.called, "searcher must be tried first")
+	assert.True(t, recencyFetcher.called, "recency fetch must be the fallback")
+	assert.Contains(t, poster.posted, "Pattern: backup")
+}
+
+// TestPostAssignment_SemanticWithoutSearcherUsesRecency pins the
+// degrade-gracefully path: a stage configured for semantic on a
+// deployment that has no searcher wired must NOT drop prior art —
+// it falls back to recency just like the error path above.
+func TestPostAssignment_SemanticWithoutSearcherUsesRecency(t *testing.T) {
+	poster := &mockPoster{}
+	recencyFetcher := &priorArtFetcher{
+		articles: []protocol.Article{
+			{Subject: "Pattern: x", MessageID: "<r@honeycomb.local>", KnowledgeType: protocol.KnowledgeTypePattern, Body: "rb"},
+		},
+	}
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithAutoCleanup().
+		WithRepo("myrepo").
+		WithNNTPPoster(poster).
+		WithNNTPFetcher(recencyFetcher).
+		// No WithKnowledgeSearcher — semantic should fall through.
+		WithStageRunner(func(_ protocol.Stage) string { return "claude" }).
+		WithStagePrompt(func(_ protocol.Stage) string { return "/p.md" }).
+		WithStageKnowledge(func(_ protocol.Stage) StageKnowledge {
+			return StageKnowledge{Enabled: true, Limit: 1, Method: KnowledgeMethodSemantic}
+		})
+
+	tsk := task.NewTask("run-y", "t-y", protocol.StageImplement, defaultStages, nil)
+	tsk.TicketBody = "body"
+
+	_, err := b.postAssignment(context.Background(), tsk)
+	require.NoError(t, err)
+
+	assert.True(t, recencyFetcher.called, "missing searcher must fall back to recency")
+	assert.Contains(t, poster.posted, "Pattern: x")
+}
+
 func TestSubmit_NoFetcher_FallbackBody(t *testing.T) {
 	poster := &mockPoster{}
 	procMgr := process.NewManager()
