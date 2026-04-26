@@ -19,7 +19,10 @@ import (
 // map keyed by Message-ID and computes cosine similarity by linear
 // scan. State is optionally persisted as a JSON sidecar in the data
 // directory — every Upsert rewrites the file atomically (write to
-// temp + rename) so a crash mid-write can't leave a partial state.
+// temp + cross-platform replace via renameReplacingExisting) so a
+// crash mid-write can't leave a partial state and a second Upsert
+// against an already-existing sidecar always overwrites it on every
+// platform Honeycomb supports.
 //
 // For the knowledge-base sizes Honeycomb realistically targets
 // (hundreds, maybe low thousands of articles per repo) a linear
@@ -233,11 +236,46 @@ func (s *MemoryStore) persistLocked() error {
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return fmt.Errorf("write temp: %w", err)
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
+	if err := renameReplacingExisting(tmp, s.path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename: %w", err)
 	}
 	return nil
+}
+
+// renameReplacingExisting renames src to dst with overwrite semantics
+// across platforms. POSIX os.Rename already replaces an existing dst,
+// and Windows since Go 1.5 uses MoveFileEx with MOVEFILE_REPLACE_EXISTING
+// — but some Windows configurations (antivirus locks, certain network
+// filesystems, older builds) have been observed to fail the implicit
+// replace, which would mean the second persisted Upsert silently stops
+// updating the sidecar. To preserve atomic-overwrite semantics on every
+// platform we attempt the direct rename first; on failure we check
+// whether dst exists and, if so, remove it and retry once.
+//
+// There's a brief TOCTOU window between the Stat and the Remove where
+// another process could create or delete dst. The MemoryStore is
+// single-writer per process and the sidecar path is owned by Honeycomb,
+// so the window is theoretical here. The helper mirrors the established
+// pattern in internal/nntp/server/spool.go so future refactors can
+// hoist a shared utility if a third caller emerges.
+func renameReplacingExisting(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Stat(dst); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			// Rename failed for some reason other than existing dst —
+			// surface the original error.
+			return err
+		}
+		return statErr
+	}
+	if removeErr := os.Remove(dst); removeErr != nil {
+		return removeErr
+	}
+	return os.Rename(src, dst)
 }
 
 // typeMatcher returns a predicate matching Article.KnowledgeType

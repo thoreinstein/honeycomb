@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -129,6 +130,61 @@ func TestMemoryStore_PersistAndReload(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, "<a@honeycomb.local>", got[0].Entry.Article.MessageID)
+}
+
+// TestMemoryStore_PersistOverwritesExistingSidecar pins the
+// cross-platform overwrite contract: after a sidecar already exists on
+// disk, a subsequent Upsert must replace the file in place (not error,
+// not silently no-op). This is the regression case the previous review
+// flagged — bare os.Rename on Windows can fail when the destination
+// exists, which would mean the second persisted Upsert stops updating
+// the sidecar even though Upsert returns nil. We exercise it by
+// persisting twice within the same process (each Upsert calls
+// persistLocked, so the second Upsert is the first overwrite) and then
+// reopening from disk to confirm the second write actually landed.
+func TestMemoryStore_PersistOverwritesExistingSidecar(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vectors.json")
+
+	s1, err := NewMemoryStore(path)
+	require.NoError(t, err)
+	ctx := t.Context()
+
+	// First Upsert creates the sidecar.
+	require.NoError(t, s1.Upsert(ctx, ArticleEntry(mkArt("a", "Pattern"), Vector{1, 0, 0})))
+	info1, err := os.Stat(path)
+	require.NoError(t, err, "sidecar must exist after first Upsert")
+
+	// Second Upsert against the SAME store with the SAME sidecar must
+	// rewrite the file in place. This is the path that previously
+	// risked silent failure on Windows; we assert the rewrite succeeds.
+	require.NoError(t, s1.Upsert(ctx, ArticleEntry(mkArt("b", "Pattern"), Vector{0, 1, 0})))
+	info2, err := os.Stat(path)
+	require.NoError(t, err, "sidecar must still exist after overwrite")
+	assert.Greater(t, info2.Size(), info1.Size(), "second Upsert must enlarge the sidecar (proves it was rewritten, not skipped)")
+
+	// Third Upsert in a fresh process — guarantees we exercise the
+	// overwrite on a sidecar this process did not create. Reopening
+	// loads the prior two entries and the third Upsert must replace
+	// the file in place again.
+	require.NoError(t, s1.Close())
+	s2, err := NewMemoryStore(path)
+	require.NoError(t, err)
+	require.Equal(t, 2, s2.Len(), "reopened store must see both prior entries")
+	require.NoError(t, s2.Upsert(ctx, ArticleEntry(mkArt("c", "Pattern"), Vector{0, 0, 1})))
+	require.NoError(t, s2.Close())
+
+	// Final verification: a third NewMemoryStore must see all three
+	// entries. If the second-process overwrite had silently failed,
+	// "c" would be missing.
+	s3, err := NewMemoryStore(path)
+	require.NoError(t, err)
+	assert.Equal(t, 3, s3.Len(), "third entry must persist across the second-process overwrite")
+
+	got, err := s3.Search(ctx, Vector{0, 0, 1}, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "<c@honeycomb.local>", got[0].Entry.Article.MessageID, "search must rank the third entry as nearest to its own vector — confirms it actually round-tripped")
 }
 
 // TestMemoryStore_SearchEmptyStoreReturnsNil pins the no-data
