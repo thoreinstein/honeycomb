@@ -790,13 +790,30 @@ func buildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher brok
 		return nil, nil, ""
 	}
 
-	embOpts := []knowledge.OllamaOption{
-		knowledge.WithOllamaModel(cfg.Knowledge.EmbedderModel),
+	embedderEndpoint := resolveEmbedderEndpoint(cfg.Knowledge.EmbedderEndpoint)
+	embOpts := []knowledge.OpenAICompatOption{
+		knowledge.WithOpenAICompatModel(cfg.Knowledge.EmbedderModel),
+		knowledge.WithOpenAICompatEndpoint(embedderEndpoint),
 	}
-	if cfg.Knowledge.EmbedderEndpoint != "" {
-		embOpts = append(embOpts, knowledge.WithOllamaEndpoint(cfg.Knowledge.EmbedderEndpoint))
+	if cfg.Knowledge.EmbedderAPIKey != "" {
+		embOpts = append(embOpts, knowledge.WithOpenAICompatAPIKey(cfg.Knowledge.EmbedderAPIKey))
 	}
-	embedder := knowledge.NewOllamaEmbedder(embOpts...)
+	if cfg.Knowledge.EmbedderAPIKeyHelper != "" {
+		embOpts = append(embOpts, knowledge.WithOpenAICompatAPIKeyHelper(cfg.Knowledge.EmbedderAPIKeyHelper))
+	}
+	embedder, err := knowledge.NewOpenAICompatEmbedder(embOpts...)
+	if err != nil {
+		// Construction-time failure means a deployment prerequisite is
+		// missing (helper exits non-zero, helper produces empty output,
+		// endpoint or model is empty). Disable the indexer rather than
+		// refuse to boot the pipeline: prior-art retrieval falls back
+		// to the recency path, and the operator sees the wrapped error
+		// in startup logs alongside the wiring line for the rest of
+		// the substrate.
+		logger.WarnContext(ctx, "knowledge indexer disabled: embedder construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
 
 	observer := broker.NewObserver(64)
 	indexer, err := broker.NewKnowledgeIndexer(observer, fetcher, embedder, store)
@@ -820,11 +837,38 @@ func buildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher brok
 			hclog.KeyError, err)
 	}
 
-	desc := fmt.Sprintf("model=%s store=%s", cfg.Knowledge.EmbedderModel, storePath)
-	if cfg.Knowledge.EmbedderEndpoint != "" {
-		desc += " endpoint=" + cfg.Knowledge.EmbedderEndpoint
-	}
+	desc := fmt.Sprintf("model=%s store=%s endpoint=%s", cfg.Knowledge.EmbedderModel, storePath, embedderEndpoint)
 	return indexer, observer, desc
+}
+
+// resolveEmbedderEndpoint normalises the operator-supplied endpoint
+// into the full URL the OpenAI-compatible embedder POSTs to. Two
+// shapes are accepted:
+//
+//   - Empty: defaults to a local listener on the conventional Ollama
+//     port (http://127.0.0.1:11434/v1/embeddings). Operators who set
+//     a model but not an endpoint expect "talk to my local backend",
+//     which on a Honeycomb workstation is Ollama in OpenAI-compat
+//     mode.
+//   - Host-only (e.g. "http://127.0.0.1:11434" or
+//     "https://api.openai.com"): the standard "/v1/embeddings" path
+//     is appended so operators don't have to memorise the suffix.
+//   - Full path (anything containing "/embeddings"): used verbatim,
+//     so operators behind a reverse proxy or a non-standard route
+//     can encode the full URL once and have it honoured exactly.
+//
+// Trailing slashes are trimmed before composition so the
+// concatenation never produces "//v1/embeddings".
+func resolveEmbedderEndpoint(endpoint string) string {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
+		return "http://127.0.0.1:11434/v1/embeddings"
+	}
+	endpoint = strings.TrimRight(endpoint, "/")
+	if strings.Contains(endpoint, "/embeddings") {
+		return endpoint
+	}
+	return endpoint + "/v1/embeddings"
 }
 
 // pickTicketCloser returns the TicketCloser paired with the given

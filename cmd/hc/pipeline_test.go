@@ -1111,11 +1111,11 @@ func TestBuildKnowledgeIndexer_DisabledWhenFetcherNil(t *testing.T) {
 // vice versa — would let a deployment populate a store nothing
 // reads from, which the helper's doc-comment promises to prevent.
 //
-// We don't actually invoke Ollama here: NewOllamaEmbedder defers
-// the HTTP call until Embed() is called, so construction stays
-// hermetic. The descriptor string is asserted to surface both the
-// model and the resolved sidecar path so the startup log carries
-// the operator-actionable info.
+// We don't actually issue an embedding here:
+// NewOpenAICompatEmbedder defers the HTTP call until Embed() is
+// invoked, so construction stays hermetic. The descriptor string is
+// asserted to surface both the model and the resolved sidecar path
+// so the startup log carries the operator-actionable info.
 func TestBuildKnowledgeIndexer_WiresIndexerObserverAndSearcher(t *testing.T) {
 	dataDir := t.TempDir()
 	cfg := &config.Config{
