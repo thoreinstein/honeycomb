@@ -96,7 +96,7 @@ func prStatus(state PRSubstate) string {
 }
 
 // prRowLabel returns the printable label for the PR pseudo-stage row,
-// e.g. "pr: applying #123 (3/5)" or "pr: open-failed: gh exit 1". The
+// e.g. "pr: applying (3/5) #123" or "pr: open-failed: gh exit 1". The
 // label is computed in this single helper so RecommendedWidth and
 // renderOverview agree on the natural width — a drift between the two
 // would silently mis-size the panel under Alt+r auto-sizing.

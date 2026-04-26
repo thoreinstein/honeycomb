@@ -950,11 +950,21 @@ func (m Model) RecommendedWidth() int {
 				maxRow = rowW
 			}
 		case RowPR:
-			// Worst-case PR row label: "  ⇪ pr: <substate> #<number>  ⏱ <elapsed>".
-			// Using a synthetic right-side string so an open-failed row
-			// (which carries a reason) doesn't under-recommend; the renderer
-			// caps the reason width at print time.
-			rowW := 2 + lipgloss.Width(prRowLabel(m.pr, spinnerChar)) + 1 + 1 + 1 + lipgloss.Width(prRowRight(m.pr))
+			// Mirror renderPRRow's layout exactly so RecommendedWidth and
+			// the renderer agree on the natural row width:
+			//   prefix = cursor(2) + icon + " "(1)
+			//   label  = prRowLabel(...)
+			//   when prRowRight != "":  " "(1) + dots(>=1) + " "(1) + right
+			// The earlier formula dropped the icon + space-after-icon and
+			// counted only one inter-dot space, so a styled spinner row
+			// could under-recommend the panel and let Alt+r auto-sizing
+			// truncate the row. The renderer caps an open-failed reason
+			// at print time, so the dynamic right width below is safe even
+			// when the failure reason is long.
+			rowW := 2 + lipgloss.Width(prIcon(m.pr.Substate, spinnerChar)) + 1 + lipgloss.Width(prRowLabel(m.pr, spinnerChar))
+			if r := prRowRight(m.pr); r != "" {
+				rowW += 1 + 1 + 1 + lipgloss.Width(r)
+			}
 			if rowW > maxRow {
 				maxRow = rowW
 			}
@@ -1178,13 +1188,16 @@ func (m Model) PRState() (PRPanelState, bool) {
 // ("open" / "merged" / "closed"); empty / unrecognised values leave
 // m.pr nil so an idle "no PR observed yet" run renders as before.
 //
-// number is the PR number (zero is treated as "no PR yet" and the call
-// is a no-op). branch is the local branch name persisted on
-// EventPRPushed, surfaced in the row label as a fallback when the PR
-// number is missing. now is the wall-clock anchor used for Elapsed —
-// the broker doesn't persist a "PR-phase started at" timestamp so the
-// hydrated row treats the moment of adoption as t=0; live event-driven
-// rows use the event's Timestamp instead.
+// number is the persisted PR number. A zero number alone is not a
+// signal to skip — a hydrated closed/merged run can still legitimately
+// surface its post-cycle substate even when the number was never
+// captured (or has been stripped). The call is a no-op only when both
+// number is zero AND lastState is empty. branch is the local branch
+// name persisted on EventPRPushed, surfaced in the row label as a
+// fallback when the PR number is missing. now is the wall-clock anchor
+// used for Elapsed — the broker doesn't persist a "PR-phase started
+// at" timestamp so the hydrated row treats the moment of adoption as
+// t=0; live event-driven rows use the event's Timestamp instead.
 func (m Model) HydratePRState(number int, lastState, branch string, now time.Time) Model {
 	if number <= 0 && lastState == "" {
 		return m
