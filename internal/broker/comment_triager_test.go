@@ -167,6 +167,14 @@ type recordingFallback struct {
 func (r *recordingFallback) Triage(_ context.Context, req TriageRequest) (TriageVerdict, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.triageLocked(req)
+}
+
+// triageLocked is the lock-holding decision function shared by
+// Triage and TriageBatch. Counts each request as a call so
+// assertions on `Calls()` reflect every comment the fallback saw,
+// not just the number of batches.
+func (r *recordingFallback) triageLocked(req TriageRequest) (TriageVerdict, error) {
 	r.calls++
 	r.lastReq = req
 	if r.errValue != nil {
@@ -181,6 +189,24 @@ func (r *recordingFallback) Triage(_ context.Context, req TriageRequest) (Triage
 		}, nil
 	}
 	return r.verdict, nil
+}
+
+// TriageBatch satisfies the Triager interface by routing each
+// request through the same per-request fixture as Triage. A non-nil
+// errValue on any entry returns immediately so tests modeling LLM
+// errors still see the inner triager's batch-level fallback.
+func (r *recordingFallback) TriageBatch(_ context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]TriageVerdict, 0, len(reqs))
+	for _, req := range reqs {
+		v, err := r.triageLocked(req)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 func (r *recordingFallback) Calls() int {
@@ -567,6 +593,24 @@ func (s *stubTriager) Triage(_ context.Context, _ TriageRequest) (TriageVerdict,
 	return s.verdict, nil
 }
 
+// TriageBatch satisfies the Triager interface by returning the
+// configured verdict for every request in the batch. Increments
+// calls once per request so the existing single-comment assertions
+// (asserting calls==1) keep their meaning when the surrounding
+// agent issues a one-element batch.
+func (s *stubTriager) TriageBatch(_ context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	if s.err != nil {
+		s.calls += len(reqs)
+		return nil, s.err
+	}
+	out := make([]TriageVerdict, 0, len(reqs))
+	for range reqs {
+		s.calls++
+		out = append(out, s.verdict)
+	}
+	return out, nil
+}
+
 func TestDisableApplyTriager_ClampsApplyToDeferWithDefaults(t *testing.T) {
 	// This is the core regression fix: an LLM-proposed APPLY must
 	// never reach the agent's dispatch path while the code-fixer is
@@ -743,24 +787,30 @@ func TestDisableApplyTriager_AnchorlessDefaultTitle(t *testing.T) {
 // dispatch path sees it. This test anchors the composition pattern
 // used in cmd/hc/pipeline.go's buildCommentTriager so a future
 // refactor that separates the layers still has a working reference.
+//
+// The test exercises the production batch path: the agent calls
+// DisableApplyTriager.TriageBatch which routes through
+// GenkitTriager.TriageBatch — the LLM returns a `{verdicts: [...]}`
+// envelope and the demotion happens per-entry on the way back out.
 func TestDisableApplyTriager_WrapsGenkitAndDemotesLLMApply(t *testing.T) {
 	fallback := &recordingFallback{}
 	genkitTr := newTestTriager(t, "", fallback, func(_ *ai.ModelRequest) (*ai.ModelResponse, error) {
-		return triagerTextResponse(`{
+		return triagerTextResponse(`{"verdicts":[{
 			"action": "APPLY",
 			"reason": "typo",
 			"fix_prompt": "Rename Configurtion to Configuration in foo.go"
-		}`), nil
+		}]}`), nil
 	})
 	tr := &DisableApplyTriager{Inner: genkitTr}
 
-	got, err := tr.Triage(t.Context(), TriageRequest{
+	verdicts, err := tr.TriageBatch(t.Context(), []TriageRequest{{
 		RunID:       "run-1",
 		PRNumber:    7,
 		CommentBody: "Fix the typo `Configurtion`.",
-	})
+	}})
 	require.NoError(t, err)
-	assert.Equal(t, TriageDefer, got.Action,
+	require.Len(t, verdicts, 1, "TriageBatch must return one verdict per request")
+	assert.Equal(t, TriageDefer, verdicts[0].Action,
 		"APPLY from the LLM must be demoted to DEFER before the agent dispatches it")
 	assert.Equal(t, 0, fallback.Calls(),
 		"the Genkit fallback must not fire — the LLM succeeded; the demotion is a post-success rewrite")

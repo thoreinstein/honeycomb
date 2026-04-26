@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/template"
 	"time"
@@ -61,8 +62,30 @@ type DeferTriager struct {
 }
 
 // Triage always returns TriageDefer with a short reply body and
-// a follow-up title derived from the PR / comment location.
+// a follow-up title derived from the PR / comment location. Kept as a
+// concrete-type method (no longer on the Triager interface) so the
+// existing unit tests and any caller that just wants a single
+// conservative verdict can stay one-liners.
 func (t *DeferTriager) Triage(_ context.Context, req TriageRequest) (TriageVerdict, error) {
+	return t.deferVerdict(req), nil
+}
+
+// TriageBatch satisfies the batched Triager contract by mapping each
+// request to its own conservative DEFER verdict. There is no per-batch
+// LLM call to amortise — DeferTriager is the fail-conservative
+// fallback — so iterating is the simplest correct implementation.
+func (t *DeferTriager) TriageBatch(_ context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	verdicts := make([]TriageVerdict, len(reqs))
+	for i, req := range reqs {
+		verdicts[i] = t.deferVerdict(req)
+	}
+	return verdicts, nil
+}
+
+// deferVerdict builds a single conservative DEFER verdict for req.
+// Centralised so Triage and TriageBatch produce identical shapes
+// without duplicating the title-derivation switch.
+func (t *DeferTriager) deferVerdict(req TriageRequest) TriageVerdict {
 	title := t.Title
 	if strings.TrimSpace(title) == "" {
 		// Trim CommentPath before branching on "empty" so a
@@ -89,8 +112,13 @@ func (t *DeferTriager) Triage(_ context.Context, req TriageRequest) (TriageVerdi
 		DeferTitle:  title,
 		DeferLabels: t.Labels,
 		ReplyBody:   "Thanks for the review. The automated PR Comments Agent is configured in conservative mode, so I'm tracking this as a follow-up rather than attempting to apply it directly.",
-	}, nil
+	}
 }
+
+// guardDeferTriagerSatisfiesTriager pins *DeferTriager against the
+// Triager contract so a future signature drift breaks here rather
+// than at the pipeline wiring site.
+var _ Triager = (*DeferTriager)(nil)
 
 // TriageJSONParser extracts a TriageVerdict from the JSON output of
 // an LLM configured with the prompts/pr-comment.md triage prompt.
@@ -281,6 +309,12 @@ type TriagePromptArticle struct {
 // error is logged at WARN so the failure is visible in telemetry,
 // and an EventTriagerFallback is emitted (when Emit is wired) so
 // the Events Log/TUI can surface the failure alongside stage events.
+//
+// Kept as a concrete-type method (no longer on the Triager interface)
+// so the existing direct unit tests continue to exercise the
+// single-comment prompt path. Production code paths route through
+// TriageBatch instead, which uses a different multi-comment prompt
+// and the BatchTriageJSONParser.
 func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
 	verdict, err := t.triage(ctx, req)
 	if err == nil {
@@ -313,7 +347,74 @@ func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVe
 			Timestamp:      time.Now(),
 		})
 	}
-	return fb.Triage(ctx, req)
+	verdicts, fbErr := fb.TriageBatch(ctx, []TriageRequest{req})
+	if fbErr != nil {
+		return TriageVerdict{}, fbErr
+	}
+	if len(verdicts) != 1 {
+		return TriageVerdict{}, fmt.Errorf("triage fallback: expected 1 verdict, got %d", len(verdicts))
+	}
+	return verdicts[0], nil
+}
+
+// TriageBatch is the production path the PRCommentsAgent calls. It
+// renders a multi-comment prompt covering every entry in reqs in a
+// single LLM invocation, parses the response as a JSON array of
+// verdicts via BatchTriageJSONParser, and returns one verdict per
+// request in input order.
+//
+// Fail-conservative posture mirrors Triage: any error along the way
+// — empty batch, prompt build, LLM generate, parse, count mismatch —
+// resolves to N verdicts produced by the configured Fallback rather
+// than bubbling out, so the agent's flush step still has something
+// to dispatch (DEFER tickets get opened for every comment in the
+// batch instead of silently dropping them). EventTriagerFallback is
+// emitted exactly once per failed batch with FallbackReason set so
+// operators can distinguish parse failures from upstream 5xx without
+// reading WARN logs.
+//
+// An empty reqs slice short-circuits to (nil, nil) so callers don't
+// have to guard the call site — the agent's flush helper buffers per
+// (run, PR) and may briefly hold an empty slot.
+func (t *GenkitTriager) TriageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	verdicts, reason, err := t.triageBatch(ctx, reqs)
+	if err == nil {
+		return verdicts, nil
+	}
+	fb := t.fallback()
+	fallbackType := fmt.Sprintf("%T", fb)
+	// Pull the lead-off request for the log/event metadata. Every
+	// request in a batch shares (RunID, TicketID, PRNumber) by
+	// construction (the agent buffers per (run, PR)), so picking the
+	// first is canonical rather than an arbitrary choice.
+	head := reqs[0]
+	hclog.FromContext(ctx).WarnContext(ctx,
+		"pr comments: genkit batch triage failed, falling back to configured triager",
+		hclog.KeyError, err,
+		hclog.KeyRunID, head.RunID,
+		hclog.KeyTicketID, head.TicketID,
+		"pr_number", head.PRNumber,
+		"batch_size", len(reqs),
+		"fallback_reason", reason,
+		"fallback_triager", fallbackType,
+	)
+	if t.Emit != nil {
+		t.Emit(BrokerEvent{
+			Type:           EventTriagerFallback,
+			TaskID:         head.RunID,
+			TicketID:       head.TicketID,
+			PRNumber:       head.PRNumber,
+			FallbackReason: reason,
+			FallbackError:  truncateFallbackError(err.Error()),
+			FallbackType:   fallbackType,
+			BatchCount:     len(reqs),
+			Timestamp:      time.Now(),
+		})
+	}
+	return fb.TriageBatch(ctx, reqs)
 }
 
 // truncateFallbackError caps the underlying error string at
@@ -545,6 +646,372 @@ func appendTriageContext(rendered string, data TriagePromptData) string {
 	return sb.String()
 }
 
+// embeddedBatchTriagePromptPath is the path inside defaults.FS that
+// holds the multi-comment batch triage prompt used by GenkitTriager
+// .TriageBatch when no on-disk override is configured. Pinned as a
+// constant so the embed wiring is a one-liner at the call site and
+// changes to the embed layout surface at compile time, mirroring the
+// single-comment embeddedTriagePromptPath above.
+const embeddedBatchTriagePromptPath = "prompts/pr-comment-batch.md"
+
+// batchPromptOverrideName is the on-disk override filename the batch
+// triager looks for in the same `.honeycomb/prompts/` directory as
+// the single-comment override. Storing the name in a constant means
+// the override discovery is consistent across instances and any
+// future docs / migration tooling can reference it without grepping
+// path-builder code.
+const batchPromptOverrideName = "pr-comment-batch.md"
+
+// triageBatch is the error-returning core of TriageBatch. Separated
+// out so the public TriageBatch can layer the fallback delegation /
+// event emission as a pure error-handling shell — all the real work
+// (prompt build, LLM generate, parse, count check) lives here and is
+// straightforward to unit-test. The second return value is a short
+// machine-readable reason string the public wrapper passes to the
+// EventTriagerFallback observer event so the Events Log can
+// distinguish parse failures from upstream 5xx without grepping the
+// truncated error string.
+func (t *GenkitTriager) triageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, string, error) {
+	if t.Genkit == nil {
+		return nil, "config error", errors.New("triage batch: genkit instance is nil")
+	}
+	if strings.TrimSpace(t.Model) == "" {
+		return nil, "config error", errors.New("triage batch: model is empty")
+	}
+
+	prompt, err := t.buildBatchPrompt(reqs)
+	if err != nil {
+		return nil, "prompt error", err
+	}
+
+	timeout := t.Timeout
+	if timeout <= 0 {
+		timeout = defaultTriageTimeout
+	}
+	genCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Use WithPromptFn for percent-sign safety — the prompt body can
+	// contain quoted JSON whose `%` sequences would otherwise be
+	// interpreted by fmt.Sprintf. Mirrors the single-comment Triage
+	// path.
+	resp, err := genkit.Generate(genCtx, t.Genkit,
+		ai.WithPromptFn(func(_ context.Context, _ any) (string, error) {
+			return prompt, nil
+		}),
+		ai.WithModelName(t.Model),
+	)
+	if err != nil {
+		return nil, "llm error", fmt.Errorf("triage batch generate: %w", err)
+	}
+
+	verdicts, err := BatchTriageJSONParser(resp.Text())
+	if err != nil {
+		return nil, "parse error", fmt.Errorf("triage batch parse: %w", err)
+	}
+	if len(verdicts) != len(reqs) {
+		return nil, "count mismatch", fmt.Errorf("triage batch: expected %d verdicts, got %d", len(reqs), len(verdicts))
+	}
+	return verdicts, "", nil
+}
+
+// buildBatchPrompt loads the batch-triage prompt template (override
+// or embedded), renders it as a text/template with
+// BatchTriagePromptData, and appends a deterministic Request Context
+// block that enumerates every comment with its anchor / author /
+// body. Articles are emitted ONCE at the top because every request
+// in a batch belongs to the same (run, PR) pair, so repeating them
+// per comment would burn context window for no informational gain.
+func (t *GenkitTriager) buildBatchPrompt(reqs []TriageRequest) (string, error) {
+	tmplText, err := t.loadBatchPromptText()
+	if err != nil {
+		return "", fmt.Errorf("load batch prompt: %w", err)
+	}
+	data := batchTriagePromptData(reqs)
+	rendered, err := renderBatchTriageTemplate(tmplText, data)
+	if err != nil {
+		return "", fmt.Errorf("render batch prompt: %w", err)
+	}
+	return appendBatchTriageContext(rendered, data), nil
+}
+
+// loadBatchPromptText reads the on-disk batch override first, falling
+// back to the embedded default when the override is missing. A
+// non-NotExist error on the override is surfaced so the operator
+// notices a real permissions / filesystem problem instead of silently
+// getting the default — same posture as loadPromptText for the
+// single-comment path.
+//
+// The override path is derived from PromptPath by replacing the
+// filename component: an operator pointing PromptPath at
+// `<repo_root>/.honeycomb/prompts/pr-comment.md` automatically gets
+// the batch override loaded from `pr-comment-batch.md` in the same
+// directory, so wiring the new prompt is a drop-in operation.
+func (t *GenkitTriager) loadBatchPromptText() (string, error) {
+	if override := t.batchPromptOverridePath(); override != "" {
+		data, err := os.ReadFile(override)
+		if err == nil {
+			return string(data), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("read batch override %s: %w", override, err)
+		}
+		// Missing override falls through to the embedded default.
+	}
+	data, err := defaults.FS.ReadFile(embeddedBatchTriagePromptPath)
+	if err != nil {
+		return "", fmt.Errorf("read embedded batch default: %w", err)
+	}
+	return string(data), nil
+}
+
+// batchPromptOverridePath returns the override path for the batch
+// prompt, or "" when no override is configured. Derives the path from
+// PromptPath by swapping the filename so operators get a consistent
+// override directory without an additional config knob.
+func (t *GenkitTriager) batchPromptOverridePath() string {
+	if strings.TrimSpace(t.PromptPath) == "" {
+		return ""
+	}
+	dir := filepath.Dir(t.PromptPath)
+	return filepath.Join(dir, batchPromptOverrideName)
+}
+
+// BatchTriagePromptData is the struct handed to text/template when
+// rendering the multi-comment batch prompt. Like TriagePromptData
+// it's exposed so operator overrides can reference fields via
+// `{{.FieldName}}`; the built-in batch prompt does not, but the data
+// is also appended verbatim as a deterministic Request Context block
+// so the LLM always sees every comment regardless of whether the
+// operator's template embeds the variables itself.
+type BatchTriagePromptData struct {
+	RunID    string
+	TicketID string
+	PRNumber int
+	Branch   string
+	// Articles carries the run's most recent successful stage outputs
+	// — emitted once at the top of the prompt because every comment in
+	// a batch belongs to the same (run, PR), so the articles are
+	// identical across requests.
+	Articles []TriagePromptArticle
+	// Comments enumerates the per-comment fields the LLM needs to
+	// classify each entry. Order matches the input request slice; the
+	// batch prompt requires the model to emit verdicts in this same
+	// order so the agent can pair them up by index.
+	Comments []BatchTriagePromptComment
+}
+
+// BatchTriagePromptComment is the per-comment slice of a batch
+// request. Mirrors the single-comment fields on TriagePromptData but
+// without the run-scoped metadata that lives on the parent struct.
+type BatchTriagePromptComment struct {
+	// Index is the 1-based position of this comment in the batch.
+	// Used in the prompt headings ("Comment 1 of 3:") so the LLM has
+	// an unambiguous handle to reference when ordering its verdicts.
+	Index         int
+	CommentAuthor string
+	CommentBody   string
+	CommentPath   string
+	CommentLine   int
+}
+
+// batchTriagePromptData flattens a slice of TriageRequest into the
+// template-facing BatchTriagePromptData view. Pulls run-scoped
+// metadata (RunID, TicketID, PRNumber, Branch, Articles) from the
+// first request — every request in a batch shares these by
+// construction (the agent buffers per (run, PR)), so picking the head
+// is canonical rather than arbitrary.
+func batchTriagePromptData(reqs []TriageRequest) BatchTriagePromptData {
+	if len(reqs) == 0 {
+		return BatchTriagePromptData{}
+	}
+	head := reqs[0]
+	articles := make([]TriagePromptArticle, 0, len(head.Articles))
+	for _, a := range head.Articles {
+		articles = append(articles, TriagePromptArticle{
+			Stage:   string(a.Stage),
+			Subject: a.Subject,
+			From:    a.From,
+			Body:    a.Body,
+		})
+	}
+	comments := make([]BatchTriagePromptComment, 0, len(reqs))
+	for i, req := range reqs {
+		comments = append(comments, BatchTriagePromptComment{
+			Index:         i + 1,
+			CommentAuthor: req.CommentAuthor,
+			CommentBody:   req.CommentBody,
+			CommentPath:   req.CommentPath,
+			CommentLine:   req.CommentLine,
+		})
+	}
+	return BatchTriagePromptData{
+		RunID:    head.RunID,
+		TicketID: head.TicketID,
+		PRNumber: head.PRNumber,
+		Branch:   head.Branch,
+		Articles: articles,
+		Comments: comments,
+	}
+}
+
+// renderBatchTriageTemplate parses and executes the batch prompt text
+// as a text/template. Mirrors renderTriageTemplate's `missingkey=zero`
+// posture so an operator override referencing fields we have not yet
+// added doesn't fail the entire batch over a template refactor
+// mismatch.
+func renderBatchTriageTemplate(tmplText string, data BatchTriagePromptData) (string, error) {
+	tmpl, err := template.New("pr-comment-batch").Option("missingkey=zero").Parse(tmplText)
+	if err != nil {
+		return "", fmt.Errorf("parse: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, data); err != nil {
+		return "", fmt.Errorf("execute: %w", err)
+	}
+	return buf.String(), nil
+}
+
+// appendBatchTriageContext writes a deterministic Request Context
+// block to the end of the rendered batch prompt. Articles render
+// once at the top of the block; the comments enumerate beneath with
+// per-comment headings so the LLM has an unambiguous numbering to
+// reference when emitting verdicts in input order.
+func appendBatchTriageContext(rendered string, data BatchTriagePromptData) string {
+	var sb strings.Builder
+	sb.WriteString(strings.TrimRight(rendered, "\n"))
+	sb.WriteString("\n\n---\n\n## Request Context\n\n")
+	fmt.Fprintf(&sb, "- Run ID: `%s`\n", data.RunID)
+	fmt.Fprintf(&sb, "- Ticket ID: `%s`\n", data.TicketID)
+	fmt.Fprintf(&sb, "- PR #%d\n", data.PRNumber)
+	if strings.TrimSpace(data.Branch) != "" {
+		fmt.Fprintf(&sb, "- Branch: `%s`\n", data.Branch)
+	}
+	fmt.Fprintf(&sb, "- Comment count: %d\n", len(data.Comments))
+
+	if len(data.Articles) > 0 {
+		sb.WriteString("\n### Pipeline articles\n\n")
+		sb.WriteString("The most recent successful output per stage, newest-first by stage recency. Shared across every comment in this batch.\n\n")
+		for _, a := range data.Articles {
+			fmt.Fprintf(&sb, "#### %s — %s\n\n", strings.ToUpper(a.Stage), a.Subject)
+			if strings.TrimSpace(a.From) != "" {
+				fmt.Fprintf(&sb, "_From: %s_\n\n", a.From)
+			}
+			sb.WriteString(strings.TrimRight(a.Body, "\n"))
+			sb.WriteString("\n\n")
+		}
+	}
+
+	sb.WriteString("\n### Comments\n\n")
+	sb.WriteString("Verdicts MUST be emitted in this order, one per comment.\n\n")
+	for _, c := range data.Comments {
+		fmt.Fprintf(&sb, "#### Comment %d of %d\n\n", c.Index, len(data.Comments))
+		if strings.TrimSpace(c.CommentAuthor) != "" {
+			fmt.Fprintf(&sb, "- Author: `%s`\n", c.CommentAuthor)
+		}
+		commentPath := strings.TrimSpace(c.CommentPath)
+		switch {
+		case commentPath != "" && c.CommentLine > 0:
+			fmt.Fprintf(&sb, "- Anchor: `%s:%d`\n", commentPath, c.CommentLine)
+		case commentPath != "":
+			fmt.Fprintf(&sb, "- Anchor: `%s`\n", commentPath)
+		}
+		sb.WriteString("\n##### Body\n\n")
+		if strings.TrimSpace(c.CommentBody) == "" {
+			sb.WriteString("_(no body)_\n\n")
+			continue
+		}
+		fence := "```"
+		if strings.Contains(c.CommentBody, "```") {
+			fence = "~~~"
+		}
+		sb.WriteString(fence + "\n")
+		sb.WriteString(strings.TrimRight(c.CommentBody, "\n"))
+		sb.WriteString("\n" + fence + "\n\n")
+	}
+	return sb.String()
+}
+
+// BatchTriageJSONParser extracts a slice of TriageVerdict from the
+// JSON output of an LLM configured with the batch triage prompt.
+// Exposed alongside TriageJSONParser so any LLM-backed Triager
+// implementation can reuse the parse / validate path without
+// duplicating the JSON handling.
+//
+// Accepts a raw LLM response string — leading/trailing whitespace,
+// one optional set of ```json fences, and trailing commentary are
+// stripped before parsing. The contract on the wire is a single
+// JSON object with a `verdicts` array whose entries match the same
+// shape TriageJSONParser accepts. Each verdict is validated with the
+// SAME rules as the single-comment parser; one malformed verdict
+// rejects the WHOLE batch (the agent's flush helper then deferrs
+// every entry, opening tickets for manual intervention).
+func BatchTriageJSONParser(raw string) ([]TriageVerdict, error) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return nil, errors.New("batch triage parse: empty response")
+	}
+
+	// Strip one pair of ```json fences if present.
+	text = stripJSONFence(text)
+
+	// LLMs sometimes append commentary after the JSON object; keep
+	// only through the matching close brace.
+	if idx := matchingBraceEnd(text); idx > 0 {
+		text = text[:idx]
+	}
+
+	var raw2 struct {
+		Verdicts []struct {
+			Action     string   `json:"action"`
+			Reason     string   `json:"reason"`
+			ReplyBody  string   `json:"reply_body"`
+			FixPrompt  string   `json:"fix_prompt"`
+			DeferTitle string   `json:"defer_title"`
+			Labels     []string `json:"defer_labels"`
+		} `json:"verdicts"`
+	}
+	if err := json.Unmarshal([]byte(text), &raw2); err != nil {
+		return nil, fmt.Errorf("batch triage parse: %w", err)
+	}
+	if raw2.Verdicts == nil {
+		return nil, errors.New("batch triage parse: missing `verdicts` array")
+	}
+
+	out := make([]TriageVerdict, 0, len(raw2.Verdicts))
+	for i, r := range raw2.Verdicts {
+		action := TriageAction(strings.ToUpper(strings.TrimSpace(r.Action)))
+		switch action {
+		case TriageApply:
+			if strings.TrimSpace(r.FixPrompt) == "" {
+				return nil, fmt.Errorf("batch triage parse: verdict %d APPLY missing fix_prompt", i)
+			}
+		case TriageReply:
+			if strings.TrimSpace(r.ReplyBody) == "" {
+				return nil, fmt.Errorf("batch triage parse: verdict %d REPLY missing reply_body", i)
+			}
+		case TriageDefer:
+			if strings.TrimSpace(r.DeferTitle) == "" {
+				return nil, fmt.Errorf("batch triage parse: verdict %d DEFER missing defer_title", i)
+			}
+			if strings.TrimSpace(r.ReplyBody) == "" {
+				return nil, fmt.Errorf("batch triage parse: verdict %d DEFER missing reply_body", i)
+			}
+		default:
+			return nil, fmt.Errorf("batch triage parse: verdict %d has unknown action %q", i, r.Action)
+		}
+		out = append(out, TriageVerdict{
+			Action:      action,
+			Reason:      strings.TrimSpace(r.Reason),
+			ReplyBody:   r.ReplyBody,
+			FixPrompt:   r.FixPrompt,
+			DeferTitle:  r.DeferTitle,
+			DeferLabels: r.Labels,
+		})
+	}
+	return out, nil
+}
+
 // guardGenkitTriagerSatisfiesTriager is a compile-time assertion that
 // *GenkitTriager satisfies the Triager contract. Catches any future
 // signature drift on the interface before the pipeline wiring does.
@@ -602,20 +1069,59 @@ const (
 	disableApplyDefaultReply  = "Thanks for the review. The automated code-fixer is not enabled in this deployment, so I'm tracking this as a follow-up rather than attempting to apply it directly."
 )
 
-// Triage delegates to Inner and rewrites any APPLY verdict into an
-// equivalent DEFER. Non-APPLY verdicts (REPLY / DEFER) pass through
-// unchanged. An error from Inner also passes through so the outer
-// fallback wiring (e.g. GenkitTriager → DeferTriager) still runs.
+// Triage delegates to Inner via a single-element TriageBatch and
+// rewrites any APPLY verdict into an equivalent DEFER. Non-APPLY
+// verdicts (REPLY / DEFER) pass through unchanged. An error from Inner
+// also passes through so the outer fallback wiring (e.g. GenkitTriager
+// → DeferTriager) still runs.
+//
+// Kept as a concrete-type method (not on the Triager interface) so the
+// existing single-comment unit tests stay one-liners; production code
+// paths route through TriageBatch instead.
 func (d *DisableApplyTriager) Triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
 	if d.Inner == nil {
 		return TriageVerdict{}, errors.New("disable-apply triager: inner is nil")
 	}
-	v, err := d.Inner.Triage(ctx, req)
+	verdicts, err := d.Inner.TriageBatch(ctx, []TriageRequest{req})
 	if err != nil {
-		return v, err
+		return TriageVerdict{}, err
 	}
+	if len(verdicts) != 1 {
+		return TriageVerdict{}, fmt.Errorf("disable-apply triager: expected 1 verdict from inner, got %d", len(verdicts))
+	}
+	return d.demote(ctx, req, verdicts[0]), nil
+}
+
+// TriageBatch delegates to Inner.TriageBatch and clamps each APPLY
+// verdict to DEFER on the way back out. Iterating after the inner
+// batch call (rather than splitting requests apart) preserves the
+// inner Triager's single-batch LLM call — the demotion is a pure
+// post-processing rewrite per verdict.
+func (d *DisableApplyTriager) TriageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	if d.Inner == nil {
+		return nil, errors.New("disable-apply triager: inner is nil")
+	}
+	verdicts, err := d.Inner.TriageBatch(ctx, reqs)
+	if err != nil {
+		return nil, err
+	}
+	if len(verdicts) != len(reqs) {
+		return nil, fmt.Errorf("disable-apply triager: inner returned %d verdicts for %d requests", len(verdicts), len(reqs))
+	}
+	out := make([]TriageVerdict, len(verdicts))
+	for i, v := range verdicts {
+		out[i] = d.demote(ctx, reqs[i], v)
+	}
+	return out, nil
+}
+
+// demote applies the APPLY → DEFER rewrite for a single verdict + its
+// originating request. Pure (no side effects beyond the demotion log
+// line) so Triage and TriageBatch produce identical shapes without
+// duplicating the rewrite rules.
+func (d *DisableApplyTriager) demote(ctx context.Context, req TriageRequest, v TriageVerdict) TriageVerdict {
 	if v.Action != TriageApply {
-		return v, nil
+		return v
 	}
 
 	reason := strings.TrimSpace(d.Reason)
@@ -666,7 +1172,7 @@ func (d *DisableApplyTriager) Triage(ctx context.Context, req TriageRequest) (Tr
 		ReplyBody:   reply,
 		DeferTitle:  title,
 		DeferLabels: labels,
-	}, nil
+	}
 }
 
 // disableApplyDemoteTitle derives a follow-up ticket title for a

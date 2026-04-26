@@ -35,6 +35,15 @@ type fakeTriager struct {
 func (f *fakeTriager) Triage(_ context.Context, req TriageRequest) (TriageVerdict, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.triageLocked(req)
+}
+
+// triageLocked is the real per-request decision function. The lock
+// must be held by the caller — TriageBatch grabs the lock once for
+// the whole batch so multi-comment requests appear in `requests` in
+// order and as a single contiguous run, which keeps tests that
+// inspect ordering straightforward.
+func (f *fakeTriager) triageLocked(req TriageRequest) (TriageVerdict, error) {
 	f.requests = append(f.requests, req)
 	if f.triageHook != nil {
 		return f.triageHook(req)
@@ -46,6 +55,26 @@ func (f *fakeTriager) Triage(_ context.Context, req TriageRequest) (TriageVerdic
 		return v, nil
 	}
 	return f.defaultV, nil
+}
+
+// TriageBatch satisfies the Triager interface by mapping each request
+// through the same per-request fixture as Triage. The fake collects
+// errors as a per-batch all-or-nothing failure: a non-nil err on any
+// entry returns immediately so tests modeling "the LLM 5xx'd" still
+// see the agent's fallback path. Tests that want partial failure
+// should use triageHook instead.
+func (f *fakeTriager) TriageBatch(_ context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]TriageVerdict, 0, len(reqs))
+	for _, req := range reqs {
+		v, err := f.triageLocked(req)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 // fakeReplier records AddReply invocations.
@@ -253,7 +282,15 @@ func setupCommentAgent(t *testing.T, opts ...PRCommentsAgentOption) *commentAgen
 		f.events = append(f.events, e)
 	}
 
-	agent, err := NewPRCommentsAgent(observer, store, fetcher, triager, replier, tickets, fixer, emit, "honeycomb", opts...)
+	// Compact the per-batch safety-net timeout so the triage flush
+	// fires inside waitFor's 2 s deadline without sleeping the full
+	// production 5 s. Caller-supplied options are appended AFTER so
+	// a test that wants the default (or a different override) can
+	// still set its own — last write wins.
+	allOpts := append([]PRCommentsAgentOption{
+		WithPRCommentsTriageBatchTimeout(50 * time.Millisecond),
+	}, opts...)
+	agent, err := NewPRCommentsAgent(observer, store, fetcher, triager, replier, tickets, fixer, emit, "honeycomb", allOpts...)
 	require.NoError(t, err)
 	f.agent = agent
 	return f

@@ -34,6 +34,26 @@ var defaultMaxCommentIterations = 2
 // below 1 are coerced upward by the option.
 const defaultApplyBatchSize = 10
 
+// defaultTriageBatchTimeout bounds how long the agent will hold a
+// pending triage batch before flushing it without a poller tick.
+// Five seconds is the safety net: in normal operation the GitHub PR
+// poller fires EventPRPollerTick every poll cycle (default 30 s) and
+// every triage batch flushes there; the timer only matters when the
+// poller is stalled or a single comment trickled in between polls.
+// Operators tune via WithPRCommentsTriageBatchTimeout (tests use a
+// short value to keep wall-clock waits out of CI).
+const defaultTriageBatchTimeout = 5 * time.Second
+
+// defaultTriageBatchSize is the default maximum number of comments
+// the agent coalesces into a single TriageBatch LLM call. Mirrors
+// defaultApplyBatchSize: large enough that a reviewer's nit cluster
+// triages in one prompt, small enough that the LLM's context window
+// stays comfortable when articles + comment bodies are appended.
+// Overflow entries roll over to the NEXT flush, so a 25-comment
+// burst on a 10-cap batch produces three sequential LLM calls
+// instead of one over-large prompt.
+const defaultTriageBatchSize = 10
+
 // TriageAction is the LLM's classification of a single PR comment.
 // Callers route on this value to decide whether to apply a fix, post
 // an explanatory reply, or open a follow-up ticket.
@@ -138,11 +158,26 @@ type TriageVerdict struct {
 	DeferLabels []string
 }
 
-// Triager classifies a PR comment and drafts the response the agent
-// should take. Implementations wrap an LLM; tests pass a fake whose
-// Triage method returns deterministic verdicts.
+// Triager classifies a batch of PR comments and drafts the response
+// the agent should take for each. Implementations wrap an LLM; tests
+// pass a fake whose TriageBatch method returns deterministic verdicts.
+//
+// The interface takes a batch (rather than a single comment) so the
+// PR Comments Agent can coalesce N comments on the same PR into a
+// single LLM call per poll tick (or after a 5 s safety timeout). For
+// realistic clusters of nits a reviewer leaves on one PR this collapses
+// O(N) LLM calls to O(1), without changing the per-comment dispatch
+// semantics — the returned slice is in input order, length == len(reqs),
+// and each verdict applies to the request at the same index.
+//
+// Implementations must return exactly len(reqs) verdicts on success.
+// On any failure mode that prevents an LLM-grounded answer (parse
+// error, count mismatch, upstream 5xx), an LLM-backed implementation
+// is expected to fall back to N conservative DEFER verdicts so the
+// agent can still open follow-up tickets — matching the per-comment
+// fail-conservative posture of the prior interface.
 type Triager interface {
-	Triage(ctx context.Context, req TriageRequest) (TriageVerdict, error)
+	TriageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, error)
 }
 
 // PRCommentReplier posts a reply to a PR comment thread on GitHub.
@@ -380,6 +415,27 @@ type PRCommentsAgent struct {
 	applyMaxBatch int
 	applyMu       sync.Mutex
 	applyBatches  map[string]*applyBatch
+
+	// triageBatchTimeout, triageMaxBatch, triageMu and triageBatches
+	// drive the triage-side coalescing layer. Every accepted comment
+	// (after gates, dedup, loop-guard, terminal-state, and context
+	// assembly) is appended to a triageBatch keyed by (runID,
+	// prNumber); the batch flushes either when an EventPRPollerTick
+	// arrives or when the oldest entry has been waiting longer than
+	// triageBatchTimeout. On flush the agent calls triager.TriageBatch
+	// once per buffer, then dispatches each returned verdict via the
+	// existing per-verdict handlers — collapsing N LLM calls into 1
+	// per (run, PR) per tick.
+	//
+	// Iteration bumps and seen-mark persistence happen per entry on
+	// successful dispatch (mirroring the inline path's "mark on
+	// success" rule), so a transient dispatch failure on one entry
+	// does not block the rest of the batch and the failed entry
+	// retries naturally on the next poller tick.
+	triageBatchTimeout time.Duration
+	triageMaxBatch     int
+	triageMu           sync.Mutex
+	triageBatches      map[string]*triageBatch
 }
 
 // applyBatch is the per-(run, PR) buffer of pending APPLY verdicts.
@@ -418,6 +474,49 @@ type applyBatchEntry struct {
 	eventID          string
 	prNumber         int
 	replyInReplyToID int64
+}
+
+// triageBatch is the per-(run, PR) buffer of comments awaiting
+// batched triage. All entries on the same PR share runID / ticketID /
+// branch / prNumber so the LLM can see them as a single related set;
+// `createdAt` carries the wall-clock instant of the FIRST entry and
+// the Run loop uses it to compute the per-batch flush deadline. The
+// agent does not refresh createdAt as later entries arrive — that
+// would let a steady drip of comments hold a batch open indefinitely;
+// pinning to first-arrival keeps the safety-net timeout meaningful.
+type triageBatch struct {
+	runID     string
+	ticketID  string
+	branch    string
+	prNumber  int
+	createdAt time.Time
+	entries   []triageBatchEntry
+}
+
+// triageBatchEntry is one buffered comment awaiting batched triage.
+// It carries everything the post-flush dispatch path needs to route
+// the verdict, mark the originating event seen, bump the per-thread
+// iteration counter, and (for APPLY) hand the fix off to the
+// configured CodeFixer.
+type triageBatchEntry struct {
+	// req is the fully-assembled TriageRequest the agent will pass
+	// to triager.TriageBatch alongside the rest of the batch.
+	req TriageRequest
+	// dedupKey is the in-memory dedup key (runID#eventID) used to
+	// flip `processed` on successful dispatch. Computed once at
+	// buffer time so the flush helper does not have to re-derive
+	// it from the event.
+	dedupKey string
+	// iterKey is the loop-guard thread-root key the agent uses to
+	// bump CommentIterations on success. Captured at buffer time
+	// because threadRootFor reads from the BrokerEvent envelope,
+	// which the flush helper doesn't see directly.
+	iterKey string
+	// eventType / eventID identify the originating activity so the
+	// flush helper can persist the seen-mark via markEventSeen using
+	// the right namespace (comment vs. review).
+	eventType BrokerEventType
+	eventID   string
 }
 
 // CommentGate is a pre-triage filter that decides whether an event
@@ -545,6 +644,43 @@ func WithPRCommentsApplyBatching(maxBatchSize int) PRCommentsAgentOption {
 	}
 }
 
+// WithPRCommentsTriageBatchTimeout overrides the per-batch safety
+// timeout the agent uses to flush triage batches when no
+// EventPRPollerTick has fired. Values <= 0 are coerced to the
+// package default (defaultTriageBatchTimeout, 5 s). The agent
+// always applies SOME timeout — disabling it entirely would allow
+// a single comment trickled in between polls to sit in the buffer
+// indefinitely, which is the regression the safety net exists to
+// prevent.
+//
+// Tests pass a short value (a few tens of milliseconds) so the
+// "no poller tick" path can be exercised without sleeping in CI;
+// production wiring leaves this at the default.
+func WithPRCommentsTriageBatchTimeout(d time.Duration) PRCommentsAgentOption {
+	return func(a *PRCommentsAgent) {
+		if d <= 0 {
+			d = defaultTriageBatchTimeout
+		}
+		a.triageBatchTimeout = d
+	}
+}
+
+// WithPRCommentsTriageBatchSize overrides the per-flush ceiling on
+// the number of comments the agent batches into a single TriageBatch
+// LLM call. Values <= 0 are coerced to the package default
+// (defaultTriageBatchSize, 10). Overflow entries roll over to the
+// NEXT flush so a 25-comment burst on a 10-cap batch produces three
+// sequential LLM calls — strictly better than one over-large prompt
+// the LLM might truncate or refuse.
+func WithPRCommentsTriageBatchSize(n int) PRCommentsAgentOption {
+	return func(a *PRCommentsAgent) {
+		if n <= 0 {
+			n = defaultTriageBatchSize
+		}
+		a.triageMaxBatch = n
+	}
+}
+
 // WithPRCommentsClock injects a deterministic clock source for the
 // agent's age math. Tests use this to pin processStartTime without
 // sleeping; production callers should leave it at the default
@@ -632,19 +768,22 @@ func NewPRCommentsAgent(
 		return nil, errors.New("prcomments: repo is required")
 	}
 	a := &PRCommentsAgent{
-		observer:      observer,
-		store:         store,
-		fetcher:       fetcher,
-		triager:       triager,
-		replier:       replier,
-		tickets:       tickets,
-		fixer:         fixer,
-		emit:          emit,
-		repo:          repo,
-		nowFunc:       time.Now,
-		maxIterations: defaultMaxCommentIterations,
-		processed:     make(map[string]bool),
-		applyBatches:  make(map[string]*applyBatch),
+		observer:           observer,
+		store:              store,
+		fetcher:            fetcher,
+		triager:            triager,
+		replier:            replier,
+		tickets:            tickets,
+		fixer:              fixer,
+		emit:               emit,
+		repo:               repo,
+		nowFunc:            time.Now,
+		maxIterations:      defaultMaxCommentIterations,
+		processed:          make(map[string]bool),
+		applyBatches:       make(map[string]*applyBatch),
+		triageBatchTimeout: defaultTriageBatchTimeout,
+		triageMaxBatch:     defaultTriageBatchSize,
+		triageBatches:      make(map[string]*triageBatch),
 		// applyMaxBatch is set by WithPRCommentsApplyBatching when
 		// it's invoked; left at 0 here so the unset path stays
 		// identifiable as "batching disabled" via applyBatching.
@@ -672,12 +811,18 @@ func NewPRCommentsAgent(
 // other into a dirty tree. Returns ctx.Err() on cancellation and nil
 // on channel close.
 //
-// EventPRPollerTick is the flush boundary for the APPLY-batching
-// path. It carries no per-run identifiers, so shouldHandle would
-// reject it; route it through flushBatches before the standard
-// gate chain runs. When batching is disabled the tick is a no-op
-// — handleEvent never buffered anything, so flushBatches has
-// nothing to do.
+// EventPRPollerTick is the flush boundary for both the triage- and
+// APPLY-batching paths. It carries no per-run identifiers, so
+// shouldHandle would reject it; route it through the flushers
+// instead. The triage flush runs FIRST so any APPLY verdicts it
+// surfaces land in the apply buffer in time for the same tick's
+// apply flush.
+//
+// A per-iteration timer fires the triage flush even when no poller
+// tick arrives, bounding how long a comment can sit in the buffer
+// to triageBatchTimeout (default 5 s). Without the timer, a single
+// comment trickled in between polls could wait the full poll cadence
+// for triage; the safety net keeps human-perceived latency bounded.
 func (a *PRCommentsAgent) Run(ctx context.Context) error {
 	logger := hclog.FromContext(ctx)
 	logger.InfoContext(ctx, "pr comments agent starting",
@@ -686,19 +831,53 @@ func (a *PRCommentsAgent) Run(ctx context.Context) error {
 		"baseline_cutoff_window_seconds", int64(a.baselineCutoff/time.Second),
 		"apply_batching", a.applyBatching,
 		"apply_max_batch", a.applyMaxBatch,
+		"triage_batch_timeout_ms", a.triageBatchTimeout.Milliseconds(),
+		"triage_max_batch", a.triageMaxBatch,
 	)
 	defer logger.InfoContext(ctx, "pr comments agent stopped")
 
 	events := a.observer.Events()
 	for {
+		// Compute the next triage-flush deadline so the select can
+		// wake even when no event arrives. The deadline is the oldest
+		// batch's createdAt + triageBatchTimeout; an empty buffer
+		// returns ok=false and leaves flushC nil so the select blocks
+		// only on ctx / events.
+		var flushC <-chan time.Time
+		var flushTimer *time.Timer
+		if dl, ok := a.earliestTriageDeadline(); ok {
+			delay := time.Until(dl)
+			if delay < 0 {
+				delay = 0
+			}
+			flushTimer = time.NewTimer(delay)
+			flushC = flushTimer.C
+		}
 		select {
 		case <-ctx.Done():
+			if flushTimer != nil {
+				flushTimer.Stop()
+			}
 			return ctx.Err()
+		case <-flushC:
+			// Timer path flushes triage only. The apply-batching
+			// flush stays anchored to EventPRPollerTick because its
+			// downstream effect is a git push — coupling that to a
+			// per-comment safety-net timer would multiply pushes
+			// per minute on a long-stalled poller. Any APPLY
+			// verdicts the triage flush surfaces stay buffered for
+			// the next tick (or the next timer cycle, after the
+			// poller catches up).
+			a.flushTriageBatches(ctx, "timeout")
 		case e, ok := <-events:
+			if flushTimer != nil {
+				flushTimer.Stop()
+			}
 			if !ok {
 				return nil
 			}
 			if e.Type == EventPRPollerTick {
+				a.flushTriageBatches(ctx, "poller_tick")
 				if a.applyBatching {
 					a.flushBatches(ctx)
 				}
@@ -710,6 +889,32 @@ func (a *PRCommentsAgent) Run(ctx context.Context) error {
 			a.handleEvent(ctx, e)
 		}
 	}
+}
+
+// earliestTriageDeadline returns the wall-clock deadline at which
+// the oldest pending triage batch should flush, plus a flag
+// indicating whether any batch is pending. Returns (zero, false)
+// when the buffer is empty so the Run loop can leave its flush
+// channel nil and block only on real events.
+func (a *PRCommentsAgent) earliestTriageDeadline() (time.Time, bool) {
+	a.triageMu.Lock()
+	defer a.triageMu.Unlock()
+	if len(a.triageBatches) == 0 {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	for _, b := range a.triageBatches {
+		if len(b.entries) == 0 {
+			continue
+		}
+		if earliest.IsZero() || b.createdAt.Before(earliest) {
+			earliest = b.createdAt
+		}
+	}
+	if earliest.IsZero() {
+		return time.Time{}, false
+	}
+	return earliest.Add(a.triageBatchTimeout), true
 }
 
 // shouldHandle filters to the two event types the agent responds to.
@@ -877,78 +1082,274 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	req.ThreadRoot = threadRoot
 	req.ReplyInReplyToCommentID = replyInReplyToFor(e)
 
-	verdict, err := a.triager.Triage(ctx, req)
-	if err != nil {
-		logger.WarnContext(ctx, "pr comments: triage failed", hclog.KeyError, err)
-		return
+	// Buffer for batched triage. The actual LLM call, dispatch,
+	// iteration bump, seen-mark, and emit happen in flushOneTriage
+	// when the next EventPRPollerTick arrives or the safety-net
+	// timer fires (whichever comes first). Buffering does NOT mark
+	// the event processed in-memory — flushOneTriage flips that on
+	// the dispatch-success path, mirroring the inline path's
+	// "mark on success" rule.
+	a.bufferTriage(req, key, iterKey, e.Type, eventID)
+}
+
+// bufferTriage enqueues a fully-validated TriageRequest for the next
+// flush. The buffer is keyed by (runID, prNumber); the first entry
+// in a fresh slot stamps createdAt with the current wall-clock so
+// the Run loop's safety-net timer can compute the correct deadline.
+// Subsequent entries do NOT bump createdAt — letting the deadline
+// slide every time a new comment lands would let a steady drip hold
+// the buffer open indefinitely. Pinning to first-arrival keeps the
+// timeout meaningful.
+//
+// Duplicate entries (same eventID within a single batch) are
+// dropped silently. The translator can re-emit the same activity
+// during a baseline-reset window or when its own dedup slice is
+// rotating, and we want at most one slot per comment per flush.
+func (a *PRCommentsAgent) bufferTriage(
+	req TriageRequest,
+	key string,
+	iterKey string,
+	eventType BrokerEventType,
+	eventID string,
+) {
+	a.triageMu.Lock()
+	defer a.triageMu.Unlock()
+
+	bkey := triageBatchKey(req.RunID, req.PRNumber)
+	batch, ok := a.triageBatches[bkey]
+	if !ok {
+		batch = &triageBatch{
+			runID:     req.RunID,
+			ticketID:  req.TicketID,
+			branch:    req.Branch,
+			prNumber:  req.PRNumber,
+			createdAt: a.nowFunc(),
+		}
+		a.triageBatches[bkey] = batch
 	}
-
-	logger.InfoContext(ctx, "pr comments: triage verdict",
-		"action", string(verdict.Action),
-		"thread_root", threadRoot,
-		"reason", verdict.Reason,
-	)
-
-	// Instrument triage verdict.
-	a.emitEvent(e, EventTriageVerdict, func(ev *BrokerEvent) {
-		ev.TriageAction = string(verdict.Action)
-		ev.ThreadRoot = threadRoot
-		ev.Reason = truncate(verdict.Reason, 200)
-	})
-
-	// APPLY-batching fork: when enabled, defer the subagent call,
-	// commit, push, reply, iteration bump, and seen-mark to the
-	// next EventPRPollerTick so multiple comments coalesce into one
-	// CodeFixer.Fix. REPLY / DEFER stay on the inline dispatch path
-	// because they have no commit + push and so don't benefit.
-	//
-	// Buffering does NOT mark the event in-memory processed: a
-	// subsequent flush failure would otherwise lose the retry hint,
-	// and within a single tick window the poller already de-dups
-	// against its own seen set so we won't see the same event
-	// twice. flushOneBatch sets processed only on a successful
-	// dispatch path, matching the inline path's "mark on success"
-	// rule.
-	if verdict.Action == TriageApply && a.applyBatching {
-		if strings.TrimSpace(verdict.FixPrompt) == "" {
-			logger.WarnContext(ctx, "pr comments: APPLY verdict has empty fix prompt; dropping")
+	for _, existing := range batch.entries {
+		if existing.eventID == eventID {
 			return
 		}
-		a.bufferApply(e, req, verdict, iterKey, eventID)
-		return
 	}
-
-	ref, err := a.dispatch(ctx, req, verdict)
-	if err != nil {
-		logger.WarnContext(ctx, "pr comments: dispatch failed",
-			"action", string(verdict.Action), hclog.KeyError, err)
-
-		// Instrument dispatch failure.
-		a.emitEvent(e, EventDispatchFailed, func(ev *BrokerEvent) {
-			ev.Action = strings.ToLower(string(verdict.Action))
-			ev.Error = truncate(err.Error(), 200)
-			ev.Recoverable = false
-		})
-		return
-	}
-
-	// Instrument dispatch success.
-	a.emitEvent(e, EventDispatchSucceeded, func(ev *BrokerEvent) {
-		ev.Action = strings.ToLower(string(verdict.Action))
-		ev.ArtifactRef = ref
+	batch.entries = append(batch.entries, triageBatchEntry{
+		req:       req,
+		dedupKey:  key,
+		iterKey:   iterKey,
+		eventType: eventType,
+		eventID:   eventID,
 	})
+}
 
-	// Mark processed BEFORE persisting the iteration bump so a
-	// partial failure (iteration-bump succeeds, Upsert fails) still
-	// deduplicates in-memory. The cost is a re-queried thread on
-	// restart; the alternative (dedup only after successful
-	// persist) risks double-firing on transient Dolt errors.
-	a.mu.Lock()
-	a.processed[key] = true
-	a.mu.Unlock()
+// triageBatchKey returns the map key for the buffered triage entries
+// belonging to a single (run, PR) pair. Coalescing on this key —
+// rather than per-run — keeps comments for two parallel PRs on the
+// same run from being merged into a single LLM call against the
+// wrong context (run / branch model doesn't forbid a second open PR
+// today, and a future operator might split a complex change across
+// two PRs on one run).
+func triageBatchKey(runID string, prNumber int) string {
+	return fmt.Sprintf("%s#%d", runID, prNumber)
+}
 
-	if err := a.bumpIteration(ctx, record, iterKey); err != nil {
-		logger.WarnContext(ctx, "pr comments: bump iteration failed", hclog.KeyError, err)
+// flushTriageBatches drains every per-(run, PR) triage buffer and
+// dispatches each as a single triager.TriageBatch call. Iteration is
+// sequential so a slow LLM on one PR can't push the broker's tick
+// cadence by holding other batches; each call is on the order of one
+// LLM round-trip, same posture as the prior inline path.
+//
+// Batches that exceed triageMaxBatch are sliced: only the first
+// triageMaxBatch entries triage this flush; the rest stay buffered
+// and triage on the NEXT flush. The slice keeps insertion order so
+// a reviewer leaving 25 comments sees the first 10 triage on flush
+// N, the next 10 on flush N+1, and the last 5 on flush N+2.
+//
+// trigger is a short label ("poller_tick" or "timeout") emitted in
+// the per-batch INFO log so operators can audit which path drove
+// each flush.
+func (a *PRCommentsAgent) flushTriageBatches(ctx context.Context, trigger string) {
+	a.triageMu.Lock()
+	if len(a.triageBatches) == 0 {
+		a.triageMu.Unlock()
+		return
+	}
+	var pendings []*triageBatch
+	for key, b := range a.triageBatches {
+		take, leftover := splitTriageEntries(b.entries, a.triageMaxBatch)
+		if len(take) == 0 {
+			continue
+		}
+		pendings = append(pendings, &triageBatch{
+			runID:     b.runID,
+			ticketID:  b.ticketID,
+			branch:    b.branch,
+			prNumber:  b.prNumber,
+			createdAt: b.createdAt,
+			entries:   take,
+		})
+		if len(leftover) == 0 {
+			delete(a.triageBatches, key)
+			continue
+		}
+		// Reset createdAt on the leftover so the safety-net timer
+		// re-arms from the moment the partial flush completed.
+		// Without this, the original createdAt would have already
+		// expired, causing the next iteration to flush immediately
+		// and bypass any chance of additional comments joining.
+		b.entries = leftover
+		b.createdAt = a.nowFunc()
+	}
+	a.triageMu.Unlock()
+
+	logger := hclog.FromContext(ctx)
+	for _, b := range pendings {
+		a.flushOneTriage(ctx, logger, b, trigger)
+	}
+}
+
+// splitTriageEntries returns the first cap entries plus the remaining
+// tail. A non-positive cap is treated as "no limit" defensively,
+// though WithPRCommentsTriageBatchSize coerces the option to >= 1.
+func splitTriageEntries(entries []triageBatchEntry, cap int) (take, leftover []triageBatchEntry) {
+	if cap <= 0 || len(entries) <= cap {
+		return entries, nil
+	}
+	return entries[:cap], entries[cap:]
+}
+
+// flushOneTriage dispatches a single triage batch via the configured
+// Triager.TriageBatch, then routes each verdict to the appropriate
+// dispatch helper (handleApply / handleReply / handleDefer or the
+// APPLY-batching buffer when enabled). Per-entry iteration bump and
+// seen-mark happen on success, mirroring the inline path's posture.
+//
+// A TriageBatch error or an unexpected verdict count is treated as a
+// per-entry failure: every entry's originating event is left
+// unprocessed so the next poller tick re-queues them. This is the
+// "mismatched count → entire batch deferred" contract the spec
+// describes — the Triager itself is expected to translate count
+// mismatches into N DEFER verdicts before returning, but the agent
+// also tolerates a non-nil error from a custom Triager and re-tries
+// rather than silently dropping comments.
+func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logger, batch *triageBatch, trigger string) {
+	if batch == nil || len(batch.entries) == 0 {
+		return
+	}
+	logger = logger.With(
+		hclog.KeyRunID, batch.runID,
+		hclog.KeyTicketID, batch.ticketID,
+		"pr_number", batch.prNumber,
+		"batch_size", len(batch.entries),
+		"trigger", trigger,
+	)
+	logger.InfoContext(ctx, "pr comments: dispatching triage batch")
+
+	reqs := make([]TriageRequest, 0, len(batch.entries))
+	for _, e := range batch.entries {
+		reqs = append(reqs, e.req)
+	}
+	verdicts, err := a.triager.TriageBatch(ctx, reqs)
+	if err != nil {
+		logger.WarnContext(ctx, "pr comments: triage batch failed; entries will retry on next tick",
+			hclog.KeyError, err)
+		return
+	}
+	if len(verdicts) != len(reqs) {
+		logger.WarnContext(ctx, "pr comments: triage batch returned wrong verdict count; entries will retry on next tick",
+			"expected", len(reqs),
+			"got", len(verdicts))
+		return
+	}
+
+	// Look up the run record once per batch — every entry shares
+	// (RunID), so a single Get covers them all. We re-fetch per
+	// entry inside bumpIteration anyway (read-modify-write through
+	// PRState.CommentIterations), so this single fetch is purely for
+	// the dispatch-side metadata that doesn't get persisted back.
+	for i, entry := range batch.entries {
+		v := verdicts[i]
+		// Synthesise a BrokerEvent envelope for the per-verdict
+		// emit / dispatch helpers from the entry metadata. The
+		// helpers consume only the fields the original handleEvent
+		// would have populated for the same comment, which we
+		// captured at buffer time.
+		eventEnvelope := BrokerEvent{
+			Type:     entry.eventType,
+			TaskID:   entry.req.RunID,
+			RunID:    entry.req.RunID,
+			TicketID: entry.req.TicketID,
+			PRNumber: entry.req.PRNumber,
+		}
+
+		logger.InfoContext(ctx, "pr comments: triage verdict",
+			"action", string(v.Action),
+			"thread_root", entry.req.ThreadRoot,
+			"reason", v.Reason,
+		)
+
+		// Instrument triage verdict so the Events Log surfaces
+		// each per-comment decision alongside the batch wrapper
+		// log line.
+		a.emitEvent(eventEnvelope, EventTriageVerdict, func(ev *BrokerEvent) {
+			ev.TriageAction = string(v.Action)
+			ev.ThreadRoot = entry.req.ThreadRoot
+			ev.Reason = truncate(v.Reason, 200)
+		})
+
+		// APPLY-batching fork: when enabled, the apply buffer
+		// holds the verdict for the next poller tick's flushBatches
+		// pass so multiple APPLY verdicts on the same PR land in a
+		// single CodeFixer.Fix invocation. REPLY / DEFER stay
+		// inline because they have no commit + push step.
+		if v.Action == TriageApply && a.applyBatching {
+			if strings.TrimSpace(v.FixPrompt) == "" {
+				logger.WarnContext(ctx, "pr comments: APPLY verdict has empty fix prompt; dropping",
+					"comment_id", entry.eventID)
+				continue
+			}
+			a.bufferApply(eventEnvelope, entry.req, v, entry.iterKey, entry.eventID)
+			continue
+		}
+
+		ref, err := a.dispatch(ctx, entry.req, v)
+		if err != nil {
+			logger.WarnContext(ctx, "pr comments: dispatch failed",
+				"action", string(v.Action),
+				"comment_id", entry.eventID,
+				hclog.KeyError, err)
+			a.emitEvent(eventEnvelope, EventDispatchFailed, func(ev *BrokerEvent) {
+				ev.Action = strings.ToLower(string(v.Action))
+				ev.Error = truncate(err.Error(), 200)
+				ev.Recoverable = false
+			})
+			continue
+		}
+
+		a.emitEvent(eventEnvelope, EventDispatchSucceeded, func(ev *BrokerEvent) {
+			ev.Action = strings.ToLower(string(v.Action))
+			ev.ArtifactRef = ref
+		})
+
+		a.mu.Lock()
+		a.processed[entry.dedupKey] = true
+		a.mu.Unlock()
+
+		// Re-fetch the run record per entry so concurrent poller
+		// writes against PRState are not clobbered. Same posture
+		// as the prior inline path's per-entry bumpIteration.
+		fresh, err := a.store.Get(ctx, entry.req.RunID)
+		if err != nil {
+			if errors.Is(err, ErrRunNotFound) {
+				continue
+			}
+			logger.WarnContext(ctx, "pr comments: triage flush fetch run record failed",
+				hclog.KeyError, err, "comment_id", entry.eventID)
+			continue
+		}
+		if err := a.bumpIteration(ctx, fresh, entry.iterKey); err != nil {
+			logger.WarnContext(ctx, "pr comments: bump iteration failed",
+				hclog.KeyError, err, "comment_id", entry.eventID)
+		}
 	}
 }
 
