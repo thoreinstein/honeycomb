@@ -1,7 +1,6 @@
 package knowledge
 
 import (
-	"context"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -204,29 +203,3 @@ func TestMemoryStore_DefensiveCopy(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.InDelta(t, 1.0, got[0].Score, 1e-6, "stored vector must be unaffected by caller mutation")
 }
-
-// FakeEmbedder is a deterministic test double exported for use by
-// downstream packages (broker, cmd/hc) that need to drive the
-// indexing/retrieval seam without standing up a real Ollama server.
-//
-// The contract is intentionally minimal: each known string maps to a
-// fixed vector; unknown inputs return ErrEmptyText so tests fail
-// loudly on a typo instead of silently returning a zero vector that
-// would corrupt downstream rankings.
-type FakeEmbedder struct {
-	Vectors map[string]Vector
-}
-
-// Embed implements Embedder.
-func (f *FakeEmbedder) Embed(_ context.Context, text string) (Vector, error) {
-	v, ok := f.Vectors[text]
-	if !ok {
-		return nil, ErrEmptyText
-	}
-	out := make(Vector, len(v))
-	copy(out, v)
-	return out, nil
-}
-
-// Compile-time assurance FakeEmbedder implements Embedder.
-var _ Embedder = (*FakeEmbedder)(nil)
