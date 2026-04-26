@@ -91,18 +91,27 @@ func (f *fakeTicketCreator) Create(_ context.Context, req TicketCreateRequest) (
 	return id, nil
 }
 
-// fakeFixer records Fix invocations.
+// fakeFixer records Fix invocations. When fixHook is set it overrides
+// the static result/err pair so tests can model "fail the first call,
+// succeed the second" — the per-call hook receives the call index
+// (0-based) so the same fixture can drive both halves of a flush
+// retry test without two fixer instances.
 type fakeFixer struct {
-	mu     sync.Mutex
-	calls  []CodeFixRequest
-	result CodeFixResult
-	err    error
+	mu      sync.Mutex
+	calls   []CodeFixRequest
+	result  CodeFixResult
+	err     error
+	fixHook func(callIdx int, req CodeFixRequest) (CodeFixResult, error)
 }
 
 func (f *fakeFixer) Fix(_ context.Context, req CodeFixRequest) (CodeFixResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	idx := len(f.calls)
 	f.calls = append(f.calls, req)
+	if f.fixHook != nil {
+		return f.fixHook(idx, req)
+	}
 	return f.result, f.err
 }
 
@@ -166,6 +175,37 @@ func (s *commentAgentRunStore) AppendSeenCommentIDs(_ context.Context, runID str
 	}
 	slices.Sort(merged)
 	r.PRState.SeenCommentIDs = merged
+	r.UpdatedAt = time.Now()
+	s.records[runID] = r
+	return nil
+}
+
+// AppendSeenReviewIDs mirrors AppendSeenCommentIDs against the
+// SeenReviewIDs slice so tests can assert that EventPRReviewed batch
+// entries land in the review namespace, not the comment one.
+func (s *commentAgentRunStore) AppendSeenReviewIDs(_ context.Context, runID string, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.records[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	seen := make(map[string]struct{}, len(r.PRState.SeenReviewIDs)+len(ids))
+	for _, existing := range r.PRState.SeenReviewIDs {
+		seen[existing] = struct{}{}
+	}
+	for _, n := range ids {
+		if n == "" {
+			continue
+		}
+		seen[n] = struct{}{}
+	}
+	merged := make([]string, 0, len(seen))
+	for x := range seen {
+		merged = append(merged, x)
+	}
+	slices.Sort(merged)
+	r.PRState.SeenReviewIDs = merged
 	r.UpdatedAt = time.Now()
 	s.records[runID] = r
 	return nil
@@ -735,6 +775,230 @@ func TestPRCommentsAgent_ApplyBatching_FlushesOnTick(t *testing.T) {
 		"BatchCommentIDs must enumerate every comment in the dispatched batch")
 	assert.Equal(t, "deadbeef1234567890", batchEvents[0].ArtifactRef,
 		"ArtifactRef must carry the batch commit SHA so the TUI can deep-link")
+}
+
+// TestPRCommentsAgent_ApplyBatching_RebuffersOnFixerFailure pins the
+// failure-retry contract for the tick-boundary path: when
+// CodeFixer.Fix returns an error, the batched APPLY entries must
+// remain queued so the NEXT EventPRPollerTick re-dispatches them.
+//
+// Why this matters: the GitHub poller short-circuits its tick when
+// no new PR activity has landed (poller.go's `updatedAt + terminal
+// check names unchanged` skip). Without re-buffering, a transient
+// subagent failure would drop the entries permanently — the same
+// comment IDs would never reappear in a future tick because the
+// poller wouldn't even bother polling. The fix returns the entries
+// to the buffer, so the next tick (driven by ANY trigger — a
+// shared poll, an unrelated event) replays them.
+//
+// The test seeds two inline review comments on PR #42, configures
+// the fixer to fail the first Fix call and succeed the second,
+// then injects two ticks. After the first tick (failed) it
+// asserts:
+//
+//   - EventDispatchFailed fired with Recoverable=true.
+//   - SeenCommentIDs is still empty (no entry was persisted).
+//   - replier.calls is empty (no per-comment confirmations).
+//
+// After the second tick (success) it asserts:
+//
+//   - The fixer was called twice with the SAME entries (retry).
+//   - SeenCommentIDs now carries both IDs (retry succeeded).
+//   - Each comment received exactly one reply (no double-fire).
+func TestPRCommentsAgent_ApplyBatching_RebuffersOnFixerFailure(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsApplyBatching(0),
+	)
+	fx.seedRun("run-retry", "hc-retry")
+	fx.triager.verdicts = map[string]TriageVerdict{
+		"PRRC_kwDO_x": {Action: TriageApply, FixPrompt: "fix x"},
+		"PRRC_kwDO_y": {Action: TriageApply, FixPrompt: "fix y"},
+	}
+	// Fail the first Fix call (transient subagent failure), succeed
+	// on the retry. The hook captures the per-call payload so the
+	// test can verify the second call carries the same comments.
+	fx.fixer.fixHook = func(callIdx int, _ CodeFixRequest) (CodeFixResult, error) {
+		if callIdx == 0 {
+			return CodeFixResult{}, errors.New("subagent timed out")
+		}
+		return CodeFixResult{CommitSHA: "feedface00112233"}, nil
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// Buffer two APPLY verdicts on PR #42.
+	fx.observer.ch <- newInlineCmtEvent("run-retry", "PRRC_kwDO_x", "", 7001, 0, "x.go", 1)
+	fx.observer.ch <- newInlineCmtEvent("run-retry", "PRRC_kwDO_y", "", 7002, 0, "y.go", 2)
+
+	// Wait for the buffer to be fully populated before ticking.
+	waitFor(t, func() bool {
+		fx.triager.mu.Lock()
+		defer fx.triager.mu.Unlock()
+		return len(fx.triager.requests) == 2
+	})
+
+	// First tick: fixer fails. The entries must re-buffer.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait until the failed Fix call has completed and the
+	// EventDispatchFailed has been emitted.
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+	waitFor(t, func() bool {
+		fx.mu.Lock()
+		defer fx.mu.Unlock()
+		for _, e := range fx.events {
+			if e.Type == EventDispatchFailed && e.BatchCount == 2 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Pre-retry assertions: no commit, no replies, no seen-mark.
+	fx.store.mu.Lock()
+	require.Empty(t, fx.store.records["run-retry"].PRState.SeenCommentIDs,
+		"failed flush must NOT persist any seen IDs — the next tick has to re-fire the same comments")
+	fx.store.mu.Unlock()
+	fx.replier.mu.Lock()
+	require.Empty(t, fx.replier.calls,
+		"no per-comment confirmation may be posted when the batch's commit was never created")
+	fx.replier.mu.Unlock()
+
+	// Second tick: fixer now succeeds, the buffered entries must be
+	// re-dispatched. This is the load-bearing "retry" assertion.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 2
+	})
+
+	fx.fixer.mu.Lock()
+	require.Len(t, fx.fixer.calls, 2,
+		"second tick must redispatch the failed batch — without the retry the entries would be lost permanently")
+	retried := fx.fixer.calls[1]
+	fx.fixer.mu.Unlock()
+	require.Len(t, retried.Fixes, 2,
+		"retry must carry every entry from the failed batch")
+	assert.Equal(t, "x.go", retried.Fixes[0].CommentPath,
+		"insertion order must be preserved on retry")
+	assert.Equal(t, "y.go", retried.Fixes[1].CommentPath)
+
+	// Post-retry assertions: now the work has landed. SeenCommentIDs
+	// holds both entries, replier received both confirmations, and
+	// no entries leaked across PRs.
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		return len(fx.store.records["run-retry"].PRState.SeenCommentIDs) == 2
+	})
+	fx.store.mu.Lock()
+	gotIDs := append([]string(nil), fx.store.records["run-retry"].PRState.SeenCommentIDs...)
+	fx.store.mu.Unlock()
+	wantIDs := []string{"PRRC_kwDO_x", "PRRC_kwDO_y"}
+	slices.Sort(wantIDs)
+	assert.Equal(t, wantIDs, gotIDs,
+		"successful retry must persistently mark every entry's comment ID")
+
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 2
+	})
+	fx.replier.mu.Lock()
+	require.Len(t, fx.replier.calls, 2,
+		"each entry receives exactly one confirmation — duplicates would mean the failed flush also replied")
+	fx.replier.mu.Unlock()
+}
+
+// TestPRCommentsAgent_ApplyBatching_PersistsReviewIDsToReviewSlice
+// pins the namespace-routing contract: when an APPLY verdict
+// originates from EventPRReviewed (a formal review), its activity
+// ID MUST land in PRState.SeenReviewIDs, NOT SeenCommentIDs. The
+// translator's per-namespace dedup loop probes the matching slice
+// for each event type — a review ID stored under SeenCommentIDs
+// would never match the next poll's SeenReviewIDs check, so the
+// same review would re-fire on every poll / baseline reset.
+//
+// The test mixes one EventPRCommented and one EventPRReviewed on
+// the same PR so a single flush exercises both namespaces, then
+// asserts each ID landed in the slice that matches its source
+// event type.
+func TestPRCommentsAgent_ApplyBatching_PersistsReviewIDsToReviewSlice(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsApplyBatching(0),
+	)
+	fx.seedRun("run-mixed", "hc-mixed")
+	fx.triager.verdicts = map[string]TriageVerdict{
+		"PRRC_kwDO_inline": {Action: TriageApply, FixPrompt: "fix inline comment"},
+		"PRR_kwDO_review":  {Action: TriageApply, FixPrompt: "fix review feedback"},
+	}
+	fx.fixer.result = CodeFixResult{CommitSHA: "cafebabe11223344"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// One inline review comment: dedupes against SeenCommentIDs.
+	fx.observer.ch <- newInlineCmtEvent("run-mixed", "PRRC_kwDO_inline", "", 9001, 0, "z.go", 5)
+	// One formal review (EventPRReviewed): dedupes against
+	// SeenReviewIDs. The triager keys verdicts off CommentID, which
+	// eventIDFor maps to PRReviewID for review events — so the
+	// verdict map above uses the review ID directly.
+	fx.observer.ch <- BrokerEvent{
+		Type:          EventPRReviewed,
+		TaskID:        "run-mixed",
+		TicketID:      "hc-mixed",
+		PRNumber:      42,
+		PRReviewID:    "PRR_kwDO_review",
+		PRReviewState: "CHANGES_REQUESTED",
+		PRReviewBody:  "fix review feedback",
+		Timestamp:     time.Now(),
+	}
+
+	waitFor(t, func() bool {
+		fx.triager.mu.Lock()
+		defer fx.triager.mu.Unlock()
+		return len(fx.triager.requests) == 2
+	})
+
+	// Inject the tick to flush the batch.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// One Fix call carrying both entries, then a successful flush.
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		r := fx.store.records["run-mixed"]
+		return len(r.PRState.SeenCommentIDs) == 1 && len(r.PRState.SeenReviewIDs) == 1
+	})
+
+	fx.store.mu.Lock()
+	gotComments := append([]string(nil), fx.store.records["run-mixed"].PRState.SeenCommentIDs...)
+	gotReviews := append([]string(nil), fx.store.records["run-mixed"].PRState.SeenReviewIDs...)
+	fx.store.mu.Unlock()
+
+	assert.Equal(t, []string{"PRRC_kwDO_inline"}, gotComments,
+		"EventPRCommented APPLY entry must land in SeenCommentIDs")
+	assert.Equal(t, []string{"PRR_kwDO_review"}, gotReviews,
+		"EventPRReviewed APPLY entry must land in SeenReviewIDs — NOT SeenCommentIDs, "+
+			"because the translator's per-namespace dedup loop keys off the matching slice")
+	// Crucially: the review ID must NOT also appear in SeenCommentIDs.
+	// Mixing the two namespaces would mark the review as seen in the
+	// wrong slice, leaving the canonical SeenReviewIDs check unable to
+	// suppress re-emission on the next poll.
+	assert.NotContains(t, gotComments, "PRR_kwDO_review",
+		"review IDs must not leak into the SeenCommentIDs namespace — the translator dedups review events against SeenReviewIDs only")
 }
 
 func TestPRCommentsAgent_DeferAction(t *testing.T) {

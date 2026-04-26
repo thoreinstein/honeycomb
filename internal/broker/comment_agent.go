@@ -1096,9 +1096,19 @@ func splitBatchEntries(entries []applyBatchEntry, cap int) (take, leftover []app
 
 // flushOneBatch dispatches a single batch via CodeFixer.Fix, posts
 // a per-comment reply for every entry, marks the batch persistently
-// seen via AppendSeenCommentIDs, and bumps the per-thread iteration
-// counter. On any failure path the in-memory dedup state is left
-// alone so the next tick can re-buffer the same comments and retry.
+// seen via the per-namespace AppendSeen* setters, and bumps the
+// per-thread iteration counter.
+//
+// Failure-mode contract: when CodeFixer.Fix returns an error the
+// flush helper RE-BUFFERS the batch entries via requeueBatch so the
+// NEXT EventPRPollerTick retries them. Without the re-buffer, a
+// transient subagent failure would lose the entries permanently —
+// the GitHub poller short-circuits its tick when no new PR activity
+// has landed (poller.go's "skip if updatedAt and terminal check
+// names are unchanged" path), so the dropped batch would never be
+// rediscovered without an unrelated poll-triggering event. The
+// per-comment in-memory `processed` map is also untouched on
+// failure for the same reason — see bufferApply's contract.
 func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger, batch *applyBatch) {
 	if batch == nil || len(batch.entries) == 0 {
 		return
@@ -1123,11 +1133,16 @@ func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger
 	})
 	if err != nil {
 		logger.WarnContext(ctx, "pr comments: apply batch dispatch failed", hclog.KeyError, err)
+		// Re-buffer the failed entries so the next EventPRPollerTick
+		// retries them. The poller's tick gate skips polls when the
+		// PR shows no new activity, so without this re-queue a
+		// transient subagent failure would drop the entries
+		// permanently.
+		a.requeueBatch(batch)
 		// EventDispatchFailed for the batch as a whole — every entry
 		// shares the failure, so emit one event rather than N. The
 		// agent does NOT mark any comment seen / processed; the
-		// poller's next tick re-emits the same activity ids and
-		// bufferApply re-coalesces them.
+		// re-buffered entries plus the next tick drive the retry.
 		a.emitEvent(BrokerEvent{
 			TaskID: batch.runID, RunID: batch.runID, TicketID: batch.ticketID,
 			PRNumber: batch.prNumber,
@@ -1154,17 +1169,25 @@ func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger
 		}
 	}
 
-	// Persistent seen-mark for every comment in the batch. Use the
-	// new atomic AppendSeenCommentIDs so a partial Dolt failure
-	// can't leave half the batch marked seen and the other half
-	// re-emitted on the next tick.
+	// Persistent seen-mark for every entry in the batch. Split by
+	// originating event type so EventPRCommented IDs land in
+	// SeenCommentIDs and EventPRReviewed IDs land in SeenReviewIDs —
+	// the translator's per-namespace dedup keys on the right slice
+	// only when each setter writes to its matching column. Mixing
+	// the two namespaces leaves review activity unmarked and
+	// re-fires it on every poll. See review feedback on the
+	// previous attempt.
 	ids := batchEntryIDs(batch.entries)
-	if err := a.store.AppendSeenCommentIDs(ctx, batch.runID, ids); err != nil {
-		logger.WarnContext(ctx, "pr comments: apply batch persist seen-ids failed",
-			hclog.KeyError, err, "comment_ids", ids)
-		// Don't abort: the poller may re-emit, but in-memory dedup
-		// + bumpIteration below still prevents an immediate
-		// double-fire within the current process lifetime.
+	commentIDs, reviewIDs := splitBatchIDsByEvent(batch.entries)
+	if err := a.store.AppendSeenCommentIDs(ctx, batch.runID, commentIDs); err != nil {
+		logger.WarnContext(ctx, "pr comments: apply batch persist seen-comment-ids failed",
+			hclog.KeyError, err, "comment_ids", commentIDs)
+		// Don't abort: the in-memory dedup map below still prevents
+		// double-fire inside this process lifetime.
+	}
+	if err := a.store.AppendSeenReviewIDs(ctx, batch.runID, reviewIDs); err != nil {
+		logger.WarnContext(ctx, "pr comments: apply batch persist seen-review-ids failed",
+			hclog.KeyError, err, "review_ids", reviewIDs)
 	}
 
 	// Per-entry iteration bump and in-memory dedup. The fresh Get
@@ -1209,16 +1232,93 @@ func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger
 }
 
 // batchEntryIDs returns the eventIDs from a batch entry slice in
-// insertion order. Used both as the AppendSeenCommentIDs argument
-// and as the BatchCommentIDs field on EventApplyBatchDispatched /
-// EventDispatchFailed so the operator-facing event has the same
-// identifiers the persistent seen set just received.
+// insertion order. Used as the BatchCommentIDs field on
+// EventApplyBatchDispatched / EventDispatchFailed so the operator-
+// facing event lists every comment in the dispatched batch
+// regardless of its originating event type.
 func batchEntryIDs(entries []applyBatchEntry) []string {
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, e.eventID)
 	}
 	return out
+}
+
+// splitBatchIDsByEvent partitions a batch's entry IDs into the two
+// dedup namespaces the persistent PRState tracks. EventPRCommented
+// IDs go to SeenCommentIDs (used by the poller's per-comment dedup
+// loop); EventPRReviewed IDs go to SeenReviewIDs (used by the
+// review dedup loop). Any other event type is intentionally
+// dropped — shouldHandle filters bufferApply's intake to those
+// two types, but defensive partitioning means a future event
+// addition can't silently land in the wrong namespace.
+func splitBatchIDsByEvent(entries []applyBatchEntry) (commentIDs, reviewIDs []string) {
+	for _, e := range entries {
+		switch e.eventType {
+		case EventPRCommented:
+			commentIDs = append(commentIDs, e.eventID)
+		case EventPRReviewed:
+			reviewIDs = append(reviewIDs, e.eventID)
+		}
+	}
+	return commentIDs, reviewIDs
+}
+
+// requeueBatch puts a failed flush's entries back into the per-PR
+// buffer so the next EventPRPollerTick will retry them. Two cases
+// matter:
+//
+//  1. No buffer entry exists for (run, PR) — the simple case;
+//     reinstall the original batch.
+//  2. The buffer was repopulated while the failed flush was in
+//     flight (a fresh poller tick surfaced new APPLY verdicts on
+//     the same PR). Prepend the failed entries onto the existing
+//     buffer so the retry order matches the original arrival
+//     order, and dedupe by eventID so the new arrivals don't
+//     clobber an earlier failed entry's verdict / iteration key.
+//
+// The eventID dedup is the same posture bufferApply uses on the
+// intake side: a single comment must not occupy two buffer slots,
+// because both would dispatch on the next flush and the second
+// would post a duplicate reply.
+func (a *PRCommentsAgent) requeueBatch(batch *applyBatch) {
+	if batch == nil || len(batch.entries) == 0 {
+		return
+	}
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	key := applyBatchKey(batch.runID, batch.prNumber)
+	existing, ok := a.applyBatches[key]
+	if !ok {
+		// Reinstall the original batch verbatim; no merge needed.
+		a.applyBatches[key] = &applyBatch{
+			runID:    batch.runID,
+			ticketID: batch.ticketID,
+			branch:   batch.branch,
+			prNumber: batch.prNumber,
+			entries:  append([]applyBatchEntry(nil), batch.entries...),
+		}
+		return
+	}
+	// Merge: failed entries first (preserve original arrival
+	// order), then the new arrivals, deduped by eventID.
+	seen := make(map[string]struct{}, len(batch.entries)+len(existing.entries))
+	merged := make([]applyBatchEntry, 0, len(batch.entries)+len(existing.entries))
+	for _, e := range batch.entries {
+		if _, dup := seen[e.eventID]; dup {
+			continue
+		}
+		seen[e.eventID] = struct{}{}
+		merged = append(merged, e)
+	}
+	for _, e := range existing.entries {
+		if _, dup := seen[e.eventID]; dup {
+			continue
+		}
+		seen[e.eventID] = struct{}{}
+		merged = append(merged, e)
+	}
+	existing.entries = merged
 }
 
 // handleApply drives the CodeFixer for a single APPLY verdict and

@@ -447,6 +447,109 @@ WHERE run_id = ?`
 		runID, doltSerializationRetries, lastErr)
 }
 
+// AppendSeenReviewIDs is the EventPRReviewed counterpart to
+// AppendSeenCommentIDs. It rewrites only the seen_review_ids JSON
+// path with the deduplicated, sorted union of the existing slice and
+// the supplied IDs; every other PRState key is preserved by JSON_SET.
+//
+// The split is load-bearing: the translator dedups EventPRReviewed
+// against PRState.SeenReviewIDs, so a batched APPLY verdict that
+// originated from a formal review must land in this slice rather
+// than seen_comment_ids — otherwise it would re-emit on every poll
+// and the agent would loop on a review that has already been
+// applied. See the AppendSeenReviewIDs doc comment on RunStore.
+//
+// Implementation notes mirror AppendSeenCommentIDs: a serialisation-
+// retry loop around a single-row read-then-update so a concurrent
+// poller Upsert is recovered automatically. Empty / nil reviewIDs
+// is a successful no-op.
+func (s *DoltStore) AppendSeenReviewIDs(ctx context.Context, runID string, reviewIDs []string) error {
+	if len(reviewIDs) == 0 {
+		return nil
+	}
+
+	query := `UPDATE pipeline_runs
+SET pr_state = JSON_SET(COALESCE(pr_state, JSON_OBJECT()), '$.seen_review_ids', CAST(? AS JSON)),
+    updated_at = ?
+WHERE run_id = ?`
+
+	var lastErr error
+	for attempt := range doltSerializationRetries {
+		if ctx.Err() != nil {
+			return fmt.Errorf("doltstore append seen_review_ids %s: %w", runID, ctx.Err())
+		}
+		if attempt > 0 {
+			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			backoff := time.Duration(rand.Int64N(int64(ceiling)))
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("doltstore append seen_review_ids %s: %w", runID, ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+
+		var prStateRaw sql.NullString
+		row := s.db.QueryRowContext(ctx, `SELECT pr_state FROM pipeline_runs WHERE run_id = ?`, runID)
+		if err := row.Scan(&prStateRaw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("doltstore append seen_review_ids %s: %w", runID, ErrRunNotFound)
+			}
+			return fmt.Errorf("doltstore append seen_review_ids %s: read: %w", runID, err)
+		}
+		existing, err := unmarshalPRState(prStateRaw)
+		if err != nil {
+			return fmt.Errorf("doltstore append seen_review_ids %s: decode: %w", runID, err)
+		}
+
+		seen := make(map[string]struct{}, len(existing.SeenReviewIDs)+len(reviewIDs))
+		for _, id := range existing.SeenReviewIDs {
+			seen[id] = struct{}{}
+		}
+		for _, id := range reviewIDs {
+			if id == "" {
+				continue
+			}
+			seen[id] = struct{}{}
+		}
+		merged := make([]string, 0, len(seen))
+		for id := range seen {
+			merged = append(merged, id)
+		}
+		sort.Strings(merged)
+
+		mergedJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("doltstore append seen_review_ids %s: encode: %w", runID, err)
+		}
+
+		res, err := s.db.ExecContext(ctx, query, string(mergedJSON), time.Now(), runID)
+		if err != nil {
+			if IsDoltSerializationFailure(err) {
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("doltstore append seen_review_ids %s: %w", runID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("doltstore append seen_review_ids %s: rows affected: %w", runID, err)
+		}
+		if n == 0 {
+			var exists int
+			probe := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
+			if err := probe.Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("doltstore append seen_review_ids %s: %w", runID, ErrRunNotFound)
+				}
+				return fmt.Errorf("doltstore append seen_review_ids %s: verify row: %w", runID, err)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("doltstore append seen_review_ids %s: serialization failure after %d attempts: %w",
+		runID, doltSerializationRetries, lastErr)
+}
+
 // RunsNeedingCleanup returns runs whose merge_cleanup_state is not
 // terminal (NULL/empty, "ticket_closed", or "knowledge_persisted").
 // The MergeCleanupAgent's retry loop calls this periodically so runs

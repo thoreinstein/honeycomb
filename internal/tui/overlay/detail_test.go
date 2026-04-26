@@ -201,6 +201,10 @@ func (s *stubRunStore) AppendSeenCommentIDs(_ context.Context, _ string, _ []str
 	return nil
 }
 
+func (s *stubRunStore) AppendSeenReviewIDs(_ context.Context, _ string, _ []string) error {
+	return nil
+}
+
 func (s *stubRunStore) RunsNeedingCleanup(_ context.Context) ([]broker.RunRecord, error) {
 	return nil, nil
 }

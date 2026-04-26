@@ -103,6 +103,9 @@ func (*fakeRehydrateStore) RunVerdicts(context.Context, string) ([]Verdict, erro
 func (*fakeRehydrateStore) AppendSeenCommentIDs(context.Context, string, []string) error {
 	return nil
 }
+func (*fakeRehydrateStore) AppendSeenReviewIDs(context.Context, string, []string) error {
+	return nil
+}
 func (*fakeRehydrateStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
 	return nil
 }

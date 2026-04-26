@@ -503,13 +503,21 @@ type RunStore interface {
 	// mechanism and the race the production implementation closes.
 	SetPRState(ctx context.Context, runID string, number int, state string) error
 
-	// AppendSeenCommentIDs appends the given comment / review IDs to
+	// AppendSeenCommentIDs appends the given comment IDs to
 	// PRState.SeenCommentIDs in a single atomic write. Used by the
-	// PRCommentsAgent's batch flush to mark every comment in a
-	// successfully-applied APPLY batch as seen — the per-comment
-	// markEventSeen path is too granular for a 10-comment batch and
-	// risks losing IDs if the broker is killed between individual
-	// upserts.
+	// PRCommentsAgent's batch flush to mark every EventPRCommented
+	// activity in a successfully-applied APPLY batch as seen — the
+	// per-comment markEventSeen path is too granular for a 10-entry
+	// batch and risks losing IDs if the broker is killed between
+	// individual upserts.
+	//
+	// IMPORTANT: this method updates the COMMENT namespace only.
+	// Formal-review activity IDs (EventPRReviewed) MUST be persisted
+	// via AppendSeenReviewIDs so the translator's per-namespace
+	// dedup loop on the next poll matches the right slice. Mixing
+	// the two namespaces leaves review activity unmarked and would
+	// re-fire on the next baseline reset. The PRCommentsAgent splits
+	// its batch entries by event type before calling these methods.
 	//
 	// The write is idempotent: IDs already present in the persisted
 	// slice are dropped before the union is written back. The
@@ -532,6 +540,25 @@ type RunStore interface {
 	// ErrRunNotFound (via errors.Is) so callers can distinguish a
 	// pruned run from a transient store failure.
 	AppendSeenCommentIDs(ctx context.Context, runID string, commentIDs []string) error
+
+	// AppendSeenReviewIDs is the EventPRReviewed counterpart to
+	// AppendSeenCommentIDs: it appends the given review activity IDs
+	// to PRState.SeenReviewIDs in a single atomic write, with the
+	// same idempotency, sort, concurrency, and ErrRunNotFound
+	// contract documented on AppendSeenCommentIDs. Implementations
+	// must NOT touch any other PRState field or any other column on
+	// the pipeline_runs row.
+	//
+	// Routing rationale: SeenReviewIDs is the dedup namespace the
+	// poller / translator probes for EventPRReviewed events. Without
+	// a separate review-namespace setter, batch-flushed APPLY
+	// verdicts originating from a formal review would land in
+	// SeenCommentIDs and never satisfy the translator's
+	// SeenReviewIDs check, re-firing the same review on every
+	// poll / baseline reset.
+	//
+	// An empty / nil reviewIDs slice is a successful no-op.
+	AppendSeenReviewIDs(ctx context.Context, runID string, reviewIDs []string) error
 
 	// RunsNeedingCleanup returns every run whose MergeCleanupState is
 	// not CleanupStateComplete. The MergeCleanupAgent's retry loop uses
@@ -603,6 +630,9 @@ func (n *NoopRunStore) SetPRState(context.Context, string, int, string) error {
 	return nil
 }
 func (n *NoopRunStore) AppendSeenCommentIDs(context.Context, string, []string) error {
+	return nil
+}
+func (n *NoopRunStore) AppendSeenReviewIDs(context.Context, string, []string) error {
 	return nil
 }
 func (n *NoopRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
