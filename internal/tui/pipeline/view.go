@@ -52,6 +52,98 @@ func stageStatus(state StageState) string {
 	}
 }
 
+// prIcon returns the leading status glyph for the synthetic PR
+// pseudo-stage row. The substate determines both colour and shape so an
+// operator can distinguish in-flight (warning) from terminal (accent /
+// danger) at a glance without reading the label. The spinner argument
+// provides the same Braille animation frame stage rows use, so an
+// "applying" or "triaging" PR row pulses identically to a Running stage
+// — running things look running.
+func prIcon(state PRSubstate, spinner string) string {
+	switch state {
+	case PRStateMerged:
+		return style.StageCompletedStyle.Render("●")
+	case PRStateClosed:
+		return style.StageAbortedStyle.Render("⊘")
+	case PRStateOpenFailed:
+		return style.StageFailedStyle.Render("✗")
+	case PRStateApplying, PRStateReplying, PRStateTriaging:
+		if spinner != "" {
+			return style.StageRunningStyle.Render(spinner)
+		}
+		return style.StageRunningStyle.Render("▶")
+	case PRStatePushed, PRStateOpened:
+		return style.StageGatedStyle.Render("↗") // "north-east arrow" — work has left the local pipeline
+	}
+	return style.StagePendingStyle.Render("○")
+}
+
+// prStatus returns the right-side status indicator for the PR pseudo-
+// stage. Mirrors stageStatus in shape so the column alignment with
+// configured stage rows stays clean.
+func prStatus(state PRSubstate) string {
+	switch state {
+	case PRStateMerged:
+		return style.StageCompletedStyle.Render("✓")
+	case PRStateClosed:
+		return style.StageAbortedStyle.Render("⊘")
+	case PRStateOpenFailed:
+		return style.StageFailedStyle.Render("✗")
+	case PRStateApplying, PRStateReplying, PRStateTriaging, PRStatePushed, PRStateOpened:
+		return style.StageRunningStyle.Render("⏱")
+	}
+	return " "
+}
+
+// prRowLabel returns the printable label for the PR pseudo-stage row,
+// e.g. "pr: applying #123 (3/5)" or "pr: open-failed: gh exit 1". The
+// label is computed in this single helper so RecommendedWidth and
+// renderOverview agree on the natural width — a drift between the two
+// would silently mis-size the panel under Alt+r auto-sizing.
+//
+// spinner is unused today but accepted so a future revision can roll a
+// frame indicator into the label without changing the call sites.
+func prRowLabel(pr *PRPanelState, _ string) string {
+	if pr == nil {
+		return "pr"
+	}
+	var b strings.Builder
+	b.WriteString("pr: ")
+	b.WriteString(string(pr.Substate))
+	if pr.Substate == PRStateApplying && pr.BatchTotal > 0 {
+		fmt.Fprintf(&b, " (%d/%d)", pr.BatchCount, pr.BatchTotal)
+	}
+	if pr.PRNumber > 0 {
+		fmt.Fprintf(&b, " #%d", pr.PRNumber)
+	} else if pr.Branch != "" {
+		// No PR number yet (post-push, pre-open) — show the branch so the
+		// row identifies which run's PR it tracks.
+		fmt.Fprintf(&b, " %s", pr.Branch)
+	}
+	if pr.Substate == PRStateOpenFailed && pr.FailureReason != "" {
+		fmt.Fprintf(&b, ": %s", pr.FailureReason)
+	}
+	return b.String()
+}
+
+// prRowRight returns the right-aligned status block for the PR row —
+// status glyph + elapsed, mirroring stage rows. Empty when neither
+// piece is meaningful (the row falls through to label-only render).
+func prRowRight(pr *PRPanelState) string {
+	if pr == nil {
+		return ""
+	}
+	status := prStatus(pr.Substate)
+	elapsed := formatDuration(pr.Elapsed)
+	if elapsed != "" {
+		return status + "  " + elapsed
+	}
+	if status != " " {
+		return status
+	}
+	return ""
+}
+
 // gateIcon returns the display icon for a gate state.
 func gateIcon(state GateState, mode string) string {
 	switch state {
@@ -151,6 +243,59 @@ func pipelineSeparator(width int) string {
 	return style.PipelineSeparatorStyle.Render(strings.Repeat("─", width))
 }
 
+// prSeparator returns a heavier double-rule separator that visually
+// marks the boundary between configured pipeline stages and the
+// synthetic PR pseudo-stage. The double-rule glyph reads as "this is
+// not just another stage" without a noisy header line — the row's
+// "pr:" prefix supplies the label, the rule supplies the cohort break.
+func prSeparator(width int) string {
+	if width < 1 {
+		width = 1
+	}
+	return style.PipelineSeparatorStyle.Render(strings.Repeat("═", width))
+}
+
+// renderPRRow renders the synthetic PR pseudo-stage row. Layout mirrors
+// stage rows so column alignment stays clean: cursor + icon + label,
+// padded with dot leaders, status + elapsed on the right. The row is
+// selectable (j/k cursor lands on it) but Enter is a no-op there — the
+// PR doesn't have an NNTP article to drill into. Returns the empty
+// string when m.pr is nil so the caller can safely call this without a
+// guard; the row index won't be in m.rows in that case anyway.
+func (m Model) renderPRRow(ri, innerWidth int, spinnerChar string) string {
+	if m.pr == nil {
+		return ""
+	}
+	cursor := "  "
+	if ri == m.cursor {
+		cursor = "> "
+	}
+	icon := prIcon(m.pr.Substate, spinnerChar)
+	label := prRowLabel(m.pr, spinnerChar)
+	right := prRowRight(m.pr)
+
+	prefix := cursor + icon + " "
+	prefixWidth := lipgloss.Width(prefix) + lipgloss.Width(label) + 1
+	rightWidth := lipgloss.Width(right)
+
+	dotsLen := innerWidth - prefixWidth - rightWidth - 1
+	if dotsLen < 1 {
+		dotsLen = 1
+	}
+	dots := style.StagePendingStyle.Render(strings.Repeat("·", dotsLen))
+
+	var line string
+	if right != "" {
+		line = prefix + label + " " + dots + " " + right
+	} else {
+		line = prefix + label
+	}
+	if ri == m.cursor {
+		line = padSelectionLine(line, innerWidth)
+	}
+	return line
+}
+
 // renderOverview renders the pipeline overview with all stages listed.
 func (m Model) renderOverview() string {
 	// Border consumes 2 chars on each side.
@@ -188,9 +333,9 @@ func (m Model) renderOverview() string {
 	iterCounts := m.iterationCounts()
 
 	for ri, row := range m.rows {
-		si := m.stages[row.StageIndex]
-
-		if row.Kind == RowStage {
+		switch row.Kind {
+		case RowStage:
+			si := m.stages[row.StageIndex]
 			name := string(si.Name)
 			// Append iteration number if this stage has run more than once.
 			if iterCounts[si.Name] > 1 && si.Iteration > 0 {
@@ -236,8 +381,8 @@ func (m Model) renderOverview() string {
 			}
 
 			lines = append(lines, line)
-		} else {
-			// Gate row.
+		case RowGate:
+			si := m.stages[row.StageIndex]
 			cursor := "  "
 			if ri == m.cursor {
 				cursor = "> "
@@ -247,10 +392,21 @@ func (m Model) renderOverview() string {
 				gateText = padSelectionLine(gateText, innerWidth)
 			}
 			lines = append(lines, gateText)
+		case RowPR:
+			// Synthetic post-pipeline row. A double-rule separator
+			// before the row signals "this isn't a configured pipeline
+			// stage — it's the post-merge envelope" so the operator
+			// reads the visual break instead of mistaking the PR row
+			// for an extra stage in the config.
+			lines = append(lines, prSeparator(innerWidth))
+			lines = append(lines, m.renderPRRow(ri, innerWidth, spinnerChar))
 		}
 
 		// Insert separator between stage cards (after stage row, or after
-		// gate row if the stage has one).
+		// gate row if the stage has one). The PR row carries its own
+		// double-rule separator above, so we don't add the standard
+		// single-rule before it — that would render as a noisy
+		// "─── ═══" stack.
 		isLastRow := ri == len(m.rows)-1
 		if !isLastRow {
 			nextRow := m.rows[ri+1]

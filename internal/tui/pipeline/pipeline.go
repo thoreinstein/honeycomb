@@ -61,12 +61,74 @@ type RowKind int
 const (
 	RowStage RowKind = iota
 	RowGate
+	// RowPR identifies the synthetic post-pipeline pseudo-stage row that
+	// tracks PR lifecycle (push → open → triage → apply/reply → merge /
+	// close). The row is independent of m.stages — it draws from
+	// Model.pr — so its StageIndex is unused for routing/render lookups
+	// (rendering reads m.pr directly).
+	RowPR
 )
 
 // Row represents a selectable item in the overview list.
 type Row struct {
 	Kind       RowKind
-	StageIndex int // index into Model.stages
+	StageIndex int // index into Model.stages (unused for RowPR)
+}
+
+// PRSubstate is the lifecycle phase the synthetic PR pseudo-stage is in.
+// The state machine starts at PRStatePushed when EventPRPushed fires after
+// a successful compound stage and terminates at one of three end states:
+// PRStateMerged (success), PRStateClosed (un-merged close), or
+// PRStateOpenFailed (push or `gh pr create` failure). Intermediate states
+// (PRStateOpened, PRStateTriaging, PRStateApplying, PRStateReplying) cycle
+// as the PR Comments Agent processes reviewer feedback — applying and
+// replying disambiguate from a single EventDispatchSucceeded by reading
+// the event's TriageAction field.
+type PRSubstate string
+
+const (
+	PRStatePushed     PRSubstate = "pushed"
+	PRStateOpened     PRSubstate = "opened"
+	PRStateTriaging   PRSubstate = "triaging"
+	PRStateApplying   PRSubstate = "applying"
+	PRStateReplying   PRSubstate = "replying"
+	PRStateMerged     PRSubstate = "merged"
+	PRStateClosed     PRSubstate = "closed"
+	PRStateOpenFailed PRSubstate = "open-failed"
+)
+
+// IsTerminal reports whether this PR substate represents a terminal
+// outcome — merged, closed, or failed-to-open. Centralised so the state
+// machine can refuse to overwrite a terminal with a delayed activity
+// event (e.g., a poller tick that lands after the PR was already merged).
+func (s PRSubstate) IsTerminal() bool {
+	switch s {
+	case PRStateMerged, PRStateClosed, PRStateOpenFailed:
+		return true
+	}
+	return false
+}
+
+// PRPanelState holds the state of the synthetic PR pseudo-stage rendered
+// after the configured pipeline stages. Lifetime: nil before the first PR
+// event lands (or the run is hydrated with an existing PRState); non-nil
+// from then on for the duration of the run. A terminal substate freezes
+// Elapsed so the duration column reads as the total wall time the PR
+// activity took rather than ticking forever.
+type PRPanelState struct {
+	Substate   PRSubstate
+	PRNumber   int
+	Branch     string
+	StartedAt  time.Time
+	UpdatedAt  time.Time
+	Elapsed    time.Duration
+	BatchCount int // populated while Substate == PRStateApplying; "applying (N/M)" goes here
+	BatchTotal int // populated while Substate == PRStateApplying
+	// FailureReason carries the human-readable diagnostic for
+	// PRStateOpenFailed so the renderer can surface "open-failed: gh exit
+	// 1" without the operator having to flip to logs. Empty in every
+	// non-failure substate.
+	FailureReason string
 }
 
 // StageInfo holds the runtime state of a single pipeline stage.
@@ -118,6 +180,11 @@ type Model struct {
 	// counter is kept — operators need to see progress at any width.
 	// Toggled by the root TUI from the LayoutNarrow tier.
 	narrow bool
+	// pr tracks the synthetic post-pipeline PR pseudo-stage. Nil until
+	// the first PR-related event lands (or HydratePRState is called from
+	// the root TUI with a non-zero RunStore PRState); non-nil from then
+	// on. See PRPanelState for the substate machine.
+	pr *PRPanelState
 }
 
 // New creates a pipeline Model from a resolved pipeline config and run context.
@@ -163,14 +230,20 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 
 // buildRows computes the selectable row list from the current stages.
 // Each stage produces a RowStage entry, and gated stages also produce
-// a RowGate entry immediately after.
+// a RowGate entry immediately after. A non-nil m.pr appends a single
+// trailing RowPR entry that renders the synthetic post-pipeline PR
+// pseudo-stage. StageIndex on the PR row is unused — the renderer reads
+// m.pr directly — so it is left at 0 for layout purposes.
 func (m Model) buildRows() []Row {
-	rows := make([]Row, 0, len(m.stages)*2)
+	rows := make([]Row, 0, len(m.stages)*2+1)
 	for i, s := range m.stages {
 		rows = append(rows, Row{Kind: RowStage, StageIndex: i})
 		if s.HasGate {
 			rows = append(rows, Row{Kind: RowGate, StageIndex: i})
 		}
+	}
+	if m.pr != nil {
+		rows = append(rows, Row{Kind: RowPR, StageIndex: 0})
 	}
 	return rows
 }
@@ -236,8 +309,25 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 
 	case BrokerEventMsg:
-		// Ignore events for other tickets.
+		// Ignore events for other tickets. RunID is checked alongside
+		// TicketID because some PR-lifecycle events (e.g. failure paths
+		// in the translator) can leave TicketID empty; without the RunID
+		// fallback the panel would silently drop them on a TicketID
+		// mismatch check that compares "" to a non-empty m.ticketID.
 		if msg.Event.TicketID != "" && msg.Event.TicketID != m.ticketID {
+			return m, StartListening(m.observer, m.done)
+		}
+		if msg.Event.TicketID == "" && msg.Event.RunID != "" && msg.Event.RunID != m.runID {
+			return m, StartListening(m.observer, m.done)
+		}
+
+		// PR-lifecycle events drive the synthetic post-pipeline pseudo-
+		// stage. They never map into m.stages (the configured pipeline
+		// stages) so dispatch them before the stage lookup, which would
+		// otherwise drop them on a stageIdx miss.
+		if isPREvent(msg.Event.Type) {
+			m.applyPREvent(msg.Event)
+			m.rows = m.buildRows()
 			return m, StartListening(m.observer, m.done)
 		}
 
@@ -342,6 +432,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				m.stages[i].Elapsed = msg.Time.Sub(m.stages[i].StartedAt)
 			}
 		}
+		// Advance the synthetic PR row's elapsed clock while it's in a
+		// non-terminal substate. Terminal substates (merged / closed /
+		// open-failed) freeze Elapsed at the value captured when the
+		// terminal event landed so the duration column reads as the
+		// total wall time the PR phase took rather than ticking forever.
+		if m.pr != nil && !m.pr.Substate.IsTerminal() && !m.pr.StartedAt.IsZero() {
+			m.pr.Elapsed = msg.Time.Sub(m.pr.StartedAt)
+		}
 		return m, tickCmd()
 
 	case ArticleFetchedMsg:
@@ -425,6 +523,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			case "enter":
 				if m.cursor < len(m.rows) {
 					row := m.rows[m.cursor]
+					// The synthetic PR row has no NNTP article to drill
+					// into — it's a status surface rendered from m.pr,
+					// not a stage with a posted result. Swallow Enter
+					// rather than landing the user on a misleading
+					// detail view of an unrelated stage.
+					if row.Kind == RowPR {
+						return m, nil
+					}
 					s := m.stages[row.StageIndex]
 					return m.enterDetail(row, s)
 				}
@@ -743,8 +849,9 @@ func (m Model) RecommendedWidth() int {
 	spinnerChar := "⏱" // stopwatch — same width category as Braille frames
 
 	for _, row := range m.rows {
-		si := m.stages[row.StageIndex]
-		if row.Kind == RowStage {
+		switch row.Kind {
+		case RowStage:
+			si := m.stages[row.StageIndex]
 			name := string(si.Name)
 			if iterCounts[si.Name] > 1 && si.Iteration > 0 {
 				name = fmt.Sprintf("%s (%d)", name, si.Iteration)
@@ -776,10 +883,20 @@ func (m Model) RecommendedWidth() int {
 			if rowW > maxRow {
 				maxRow = rowW
 			}
-		} else {
+		case RowGate:
+			si := m.stages[row.StageIndex]
 			// Gate row layout: "  " + "  ├─ gate: " + state + " " + icon.
 			text := fmt.Sprintf("  ├─ gate: %s %s", si.GateState, gateIcon(si.GateState, si.GateMode))
 			rowW := 2 + lipgloss.Width(text)
+			if rowW > maxRow {
+				maxRow = rowW
+			}
+		case RowPR:
+			// Worst-case PR row label: "  ⇪ pr: <substate> #<number>  ⏱ <elapsed>".
+			// Using a synthetic right-side string so an open-failed row
+			// (which carries a reason) doesn't under-recommend; the renderer
+			// caps the reason width at print time.
+			rowW := 2 + lipgloss.Width(prRowLabel(m.pr, spinnerChar)) + 1 + 1 + 1 + lipgloss.Width(prRowRight(m.pr))
 			if rowW > maxRow {
 				maxRow = rowW
 			}
@@ -971,4 +1088,199 @@ func (m *Model) findOrInsertStage(e broker.BrokerEvent) *StageInfo {
 	}
 
 	return &m.stages[m.stageIdx[e.Stage]]
+}
+
+// PRState exposes a copy of the current PR pseudo-stage state (or false
+// when no PR activity has been observed for this run). The status bar
+// reads this on every render so it can drop into "ticket pr/<substate>
+// [#N]" mode the moment EventPRPushed lands. Returning a copy keeps the
+// caller from mutating the model's record by reference.
+func (m Model) PRState() (PRPanelState, bool) {
+	if m.pr == nil {
+		return PRPanelState{}, false
+	}
+	return *m.pr, true
+}
+
+// HydratePRState seeds the synthetic PR pseudo-stage from a persisted
+// runstore snapshot. The root TUI calls this at adoption time so a
+// freshly-launched panel that joins a run with an already-open PR
+// renders the PR row immediately rather than waiting for the next live
+// event. Substate is mapped from the runstore's LastState string
+// ("open" / "merged" / "closed"); empty / unrecognised values leave
+// m.pr nil so an idle "no PR observed yet" run renders as before.
+//
+// number is the PR number (zero is treated as "no PR yet" and the call
+// is a no-op). branch is the local branch name persisted on
+// EventPRPushed, surfaced in the row label as a fallback when the PR
+// number is missing. now is the wall-clock anchor used for Elapsed —
+// the broker doesn't persist a "PR-phase started at" timestamp so the
+// hydrated row treats the moment of adoption as t=0; live event-driven
+// rows use the event's Timestamp instead.
+func (m Model) HydratePRState(number int, lastState, branch string, now time.Time) Model {
+	if number <= 0 && lastState == "" {
+		return m
+	}
+	sub := prSubstateFromRunstore(lastState)
+	if sub == "" && number > 0 {
+		// A persisted PR with an unknown LastState is still meaningful —
+		// surface it as "opened" so the row appears, then let the next
+		// live event pin down the real substate.
+		sub = PRStateOpened
+	}
+	if sub == "" {
+		return m
+	}
+	pr := &PRPanelState{
+		Substate:  sub,
+		PRNumber:  number,
+		Branch:    branch,
+		StartedAt: now,
+		UpdatedAt: now,
+	}
+	if sub.IsTerminal() {
+		// Terminal at hydration time means the PR shipped before the TUI
+		// joined; freeze Elapsed at zero rather than ticking the row up
+		// from "now". A non-zero placeholder would lie about how long
+		// the phase took.
+		pr.Elapsed = 0
+	}
+	m.pr = pr
+	m.rows = m.buildRows()
+	return m
+}
+
+// prSubstateFromRunstore maps the runstore's PRState.LastState string
+// into a TUI substate. Returns the empty PRSubstate when the persisted
+// value is empty or unrecognised so the caller can decide whether to
+// fabricate a default; this avoids a silent coercion of unknown shapes
+// to an arbitrary state.
+func prSubstateFromRunstore(s string) PRSubstate {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "open":
+		return PRStateOpened
+	case "merged":
+		return PRStateMerged
+	case "closed":
+		return PRStateClosed
+	}
+	return ""
+}
+
+// isPREvent reports whether a broker event drives the synthetic PR
+// pseudo-stage rather than a configured pipeline stage. Centralised so
+// the Update dispatcher and unit tests share one definition — adding a
+// new PR-lifecycle event is a one-place edit.
+func isPREvent(t broker.BrokerEventType) bool {
+	switch t {
+	case broker.EventPRPushed,
+		broker.EventPROpened,
+		broker.EventPRReopened,
+		broker.EventPRMerged,
+		broker.EventPRClosed,
+		broker.EventPRCreationFailed,
+		broker.EventTriageVerdict,
+		broker.EventDispatchSucceeded,
+		broker.EventApplyBatchDispatched:
+		return true
+	}
+	return false
+}
+
+// applyPREvent advances the synthetic PR pseudo-stage state machine in
+// response to a single PR-lifecycle event. Mutates m.pr in-place
+// (allocating it on the first event). Terminal substates (merged /
+// closed / open-failed) refuse to advance to a non-terminal state on a
+// late event — a poller tick that fires after the operator has already
+// merged the PR must not silently revert the row to "triaging".
+//
+// Substate disambiguation:
+//   - EventDispatchSucceeded resolves to PRStateApplying when its
+//     TriageAction is "APPLY", PRStateReplying when it is "REPLY", and
+//     leaves the substate unchanged for any other action (e.g., DEFER).
+//   - EventApplyBatchDispatched flushes a buffered apply cohort; it
+//     reads BatchCount as the "applied N comments" counter so the row
+//     can render "applying (N/N)" before the next triage tick rolls in.
+//   - EventPRReopened is treated identically to EventPROpened — both
+//     leave the row at PRStateOpened and let the next triage event
+//     transition to PRStateTriaging.
+func (m *Model) applyPREvent(e broker.BrokerEvent) {
+	if m.pr == nil {
+		m.pr = &PRPanelState{StartedAt: e.Timestamp}
+	}
+	if m.pr.StartedAt.IsZero() {
+		m.pr.StartedAt = e.Timestamp
+	}
+	// Track the latest activity timestamp regardless of whether the
+	// substate changes — operators want to see "something is happening"
+	// even when the PR Comments Agent is replying to a thread it has
+	// already engaged with.
+	if !e.Timestamp.IsZero() {
+		m.pr.UpdatedAt = e.Timestamp
+	}
+	if e.PRNumber > 0 {
+		m.pr.PRNumber = e.PRNumber
+	}
+	if e.Branch != "" {
+		m.pr.Branch = e.Branch
+	}
+
+	// Terminal lock: once we're at merged / closed / open-failed, the
+	// only events worth honouring are the metadata refresh above (PR
+	// number, branch). A late EventTriageVerdict — possible if a poller
+	// tick was queued before the merge landed — must not regress the
+	// substate. The plan's risk list calls this out explicitly.
+	if m.pr.Substate.IsTerminal() {
+		return
+	}
+
+	switch e.Type {
+	case broker.EventPRPushed:
+		m.pr.Substate = PRStatePushed
+	case broker.EventPROpened, broker.EventPRReopened:
+		m.pr.Substate = PRStateOpened
+		// Reset apply-batch counters when the PR transitions back to
+		// "opened" — a stale (3/5) from a prior triage round would
+		// otherwise read as live progress against fresh feedback.
+		m.pr.BatchCount = 0
+		m.pr.BatchTotal = 0
+	case broker.EventTriageVerdict:
+		m.pr.Substate = PRStateTriaging
+	case broker.EventDispatchSucceeded:
+		switch strings.ToUpper(strings.TrimSpace(e.TriageAction)) {
+		case "APPLY":
+			m.pr.Substate = PRStateApplying
+		case "REPLY":
+			m.pr.Substate = PRStateReplying
+		}
+		// DEFER (or any other action) leaves the substate alone — the
+		// triage row remains the most informative thing to show until
+		// the next live event arrives.
+	case broker.EventApplyBatchDispatched:
+		m.pr.Substate = PRStateApplying
+		if e.BatchCount > 0 {
+			m.pr.BatchCount = e.BatchCount
+			// BatchTotal mirrors BatchCount for now — the broker batches
+			// every triaged-APPLY cohort into a single dispatch, so
+			// "applied (N/N)" is the only correct render. A future
+			// streaming dispatcher could populate BatchTotal separately.
+			m.pr.BatchTotal = e.BatchCount
+		}
+	case broker.EventPRMerged:
+		m.pr.Substate = PRStateMerged
+		if !e.Timestamp.IsZero() && !m.pr.StartedAt.IsZero() {
+			m.pr.Elapsed = e.Timestamp.Sub(m.pr.StartedAt)
+		}
+	case broker.EventPRClosed:
+		m.pr.Substate = PRStateClosed
+		if !e.Timestamp.IsZero() && !m.pr.StartedAt.IsZero() {
+			m.pr.Elapsed = e.Timestamp.Sub(m.pr.StartedAt)
+		}
+	case broker.EventPRCreationFailed:
+		m.pr.Substate = PRStateOpenFailed
+		m.pr.FailureReason = e.PRFailureReason
+		if !e.Timestamp.IsZero() && !m.pr.StartedAt.IsZero() {
+			m.pr.Elapsed = e.Timestamp.Sub(m.pr.StartedAt)
+		}
+	}
 }
