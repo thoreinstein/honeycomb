@@ -79,7 +79,11 @@ type VectorStore interface {
 	// query. typeFilters narrows the set (matching Article.KnowledgeType
 	// case-insensitively); a nil/empty filter matches all types. Returns
 	// (nil, nil) when the store is empty — an empty result set is not an
-	// error so callers can gracefully degrade to "no prior art".
+	// error so callers can gracefully degrade to "no prior art". Returns
+	// ErrDimensionMismatch when the query vector's dimension differs
+	// from the store's established dimension; the caller should re-embed
+	// the query with the same model used to populate the store rather
+	// than retry.
 	Search(ctx context.Context, query Vector, k int, typeFilters []string) ([]SearchResult, error)
 
 	// Close releases any resources held by the store (e.g. file
