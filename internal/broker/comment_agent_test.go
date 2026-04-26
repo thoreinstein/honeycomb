@@ -1,10 +1,13 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/theappiary/honeycomb/internal/broker/task"
+	hclog "github.com/theappiary/honeycomb/internal/log"
 	"github.com/theappiary/honeycomb/internal/protocol"
 )
 
@@ -1905,4 +1909,110 @@ func TestPRCommentsAgent_BaselineCutoffGate_ZeroWindowDisablesGate(t *testing.T)
 	assert.Len(t, fx.triager.requests, 1,
 		"window=0 must disable the cutoff gate so a long-offline catch-up can re-process cohort events")
 	fx.triager.mu.Unlock()
+}
+
+// TestPRCommentsAgent_BaselineCutoffGate_LogAgeMatchesGateDecision
+// pins the audit-log invariant the previous review caught: the
+// `event_age_seconds` field on the gate-drop log line MUST report the
+// same age the gate used to decide the drop. The bug was that the log
+// recomputed age from a fresh nowFunc() reading while the gate
+// computed it from processStartTime — after the agent had been up for
+// any non-zero time, the two values disagreed and the audit signal
+// became wrong.
+//
+// The test advances the clock by 30 minutes BETWEEN agent
+// construction (which captures processStartTime) and event handling.
+// A cohort event with Timestamp = processStart - 90m must yield
+// `event_age_seconds=5400` (90 * 60), NOT `event_age_seconds=7200`
+// (which is what nowFunc().Sub would have produced once the clock
+// advanced). Asserting the exact value catches the regression
+// directly: the previous test pass missed this because every other
+// agent-level cohort test pinned the clock to a single frozen instant
+// so processStart and "now" were identical.
+func TestPRCommentsAgent_BaselineCutoffGate_LogAgeMatchesGateDecision(t *testing.T) {
+	// A mutable clock: the underlying int64 is swapped between
+	// construction and event delivery so the gate sees one "now" at
+	// build time and a later "now" when handleEvent runs. Both
+	// values are still bounded — the test never sleeps.
+	processStart := time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)
+	var nowNanos atomic.Int64
+	nowNanos.Store(processStart.UnixNano())
+	clock := func() time.Time { return time.Unix(0, nowNanos.Load()).UTC() }
+
+	fx := setupCommentAgent(t,
+		WithPRCommentsClock(clock),
+		WithPRCommentsBaselineCutoffWindow(time.Hour),
+	)
+	fx.seedRun("run-cohort-aged", "hc-cohort-aged")
+	fx.triager.defaultV = TriageVerdict{Action: TriageReply, ReplyBody: "should never run"}
+
+	// Simulate 30 minutes of agent uptime BEFORE the event arrives.
+	// processStartTime is already captured (it was set in
+	// NewPRCommentsAgent at the original nowNanos), so this swap
+	// only changes what nowFunc() would now return.
+	advanced := processStart.Add(30 * time.Minute)
+	nowNanos.Store(advanced.UnixNano())
+
+	// Capture INFO logs by routing the agent's context through a
+	// buffer-backed logger. The Run helper used elsewhere in this
+	// file reads from t.Context() and so misses the logger; this
+	// test inlines an equivalent goroutine that uses our captured
+	// context.
+	var buf bytes.Buffer
+	logger := hclog.New(&buf, hclog.Options{Level: slog.LevelDebug})
+	ctx, cancel := context.WithTimeout(hclog.NewContext(t.Context(), logger), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = fx.agent.Run(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+
+	// Event timestamp is 90 minutes BEFORE processStartTime.
+	// Gate age = processStart - (processStart - 90m) = 90m = 5400s.
+	// Buggy "now" age would have been (processStart + 30m) -
+	// (processStart - 90m) = 120m = 7200s. The assertion below
+	// MUST pin the 5400 value to detect a regression.
+	old := cmtEvent("run-cohort-aged", "IC_kwDO_aged")
+	old.BaselineResetCohort = true
+	old.Timestamp = processStart.Add(-90 * time.Minute)
+	fx.observer.ch <- old
+
+	// The drop-then-persist path writes the event ID into the
+	// SeenCommentIDs slice; waiting on that is the same signal
+	// other cohort tests use to confirm the gate fired.
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		rec := fx.store.records["run-cohort-aged"]
+		return len(rec.PRState.SeenCommentIDs) == 1
+	})
+
+	// The triager must NOT have run — otherwise the gate didn't
+	// drop and the test premise (audit log on drop) is invalid.
+	fx.triager.mu.Lock()
+	assert.Empty(t, fx.triager.requests,
+		"old cohort event must be gate-dropped before the triager runs")
+	fx.triager.mu.Unlock()
+
+	// Pin the exact emitted age. slog text format renders integer
+	// fields as `key=N`; substring-match anchored on whitespace /
+	// EOL via strings.Contains is sufficient because the field
+	// appears at most once per drop log line and the value is a
+	// fixed integer.
+	logText := buf.String()
+	require.Contains(t, logText, "pr comments: gate dropped event",
+		"gate-drop INFO line must be present in captured logs")
+	assert.Contains(t, logText, "event_age_seconds=5400",
+		"event_age_seconds MUST be computed against processStartTime so it matches the gate's drop decision; got log: %s", logText)
+	assert.NotContains(t, logText, "event_age_seconds=7200",
+		"event_age_seconds must NOT be computed from a fresh nowFunc() reading — that would reintroduce the bug where the audit field disagrees with the gate's age=... reason after agent uptime; got log: %s", logText)
+
+	// Belt-and-braces: the gate's reason string carries `age=5400s`
+	// (see baselineCutoffGate). The audit log MUST agree with that
+	// string — if the field and the reason disagree, an operator
+	// scanning the logs gets two different ages for the same drop.
+	assert.Contains(t, logText, "age=5400s",
+		"gate reason string must report the same age as event_age_seconds; got log: %s", logText)
 }

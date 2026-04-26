@@ -278,10 +278,13 @@ type PRCommentsAgent struct {
 	// are coerced to zero by WithPRCommentsBaselineCutoffWindow.
 	baselineCutoff time.Duration
 
-	// nowFunc lets tests inject a deterministic clock for the cutoff
-	// gate's "current time" lookup; production uses time.Now. Same
-	// posture as Translator.now — a single clock source per agent so
-	// the gate's age math is internally consistent.
+	// nowFunc lets tests inject a deterministic clock for capturing
+	// processStartTime at construction; production uses time.Now.
+	// Same posture as Translator.now — a single clock source per
+	// agent so the gate's age math is internally consistent. The
+	// cutoff gate and the gate-drop log line both compute event age
+	// against processStartTime (not nowFunc()), so the audit log and
+	// the gate decision can never disagree about how old an event was.
 	nowFunc func() time.Time
 
 	// maxIterations is the per-thread ceiling on automated responses.
@@ -404,12 +407,14 @@ func WithPRCommentsBaselineCutoffWindow(window time.Duration) PRCommentsAgentOpt
 }
 
 // WithPRCommentsClock injects a deterministic clock source for the
-// agent's age math. Tests use this to pin processStartTime / "now"
-// without sleeping; production callers should leave it at the
-// default time.Now. The supplied function is called both at
-// construction (to capture processStartTime) and from the cutoff
-// gate (to compute event_age). A nil function is a no-op so the
-// option can be conditionally applied without nil-guard ceremony.
+// agent's age math. Tests use this to pin processStartTime without
+// sleeping; production callers should leave it at the default
+// time.Now. The supplied function is called once at construction to
+// capture processStartTime — both the cutoff gate and the gate-drop
+// log line compute event age relative to that captured value, so
+// later clock advances do not change what the gate or the log emits.
+// A nil function is a no-op so the option can be conditionally
+// applied without nil-guard ceremony.
 func WithPRCommentsClock(now func() time.Time) PRCommentsAgentOption {
 	return func(a *PRCommentsAgent) {
 		if now == nil {
@@ -614,6 +619,15 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	// an operator scanning INFO logs can confirm exactly which
 	// activity the gate dropped without having to cross-reference
 	// the poller's snapshot dump.
+	//
+	// event_age_seconds is computed against processStartTime (NOT
+	// nowFunc()) so the field reports the SAME age the cohort gate
+	// used to make its drop decision — see baselineCutoffGate, which
+	// gates on processStart.Sub(e.Timestamp). Using nowFunc() here
+	// caused the audit log to disagree with the gate's reason string
+	// after the agent had been up for any non-zero time (review
+	// feedback on hc-4ni.20). For non-cohort drops the value is still
+	// meaningful: "how stale was the event relative to agent start".
 	if dropped, reason := a.applyGates(e); dropped {
 		logger.InfoContext(ctx, "pr comments: gate dropped event",
 			"event_id", eventID,
@@ -621,7 +635,7 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 			"author", commentAuthorFor(e),
 			"pr_number", e.PRNumber,
 			"baseline_reset_cohort", e.BaselineResetCohort,
-			"event_age_seconds", int64(a.nowFunc().Sub(e.Timestamp)/time.Second),
+			"event_age_seconds", int64(a.processStartTime.Sub(e.Timestamp)/time.Second),
 		)
 		a.mu.Lock()
 		a.processed[key] = true
