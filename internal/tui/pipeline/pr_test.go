@@ -1,10 +1,12 @@
 package pipeline
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -408,6 +410,241 @@ func TestApplyPREvent_RunIDFilter(t *testing.T) {
 	}})
 	_, ok := m.PRState()
 	assert.False(t, ok, "PR event with mismatched RunID must not allocate m.pr")
+}
+
+// TestPRRow_SpinnerStartsOnRunningSubstate pins the live-tick fix: a
+// PR-only running substate (triaging, applying, replying) must kick off
+// the spinner tick loop even when no configured stage is in
+// StateRunning. Without this the row's Braille glyph would freeze on
+// the last frame seen during the configured pipeline (or fall back to
+// the static "▶" if the panel was hydrated post-pipeline).
+func TestPRRow_SpinnerStartsOnRunningSubstate(t *testing.T) {
+	cases := []struct {
+		name  string
+		event broker.BrokerEvent
+	}{
+		{
+			name: "triaging starts spinner",
+			event: broker.BrokerEvent{
+				Type: broker.EventTriageVerdict, TicketID: "ticket-1",
+				PRNumber: 1, Timestamp: time.Now(),
+			},
+		},
+		{
+			name: "applying starts spinner",
+			event: broker.BrokerEvent{
+				Type: broker.EventDispatchSucceeded, TicketID: "ticket-1",
+				PRNumber: 1, TriageAction: "APPLY", Timestamp: time.Now(),
+			},
+		},
+		{
+			name: "replying starts spinner",
+			event: broker.BrokerEvent{
+				Type: broker.EventDispatchSucceeded, TicketID: "ticket-1",
+				PRNumber: 1, TriageAction: "REPLY", Timestamp: time.Now(),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testModel()
+			require.False(t, m.spinnerActive,
+				"fresh model must start with spinnerActive=false")
+
+			var cmd tea.Cmd
+			m, cmd = m.Update(BrokerEventMsg{Event: tc.event})
+			assert.True(t, m.spinnerActive,
+				"PR event landing in a running substate must activate the spinner loop")
+			assert.NotNil(t, cmd,
+				"PR event landing in a running substate must return a tea.Cmd batch")
+			assert.True(t, m.hasRunningPR(),
+				"hasRunningPR must report true for triaging/applying/replying")
+		})
+	}
+}
+
+// TestPRRow_SpinnerSkipsForNonRunningSubstates: pushed and opened map
+// to the static "↗" glyph, not a Braille spinner, so kicking off the
+// 100ms tick loop for them would burn cycles for no visible change.
+// The exclusion lives in hasRunningPR — pin it.
+func TestPRRow_SpinnerSkipsForNonRunningSubstates(t *testing.T) {
+	cases := []struct {
+		name  string
+		event broker.BrokerEvent
+	}{
+		{
+			name: "pushed does not start spinner",
+			event: broker.BrokerEvent{
+				Type: broker.EventPRPushed, TicketID: "ticket-1",
+				Branch: "honeycomb/run-1", Timestamp: time.Now(),
+			},
+		},
+		{
+			name: "opened does not start spinner",
+			event: broker.BrokerEvent{
+				Type: broker.EventPROpened, TicketID: "ticket-1",
+				PRNumber: 1, Timestamp: time.Now(),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testModel()
+			m, _ = m.Update(BrokerEventMsg{Event: tc.event})
+			assert.False(t, m.spinnerActive,
+				"static-glyph PR substates must not activate the spinner loop")
+			assert.False(t, m.hasRunningPR(),
+				"hasRunningPR must report false for pushed/opened")
+		})
+	}
+}
+
+// TestPRRow_SpinnerSurvivesStageHandoff exercises the cross-surface
+// case the review called out: a configured stage finishes, a PR event
+// lands, and the spinner loop must stay in flight for the PR row even
+// though no stage is StateRunning anymore. A regression here would
+// flash the spinner off for one tick when the stage completed and then
+// fail to restart it on the next PR event.
+func TestPRRow_SpinnerSurvivesStageHandoff(t *testing.T) {
+	now := time.Now()
+	m := testModel()
+
+	// Configured stage starts → spinner loop kicks off.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", TaskID: "task-1", Timestamp: now,
+	}})
+	require.True(t, m.spinnerActive, "stage start must activate the spinner")
+
+	// Stage completes → spinner is still active until the next
+	// SpinnerTickMsg lands and finds no running surfaces.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageCompleted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", MessageID: "<r@h.local>", Timestamp: now.Add(time.Second),
+	}})
+
+	// PR triage lands BEFORE the next spinner tick — spinnerActive is
+	// already true so the PR-event branch shouldn't append a second
+	// loop, but the next SpinnerTickMsg must keep ticking because of
+	// hasRunningPR.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventTriageVerdict, TicketID: "ticket-1",
+		PRNumber: 1, Timestamp: now.Add(2 * time.Second),
+	}})
+	assert.True(t, m.spinnerActive, "spinner must stay active across stage→PR handoff")
+
+	var cmd tea.Cmd
+	m, cmd = m.Update(SpinnerTickMsg{Time: now.Add(3 * time.Second)})
+	assert.NotNil(t, cmd, "spinner tick must reschedule while PR is in a running substate")
+	assert.True(t, m.spinnerActive, "spinnerActive must remain true while PR runs")
+}
+
+// TestPRRow_SpinnerStopsOnPRTerminal confirms the loop tears down once
+// the PR reaches a terminal substate and no configured stage is
+// running. Without this the 100ms tick would burn until the panel was
+// dismissed.
+func TestPRRow_SpinnerStopsOnPRTerminal(t *testing.T) {
+	now := time.Now()
+	m := testModel()
+
+	// Land a triage event so the spinner is active and PR is running.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventTriageVerdict, TicketID: "ticket-1",
+		PRNumber: 1, Timestamp: now,
+	}})
+	require.True(t, m.spinnerActive)
+	require.True(t, m.hasRunningPR())
+
+	// Merge → terminal. Next SpinnerTickMsg sees no running surface
+	// (no running stages, no running PR) and stops the loop.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventPRMerged, TicketID: "ticket-1",
+		PRNumber: 1, Timestamp: now.Add(time.Second),
+	}})
+	assert.False(t, m.hasRunningPR(),
+		"merged PR must stop reporting as a running surface")
+
+	var cmd tea.Cmd
+	m, cmd = m.Update(SpinnerTickMsg{Time: now.Add(2 * time.Second)})
+	assert.Nil(t, cmd, "spinner must stop on the tick after the PR reaches a terminal substate")
+	assert.False(t, m.spinnerActive, "spinnerActive must be cleared")
+}
+
+// TestPRRow_LoopBackClearsPRState pins the second needs-fix item: when
+// an EventStageStarted re-enters a previously-completed stage (the
+// loop-back path in findOrInsertStage), the synthetic PR pseudo-stage
+// from the prior iteration must be cleared. Without this the overview
+// would keep the row visible — and deriveStatusBar would keep
+// forwarding "pr/<substate> #N" — silently masking the active stage.
+func TestPRRow_LoopBackClearsPRState(t *testing.T) {
+	now := time.Now()
+	m := testModel()
+
+	// Walk the configured pipeline to completion.
+	for i, stage := range []protocol.Stage{protocol.StageRefine, protocol.StageAnalyze, protocol.StageImplement} {
+		m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+			Type: broker.EventStageStarted, Stage: stage,
+			TicketID: "ticket-1", TaskID: "task-" + strconv.Itoa(i+1),
+			Timestamp: now.Add(time.Duration(i) * time.Second),
+		}})
+		m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+			Type: broker.EventStageCompleted, Stage: stage,
+			TicketID: "ticket-1", MessageID: "<r" + strconv.Itoa(i+1) + "@h.local>",
+			Timestamp: now.Add(time.Duration(i)*time.Second + 100*time.Millisecond),
+		}})
+	}
+
+	// PR phase begins and progresses into triaging.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventPROpened, TicketID: "ticket-1",
+		PRNumber: 42, Timestamp: now.Add(10 * time.Second),
+	}})
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventTriageVerdict, TicketID: "ticket-1",
+		PRNumber: 42, Timestamp: now.Add(11 * time.Second),
+	}})
+	require.True(t, hasPRRow(m), "row must be present after triage")
+	pr, ok := m.PRState()
+	require.True(t, ok)
+	require.Equal(t, PRStateTriaging, pr.Substate)
+
+	// APPLY routes back into a configured stage — this is the loop-back
+	// path because every configured stage is already completed. m.pr
+	// must clear so the active surface is the new iteration's stage,
+	// not the stale PR override.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageImplement,
+		TicketID: "ticket-1", TaskID: "task-impl-2",
+		Timestamp: now.Add(12 * time.Second),
+	}})
+
+	_, ok = m.PRState()
+	assert.False(t, ok, "loop-back must clear m.pr so the PR override drops away")
+	assert.False(t, hasPRRow(m), "loop-back must drop the synthetic PR row from m.rows")
+}
+
+// TestPRRow_ForwardProgressDoesNotClearPRState mirrors the loop-back
+// test in the negative: a normal "EventStageStarted matches the next
+// pending stage" forward step must NOT clear m.pr. m.pr is normally
+// nil during forward progress (PR events fire post-compound), but a
+// hydrated panel that adopts a run mid-pipeline can carry a pre-
+// existing PR row across one or more stage starts. The clear belongs
+// to the loop-back branch only.
+func TestPRRow_ForwardProgressDoesNotClearPRState(t *testing.T) {
+	now := time.Now()
+	m := testModel().HydratePRState(7, "open", "honeycomb/run-1", now)
+	require.True(t, hasPRRow(m), "hydration should seed the PR row")
+
+	// Forward progress: the very first stage start matches the first
+	// pending entry, so findOrInsertStage takes the forward-progress
+	// branch (NOT loop-back) and m.pr must be preserved.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type: broker.EventStageStarted, Stage: protocol.StageRefine,
+		TicketID: "ticket-1", TaskID: "task-1", Timestamp: now.Add(time.Second),
+	}})
+	_, ok := m.PRState()
+	assert.True(t, ok, "forward progress must preserve a hydrated m.pr")
+	assert.True(t, hasPRRow(m), "forward progress must keep the synthetic PR row")
 }
 
 // Compile-time check that the package's protocol stage type still
