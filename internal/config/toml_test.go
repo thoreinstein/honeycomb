@@ -297,14 +297,13 @@ nntp_port = 8888
 	assert.Equal(t, 5555, cfg.NNTPPort, "env overrides TOML")
 }
 
-// TestResolve_GitHubRateLimitLogEveryDefault pins the Copilot nit on
-// the config default: the GitHubConfig doc promises N=1 (heartbeat
-// every tick) as the default, but nothing in Resolve set the field,
-// so the zero value flowed through and disabled the heartbeat
-// entirely. SetupPipelineWithDeps passed the zero through to
-// WithPRPollRateLimitLogEvery, which treats 0 as "never log" — the
-// operator-facing behavior matched neither the doc nor the intent.
-// Fix explicitly sets 1 in the Go-defaults layer.
+// TestResolve_GitHubRateLimitLogEveryDefault pins the default
+// behaviour for the legacy INFO heartbeat cadence: OFF (N=0). The
+// broker now emits a per-tick DEBUG heartbeat and a threshold-WARN
+// independently of this knob, so the cadence-based INFO line is
+// pure noise at the default 30s tick on a healthy install. Operators
+// who want a periodic INFO trace (e.g. for log dashboards) can opt
+// in via [github] rate_limit_log_every in TOML.
 func TestResolve_GitHubRateLimitLogEveryDefault(t *testing.T) {
 	// Greenfield Resolve (no TOML overrides, no env).
 	home := t.TempDir()
@@ -316,6 +315,6 @@ func TestResolve_GitHubRateLimitLogEveryDefault(t *testing.T) {
 		WithEnvFunc(func(string) string { return "" }),
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 1, cfg.GitHub.RateLimitLogEvery,
-		"RateLimitLogEvery must default to 1 (every tick) as the doc advertises — a zero value would disable the heartbeat entirely")
+	assert.Equal(t, 0, cfg.GitHub.RateLimitLogEvery,
+		"RateLimitLogEvery must default to 0 (INFO heartbeat off) — DEBUG heartbeat and threshold-WARN cover operator visibility without polluting INFO logs")
 }

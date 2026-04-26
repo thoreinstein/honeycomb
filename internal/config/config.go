@@ -33,10 +33,16 @@ type GitHubConfig struct {
 	// base interval. Helps desynchronize polls when multiple honeycomb
 	// instances share a GitHub token; zero disables jitter.
 	JitterSeconds int
-	// RateLimitLogEvery N means "log the observed X-RateLimit-Remaining
-	// once per N successful ticks." Zero disables the heartbeat but the
-	// broker still logs any hard rate-limit failures. Default is every
-	// tick (N=1) so operators see the trend from first boot.
+	// RateLimitLogEvery N means "emit an INFO heartbeat once per N
+	// successful PR-poll ticks." Zero disables the INFO heartbeat
+	// entirely — the default, because the broker now always emits a
+	// per-tick DEBUG heartbeat (visible at -v / debug log level) and
+	// a one-shot WARN when remaining headroom drops below a derived
+	// floor, so the legacy INFO chatter is no longer needed for
+	// operator awareness. Set this to N>0 only when you want a
+	// periodic INFO trace at a specific cadence (e.g. for log
+	// dashboards). Hard rate-limit failures continue to surface via
+	// the poller's own error path regardless of this setting.
 	RateLimitLogEvery int
 }
 
@@ -151,12 +157,14 @@ func Resolve(opts ...Option) (*Config, error) {
 		User:     u.Username,
 	}
 	cfg.Coordinator.TimeoutSeconds = 30
-	// Rate-limit heartbeat defaults to every tick so operators see the
-	// `gh` quota trend from first boot — matches the GitHubConfig
-	// docstring's N=1 default. Set explicitly in the Go-defaults layer
-	// so the TOML and env-var layers can override to 0 (disabled) or
-	// any other cadence without re-deriving the default.
-	cfg.GitHub.RateLimitLogEvery = 1
+	// Rate-limit INFO heartbeat is OFF by default (N=0). The broker
+	// always logs a per-tick DEBUG heartbeat and a one-shot WARN
+	// when headroom dips below the auto-derived floor, so the legacy
+	// INFO chatter is no longer needed for operator awareness — and
+	// at the default 30s cadence it's pure log noise on a healthy
+	// install. Operators who want a periodic INFO trace (e.g. for
+	// dashboards scraping logs) can opt in via TOML or env override.
+	cfg.GitHub.RateLimitLogEvery = 0
 
 	// Layer 2: User config (~/.config/honeycomb/config.toml).
 	userConfigPath := filepath.Join(home, ".config", "honeycomb", "config.toml")
