@@ -549,6 +549,12 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	// without the self-author gate. WithPRCommentsSelfLogin trims
 	// whitespace internally; an empty / whitespace-only value
 	// installs no gate.
+	//
+	// BaselineCutoffWindow comes from the resolved config cascade
+	// (Go default → user TOML → repo TOML → env). The agent option
+	// installs no gate when the value is <= 0, so an operator who
+	// explicitly disables the gate via "0" gets the catch-up posture
+	// without us having to special-case it here.
 	agent, err := broker.NewPRCommentsAgent(
 		observer,
 		store,
@@ -560,6 +566,7 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		emit,
 		repoName,
 		broker.WithPRCommentsSelfLogin(selfLogin),
+		broker.WithPRCommentsBaselineCutoffWindow(cfg.PRComments.BaselineCutoffWindow),
 	)
 	if err != nil {
 		logger.InfoContext(ctx, "pr comments agent disabled: construction failed",
@@ -570,7 +577,6 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		logger.InfoContext(ctx, "pr comments agent: self-author gate enabled",
 			"self_login", selfLogin)
 	}
-	_ = cfg // reserved: future per-repo max-iterations / labels wiring
 	return agent, observer, ghRepo
 }
 
