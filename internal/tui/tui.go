@@ -751,6 +751,51 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 		return "pipeline failed: " + e.TicketID
 	case broker.EventTaskCancelled:
 		return "pipeline cancelled: " + e.TicketID
+	case broker.EventPRPushed:
+		// Operators see this fire right after the run's branch lands on
+		// origin and just before gh pr create runs. Branch is the
+		// load-bearing field — PR coordinates don't exist yet.
+		if e.Branch != "" {
+			return "branch pushed: " + e.Branch
+		}
+		return "branch pushed"
+	case broker.EventPROpened:
+		if e.PRNumber > 0 {
+			return fmt.Sprintf("PR opened: #%d", e.PRNumber)
+		}
+		if e.Branch != "" {
+			return "PR opened: " + e.Branch
+		}
+		return "PR opened"
+	case broker.EventPRMerged:
+		if e.PRNumber > 0 {
+			return fmt.Sprintf("PR merged: #%d", e.PRNumber)
+		}
+		return "PR merged"
+	case broker.EventPRClosed:
+		if e.PRNumber > 0 {
+			return fmt.Sprintf("PR closed: #%d", e.PRNumber)
+		}
+		return "PR closed"
+	case broker.EventPRReopened:
+		if e.PRNumber > 0 {
+			return fmt.Sprintf("PR reopened: #%d", e.PRNumber)
+		}
+		return "PR reopened"
+	case broker.EventPRCreationFailed:
+		// Operator-facing diagnostic: surface the reason verbatim so they
+		// can tell "auth failed" from "already merged" without opening a
+		// log. Branch contextualises the failure when known.
+		switch {
+		case e.Branch != "" && e.PRFailureReason != "":
+			return fmt.Sprintf("PR creation failed (%s): %s", e.Branch, e.PRFailureReason)
+		case e.PRFailureReason != "":
+			return "PR creation failed: " + e.PRFailureReason
+		case e.Branch != "":
+			return "PR creation failed: " + e.Branch
+		default:
+			return "PR creation failed"
+		}
 	case broker.EventTriageVerdict:
 		action := strings.ToLower(e.TriageAction)
 		root := e.ThreadRoot
@@ -810,6 +855,15 @@ func triagerFallbackStatusMessage(e broker.BrokerEvent) string {
 // Task-level events (TaskCompleted/TaskFailed) are deliberately excluded —
 // they're already delivered via PipelineCompleteMsg/PipelineErrorMsg and
 // routing them here would double-toast the outcome.
+//
+// PR lifecycle events: EventPROpened and EventPRMerged are operator-
+// facing milestones that justify a toast; EventPRPushed is also surfaced
+// (Info) because the gap between push and gh pr create is exactly the
+// place an operator wants visible feedback. EventPRClosed and
+// EventPRReopened stay log-only — they're informational rather than
+// actionable. EventPRCreationFailed is an Error: the pipeline succeeded
+// but the PR didn't open, and the operator needs to act (push manually
+// or fix auth) before the change ships.
 func brokerEventToast(msg pipeline.BrokerEventMsg) (string, toast.Severity, bool) {
 	e := msg.Event
 	stage := string(e.Stage)
@@ -824,6 +878,30 @@ func brokerEventToast(msg pipeline.BrokerEventMsg) (string, toast.Severity, bool
 		return "gate approved: " + stage, toast.SeverityInfo, true
 	case broker.EventGateRejected:
 		return "gate rejected: " + stage, toast.SeverityWarning, true
+	case broker.EventPRPushed:
+		if e.Branch != "" {
+			return "branch pushed: " + e.Branch, toast.SeverityInfo, true
+		}
+		return "branch pushed", toast.SeverityInfo, true
+	case broker.EventPROpened:
+		if e.PRNumber > 0 {
+			return fmt.Sprintf("PR opened: #%d", e.PRNumber), toast.SeverityInfo, true
+		}
+		return "PR opened", toast.SeverityInfo, true
+	case broker.EventPRMerged:
+		if e.PRNumber > 0 {
+			return fmt.Sprintf("PR merged: #%d", e.PRNumber), toast.SeverityInfo, true
+		}
+		return "PR merged", toast.SeverityInfo, true
+	case broker.EventPRCreationFailed:
+		// Error severity: the change shipped but the PR didn't open, so
+		// the operator needs to do something before review can start.
+		// Reason is included verbatim so they can diagnose without
+		// flipping to logs.
+		if e.PRFailureReason != "" {
+			return "PR creation failed: " + e.PRFailureReason, toast.SeverityError, true
+		}
+		return "PR creation failed", toast.SeverityError, true
 	case broker.EventDispatchFailed:
 		return fmt.Sprintf("dispatch %s failed: %s", e.Action, e.Error), toast.SeverityWarning, true
 	case broker.EventDispatchSucceeded:
