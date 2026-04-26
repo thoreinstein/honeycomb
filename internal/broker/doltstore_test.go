@@ -1338,3 +1338,103 @@ func TestDoltStore_AppendSeenCommentIDs(t *testing.T) {
 	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
 		"expected ErrRunNotFound, got %v", err)
 }
+
+// TestDoltStore_AppendSeenReviewIDs is the EventPRReviewed mirror of
+// TestDoltStore_AppendSeenCommentIDs. It exercises the same contract
+// against a real Dolt row so a regression in the review-namespace
+// setter is caught independently of the in-memory test stores —
+// otherwise a JSON_SET path that silently targeted seen_comment_ids
+// (or wrote the wrong slice back) would only surface in production:
+//
+//  1. Appending to a row whose SeenReviewIDs is empty produces the
+//     supplied set, sorted.
+//  2. A second append unions with the existing slice, dedupes
+//     repeats, and re-sorts the result.
+//  3. Other PRState fields (LastState, SeenCommentIDs,
+//     CompletedCheckNames, CommentIterations) and the merge_cleanup_state
+//     column are NEVER touched on the way through.
+//  4. Empty / nil reviewIDs is a successful no-op.
+//  5. A missing run surfaces ErrRunNotFound so callers can abandon
+//     stale references.
+func TestDoltStore_AppendSeenReviewIDs(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// Seed a run with poller-owned PRState fields populated and a
+	// non-pending merge_cleanup_state so we can verify those survive
+	// every AppendSeenReviewIDs call below. SeenCommentIDs is the
+	// sibling slice that must NOT be touched by the review-namespace
+	// setter.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-append-review", TicketID: "ticket-1",
+		State: task.StateCompleted, Stage: protocol.StageCompound,
+		PRState: broker.PRState{
+			PRNumber:            42,
+			LastState:           "open",
+			LastObservedUpdAt:   now,
+			SeenCommentIDs:      []string{"IC_100"},
+			CompletedCheckNames: []string{"ci"},
+			CommentIterations:   map[string]int{"IC_root": 1},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, store.SetMergeCleanupState(
+		ctx, "run-append-review", broker.CleanupStateTicketClosed))
+
+	// 1. Empty baseline → first batch lands sorted.
+	require.NoError(t, store.AppendSeenReviewIDs(ctx, "run-append-review",
+		[]string{"PRR_3", "PRR_1", "PRR_2"}))
+	got, err := store.Get(ctx, "run-append-review")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"PRR_1", "PRR_2", "PRR_3"}, got.PRState.SeenReviewIDs)
+
+	// 2. Second batch unions with the persisted slice and dedupes
+	// duplicates supplied alongside genuinely new IDs.
+	require.NoError(t, store.AppendSeenReviewIDs(ctx, "run-append-review",
+		[]string{"PRR_2", "PRR_4", "PRR_5", "PRR_5"}))
+	got, err = store.Get(ctx, "run-append-review")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"PRR_1", "PRR_2", "PRR_3", "PRR_4", "PRR_5"},
+		got.PRState.SeenReviewIDs,
+		"AppendSeenReviewIDs must produce a deduplicated, sorted union")
+
+	// 3. Every other PRState field and the merge_cleanup_state column
+	// must survive untouched. SeenCommentIDs is the load-bearing one —
+	// a JSON_SET path that targeted the wrong slice would clobber the
+	// comment-namespace history and the agent would re-emit every
+	// previously seen comment.
+	assert.Equal(t, 42, got.PRState.PRNumber,
+		"PRNumber must survive AppendSeenReviewIDs")
+	assert.Equal(t, "open", got.PRState.LastState,
+		"LastState must survive AppendSeenReviewIDs")
+	assert.Equal(t, []string{"IC_100"}, got.PRState.SeenCommentIDs,
+		"SeenCommentIDs must survive AppendSeenReviewIDs")
+	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
+		"CompletedCheckNames must survive AppendSeenReviewIDs")
+	assert.Equal(t, map[string]int{"IC_root": 1}, got.PRState.CommentIterations,
+		"CommentIterations must survive AppendSeenReviewIDs")
+	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState,
+		"merge_cleanup_state must survive AppendSeenReviewIDs verbatim — "+
+			"the setter must not read or write this column")
+
+	// 4. Empty / nil inputs are no-ops — neither must be an error
+	// path the caller has to special-case.
+	require.NoError(t, store.AppendSeenReviewIDs(ctx, "run-append-review", nil))
+	require.NoError(t, store.AppendSeenReviewIDs(ctx, "run-append-review", []string{}))
+	got, err = store.Get(ctx, "run-append-review")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"PRR_1", "PRR_2", "PRR_3", "PRR_4", "PRR_5"},
+		got.PRState.SeenReviewIDs,
+		"empty / nil input must leave SeenReviewIDs unchanged")
+
+	// 5. Missing run → ErrRunNotFound so the agent's flush can drop
+	// the batch instead of retrying forever against a pruned run.
+	err = store.AppendSeenReviewIDs(ctx, "run-missing", []string{"PRR_1"})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
+		"expected ErrRunNotFound, got %v", err)
+}
