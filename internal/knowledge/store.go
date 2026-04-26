@@ -103,3 +103,12 @@ var ErrEmptyVector = errors.New("knowledge: entry vector is empty")
 // caller should re-index from scratch (same embedding model across
 // every entry) rather than try to recover.
 var ErrDimensionMismatch = errors.New("knowledge: vector dimension mismatch")
+
+// ErrMalformedSidecar is returned by NewMemoryStore when the on-disk
+// sidecar JSON parses but contains a structurally invalid entry —
+// e.g. an empty MessageID or a vector whose dimension disagrees with
+// the file's header. Loading partial state on a corrupted file would
+// silently drop knowledge an operator has every right to expect; we
+// fail fast and let the operator decide whether to delete the
+// sidecar and re-index.
+var ErrMalformedSidecar = errors.New("knowledge: malformed sidecar")

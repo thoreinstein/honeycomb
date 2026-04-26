@@ -187,6 +187,107 @@ func TestMemoryStore_PersistOverwritesExistingSidecar(t *testing.T) {
 	assert.Equal(t, "<c@honeycomb.local>", got[0].Entry.Article.MessageID, "search must rank the third entry as nearest to its own vector — confirms it actually round-tripped")
 }
 
+// TestMemoryStore_LoadRejectsMalformedSidecar pins the loader's
+// reject-on-corruption contract that NewMemoryStore documents. The
+// previous implementation silently `continue`d past invalid entries,
+// which meant a corrupted sidecar booted "successfully" with strictly
+// fewer rows than the file claimed — knowledge silently disappeared
+// without any operator-visible signal. Each subtest writes a
+// hand-crafted sidecar that exercises one rejection path and asserts
+// NewMemoryStore returns an ErrMalformedSidecar-wrapped error rather
+// than a partially-populated store.
+func TestMemoryStore_LoadRejectsMalformedSidecar(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "non-json bytes",
+			content: "this is not valid json{",
+		},
+		{
+			name:    "unsupported version",
+			content: `{"version": 999, "dimension": 2, "entries": []}`,
+		},
+		{
+			name: "entry with empty message id",
+			content: `{
+				"version": 1,
+				"dimension": 2,
+				"entries": [
+					{"Article": {"MessageID": "", "KnowledgeType": "Pattern"}, "Vector": [1, 0]}
+				]
+			}`,
+		},
+		{
+			name: "entry with whitespace-only message id",
+			content: `{
+				"version": 1,
+				"dimension": 2,
+				"entries": [
+					{"Article": {"MessageID": "   ", "KnowledgeType": "Pattern"}, "Vector": [1, 0]}
+				]
+			}`,
+		},
+		{
+			name: "entry vector disagrees with header dimension",
+			content: `{
+				"version": 1,
+				"dimension": 3,
+				"entries": [
+					{"Article": {"MessageID": "<a@honeycomb.local>", "KnowledgeType": "Pattern"}, "Vector": [1, 0]}
+				]
+			}`,
+		},
+		{
+			name: "duplicate message ids in same file",
+			content: `{
+				"version": 1,
+				"dimension": 2,
+				"entries": [
+					{"Article": {"MessageID": "<dup@honeycomb.local>", "KnowledgeType": "Pattern"}, "Vector": [1, 0]},
+					{"Article": {"MessageID": "<dup@honeycomb.local>", "KnowledgeType": "Pattern"}, "Vector": [0, 1]}
+				]
+			}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "vectors.json")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+
+			s, err := NewMemoryStore(path)
+			require.Error(t, err, "malformed sidecar must be rejected")
+			assert.Nil(t, s, "no partially-populated store may be returned on error")
+			assert.True(t, errors.Is(err, ErrMalformedSidecar), "error must wrap ErrMalformedSidecar so callers can branch on it: %v", err)
+		})
+	}
+}
+
+// TestMemoryStore_LoadAcceptsEmptyAndAbsentSidecars pins the two
+// non-error boot paths: a missing sidecar (cold start) and an
+// empty-bytes sidecar (e.g. a touched-but-never-written file from a
+// crashed first run) must both load as "fresh store, zero entries"
+// rather than be confused with the malformed cases above.
+func TestMemoryStore_LoadAcceptsEmptyAndAbsentSidecars(t *testing.T) {
+	t.Run("absent file is fresh start", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "does-not-exist.json")
+		s, err := NewMemoryStore(path)
+		require.NoError(t, err)
+		assert.Equal(t, 0, s.Len())
+	})
+	t.Run("empty file is fresh start", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "empty.json")
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		s, err := NewMemoryStore(path)
+		require.NoError(t, err)
+		assert.Equal(t, 0, s.Len())
+	})
+}
+
 // TestMemoryStore_SearchEmptyStoreReturnsNil pins the no-data
 // contract: an empty store returns (nil, nil), not an error. The
 // broker's prior-art fetch path treats (nil, nil) as "no prior art"

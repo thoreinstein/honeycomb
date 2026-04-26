@@ -168,6 +168,15 @@ func (s *MemoryStore) Len() int {
 // locking: NewMemoryStore is the only caller and it runs before the
 // store is exposed to any other goroutine. Returns os.ErrNotExist
 // if the sidecar is absent — the caller treats that as "fresh start".
+//
+// Any structurally invalid entry (empty MessageID, vector whose
+// dimension disagrees with the file header) is fatal: the function
+// returns an ErrMalformedSidecar-wrapped error and does not populate
+// s.entries. Silently dropping rows would mean an operator boots
+// "successfully" with strictly less knowledge than the file claims —
+// the exact failure mode the doc on NewMemoryStore promises to
+// avoid. Operators who need to recover from a corrupted sidecar
+// should delete it and let the next compound run re-index.
 func (s *MemoryStore) load() error {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
@@ -178,25 +187,29 @@ func (s *MemoryStore) load() error {
 	}
 	var f memoryStoreFile
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return fmt.Errorf("decode: %w", err)
+		return fmt.Errorf("%w: decode: %w", ErrMalformedSidecar, err)
 	}
 	if f.Version != memoryStoreFileVersion {
-		return fmt.Errorf("unsupported sidecar version %d (want %d); delete the file to re-index", f.Version, memoryStoreFileVersion)
+		return fmt.Errorf("%w: unsupported version %d (want %d); delete the file to re-index", ErrMalformedSidecar, f.Version, memoryStoreFileVersion)
+	}
+	// Validate every entry up front; only commit to s.entries once we
+	// know the whole file is well-formed, so a partial load can't leave
+	// the store in a half-populated state on the error return.
+	loaded := make(map[string]Entry, len(f.Entries))
+	for i, e := range f.Entries {
+		if strings.TrimSpace(e.Article.MessageID) == "" {
+			return fmt.Errorf("%w: entry %d has empty message id", ErrMalformedSidecar, i)
+		}
+		if f.Dimension != 0 && len(e.Vector) != f.Dimension {
+			return fmt.Errorf("%w: entry %d %q has vector dimension %d, header dimension %d", ErrMalformedSidecar, i, e.Article.MessageID, len(e.Vector), f.Dimension)
+		}
+		if _, dup := loaded[e.Article.MessageID]; dup {
+			return fmt.Errorf("%w: entry %d %q duplicates an earlier message id", ErrMalformedSidecar, i, e.Article.MessageID)
+		}
+		loaded[e.Article.MessageID] = e
 	}
 	s.dimension = f.Dimension
-	for _, e := range f.Entries {
-		// Defensive: skip entries whose dimension disagrees with the
-		// header. A mismatch here means the file was hand-edited or
-		// produced by a buggy writer; either way, keeping the entry
-		// would poison every subsequent search.
-		if f.Dimension != 0 && len(e.Vector) != f.Dimension {
-			continue
-		}
-		if strings.TrimSpace(e.Article.MessageID) == "" {
-			continue
-		}
-		s.entries[e.Article.MessageID] = e
-	}
+	s.entries = loaded
 	return nil
 }
 
