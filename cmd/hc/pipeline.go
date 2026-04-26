@@ -593,6 +593,14 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		repoName,
 		broker.WithPRCommentsSelfLogin(selfLogin),
 		broker.WithPRCommentsBaselineCutoffWindow(cfg.PRComments.BaselineCutoffWindow),
+		// Tick-boundary coalescing of APPLY verdicts. Pass 0 so the
+		// option uses the package default (10 entries / batch); an
+		// operator-tunable knob can be added on top of this when a
+		// real workload demands it. Without this option enabled, the
+		// agent dispatches every APPLY inline — a cluster of nits on
+		// one PR would produce one commit + push per nit, multiplying
+		// PR-thread noise and subagent startup cost.
+		broker.WithPRCommentsApplyBatching(0),
 	)
 	if err != nil {
 		logger.InfoContext(ctx, "pr comments agent disabled: construction failed",

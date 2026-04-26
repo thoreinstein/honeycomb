@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -135,6 +136,38 @@ func (s *commentAgentRunStore) Upsert(_ context.Context, record RunRecord) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.records[record.RunID] = record
+	return nil
+}
+
+// AppendSeenCommentIDs mirrors the DoltStore narrow-setter contract:
+// merge the supplied IDs into the run record's PRState.SeenCommentIDs
+// (sorted, deduped). A missing run surfaces ErrRunNotFound so the
+// agent's batch flush can probe the failure mode under test.
+func (s *commentAgentRunStore) AppendSeenCommentIDs(_ context.Context, runID string, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.records[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	seen := make(map[string]struct{}, len(r.PRState.SeenCommentIDs)+len(ids))
+	for _, existing := range r.PRState.SeenCommentIDs {
+		seen[existing] = struct{}{}
+	}
+	for _, n := range ids {
+		if n == "" {
+			continue
+		}
+		seen[n] = struct{}{}
+	}
+	merged := make([]string, 0, len(seen))
+	for x := range seen {
+		merged = append(merged, x)
+	}
+	slices.Sort(merged)
+	r.PRState.SeenCommentIDs = merged
+	r.UpdatedAt = time.Now()
+	s.records[runID] = r
 	return nil
 }
 
@@ -567,6 +600,141 @@ func TestPRCommentsAgent_ApplyAction(t *testing.T) {
 	// REST endpoint.
 	assert.Equal(t, int64(202), fx.replier.calls[0].InReplyToCommentID,
 		"inline review comment APPLY confirmation must thread under the comment's numeric REST id")
+}
+
+// TestPRCommentsAgent_ApplyBatching_FlushesOnTick pins the
+// load-bearing contract for the new tick-boundary coalescing path:
+// when WithPRCommentsApplyBatching is enabled, multiple APPLY
+// verdicts on the same PR must NOT dispatch immediately; they must
+// be held until the next EventPRPollerTick fires, at which point
+// every buffered comment surfaces as a single CodeFixer.Fix
+// invocation.
+//
+// The test seeds three inline review comments on PR #42, asserts
+// the fixer is untouched while the buffer fills, then injects an
+// EventPRPollerTick. After the flush the assertion is:
+//
+//   - Exactly ONE CodeFixRequest reached the fixer (not three).
+//   - That request's Fixes slice carries three entries in insertion
+//     order so the runner can produce the numbered-list prompt.
+//   - Each comment received its own individual reply.
+//   - Every comment's eventID landed in PRState.SeenCommentIDs via
+//     the new AppendSeenCommentIDs path.
+//   - One EventApplyBatchDispatched fired with BatchCount == 3.
+func TestPRCommentsAgent_ApplyBatching_FlushesOnTick(t *testing.T) {
+	fx := setupCommentAgent(t,
+		WithPRCommentsApplyBatching(0), // 0 → default cap (10)
+	)
+	fx.seedRun("run-batch", "hc-batch")
+	// Per-event verdicts so each comment carries a distinct fix
+	// prompt — proves the batch preserves per-entry data rather
+	// than collapsing to a single instruction.
+	fx.triager.verdicts = map[string]TriageVerdict{
+		"PRRC_kwDO_a": {Action: TriageApply, FixPrompt: "fix one"},
+		"PRRC_kwDO_b": {Action: TriageApply, FixPrompt: "fix two"},
+		"PRRC_kwDO_c": {Action: TriageApply, FixPrompt: "fix three"},
+	}
+	fx.fixer.result = CodeFixResult{CommitSHA: "deadbeef1234567890"}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	// Buffer three APPLY verdicts on PR #42 without firing a tick.
+	fx.observer.ch <- newInlineCmtEvent("run-batch", "PRRC_kwDO_a", "", 1001, 0, "a.go", 10)
+	fx.observer.ch <- newInlineCmtEvent("run-batch", "PRRC_kwDO_b", "", 1002, 0, "b.go", 20)
+	fx.observer.ch <- newInlineCmtEvent("run-batch", "PRRC_kwDO_c", "", 1003, 0, "c.go", 30)
+
+	// Wait for triage to settle on all three so the buffer is
+	// fully populated. The triager is the synchronous handoff to
+	// bufferApply; once it's seen three requests, the buffer holds
+	// three entries.
+	waitFor(t, func() bool {
+		fx.triager.mu.Lock()
+		defer fx.triager.mu.Unlock()
+		return len(fx.triager.requests) == 3
+	})
+
+	// Pre-tick assertion: NO fixer call has happened yet. The
+	// buffer must hold the entries; immediate dispatch would
+	// surface as a non-empty fx.fixer.calls.
+	fx.fixer.mu.Lock()
+	require.Empty(t, fx.fixer.calls, "fixer must not run before the tick boundary fires")
+	fx.fixer.mu.Unlock()
+
+	// Inject the tick. EventPRPollerTick has no TaskID — that's
+	// the production shape, since the broker emits it as a global
+	// signal once per poll cycle.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Post-tick: exactly one Fix call carrying every buffered entry.
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+	fx.fixer.mu.Lock()
+	require.Len(t, fx.fixer.calls, 1, "one tick → one Fix call regardless of buffered count")
+	call := fx.fixer.calls[0]
+	fx.fixer.mu.Unlock()
+
+	assert.Equal(t, "run-batch", call.RunID)
+	assert.Equal(t, "honeycomb/run-batch", call.Branch)
+	require.Len(t, call.Fixes, 3, "every buffered APPLY must surface in one Fixes slice")
+
+	// Insertion order is preserved so the runner can produce a
+	// stable numbered-list prompt.
+	assert.Equal(t, "a.go", call.Fixes[0].CommentPath)
+	assert.Equal(t, "b.go", call.Fixes[1].CommentPath)
+	assert.Equal(t, "c.go", call.Fixes[2].CommentPath)
+	assert.Contains(t, call.Fixes[0].FixPrompt, "fix one")
+	assert.Contains(t, call.Fixes[1].FixPrompt, "fix two")
+	assert.Contains(t, call.Fixes[2].FixPrompt, "fix three")
+
+	// Each comment receives its own reply — partial coverage is
+	// the failure-mode the spec rejects, so all three must land.
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 3
+	})
+	fx.replier.mu.Lock()
+	for _, c := range fx.replier.calls {
+		assert.Contains(t, c.Body, "deadbee",
+			"every batch reply must reference the shared commit SHA")
+	}
+	fx.replier.mu.Unlock()
+
+	// Persistent seen-mark: every emitted comment ID ends up in
+	// SeenCommentIDs via AppendSeenCommentIDs. The poller's next
+	// tick keys off this slice to suppress re-emission.
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		return len(fx.store.records["run-batch"].PRState.SeenCommentIDs) == 3
+	})
+	fx.store.mu.Lock()
+	got := append([]string(nil), fx.store.records["run-batch"].PRState.SeenCommentIDs...)
+	fx.store.mu.Unlock()
+	want := []string{"PRRC_kwDO_a", "PRRC_kwDO_b", "PRRC_kwDO_c"}
+	slices.Sort(want)
+	assert.Equal(t, want, got, "every batched comment must be persistently marked seen")
+
+	// EventApplyBatchDispatched fires once per successful flush
+	// with BatchCount and BatchCommentIDs populated.
+	var batchEvents []BrokerEvent
+	fx.mu.Lock()
+	for _, e := range fx.events {
+		if e.Type == EventApplyBatchDispatched {
+			batchEvents = append(batchEvents, e)
+		}
+	}
+	fx.mu.Unlock()
+	require.Len(t, batchEvents, 1, "exactly one EventApplyBatchDispatched per flush")
+	assert.Equal(t, 3, batchEvents[0].BatchCount)
+	assert.Len(t, batchEvents[0].BatchCommentIDs, 3,
+		"BatchCommentIDs must enumerate every comment in the dispatched batch")
+	assert.Equal(t, "deadbeef1234567890", batchEvents[0].ArtifactRef,
+		"ArtifactRef must carry the batch commit SHA so the TUI can deep-link")
 }
 
 func TestPRCommentsAgent_DeferAction(t *testing.T) {

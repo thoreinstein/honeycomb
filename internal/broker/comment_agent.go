@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +22,17 @@ import (
 // rope to drive the agent in circles. Exposed as a var (not const)
 // so tests can lower it to 1 without replicating the guard logic.
 var defaultMaxCommentIterations = 2
+
+// defaultApplyBatchSize is the default maximum number of APPLY
+// triage verdicts the agent coalesces into a single subagent
+// invocation when WithPRCommentsApplyBatching is enabled without
+// an explicit ceiling. Chosen as a balance: large enough that a
+// reviewer leaving a cluster of nits on a single PR collapses to
+// one commit, small enough that the LLM's context window still
+// holds every instruction plus its referenced files comfortably.
+// Operators tune via the option's maxBatchSize argument; values
+// below 1 are coerced upward by the option.
+const defaultApplyBatchSize = 10
 
 // TriageAction is the LLM's classification of a single PR comment.
 // Callers route on this value to decide whether to apply a fix, post
@@ -351,6 +363,61 @@ type PRCommentsAgent struct {
 	// poller), so an in-memory miss does not cause a double-fire.
 	mu        sync.Mutex
 	processed map[string]bool
+
+	// applyBatching, applyMaxBatch, and applyBatches together drive
+	// the tick-boundary coalescing path enabled by
+	// WithPRCommentsApplyBatching. When applyBatching is true,
+	// handleEvent buffers TriageApply verdicts into applyBatches
+	// keyed by (runID, prNumber) and defers dispatch until the next
+	// EventPRPollerTick — coalescing N comments on one PR into a
+	// single subagent invocation, one git commit, and one push.
+	// REPLY / DEFER verdicts are always dispatched inline because
+	// they have no commit + push step and so don't benefit from
+	// batching. applyMaxBatch caps the per-flush size so a review
+	// with dozens of nits can't push the LLM past its context
+	// window — the leftover entries roll over to the next tick.
+	applyBatching bool
+	applyMaxBatch int
+	applyMu       sync.Mutex
+	applyBatches  map[string]*applyBatch
+}
+
+// applyBatch is the per-(run, PR) buffer of pending APPLY verdicts.
+// All entries on the same PR share runID / ticketID / branch /
+// prNumber so the runner can dispatch them in a single CodeFixRequest.
+type applyBatch struct {
+	runID    string
+	ticketID string
+	branch   string
+	prNumber int
+	entries  []applyBatchEntry
+}
+
+// applyBatchEntry is one buffered APPLY verdict awaiting flush. It
+// carries everything the post-flush per-comment cleanup needs:
+//
+//   - fix     — the FixContext handed to the runner.
+//   - verdict — preserved so applyReplyBody can compose the reply.
+//   - iterKey — the loop-guard thread-root key used to bump
+//     CommentIterations on success.
+//   - eventType / eventID — used to mark the originating event as
+//     seen via AppendSeenCommentIDs once the batch lands. The
+//     eventID is the actual emitted activity ID (PRCommentID or
+//     PRReviewID), NOT the thread root — those can differ for
+//     inline replies, and the persisted seen-set keys off the
+//     activity ID.
+//   - prNumber — needed for AddReply, but kept on the entry so a
+//     defensive caller doesn't need to assume the parent batch's
+//     prNumber matches.
+//   - replyInReplyToID — the integer REST id passed to AddReply.
+type applyBatchEntry struct {
+	fix              FixContext
+	verdict          TriageVerdict
+	iterKey          string
+	eventType        BrokerEventType
+	eventID          string
+	prNumber         int
+	replyInReplyToID int64
 }
 
 // CommentGate is a pre-triage filter that decides whether an event
@@ -444,6 +511,37 @@ func WithPRCommentsBaselineCutoffWindow(window time.Duration) PRCommentsAgentOpt
 			return
 		}
 		a.baselineCutoff = window
+	}
+}
+
+// WithPRCommentsApplyBatching enables tick-boundary coalescing of
+// APPLY triage verdicts. When set, every TriageApply verdict is
+// buffered per (runID, prNumber) and held until the next
+// EventPRPollerTick fires; the agent then flushes each buffer as a
+// single CodeFixer.Fix invocation, producing one git commit and one
+// push for the whole batch. REPLY / DEFER verdicts are still
+// dispatched inline.
+//
+// maxBatchSize is the per-flush cap. The default
+// (defaultApplyBatchSize, 10) keeps every fix instruction inside
+// the LLM's context window for every realistic batch shape;
+// larger values rely on the model's ability to apply many edits
+// in one session. Pass 0 to use the default; values below 0 are
+// coerced to 1 so a typo doesn't silently degrade to "buffer
+// everything, never flush". Without this option the agent
+// dispatches every APPLY inline (legacy behaviour), which exists
+// to preserve the existing test surface and for operators who
+// explicitly opt out of batching.
+func WithPRCommentsApplyBatching(maxBatchSize int) PRCommentsAgentOption {
+	return func(a *PRCommentsAgent) {
+		switch {
+		case maxBatchSize == 0:
+			maxBatchSize = defaultApplyBatchSize
+		case maxBatchSize < 1:
+			maxBatchSize = 1
+		}
+		a.applyBatching = true
+		a.applyMaxBatch = maxBatchSize
 	}
 }
 
@@ -546,6 +644,10 @@ func NewPRCommentsAgent(
 		nowFunc:       time.Now,
 		maxIterations: defaultMaxCommentIterations,
 		processed:     make(map[string]bool),
+		applyBatches:  make(map[string]*applyBatch),
+		// applyMaxBatch is set by WithPRCommentsApplyBatching when
+		// it's invoked; left at 0 here so the unset path stays
+		// identifiable as "batching disabled" via applyBatching.
 	}
 	for _, o := range opts {
 		o(a)
@@ -569,12 +671,21 @@ func NewPRCommentsAgent(
 // worktree-mutating branch from two concurrent events racing each
 // other into a dirty tree. Returns ctx.Err() on cancellation and nil
 // on channel close.
+//
+// EventPRPollerTick is the flush boundary for the APPLY-batching
+// path. It carries no per-run identifiers, so shouldHandle would
+// reject it; route it through flushBatches before the standard
+// gate chain runs. When batching is disabled the tick is a no-op
+// — handleEvent never buffered anything, so flushBatches has
+// nothing to do.
 func (a *PRCommentsAgent) Run(ctx context.Context) error {
 	logger := hclog.FromContext(ctx)
 	logger.InfoContext(ctx, "pr comments agent starting",
 		"repo", a.repo,
 		"max_iterations", a.maxIterations,
 		"baseline_cutoff_window_seconds", int64(a.baselineCutoff/time.Second),
+		"apply_batching", a.applyBatching,
+		"apply_max_batch", a.applyMaxBatch,
 	)
 	defer logger.InfoContext(ctx, "pr comments agent stopped")
 
@@ -586,6 +697,12 @@ func (a *PRCommentsAgent) Run(ctx context.Context) error {
 		case e, ok := <-events:
 			if !ok {
 				return nil
+			}
+			if e.Type == EventPRPollerTick {
+				if a.applyBatching {
+					a.flushBatches(ctx)
+				}
+				continue
 			}
 			if !a.shouldHandle(e) {
 				continue
@@ -779,6 +896,28 @@ func (a *PRCommentsAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		ev.Reason = truncate(verdict.Reason, 200)
 	})
 
+	// APPLY-batching fork: when enabled, defer the subagent call,
+	// commit, push, reply, iteration bump, and seen-mark to the
+	// next EventPRPollerTick so multiple comments coalesce into one
+	// CodeFixer.Fix. REPLY / DEFER stay on the inline dispatch path
+	// because they have no commit + push and so don't benefit.
+	//
+	// Buffering does NOT mark the event in-memory processed: a
+	// subsequent flush failure would otherwise lose the retry hint,
+	// and within a single tick window the poller already de-dups
+	// against its own seen set so we won't see the same event
+	// twice. flushOneBatch sets processed only on a successful
+	// dispatch path, matching the inline path's "mark on success"
+	// rule.
+	if verdict.Action == TriageApply && a.applyBatching {
+		if strings.TrimSpace(verdict.FixPrompt) == "" {
+			logger.WarnContext(ctx, "pr comments: APPLY verdict has empty fix prompt; dropping")
+			return
+		}
+		a.bufferApply(e, req, verdict, iterKey, eventID)
+		return
+	}
+
 	ref, err := a.dispatch(ctx, req, verdict)
 	if err != nil {
 		logger.WarnContext(ctx, "pr comments: dispatch failed",
@@ -828,6 +967,258 @@ func (a *PRCommentsAgent) dispatch(ctx context.Context, req TriageRequest, v Tri
 	default:
 		return "", fmt.Errorf("prcomments: unknown triage action %q", v.Action)
 	}
+}
+
+// applyBatchKey returns the map key for the buffered APPLY entries
+// belonging to a single (run, PR) pair. Coalescing on this key —
+// rather than per-run — keeps fixes for two parallel PRs on the same
+// run (rare today, but the run / branch model doesn't forbid it)
+// from being merged into a single subagent invocation against the
+// wrong worktree.
+func applyBatchKey(runID string, prNumber int) string {
+	return fmt.Sprintf("%s#%d", runID, prNumber)
+}
+
+// bufferApply enqueues an APPLY verdict for the next flush. The
+// per-batch buffer dedupes against the eventID so a duplicate event
+// (re-emit during a baseline-reset window, repeated tick cohort)
+// doesn't double-apply the same fix. When the buffer reaches the
+// configured ceiling, the leftover entries roll over to the next
+// tick — bufferApply still records them, but flushOneBatch will
+// only consume up to applyMaxBatch entries per tick and re-buffer
+// the remainder.
+func (a *PRCommentsAgent) bufferApply(
+	e BrokerEvent,
+	req TriageRequest,
+	v TriageVerdict,
+	iterKey string,
+	eventID string,
+) {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+
+	key := applyBatchKey(req.RunID, req.PRNumber)
+	batch, ok := a.applyBatches[key]
+	if !ok {
+		batch = &applyBatch{
+			runID:    req.RunID,
+			ticketID: req.TicketID,
+			branch:   req.Branch,
+			prNumber: req.PRNumber,
+		}
+		a.applyBatches[key] = batch
+	}
+	// Dedupe against the existing buffer: a single comment must not
+	// be applied twice in one batch, but a comment reapplied across
+	// ticks (the failed-flush retry case) is expected and handled
+	// by AppendSeenCommentIDs running only on success.
+	for _, existing := range batch.entries {
+		if existing.eventID == eventID {
+			return
+		}
+	}
+	batch.entries = append(batch.entries, applyBatchEntry{
+		fix: FixContext{
+			CommentID:               req.ThreadRoot,
+			FixPrompt:               v.FixPrompt,
+			CommentPath:             req.CommentPath,
+			CommentLine:             req.CommentLine,
+			ReplyInReplyToCommentID: req.ReplyInReplyToCommentID,
+		},
+		verdict:          v,
+		iterKey:          iterKey,
+		eventType:        e.Type,
+		eventID:          eventID,
+		prNumber:         req.PRNumber,
+		replyInReplyToID: req.ReplyInReplyToCommentID,
+	})
+}
+
+// flushBatches drains every per-(run, PR) buffer and dispatches each
+// as a single CodeFixer.Fix call. Iteration is sequential so a slow
+// subagent on one PR can't push the broker's tick cadence by holding
+// other batches; each Fix invocation is on the order of a single LLM
+// call, same posture as the inline handleApply path.
+//
+// Batches that exceed applyMaxBatch are sliced: only the first
+// applyMaxBatch entries dispatch this tick; the rest stay buffered
+// and flush on the NEXT tick. The slice keeps insertion order so a
+// reviewer who left ten nits sees the first ten apply on tick N and
+// the eleventh apply on tick N+1.
+func (a *PRCommentsAgent) flushBatches(ctx context.Context) {
+	a.applyMu.Lock()
+	if len(a.applyBatches) == 0 {
+		a.applyMu.Unlock()
+		return
+	}
+	// Snapshot every batch's pending entries up to the per-flush cap.
+	// Re-buffered overflow entries stay in a.applyBatches so the next
+	// tick sees them; consumed entries leave the map only when the
+	// batch is fully drained.
+	var pendings []*applyBatch
+	for key, b := range a.applyBatches {
+		take, leftover := splitBatchEntries(b.entries, a.applyMaxBatch)
+		if len(take) == 0 {
+			continue
+		}
+		pendings = append(pendings, &applyBatch{
+			runID:    b.runID,
+			ticketID: b.ticketID,
+			branch:   b.branch,
+			prNumber: b.prNumber,
+			entries:  take,
+		})
+		if len(leftover) == 0 {
+			delete(a.applyBatches, key)
+			continue
+		}
+		b.entries = leftover
+	}
+	a.applyMu.Unlock()
+
+	logger := hclog.FromContext(ctx)
+	for _, b := range pendings {
+		a.flushOneBatch(ctx, logger, b)
+	}
+}
+
+// splitBatchEntries returns the first `cap` entries plus the
+// remaining tail. A non-positive cap is treated as "no limit" so a
+// misconfigured option doesn't silently drop work; the option
+// applies its own coercion to >= 1, but defensive splitting keeps
+// the behaviour safe regardless.
+func splitBatchEntries(entries []applyBatchEntry, cap int) (take, leftover []applyBatchEntry) {
+	if cap <= 0 || len(entries) <= cap {
+		return entries, nil
+	}
+	return entries[:cap], entries[cap:]
+}
+
+// flushOneBatch dispatches a single batch via CodeFixer.Fix, posts
+// a per-comment reply for every entry, marks the batch persistently
+// seen via AppendSeenCommentIDs, and bumps the per-thread iteration
+// counter. On any failure path the in-memory dedup state is left
+// alone so the next tick can re-buffer the same comments and retry.
+func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger, batch *applyBatch) {
+	if batch == nil || len(batch.entries) == 0 {
+		return
+	}
+	logger = logger.With(
+		hclog.KeyRunID, batch.runID,
+		hclog.KeyTicketID, batch.ticketID,
+		"pr_number", batch.prNumber,
+		"batch_size", len(batch.entries),
+	)
+	logger.InfoContext(ctx, "pr comments: dispatching apply batch")
+
+	fixes := make([]FixContext, 0, len(batch.entries))
+	for _, e := range batch.entries {
+		fixes = append(fixes, e.fix)
+	}
+	result, err := a.fixer.Fix(ctx, CodeFixRequest{
+		RunID:    batch.runID,
+		TicketID: batch.ticketID,
+		Branch:   batch.branch,
+		Fixes:    fixes,
+	})
+	if err != nil {
+		logger.WarnContext(ctx, "pr comments: apply batch dispatch failed", hclog.KeyError, err)
+		// EventDispatchFailed for the batch as a whole — every entry
+		// shares the failure, so emit one event rather than N. The
+		// agent does NOT mark any comment seen / processed; the
+		// poller's next tick re-emits the same activity ids and
+		// bufferApply re-coalesces them.
+		a.emitEvent(BrokerEvent{
+			TaskID: batch.runID, RunID: batch.runID, TicketID: batch.ticketID,
+			PRNumber: batch.prNumber,
+		}, EventDispatchFailed, func(ev *BrokerEvent) {
+			ev.Action = "apply"
+			ev.Error = truncate(err.Error(), 200)
+			ev.Recoverable = true
+			ev.BatchCount = len(batch.entries)
+			ev.BatchCommentIDs = batchEntryIDs(batch.entries)
+		})
+		return
+	}
+
+	// Per-comment reply pass. A single reply failure is logged but
+	// does NOT abort the rest of the batch — the commit has already
+	// landed on the remote, so the reviewer needs to see SOMETHING
+	// in the thread; partial coverage beats no coverage.
+	for _, entry := range batch.entries {
+		body := applyReplyBody(entry.verdict, result)
+		if err := a.replier.AddReply(ctx, batch.prNumber, entry.replyInReplyToID, body); err != nil {
+			logger.WarnContext(ctx, "pr comments: apply batch reply failed",
+				hclog.KeyError, err, "comment_id", entry.eventID)
+			// Continue posting replies for the rest of the batch.
+		}
+	}
+
+	// Persistent seen-mark for every comment in the batch. Use the
+	// new atomic AppendSeenCommentIDs so a partial Dolt failure
+	// can't leave half the batch marked seen and the other half
+	// re-emitted on the next tick.
+	ids := batchEntryIDs(batch.entries)
+	if err := a.store.AppendSeenCommentIDs(ctx, batch.runID, ids); err != nil {
+		logger.WarnContext(ctx, "pr comments: apply batch persist seen-ids failed",
+			hclog.KeyError, err, "comment_ids", ids)
+		// Don't abort: the poller may re-emit, but in-memory dedup
+		// + bumpIteration below still prevents an immediate
+		// double-fire within the current process lifetime.
+	}
+
+	// Per-entry iteration bump and in-memory dedup. The fresh Get
+	// inside bumpIteration handles concurrent poller writes; the
+	// in-memory map keeps duplicates within the current lifetime
+	// from racing into a second buffer slot before the poller's
+	// next tick.
+	a.mu.Lock()
+	for _, entry := range batch.entries {
+		a.processed[dedupKey(batch.runID, entry.eventID)] = true
+	}
+	a.mu.Unlock()
+	for _, entry := range batch.entries {
+		// Read the latest record per entry so a multi-entry batch's
+		// CommentIterations bumps stack correctly across the keys.
+		record, err := a.store.Get(ctx, batch.runID)
+		if err != nil {
+			if errors.Is(err, ErrRunNotFound) {
+				continue
+			}
+			logger.WarnContext(ctx, "pr comments: apply batch fetch run record failed",
+				hclog.KeyError, err)
+			continue
+		}
+		if err := a.bumpIteration(ctx, record, entry.iterKey); err != nil {
+			logger.WarnContext(ctx, "pr comments: apply batch bump iteration failed",
+				hclog.KeyError, err, "iter_key", entry.iterKey)
+		}
+	}
+
+	logger.InfoContext(ctx, "pr comments: apply batch dispatched",
+		"commit_sha", result.CommitSHA, "no_change", result.NoChange)
+	a.emitEvent(BrokerEvent{
+		TaskID: batch.runID, RunID: batch.runID, TicketID: batch.ticketID,
+		PRNumber: batch.prNumber,
+	}, EventApplyBatchDispatched, func(ev *BrokerEvent) {
+		ev.Action = "apply"
+		ev.ArtifactRef = result.CommitSHA
+		ev.BatchCount = len(batch.entries)
+		ev.BatchCommentIDs = ids
+	})
+}
+
+// batchEntryIDs returns the eventIDs from a batch entry slice in
+// insertion order. Used both as the AppendSeenCommentIDs argument
+// and as the BatchCommentIDs field on EventApplyBatchDispatched /
+// EventDispatchFailed so the operator-facing event has the same
+// identifiers the persistent seen set just received.
+func batchEntryIDs(entries []applyBatchEntry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.eventID)
+	}
+	return out
 }
 
 // handleApply drives the CodeFixer for a single APPLY verdict and
