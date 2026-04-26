@@ -21,8 +21,7 @@
 // persists state as a JSON sidecar in the data directory. The
 // architectural seam (VectorStore interface) is preserved so a
 // future iteration can swap in sqlite-vss, pgvector, or any other
-// backend without touching the broker. See the package README for
-// more detail.
+// backend without touching the broker.
 package knowledge
 
 import (
