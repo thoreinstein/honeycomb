@@ -108,8 +108,8 @@ func (s *MemoryStore) Upsert(_ context.Context, entry Entry) error {
 // Cosine similarity is computed in float32 across every entry that
 // matches the type filter. Results are sorted score-descending and
 // truncated to k. A type filter that excludes every entry returns
-// (nil, nil), not an error — the caller's correct response is the
-// same as on an empty store.
+// no results and no error; callers should treat nil and empty
+// result slices equivalently, just as on an empty store.
 func (s *MemoryStore) Search(_ context.Context, query Vector, k int, typeFilters []string) ([]SearchResult, error) {
 	if len(query) == 0 {
 		return nil, ErrEmptyVector
