@@ -1129,6 +1129,108 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 	return nil
 }
 
+// AdoptRunByID rehydrates a single persisted run identified by runID
+// back into the broker's in-memory task cohort. Used by RetryStage when
+// the operator targets a run that has been pruned from memory (e.g. the
+// daemon was restarted, or the run reached terminal failure long enough
+// ago to be evicted) but still has a persisted RunRecord and — for
+// worktree stages — an on-disk worktree.
+//
+// Differences from the boot-time bulk-adoption path (AdoptRun):
+//
+//   - Looks up the RunRecord from b.store rather than taking it as an
+//     argument. Callers don't need RunStore access.
+//   - Strict on existence: the in-memory map must NOT already contain
+//     the run. A collision is reported as an error rather than coerced
+//     into a re-adoption that would clobber live state.
+//   - Strict on state: the persisted record MUST be in task.StateFailed.
+//     Resurrection of completed / cancelled runs is not a supported
+//     contract — the operator should start a new run instead.
+//   - Strict on worktree: when the persisted stage requires a worktree
+//     (per b.worktreeStages), the conventional branch directory MUST
+//     exist on disk. A missing worktree returns a structured error so
+//     the TUI can surface a "start a new run" hint rather than silently
+//     succeeding into a re-dispatch whose cmd.Dir points at nowhere.
+//   - Emits EventRunResurrected once the adoption commits so observers
+//     (TUI / Events Log) see the rehydration land BEFORE any follow-up
+//     retry transitions fire.
+//
+// Returns the adopted *task.Task on success so callers can adjust
+// RetryCount or other fields before re-dispatching without a second
+// map lookup.
+func (b *Broker) AdoptRunByID(ctx context.Context, runID string) (*task.Task, error) {
+	if runID == "" {
+		return nil, fmt.Errorf("adopt run by id: empty runID")
+	}
+	if b.store == nil {
+		return nil, fmt.Errorf("adopt run by id %s: no run store configured", runID)
+	}
+
+	b.mu.RLock()
+	_, exists := b.tasks[runID]
+	b.mu.RUnlock()
+	if exists {
+		return nil, fmt.Errorf("adopt run by id %s: already in active cohort", runID)
+	}
+
+	rec, err := b.store.Get(ctx, runID)
+	if err != nil {
+		return nil, fmt.Errorf("adopt run by id %s: %w", runID, err)
+	}
+	if rec.State != task.StateFailed {
+		return nil, fmt.Errorf("adopt run by id %s: state %s is not eligible (only failed runs can be resurrected)", runID, rec.State)
+	}
+
+	// Worktree existence check for stages that operate inside a
+	// worktree. AdoptRun is tolerant of a missing worktree (it logs at
+	// WARN and lets ensureWorktree recreate it on next dispatch); for
+	// resurrection we are stricter because the operator's intent is to
+	// reuse the existing branch's state, not to start a fresh worktree.
+	// Failing fast here lets the TUI surface a clear "start a new run"
+	// hint instead of silently re-dispatching against an empty path.
+	if b.worktreeStages != nil && b.worktreeStages[rec.Stage] && b.worktreeMgr != nil {
+		branch := fmt.Sprintf("honeycomb/%s", runID)
+		path := b.worktreeMgr.Path(branch)
+		if _, statErr := os.Stat(path); statErr != nil {
+			if os.IsNotExist(statErr) {
+				return nil, fmt.Errorf("adopt run by id %s: worktree %s does not exist; start a new run instead", runID, path)
+			}
+			return nil, fmt.Errorf("adopt run by id %s: worktree stat: %w", runID, statErr)
+		}
+	}
+
+	if err := b.AdoptRun(ctx, rec); err != nil {
+		return nil, fmt.Errorf("adopt run by id %s: %w", runID, err)
+	}
+
+	b.emit(BrokerEvent{
+		Type:      EventRunResurrected,
+		TaskID:    rec.RunID,
+		RunID:     rec.RunID,
+		TicketID:  rec.TicketID,
+		State:     rec.State,
+		Stage:     rec.Stage,
+		Timestamp: time.Now(),
+	})
+
+	b.mu.RLock()
+	t := b.tasks[runID]
+	b.mu.RUnlock()
+	return t, nil
+}
+
+// maxRetriesFor returns the configured max-retries cap for the given
+// stage, or 0 when no maxRetries function is wired. Mirrors the inline
+// helper used inside handleProcessExit / RequestChanges so paths that
+// need the cap from outside the event loop (resurrection, tests) can
+// query the same value without duplicating the closure.
+func (b *Broker) maxRetriesFor(stage protocol.Stage) int {
+	if b.maxRetries == nil {
+		return 0
+	}
+	return b.maxRetries(stage)
+}
+
 // TaskStatus is a read-only snapshot of a task's current state.
 // Contains no shared slices — safe for concurrent access.
 type TaskStatus struct {
@@ -3416,24 +3518,66 @@ func (b *Broker) RequestChanges(ctx context.Context, taskID string) error {
 	return nil
 }
 
-// RetryStage re-queues a failed task to retry its current stage.
-// The stage parameter is validated against the task's current stage to prevent
-// the UI from displaying a misleading confirmation. To retry a different
-// stage, use RerouteTask.
+// RetryStage re-queues a failed task to retry its current stage. The
+// stage parameter is validated against the task's current stage to
+// prevent the UI from displaying a misleading confirmation. To retry a
+// different stage, use RerouteTask.
+//
+// Resurrection: if taskID is not in the in-memory cohort, RetryStage
+// first attempts to rehydrate it via AdoptRunByID. This handles the
+// "no pipeline running, but here is a run id" path that the TUI hits
+// when an operator asks to retry a run that already terminated and was
+// pruned from memory. AdoptRunByID enforces the safety constraints
+// (run exists in the store, is in StateFailed, has its worktree on
+// disk for worktree stages); a failure there propagates upward as a
+// "retry stage:" error envelope the TUI can surface verbatim.
+//
+// Resurrected runs are clamped to a single retry attempt. RetryCount is
+// pre-set to maxRetries-1 BEFORE the EventStageRetry transition (which
+// performs RetryCount++), so the dispatched stage runs once; on
+// failure the stage's retries-exhausted branch fires immediately and
+// the run goes terminal again. Without this clamp the persisted retry
+// count (already at maxRetries when the run died) would carry over and
+// either drive a runaway retry loop or — worse — silently exceed the
+// configured cap.
 func (b *Broker) RetryStage(ctx context.Context, taskID string, stage protocol.Stage) error {
+	b.mu.RLock()
+	t, ok := b.tasks[taskID]
+	b.mu.RUnlock()
+
+	resurrected := false
+	if !ok {
+		var err error
+		t, err = b.AdoptRunByID(ctx, taskID)
+		if err != nil {
+			return fmt.Errorf("retry stage: %w", err)
+		}
+		resurrected = true
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	t, ok := b.tasks[taskID]
-	if !ok {
-		return fmt.Errorf("task %s not found", taskID)
-	}
 	if t.State != task.StateFailed {
 		return fmt.Errorf("task %s is %s, not failed", taskID, t.State)
 	}
 	if stage != "" && stage != t.Stage {
 		return fmt.Errorf("task %s failed on %s, not %s (use reroute to change stage)", taskID, t.Stage, stage)
 	}
+
+	if resurrected {
+		// Pre-set RetryCount so the EventStageRetry transition's increment
+		// lands at exactly maxRetries — the resurrected run gets one
+		// dispatch, and a subsequent stage failure exhausts retries
+		// immediately. When maxRetries is 0 (unconfigured), leave
+		// RetryCount at its persisted value: the broker treats 0 as
+		// "no retries allowed", and the next failure terminates the
+		// run on the spot regardless.
+		if max := b.maxRetriesFor(t.Stage); max > 0 {
+			t.RetryCount = max - 1
+		}
+	}
+
 	failedStage := t.Stage
 	if err := t.Transition(task.EventStageRetry); err != nil {
 		return fmt.Errorf("retry stage: %w", err)

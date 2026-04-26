@@ -110,6 +110,18 @@ const (
 	// FallbackType the concrete Go type of the delegate the wrapper
 	// fell back to.
 	EventTriagerFallback BrokerEventType = "triager_fallback"
+
+	// EventRunResurrected fires when AdoptRunByID re-attaches a
+	// terminal-failed run from the persistent RunStore back into the
+	// broker's in-memory cohort. Surfaces the rehydration to observers
+	// (TUI / Events Log) so an operator can see that a previously
+	// closed-out run is once again under active management — the
+	// alternative is silent reuse, where the next stage event would
+	// appear out of nowhere with no operator-visible explanation.
+	// Emitted exactly once per AdoptRunByID call; the caller (e.g.
+	// RetryStage's resurrection branch) follows up with EventRouteDecided
+	// once the task transitions back to Queued.
+	EventRunResurrected BrokerEventType = "run_resurrected"
 )
 
 // BrokerEvent is a snapshot emitted on every meaningful state transition.

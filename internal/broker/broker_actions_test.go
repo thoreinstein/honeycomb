@@ -2,6 +2,8 @@ package broker
 
 import (
 	"context"
+	"errors"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,6 +12,7 @@ import (
 	"github.com/theappiary/honeycomb/internal/broker/process"
 	"github.com/theappiary/honeycomb/internal/broker/task"
 	"github.com/theappiary/honeycomb/internal/protocol"
+	"github.com/theappiary/honeycomb/internal/worktree"
 )
 
 func TestApproveGate(t *testing.T) {
@@ -430,4 +433,222 @@ func TestRerouteTask_NotFailedOrRouting(t *testing.T) {
 	// Task is queued, not failed or routing.
 	err = b.RerouteTask(ctx, taskID, "review")
 	require.Error(t, err, "should error when task is not in failed or routing state")
+}
+
+// TestAdoptRunByID covers the targeted-resurrection contract used by the
+// TUI / coordinator to reattach a terminal-failed run to the broker. The
+// success path validates that a StateFailed record with an existing
+// worktree is rehydrated and surfaces an EventRunResurrected; the
+// failure paths pin the safety constraints (run-not-found, ineligible
+// state, missing worktree, double-adoption) so a regression there
+// surfaces as a structured error rather than silent re-dispatch.
+func TestAdoptRunByID(t *testing.T) {
+	t.Run("happy path: failed run with worktree is adopted and emits resurrected event", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+			func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return nil, nil
+			},
+		))
+		// Pre-create the conventional worktree dir so adoption sees it.
+		branch := "honeycomb/run-resurrect-1"
+		require.NoError(t, os.MkdirAll(mgr.Path(branch), 0o755))
+
+		store := newMemStore(RunRecord{
+			RunID:    "run-resurrect-1",
+			TicketID: "ticket-1",
+			State:    task.StateFailed,
+			Stage:    protocol.StageImplement,
+		})
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).
+			WithRunStore(store).
+			WithWorktreeManager(mgr).
+			WithWorktreeStages(map[protocol.Stage]bool{protocol.StageImplement: true})
+		obs := NewObserver(16)
+		b = b.WithObserver(obs)
+
+		got, err := b.AdoptRunByID(context.Background(), "run-resurrect-1")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, task.StateFailed, got.State,
+			"resurrected task must keep its persisted state so RetryStage's StateFailed guard passes")
+		assert.Equal(t, protocol.StageImplement, got.Stage)
+
+		// Drain events looking for the resurrection signal — the
+		// observer must see the rehydration land before any
+		// downstream caller emits subsequent transitions.
+		seen := false
+		for !seen {
+			select {
+			case ev := <-obs.Events():
+				if ev.Type == EventRunResurrected {
+					assert.Equal(t, "run-resurrect-1", ev.RunID)
+					assert.Equal(t, "ticket-1", ev.TicketID)
+					seen = true
+				}
+			default:
+				t.Fatal("expected EventRunResurrected on observer channel")
+			}
+		}
+	})
+
+	t.Run("missing worktree on a worktree stage rejects adoption", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+			func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return nil, nil
+			},
+		))
+
+		store := newMemStore(RunRecord{
+			RunID:    "run-missing-wt",
+			TicketID: "ticket-x",
+			State:    task.StateFailed,
+			Stage:    protocol.StageImplement,
+		})
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).
+			WithRunStore(store).
+			WithWorktreeManager(mgr).
+			WithWorktreeStages(map[protocol.Stage]bool{protocol.StageImplement: true})
+
+		_, err := b.AdoptRunByID(context.Background(), "run-missing-wt")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "worktree",
+			"missing worktree must be called out so the TUI can hint at /run")
+	})
+
+	t.Run("non-worktree stage adopts even without worktree dir", func(t *testing.T) {
+		store := newMemStore(RunRecord{
+			RunID:    "run-refine-failed",
+			TicketID: "ticket-r",
+			State:    task.StateFailed,
+			Stage:    protocol.StageRefine,
+		})
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).
+			WithRunStore(store).
+			WithWorktreeStages(map[protocol.Stage]bool{protocol.StageImplement: true})
+
+		got, err := b.AdoptRunByID(context.Background(), "run-refine-failed")
+		require.NoError(t, err, "non-worktree stages must not gate on worktree existence")
+		assert.Equal(t, protocol.StageRefine, got.Stage)
+	})
+
+	t.Run("non-failed state is rejected", func(t *testing.T) {
+		store := newMemStore(RunRecord{
+			RunID: "run-completed",
+			State: task.StateCompleted,
+			Stage: protocol.StageRefine,
+		})
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithRunStore(store)
+
+		_, err := b.AdoptRunByID(context.Background(), "run-completed")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not eligible")
+	})
+
+	t.Run("not found in store surfaces ErrRunNotFound", func(t *testing.T) {
+		store := newMemStore()
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithRunStore(store)
+
+		_, err := b.AdoptRunByID(context.Background(), "run-missing")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrRunNotFound),
+			"underlying ErrRunNotFound must be wrapped (not replaced) so callers can identify the absence")
+	})
+
+	t.Run("already-active task is rejected", func(t *testing.T) {
+		store := newMemStore(RunRecord{
+			RunID: "run-active",
+			State: task.StateFailed,
+			Stage: protocol.StageRefine,
+		})
+
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithRunStore(store)
+
+		// First adoption should succeed.
+		_, err := b.AdoptRunByID(context.Background(), "run-active")
+		require.NoError(t, err)
+
+		// Second adoption must fail rather than clobber the live task.
+		_, err = b.AdoptRunByID(context.Background(), "run-active")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "already in active cohort")
+	})
+
+	t.Run("empty run id is rejected", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages).WithRunStore(newMemStore())
+
+		_, err := b.AdoptRunByID(context.Background(), "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "empty runID")
+	})
+}
+
+// TestRetryStage_Resurrects covers the daemon-restart UX hole: when an
+// operator targets a terminal-failed run that has been pruned from the
+// in-memory cohort, RetryStage transparently rehydrates it via
+// AdoptRunByID and clamps RetryCount to maxRetries-1 so the resurrected
+// run gets exactly one retry attempt before exhausting the cap. Pins
+// both the rehydration AND the retry-counter math: a regression in
+// either path either silently exceeds max_retries or fails to retry at
+// all.
+func TestRetryStage_Resurrects(t *testing.T) {
+	const maxRetries = 3
+
+	repoRoot := t.TempDir()
+	mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+		func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return nil, nil
+		},
+	))
+	// Worktree must exist so the strict adoption path passes.
+	branch := "honeycomb/run-resurrect-retry"
+	require.NoError(t, os.MkdirAll(mgr.Path(branch), 0o755))
+
+	store := newMemStore(RunRecord{
+		RunID:    "run-resurrect-retry",
+		TicketID: "ticket-z",
+		State:    task.StateFailed,
+		Stage:    protocol.StageImplement,
+		// The previous failure left RetryCount at the cap. Without the
+		// resurrection clamp this would either be ignored (silent
+		// runaway) or push the next transition past max — the clamp
+		// rebases it explicitly to max-1 so the EventStageRetry
+		// increment lands at exactly max.
+		RetryCount: maxRetries,
+	})
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRunStore(store).
+		WithWorktreeManager(mgr).
+		WithWorktreeStages(map[protocol.Stage]bool{protocol.StageImplement: true}).
+		WithMaxRetries(func(_ protocol.Stage) int { return maxRetries })
+
+	err := b.RetryStage(context.Background(), "run-resurrect-retry", protocol.StageImplement)
+	require.NoError(t, err, "RetryStage must transparently resurrect a pruned terminal-failed run")
+
+	b.mu.RLock()
+	tsk, ok := b.tasks["run-resurrect-retry"]
+	b.mu.RUnlock()
+	require.True(t, ok, "resurrection must register the task in the in-memory cohort")
+	require.NotNil(t, tsk)
+	// EventStageRetry transitions Failed → Queued and increments
+	// RetryCount. Pre-set was max-1 (=2); after the transition we
+	// expect exactly max (=3) so the next failure terminates immediately.
+	assert.Equal(t, task.StateQueued, tsk.State)
+	assert.Equal(t, maxRetries, tsk.RetryCount,
+		"retry counter must end at max so a single retry is granted and runaway is impossible")
 }
