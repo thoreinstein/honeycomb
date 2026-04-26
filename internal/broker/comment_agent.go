@@ -1247,15 +1247,25 @@ func splitTriageEntries(entries []triageBatchEntry, cap int) (take, leftover []t
 // re-queue, a transient upstream error would silently drop reviewer
 // feedback.
 //
+// Backoff semantics: createdAt on the requeued (or merged) batch is
+// stamped with a.nowFunc() rather than the original arrival time.
+// Without this re-stamp, a batch that aged past triageBatchTimeout
+// before failing would re-arm the safety-net timer with a delay
+// clamped to zero (see Run loop's earliestTriageDeadline / delay
+// computation), causing the same persistent failure to spin through
+// repeated LLM / GitHub / beads calls every loop iteration with no
+// pause between attempts. Re-stamping injects a fresh
+// triageBatchTimeout window between retries — a small added latency
+// for fresh comments that happened to be in the merged buffer is the
+// price of avoiding an unbounded hot-loop while triage is unhealthy.
+//
 // Merge semantics: if a parallel batch was created by handleEvent
 // while the failed flush was in flight (e.g. a new comment arrived
 // between the flush dequeue and the LLM error), the failed entries
 // are spliced back in at the FRONT (oldest-first), and any new
 // arrivals stay at their original positions. eventID dedup prevents
 // double-buffering when the translator happened to re-emit the
-// same comment in the meantime. createdAt is set to the OLDER of
-// the two so the safety-net timer continues to tick from the
-// original arrival rather than resetting on the failure.
+// same comment in the meantime.
 func (a *PRCommentsAgent) requeueTriageBatch(batch *triageBatch) {
 	if batch == nil || len(batch.entries) == 0 {
 		return
@@ -1263,17 +1273,21 @@ func (a *PRCommentsAgent) requeueTriageBatch(batch *triageBatch) {
 	a.triageMu.Lock()
 	defer a.triageMu.Unlock()
 	bkey := triageBatchKey(batch.runID, batch.prNumber)
+	now := a.nowFunc()
 	existing, ok := a.triageBatches[bkey]
 	if !ok {
-		// No parallel batch: restore wholesale, preserving the
-		// original createdAt so the timer cadence is unaffected
-		// by the failure.
+		// No parallel batch: restore wholesale. createdAt is
+		// stamped with a.nowFunc() (not batch.createdAt) so the
+		// safety-net timer waits another full triageBatchTimeout
+		// before re-firing — this is the backoff that prevents
+		// an aged-past-timeout batch from hot-looping on a
+		// persistent failure.
 		a.triageBatches[bkey] = &triageBatch{
 			runID:     batch.runID,
 			ticketID:  batch.ticketID,
 			branch:    batch.branch,
 			prNumber:  batch.prNumber,
-			createdAt: batch.createdAt,
+			createdAt: now,
 			entries:   append([]triageBatchEntry(nil), batch.entries...),
 		}
 		return
@@ -1292,9 +1306,14 @@ func (a *PRCommentsAgent) requeueTriageBatch(batch *triageBatch) {
 	}
 	merged = append(merged, existing.entries...)
 	existing.entries = merged
-	if batch.createdAt.Before(existing.createdAt) {
-		existing.createdAt = batch.createdAt
-	}
+	// Re-stamp the merged batch's createdAt to a.nowFunc() so the
+	// safety-net timer applies the backoff window after a failure
+	// even when a parallel batch was already in flight. Without
+	// this, the existing.createdAt (typically older than now) would
+	// leave the deadline already expired and the next loop pass
+	// would clamp delay to 0 → instant re-fire. The fresh-comment
+	// latency cost is bounded by triageBatchTimeout (default 5 s).
+	existing.createdAt = now
 }
 
 // flushOneTriage dispatches a single triage batch via the configured
@@ -1427,28 +1446,60 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 
 		ref, err := a.dispatch(ctx, entry.req, v)
 		if err != nil {
-			logger.WarnContext(ctx, "pr comments: dispatch failed; re-queueing entry for retry on next tick",
-				"action", string(v.Action),
-				"comment_id", entry.eventID,
-				hclog.KeyError, err)
-			a.emitEvent(eventEnvelope, EventDispatchFailed, func(ev *BrokerEvent) {
+			// Partial-success APPLY: the fix commit landed but
+			// the confirmation reply failed. Re-queueing would
+			// re-run CodeFixer.Fix and produce a duplicate
+			// commit, so route this shape through the
+			// success-side accounting (mark seen, persist,
+			// bump iteration) and emit a non-recoverable
+			// dispatch-failed event so operators can post the
+			// missing reply manually. See applyReplyError doc.
+			var partial *applyReplyError
+			if errors.As(err, &partial) {
+				logger.WarnContext(ctx, "pr comments: apply commit landed but confirmation reply failed; marking seen to avoid duplicate fix on retry",
+					"action", string(v.Action),
+					"comment_id", entry.eventID,
+					"commit_sha", partial.commitSHA,
+					hclog.KeyError, partial.err)
+				a.emitEvent(eventEnvelope, EventDispatchFailed, func(ev *BrokerEvent) {
+					ev.Action = strings.ToLower(string(v.Action))
+					ev.ArtifactRef = partial.commitSHA
+					ev.Error = truncate(partial.err.Error(), 200)
+					// Recoverable=false because re-running APPLY
+					// would duplicate the already-landed commit.
+					// Operators must post the missing reply
+					// manually; the fix itself is durable.
+					ev.Recoverable = false
+				})
+				ref = partial.commitSHA
+				// Fall through to the success-side accounting
+				// (persist seen-id + bump iteration) so the
+				// translator's seen-set advances and the next
+				// poll does not re-fire this comment.
+			} else {
+				logger.WarnContext(ctx, "pr comments: dispatch failed; re-queueing entry for retry on next tick",
+					"action", string(v.Action),
+					"comment_id", entry.eventID,
+					hclog.KeyError, err)
+				a.emitEvent(eventEnvelope, EventDispatchFailed, func(ev *BrokerEvent) {
+					ev.Action = strings.ToLower(string(v.Action))
+					ev.Error = truncate(err.Error(), 200)
+					// Recoverable=true because the entry is re-buffered
+					// for retry on the next poller tick / safety-net
+					// timer; the in-agent re-queue is the only thing
+					// that prevents the upstream snapshot dedup from
+					// stranding this comment forever.
+					ev.Recoverable = true
+				})
+				failedEntries = append(failedEntries, entry)
+				continue
+			}
+		} else {
+			a.emitEvent(eventEnvelope, EventDispatchSucceeded, func(ev *BrokerEvent) {
 				ev.Action = strings.ToLower(string(v.Action))
-				ev.Error = truncate(err.Error(), 200)
-				// Recoverable=true because the entry is re-buffered
-				// for retry on the next poller tick / safety-net
-				// timer; the in-agent re-queue is the only thing
-				// that prevents the upstream snapshot dedup from
-				// stranding this comment forever.
-				ev.Recoverable = true
+				ev.ArtifactRef = ref
 			})
-			failedEntries = append(failedEntries, entry)
-			continue
 		}
-
-		a.emitEvent(eventEnvelope, EventDispatchSucceeded, func(ev *BrokerEvent) {
-			ev.Action = strings.ToLower(string(v.Action))
-			ev.ArtifactRef = ref
-		})
 
 		a.mu.Lock()
 		a.processed[entry.dedupKey] = true
@@ -1901,12 +1952,54 @@ func (a *PRCommentsAgent) requeueBatch(batch *applyBatch) {
 	existing.entries = merged
 }
 
+// applyReplyError signals a partial-success APPLY: the underlying
+// CodeFixer.Fix call landed (and the commit is durable on the remote)
+// but the follow-on confirmation reply could not be posted. The
+// dispatch loop in flushOneTriage uses errors.As to detect this
+// shape and AVOID re-queueing the entry — re-queueing would re-run
+// CodeFixer.Fix on the next tick and produce a duplicate commit for
+// the same review comment, since CodeFixer is not idempotent at the
+// commit level (each invocation is a fresh subagent run that pushes
+// whatever it produces).
+//
+// The reply gap is observable via EventDispatchFailed (Recoverable=
+// false, ArtifactRef=commitSHA) so operators can post the missing
+// confirmation manually when the gh API recovers; the fix itself is
+// already in the reviewer's branch. This mirrors the apply-batching
+// path's contract in flushOneBatch: a per-comment reply failure
+// after a successful Fix is logged-and-continued, not retried.
+type applyReplyError struct {
+	commitSHA string
+	err       error
+}
+
+func (e *applyReplyError) Error() string {
+	return fmt.Sprintf("apply: fix landed at %s but confirmation reply failed: %v",
+		e.commitSHA, e.err)
+}
+
+func (e *applyReplyError) Unwrap() error { return e.err }
+
 // handleApply drives the CodeFixer for a single APPLY verdict and
 // posts a confirmation reply. Phase 4 wires the agent's per-tick
 // batching path on top of CodeFixer.Fix so a flush of N buffered
 // APPLY verdicts produces a single commit + push; this single-fix
 // helper remains as the inline path when the agent has not been
 // configured to coalesce on the tick boundary.
+//
+// Failure splits into two shapes:
+//
+//  1. CodeFixer.Fix returns an error — the commit never landed; the
+//     caller may retry the whole APPLY safely.
+//  2. CodeFixer.Fix succeeds but AddReply fails — the commit IS
+//     already on the remote. Returning a plain wrapped error from
+//     here would route the entry through requeueTriageBatch and
+//     re-trigger CodeFixer.Fix on the next tick, producing a SECOND
+//     commit for the same review comment. To prevent that, the
+//     reply failure is wrapped in *applyReplyError so flushOneTriage
+//     can detect the partial-success shape via errors.As and route
+//     it to the "log + mark seen + emit dispatch-failed (non-
+//     recoverable)" branch instead of the requeue branch.
 func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v TriageVerdict) (string, error) {
 	if strings.TrimSpace(v.FixPrompt) == "" {
 		return "", errors.New("apply: fix prompt is empty")
@@ -1930,7 +2023,11 @@ func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v 
 
 	body := applyReplyBody(v, result)
 	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
-		return "", fmt.Errorf("apply: post confirmation: %w", err)
+		// Wrap in *applyReplyError, NOT fmt.Errorf, so flushOneTriage
+		// can errors.As-detect the partial-success shape and skip the
+		// requeue. A plain wrapped error here would silently produce
+		// a duplicate commit on the next retry tick.
+		return result.CommitSHA, &applyReplyError{commitSHA: result.CommitSHA, err: err}
 	}
 	return result.CommitSHA, nil
 }

@@ -3418,3 +3418,246 @@ func TestPRCommentsAgent_TriageBatching_DispatchFailureRequeuesEntry(t *testing.
 	assert.Contains(t, gotSeen, "PRRC_df",
 		"successful retry must persist the seen-id; otherwise a restart would re-fire the recovered comment")
 }
+
+// TestPRCommentsAgent_TriageBatching_ApplyReplyFailureDoesNotDuplicateFix
+// pins the partial-success contract added in response to review
+// feedback: when CodeFixer.Fix lands a commit but the follow-on
+// confirmation reply (AddReply) fails, the agent MUST NOT requeue
+// the entry. Re-queueing would re-run CodeFixer.Fix on the next
+// poller tick / safety-net flush and produce a SECOND commit for
+// the same review comment — CodeFixer is not idempotent at the
+// commit level (each invocation is a fresh subagent run that pushes
+// whatever it produces).
+//
+// The previous attempt routed every dispatch failure through
+// requeueTriageBatch, so a transient gh API failure on AddReply
+// after a successful Fix would silently duplicate the apply commit.
+// The fix wraps reply failures in *applyReplyError so flushOneTriage
+// can errors.As-detect the partial-success shape and route it to the
+// success-side accounting (mark seen, persist, bump iteration) plus
+// emit a non-recoverable EventDispatchFailed so operators can post
+// the missing reply manually.
+//
+// The test exercises the inline (non-batched) APPLY path because
+// that is where the duplicate-apply regression lived; the batched
+// path's flushOneBatch already logs-and-continues on per-comment
+// reply failures (see TestPRCommentsAgent_ApplyBatching_FlushesOnTick
+// for the batched contract).
+func TestPRCommentsAgent_TriageBatching_ApplyReplyFailureDoesNotDuplicateFix(t *testing.T) {
+	// Long triage timeout pins the test to explicit poller ticks so
+	// the safety-net timer cannot drive a stray flush between the
+	// first failure and the second tick — the assertion that Fix is
+	// called exactly ONCE depends on no other flush firing.
+	fx := setupCommentAgent(t,
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-apply-partial", "hc-apply-partial")
+	fx.triager.defaultV = TriageVerdict{
+		Action:    TriageApply,
+		FixPrompt: "rename Foo to Bar in foo.go",
+		Reason:    "obvious typo",
+	}
+	fx.fixer.result = CodeFixResult{CommitSHA: "deadbeefcafe1234"}
+	// Replier errors on every call — the partial-success contract
+	// must mark the entry seen so a SECOND tick does NOT replay
+	// CodeFixer.Fix even while the reply path stays broken.
+	fx.replier.err = errors.New("gh: 502 bad gateway")
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-apply-partial", "PRRC_partial", "", 4242, 0, "foo.go", 7)
+
+	// Wait for the entry to land in the triage buffer before
+	// ticking so the flush sees it.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-apply-partial", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	// First tick: triage → APPLY → CodeFixer.Fix lands → AddReply
+	// fails. Without the partial-success path the entry would be
+	// requeued and the second tick would re-run Fix.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for both Fix and the (failed) AddReply to be observed
+	// so the dispatch path is fully unwound before assertions.
+	waitFor(t, func() bool {
+		fx.fixer.mu.Lock()
+		defer fx.fixer.mu.Unlock()
+		return len(fx.fixer.calls) == 1
+	})
+	waitFor(t, func() bool {
+		fx.replier.mu.Lock()
+		defer fx.replier.mu.Unlock()
+		return len(fx.replier.calls) == 1
+	})
+
+	// Wait for the persist + buffer-drain side effects to settle so
+	// the buffer-emptied assertion below isn't racing the dispatch
+	// goroutine.
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		rec := fx.store.records["run-apply-partial"]
+		return slices.Contains(rec.PRState.SeenCommentIDs, "PRRC_partial")
+	})
+
+	// Buffer-drain assertion: the partial-success path MUST NOT
+	// requeue the entry. A stray triage batch here means the next
+	// tick will re-run Fix and produce a duplicate commit.
+	fx.agent.triageMu.Lock()
+	_, stillBuffered := fx.agent.triageBatches[triageBatchKey("run-apply-partial", 42)]
+	fx.agent.triageMu.Unlock()
+	assert.False(t, stillBuffered,
+		"partial-success APPLY must drain the triage buffer; a lingering entry would re-run CodeFixer.Fix on the next tick and duplicate the commit")
+
+	// Persist contract: even though the reply failed, the seen-id
+	// MUST be persisted so a process restart cannot replay the
+	// already-landed fix. This is the load-bearing assertion that
+	// distinguishes partial-success-APPLY from generic dispatch
+	// failure (which deliberately skips the persist; see
+	// TestPRCommentsAgent_TriageBatching_DispatchFailureRequeuesEntry).
+	fx.store.mu.Lock()
+	rec := fx.store.records["run-apply-partial"]
+	gotSeen := append([]string(nil), rec.PRState.SeenCommentIDs...)
+	fx.store.mu.Unlock()
+	assert.Contains(t, gotSeen, "PRRC_partial",
+		"partial-success APPLY must persist the seen-id so a restart cannot replay CodeFixer.Fix and produce a duplicate commit")
+
+	// Event-shape assertion: a non-recoverable EventDispatchFailed
+	// MUST fire with the commit SHA in ArtifactRef so operators can
+	// see the partial state in the TUI and post the reply manually.
+	// Pre-fix this would have been Recoverable=true with no
+	// ArtifactRef, hiding the partial state.
+	var partialEvents []BrokerEvent
+	fx.mu.Lock()
+	for _, e := range fx.events {
+		if e.Type == EventDispatchFailed && e.Action == "apply" {
+			partialEvents = append(partialEvents, e)
+		}
+	}
+	fx.mu.Unlock()
+	require.Len(t, partialEvents, 1,
+		"exactly one EventDispatchFailed must fire for the partial-success APPLY")
+	assert.False(t, partialEvents[0].Recoverable,
+		"partial-success APPLY must emit Recoverable=false so the retry loop does not re-run CodeFixer.Fix and duplicate the commit")
+	assert.Equal(t, "deadbeefcafe1234", partialEvents[0].ArtifactRef,
+		"partial-success APPLY must surface the landed commit SHA in ArtifactRef so operators can deep-link to the fix even though the reply failed")
+	assert.Contains(t, partialEvents[0].Error, "502 bad gateway",
+		"partial-success APPLY must surface the underlying reply error so operators can diagnose")
+
+	// Drive a SECOND tick. Pre-fix this would have triggered a
+	// duplicate Fix call. With the fix, the seen-id is already
+	// persisted and the buffer is empty, so Fix MUST stay at one
+	// invocation.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Give the agent a moment to process the second tick. waitFor
+	// would only confirm an event we expect to see; here the
+	// load-bearing claim is that NO Fix invocation happens, which
+	// requires a small bounded wait followed by an assertion. 100 ms
+	// is enough margin given the agent's flush helpers run inline.
+	time.Sleep(100 * time.Millisecond)
+
+	fx.fixer.mu.Lock()
+	require.Len(t, fx.fixer.calls, 1,
+		"second poller tick MUST NOT trigger a duplicate CodeFixer.Fix call; the partial-success path must keep the apply at exactly one commit")
+	fx.fixer.mu.Unlock()
+}
+
+// TestPRCommentsAgent_TriageBatching_RequeueResetsCreatedAtForBackoff
+// pins the backoff contract added in response to review feedback:
+// when a triage batch fails to dispatch, requeueTriageBatch MUST
+// re-stamp the buffered batch's createdAt with a.nowFunc() so the
+// safety-net timer waits another full triageBatchTimeout window
+// before re-firing. Without the re-stamp, a batch that aged past
+// triageBatchTimeout before failing would re-arm the safety-net
+// timer with delay clamped to 0 (see Run loop), causing the same
+// persistent failure to spin through repeated LLM calls every
+// loop iteration.
+//
+// The test injects a fixed clock so the assertion can compare the
+// pre- and post-failure createdAt timestamps deterministically:
+// before the requeue the batch carries the original arrival time;
+// after the requeue (driven by a triager that always errors) the
+// batch's createdAt MUST equal the advanced clock value.
+func TestPRCommentsAgent_TriageBatching_RequeueResetsCreatedAtForBackoff(t *testing.T) {
+	// Mutable clock so the test can advance "now" between the
+	// initial buffer fill and the failed-flush requeue, then
+	// observe that the requeue re-stamps to the advanced value.
+	start := time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)
+	var nowNanos atomic.Int64
+	nowNanos.Store(start.UnixNano())
+	clock := func() time.Time { return time.Unix(0, nowNanos.Load()).UTC() }
+
+	// Long timeout keeps the safety-net timer dormant during the
+	// test so the only flush is the one driven by the explicit
+	// poller tick — otherwise a stray timer flush could race the
+	// timestamp comparison.
+	fx := setupCommentAgent(t,
+		WithPRCommentsClock(clock),
+		WithPRCommentsTriageBatchTimeout(10*time.Second),
+	)
+	fx.seedRun("run-backoff", "hc-backoff")
+
+	// Triager always errors so the flush re-queues every entry.
+	fx.triager.err = errors.New("llm 500: persistent")
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- newInlineCmtEvent("run-backoff", "PRRC_bo", "", 1, 0, "a.go", 1)
+
+	// Wait for the entry to land. createdAt was stamped with
+	// a.nowFunc() when the agent received the event, so it equals
+	// `start` at this point.
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-backoff", 42)]
+		return ok && len(b.entries) == 1
+	})
+
+	fx.agent.triageMu.Lock()
+	initialCreatedAt := fx.agent.triageBatches[triageBatchKey("run-backoff", 42)].createdAt
+	fx.agent.triageMu.Unlock()
+	require.True(t, initialCreatedAt.Equal(start),
+		"buffer createdAt before failure must match the injected clock; got %v want %v",
+		initialCreatedAt, start)
+
+	// Advance the clock past the would-be safety-net deadline so
+	// the pre-fix bug surfaces: a non-re-stamped requeue would
+	// leave createdAt+timeout already in the past, causing the
+	// next loop iteration to clamp delay to 0 and hot-loop.
+	advanced := start.Add(20 * time.Second)
+	nowNanos.Store(advanced.UnixNano())
+
+	// Drive the failing flush. The triager errors, requeueTriageBatch
+	// is invoked, and (with the fix) the buffer's createdAt is
+	// re-stamped to the advanced clock value.
+	fx.observer.ch <- BrokerEvent{Type: EventPRPollerTick, Timestamp: time.Now()}
+
+	// Wait for the requeue to land (createdAt advances forward).
+	waitFor(t, func() bool {
+		fx.agent.triageMu.Lock()
+		defer fx.agent.triageMu.Unlock()
+		b, ok := fx.agent.triageBatches[triageBatchKey("run-backoff", 42)]
+		return ok && b.createdAt.After(initialCreatedAt)
+	})
+
+	fx.agent.triageMu.Lock()
+	requeuedCreatedAt := fx.agent.triageBatches[triageBatchKey("run-backoff", 42)].createdAt
+	fx.agent.triageMu.Unlock()
+
+	// Load-bearing assertion: createdAt MUST be re-stamped to the
+	// advanced clock value (== a.nowFunc() inside requeueTriageBatch).
+	// Pre-fix the requeue preserved the original timestamp, leaving
+	// the safety-net deadline already expired and producing a
+	// hot-loop on persistent failure.
+	assert.True(t, requeuedCreatedAt.Equal(advanced),
+		"requeue MUST re-stamp createdAt to a.nowFunc() so the safety-net timer applies a full backoff window; got %v want %v",
+		requeuedCreatedAt, advanced)
+}
