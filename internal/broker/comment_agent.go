@@ -73,6 +73,15 @@ const (
 	// concern worth tracking but not worth blocking the PR on. A
 	// follow-up ticket is created and an acknowledging reply posted.
 	TriageDefer TriageAction = "DEFER"
+	// TriageDrop indicates the comment is non-actionable or purely
+	// informational (e.g. an acknowledgement, a bot's PR overview, a
+	// reviewer summary that needs no response). The agent records the
+	// comment as seen so it doesn't re-fire on restart, but takes no
+	// further action — no reply, no ticket, no fix. Picking DROP for a
+	// genuinely actionable comment silently strands reviewer feedback,
+	// so the prompts steer the LLM to prefer DEFER over DROP whenever
+	// there is doubt.
+	TriageDrop TriageAction = "DROP"
 )
 
 // TriageRequest is the bundle of context handed to a Triager for a
@@ -1914,6 +1923,8 @@ func (a *PRCommentsAgent) dispatch(ctx context.Context, req TriageRequest, v Tri
 		return a.handleReply(ctx, req, v)
 	case TriageDefer:
 		return a.handleDefer(ctx, req, v)
+	case TriageDrop:
+		return a.handleDrop(ctx, req, v)
 	default:
 		return "", fmt.Errorf("prcomments: unknown triage action %q", v.Action)
 	}
@@ -2399,6 +2410,32 @@ func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v 
 		return "", fmt.Errorf("defer: post reply: %w", err)
 	}
 	return ticketID, nil
+}
+
+// handleDrop is the no-op dispatch path for TriageDrop verdicts. It
+// emits an EventTriageDropped so the Events Log surfaces the drop —
+// without that, an operator scanning the log would see the
+// preceding EventTriageVerdict and then silence, which reads as the
+// agent silently swallowing the comment. The returned ArtifactRef
+// is empty (no commit, no ticket) and the error is always nil; the
+// caller's success-path accounting (mark seen in-memory + persist
+// SeenCommentIDs / SeenReviewIDs) handles the bookkeeping that
+// keeps the comment from re-firing on restart, so this helper has
+// nothing else to do.
+//
+// Returning (string, error) keeps the signature symmetric with
+// handleApply / handleReply / handleDefer so the dispatch switch
+// stays uniform and a future handler addition is a one-line edit.
+func (a *PRCommentsAgent) handleDrop(_ context.Context, req TriageRequest, v TriageVerdict) (string, error) {
+	a.emitEvent(BrokerEvent{
+		TaskID:   req.RunID,
+		TicketID: req.TicketID,
+		PRNumber: req.PRNumber,
+	}, EventTriageDropped, func(ev *BrokerEvent) {
+		ev.ThreadRoot = req.ThreadRoot
+		ev.Reason = truncate(v.Reason, 200)
+	})
+	return "", nil
 }
 
 // isTerminalPRState reports whether a PRState.LastState string indicates

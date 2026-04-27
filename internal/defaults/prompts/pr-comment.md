@@ -18,8 +18,9 @@ Classify the comment into exactly ONE action:
 - **APPLY** — the reviewer is asking for a concrete code change the pipeline should attempt automatically. Typos, renames, small refactors, obvious bugs, and straightforward "add a test for X" requests belong here. Do NOT pick APPLY for vague, open-ended, or design-level requests.
 - **REPLY** — the reviewer is asking for context, architectural justification, or clarification that can be answered in-thread without touching code. Pick REPLY when the answer is already in the pipeline's prior art (refine/analyze articles) or when the reviewer has a misunderstanding that a short explanation resolves.
 - **DEFER** — the reviewer raises a valid point that is out of scope for this PR. Pick DEFER to open a follow-up ticket and acknowledge the suggestion without holding this PR on it.
+- **DROP** — the comment is non-actionable or purely informational and warrants no response at all. Examples: a bot's auto-generated PR overview / summary ("This PR changes 3 files…"), a reviewer acknowledgement ("LGTM", "thanks!"), a CI status echo, or a reviewer summary that only restates what the diff already shows. DROP is a successful no-op: the comment is recorded as seen but the agent posts no reply, opens no ticket, and runs no fix.
 
-When in doubt, prefer REPLY over APPLY, and DEFER over REPLY. A wrong APPLY writes broken code; a wrong REPLY is just a mild confusion the operator can fix; a wrong DEFER is a ticket the operator can close.
+When in doubt, prefer REPLY over APPLY, DEFER over REPLY, and DEFER over DROP. A wrong APPLY writes broken code; a wrong REPLY is just a mild confusion the operator can fix; a wrong DEFER is a ticket the operator can close; a wrong DROP silently strands reviewer feedback, so reach for it ONLY when the comment is unambiguously informational.
 
 ## Output
 
@@ -27,14 +28,16 @@ Respond with a single JSON object. No prose outside the JSON. No markdown fences
 
 ```
 {
-  "action": "APPLY" | "REPLY" | "DEFER",
+  "action": "APPLY" | "REPLY" | "DEFER" | "DROP",
   "reason": "<one sentence: why this action>",
-  "reply_body": "<markdown body for the reply; required for REPLY and DEFER; optional for APPLY>",
+  "reply_body": "<markdown body for the reply; required for REPLY and DEFER; optional for APPLY; ignored for DROP>",
   "fix_prompt": "<ONLY for APPLY: a concrete instruction the editor subagent can follow — reference files and symbols by name, and quote the reviewer's request verbatim when it is specific>",
   "defer_title": "<ONLY for DEFER: a short ticket title summarising the follow-up work>",
   "defer_labels": ["<ONLY for DEFER: optional labels, e.g. enhancement, followup>"]
 }
 ```
+
+DROP carries no payload beyond `action` and `reason`. The dispatch path is a no-op: any `reply_body`, `fix_prompt`, or `defer_title` you include will be discarded.
 
 ## Guidelines
 

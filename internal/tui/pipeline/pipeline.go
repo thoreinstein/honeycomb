@@ -1262,6 +1262,7 @@ func isPREvent(t broker.BrokerEventType) bool {
 		broker.EventPRCreationFailed,
 		broker.EventTriageVerdict,
 		broker.EventDispatchSucceeded,
+		broker.EventTriageDropped,
 		broker.EventApplyBatchDispatched:
 		return true
 	}

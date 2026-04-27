@@ -131,11 +131,14 @@ var _ Triager = (*DeferTriager)(nil)
 // stripped before parsing, matching the shapes real models
 // occasionally emit despite the prompt's "no fences" instruction.
 //
-// Validates: action is one of APPLY/REPLY/DEFER; REPLY has a non-
-// empty reply_body; APPLY has a non-empty fix_prompt; DEFER has a
-// non-empty defer_title AND reply_body. An unknown action or a
-// missing required field returns an error — better to log and drop
-// the event than dispatch to the wrong handler.
+// Validates: action is one of APPLY/REPLY/DEFER/DROP; REPLY has a
+// non-empty reply_body; APPLY has a non-empty fix_prompt; DEFER has
+// a non-empty defer_title AND reply_body; DROP requires no payload
+// fields beyond the triage rationale itself (reply_body / fix_prompt
+// / defer_title may be present but are ignored — the dispatch path
+// is a no-op). An unknown action or a missing required field returns
+// an error — better to log and drop the event than dispatch to the
+// wrong handler.
 func TriageJSONParser(raw string) (TriageVerdict, error) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
@@ -180,6 +183,12 @@ func TriageJSONParser(raw string) (TriageVerdict, error) {
 		if strings.TrimSpace(raw2.ReplyBody) == "" {
 			return TriageVerdict{}, errors.New("triage parse: DEFER missing reply_body")
 		}
+	case TriageDrop:
+		// DROP carries no required payload — the dispatch path is a
+		// no-op that records the comment as seen. The reason field is
+		// optional but recommended; the agent surfaces it on
+		// EventTriageDropped so an operator can audit why the LLM
+		// dropped the comment.
 	default:
 		return TriageVerdict{}, fmt.Errorf("triage parse: unknown action %q", raw2.Action)
 	}
@@ -997,6 +1006,10 @@ func BatchTriageJSONParser(raw string) ([]TriageVerdict, error) {
 			if strings.TrimSpace(r.ReplyBody) == "" {
 				return nil, fmt.Errorf("batch triage parse: verdict %d DEFER missing reply_body", i)
 			}
+		case TriageDrop:
+			// DROP carries no required payload — see TriageJSONParser
+			// for the rationale. The reason field is optional but
+			// recommended.
 		default:
 			return nil, fmt.Errorf("batch triage parse: verdict %d has unknown action %q", i, r.Action)
 		}

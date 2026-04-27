@@ -816,6 +816,16 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 		return msg
 	case broker.EventDispatchFailed:
 		return fmt.Sprintf("dispatch %s failed: %s", e.Action, e.Error)
+	case broker.EventTriageDropped:
+		// DROP is a successful no-op: the comment was recorded as
+		// seen, but no reply / ticket / fix was produced. Surface
+		// the truncated thread root so an operator can correlate
+		// the drop with the originating EventTriageVerdict line.
+		root := e.ThreadRoot
+		if len(root) > 7 {
+			root = root[:7]
+		}
+		return fmt.Sprintf("triage drop: PR #%d — %s", e.PRNumber, root)
 	case broker.EventTriagerFallback:
 		return triagerFallbackStatusMessage(e)
 	case broker.EventRunResurrected:

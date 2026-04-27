@@ -76,6 +76,17 @@ const (
 	EventDispatchSucceeded BrokerEventType = "dispatch_succeeded"
 	// EventDispatchFailed fires when PRCommentsAgent fails to dispatch an action.
 	EventDispatchFailed BrokerEventType = "dispatch_failed"
+	// EventTriageDropped fires when the PRCommentsAgent dispatches a
+	// TriageDrop verdict — a successful no-op that records the comment
+	// as seen without posting a reply, opening a ticket, or invoking
+	// the fixer. Surfacing it as its own event (instead of folding it
+	// into EventDispatchSucceeded with Action="drop") keeps the Events
+	// Log readable: an operator scanning for "what did the agent do
+	// about this comment?" can distinguish a deliberate drop from a
+	// real reply or commit at a glance. ThreadRoot identifies the
+	// dropped comment; Reason carries the truncated triage rationale
+	// so the operator can audit the LLM's call.
+	EventTriageDropped BrokerEventType = "triage_dropped"
 
 	// EventPRPollerTick fires once per completed PR poller cycle,
 	// after Poll(ctx) returns. The PRCommentsAgent uses it as the

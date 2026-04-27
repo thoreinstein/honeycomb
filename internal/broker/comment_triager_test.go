@@ -113,6 +113,38 @@ func TestTriageJSONParser_DeferRequiresTitleAndBody(t *testing.T) {
 	assert.Equal(t, TriageDefer, got.Action)
 }
 
+func TestTriageJSONParser_Drop(t *testing.T) {
+	// DROP is the no-op verdict for non-actionable / informational
+	// comments. The parser must accept a payload-free shape — only
+	// `action` and `reason` are required. Any other fields the LLM
+	// happens to emit (reply_body, fix_prompt, defer_title) must
+	// neither be required nor cause a parse error; the dispatch
+	// path discards them.
+	got, err := TriageJSONParser(`{"action":"DROP","reason":"bot overview comment, no action needed"}`)
+	require.NoError(t, err)
+	assert.Equal(t, TriageDrop, got.Action)
+	assert.Contains(t, got.Reason, "bot overview")
+}
+
+func TestTriageJSONParser_DropAllowsButIgnoresExtraFields(t *testing.T) {
+	// An LLM that drafts a reply body / fix prompt / defer title on
+	// a DROP verdict must not fail the parse — the dispatch path is
+	// a no-op that simply ignores the extra fields. Verifying the
+	// fields round-trip onto TriageVerdict (rather than being
+	// stripped) keeps the parser symmetrical with the other actions
+	// and lets a future change route the payload somewhere if needed.
+	raw := `{
+		"action": "DROP",
+		"reason": "LGTM ack",
+		"reply_body": "ignored body",
+		"fix_prompt": "ignored fix",
+		"defer_title": "ignored title"
+	}`
+	got, err := TriageJSONParser(raw)
+	require.NoError(t, err)
+	assert.Equal(t, TriageDrop, got.Action)
+}
+
 func TestTriageJSONParser_StripsFences(t *testing.T) {
 	raw := "```json\n{\"action\":\"REPLY\",\"reply_body\":\"ok\"}\n```"
 	got, err := TriageJSONParser(raw)
@@ -1026,6 +1058,28 @@ func TestBatchTriageJSONParser_UnknownActionRejectsBatch(t *testing.T) {
 	_, err := BatchTriageJSONParser(raw)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown action")
+}
+
+func TestBatchTriageJSONParser_Drop(t *testing.T) {
+	// DROP is a payload-free verdict in the batch shape too. Mixing
+	// DROP entries alongside the other actions exercises the
+	// per-verdict switch — a DROP that sneaks through validation
+	// requiring fix_prompt / reply_body / defer_title would reject
+	// the entire batch and force the agent's fallback to open N
+	// tickets for what should have been silent acknowledgements.
+	raw := `{"verdicts":[
+		{"action":"DROP","reason":"bot overview"},
+		{"action":"REPLY","reply_body":"explained"},
+		{"action":"DROP","reason":"LGTM ack"}
+	]}`
+	got, err := BatchTriageJSONParser(raw)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	assert.Equal(t, TriageDrop, got[0].Action)
+	assert.Equal(t, TriageReply, got[1].Action)
+	assert.Equal(t, TriageDrop, got[2].Action)
+	assert.Equal(t, "bot overview", got[0].Reason)
+	assert.Equal(t, "LGTM ack", got[2].Reason)
 }
 
 func TestBatchTriageJSONParser_EmptyVerdictsArray(t *testing.T) {

@@ -1123,6 +1123,83 @@ func TestPRCommentsAgent_DeferAction(t *testing.T) {
 		"issue-style DEFER reply must post as a top-level PR comment (inReplyToCommentID==0)")
 }
 
+// TestPRCommentsAgent_DropAction pins the DROP dispatch contract:
+// a DROP verdict must perform every "successful no-op" piece of
+// bookkeeping (mark the comment seen in PRState.SeenCommentIDs,
+// emit EventTriageDropped on the operator-facing channel) without
+// invoking ANY of the side-effecting collaborators (replier,
+// ticket creator, fixer). The plan calls this out as the load-
+// bearing contract for DROP: a wrong DROP that slipped a side-
+// effect through would silently strand reviewer feedback.
+func TestPRCommentsAgent_DropAction(t *testing.T) {
+	fx := setupCommentAgent(t)
+	fx.seedRun("run-drop", "hc-drop")
+	fx.triager.defaultV = TriageVerdict{
+		Action: TriageDrop,
+		Reason: "bot overview comment, no action needed",
+	}
+
+	cancel := runCommentAgent(t, fx.agent)
+	defer cancel()
+
+	fx.observer.ch <- cmtEvent("run-drop", "IC_kwDO_drop_1")
+
+	// The DROP path is purely bookkeeping — nothing observable hits
+	// the replier / ticket creator / fixer. Wait on the persisted
+	// SeenCommentIDs as the observable signal that the dispatch
+	// completed (mirrors TestPRCommentsAgent_SkipsTerminalPR).
+	waitFor(t, func() bool {
+		fx.store.mu.Lock()
+		defer fx.store.mu.Unlock()
+		rec := fx.store.records["run-drop"]
+		return slices.Contains(rec.PRState.SeenCommentIDs, "IC_kwDO_drop_1")
+	})
+
+	// No side effects on any of the action-handling collaborators.
+	fx.replier.mu.Lock()
+	assert.Empty(t, fx.replier.calls, "DROP must not post a reply")
+	fx.replier.mu.Unlock()
+	fx.tickets.mu.Lock()
+	assert.Empty(t, fx.tickets.calls, "DROP must not open a ticket")
+	fx.tickets.mu.Unlock()
+	fx.fixer.mu.Lock()
+	assert.Empty(t, fx.fixer.calls, "DROP must not invoke the fixer")
+	fx.fixer.mu.Unlock()
+
+	// EventTriageDropped must surface on the operator channel so the
+	// Events Log can render the no-op alongside real verdicts —
+	// without it, an operator scanning the log would see the
+	// EventTriageVerdict line and then silence, which reads as the
+	// agent silently swallowing the comment.
+	waitFor(t, func() bool {
+		fx.mu.Lock()
+		defer fx.mu.Unlock()
+		for _, e := range fx.events {
+			if e.Type == EventTriageDropped {
+				return true
+			}
+		}
+		return false
+	})
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	var dropped *BrokerEvent
+	for i := range fx.events {
+		if fx.events[i].Type == EventTriageDropped {
+			dropped = &fx.events[i]
+			break
+		}
+	}
+	require.NotNil(t, dropped, "EventTriageDropped must be emitted")
+	assert.Equal(t, "run-drop", dropped.RunID,
+		"RunID must propagate so observers can correlate with the run")
+	assert.Equal(t, 42, dropped.PRNumber)
+	assert.Equal(t, "IC_kwDO_drop_1", dropped.ThreadRoot,
+		"ThreadRoot must identify the dropped comment for operator audit")
+	assert.Contains(t, dropped.Reason, "bot overview",
+		"Reason must surface the LLM rationale for operator audit")
+}
+
 func TestPRCommentsAgent_LoopGuardSkipsBeyondCeiling(t *testing.T) {
 	fx := setupCommentAgent(t, WithPRCommentsMaxIterations(1))
 	fx.seedRun("run-loop", "hc-loop")
