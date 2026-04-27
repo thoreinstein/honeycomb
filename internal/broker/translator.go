@@ -183,6 +183,7 @@ func (t *Translator) clock() time.Time {
 func translateLifecycle(baselineReset bool, prior github.PRPersistedState, snapshot github.PRSnapshot, runID string, now time.Time) (BrokerEvent, bool) {
 	base := BrokerEvent{
 		TaskID:              runID,
+		RunID:               runID,
 		PRNumber:            snapshot.Number,
 		PRURL:               snapshot.URL,
 		BaselineResetCohort: baselineReset,
@@ -240,6 +241,7 @@ func commentEvent(runID string, snapshot github.PRSnapshot, c github.PRComment, 
 	ev := BrokerEvent{
 		Type:                EventPRCommented,
 		TaskID:              runID,
+		RunID:               runID,
 		PRNumber:            snapshot.Number,
 		PRURL:               snapshot.URL,
 		PRCommentID:         c.ID,
@@ -286,6 +288,7 @@ func reviewEvent(runID string, snapshot github.PRSnapshot, r github.PRReview, no
 	return BrokerEvent{
 		Type:                EventPRReviewed,
 		TaskID:              runID,
+		RunID:               runID,
 		PRNumber:            snapshot.Number,
 		PRURL:               snapshot.URL,
 		PRReviewID:          r.ID,
@@ -310,6 +313,7 @@ func statusCheckEvent(runID string, snapshot github.PRSnapshot, ck github.PRStat
 	return BrokerEvent{
 		Type:              EventPRStatusCheck,
 		TaskID:            runID,
+		RunID:             runID,
 		PRNumber:          snapshot.Number,
 		PRURL:             snapshot.URL,
 		PRCheckName:       ck.Name,

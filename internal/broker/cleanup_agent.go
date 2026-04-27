@@ -299,6 +299,7 @@ func (a *MergeCleanupAgent) reprocessStuck(ctx context.Context) {
 		a.handleMerge(ctx, BrokerEvent{
 			Type:      EventPRMerged,
 			TaskID:    r.RunID,
+			RunID:     r.RunID,
 			TicketID:  r.TicketID,
 			State:     r.State,
 			Stage:     r.Stage,
@@ -485,6 +486,7 @@ func (a *MergeCleanupAgent) handleMerge(ctx context.Context, e BrokerEvent) {
 	a.emit(BrokerEvent{
 		Type:      EventRunComplete,
 		TaskID:    e.TaskID,
+		RunID:     e.TaskID,
 		TicketID:  record.TicketID,
 		State:     record.State,
 		Stage:     record.Stage,

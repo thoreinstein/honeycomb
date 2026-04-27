@@ -379,6 +379,7 @@ func (p *PRAutoOpener) handleCompound(ctx context.Context, e BrokerEvent) {
 	p.emit(BrokerEvent{
 		Type:      EventPRPushed,
 		TaskID:    e.TaskID,
+		RunID:     e.TaskID,
 		TicketID:  e.TicketID,
 		State:     e.State,
 		Stage:     e.Stage,
@@ -551,6 +552,7 @@ func (p *PRAutoOpener) emitSuccess(_ context.Context, e BrokerEvent, branch stri
 	p.emit(BrokerEvent{
 		Type:      EventPROpened,
 		TaskID:    e.TaskID,
+		RunID:     e.TaskID,
 		TicketID:  e.TicketID,
 		State:     e.State,
 		Stage:     e.Stage,
@@ -572,6 +574,7 @@ func (p *PRAutoOpener) emitFailure(_ context.Context, e BrokerEvent, branch stri
 	p.emit(BrokerEvent{
 		Type:            EventPRCreationFailed,
 		TaskID:          e.TaskID,
+		RunID:           e.TaskID,
 		TicketID:        e.TicketID,
 		State:           e.State,
 		Stage:           e.Stage,
