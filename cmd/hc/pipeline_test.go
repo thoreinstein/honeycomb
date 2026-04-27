@@ -913,6 +913,140 @@ func TestBuildCommentTriager_EmptyRepoRootLeavesPromptPathEmpty(t *testing.T) {
 		"empty RepoRoot must leave PromptPath empty so the triager uses the embedded default")
 }
 
+// withStubBuildClaudeCLITriager installs a stub for the
+// buildClaudeCLITriager package var so wiring tests can exercise the
+// "claude-cli" selector without depending on a real `claude` binary
+// on PATH. Restored on cleanup so tests don't leak state across the
+// suite.
+func withStubBuildClaudeCLITriager(t *testing.T, stub func(ctx context.Context, cfg *config.Config, timeout time.Duration, emit func(broker.BrokerEvent)) broker.Triager) {
+	t.Helper()
+	orig := buildClaudeCLITriager
+	buildClaudeCLITriager = stub
+	t.Cleanup(func() { buildClaudeCLITriager = orig })
+}
+
+// TestBuildCommentTriager_SelectorClaudeCLI pins the new selector
+// path: when cfg.PRComments.Triager == "claude-cli" the wiring must
+// hand off to buildClaudeCLITriager regardless of whether a Genkit
+// instance is configured. Operators paying for Claude Code want their
+// triage to run there even if they happen to have an OpenAI key in
+// their env, so the selector overrides the genkit default.
+func TestBuildCommentTriager_SelectorClaudeCLI(t *testing.T) {
+	var called int
+	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) broker.Triager {
+		called++
+		return &broker.ClaudeCLITriager{}
+	})
+	g := genkit.Init(context.Background())
+	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "claude-cli"}}
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", 5*time.Second, nil)
+	_, ok := got.(*broker.ClaudeCLITriager)
+	require.True(t, ok, "selector 'claude-cli' must produce *broker.ClaudeCLITriager regardless of genkit availability; got %T", got)
+	assert.Equal(t, 1, called, "buildClaudeCLITriager must be invoked exactly once for the claude-cli selector")
+}
+
+// TestBuildCommentTriager_SelectorClaudeCLICaseInsensitive pins that
+// the selector matches case-insensitively after trimming whitespace —
+// "Claude-CLI" / " claude-cli " must resolve the same way as the
+// canonical form. Operators copy-pasting from docs into TOML
+// shouldn't trip on a casing mismatch.
+func TestBuildCommentTriager_SelectorClaudeCLICaseInsensitive(t *testing.T) {
+	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) broker.Triager {
+		return &broker.ClaudeCLITriager{}
+	})
+	g := genkit.Init(context.Background())
+	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "  Claude-CLI  "}}
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", time.Second, nil)
+	_, ok := got.(*broker.ClaudeCLITriager)
+	require.True(t, ok, "selector matching must be case-insensitive and whitespace-tolerant; got %T", got)
+}
+
+// TestBuildCommentTriager_SelectorDefer pins the operator-explicit
+// "disable LLM triage" path. Useful for dry-runs and for shutting
+// down auto-triage without unwinding the rest of the Genkit wiring.
+func TestBuildCommentTriager_SelectorDefer(t *testing.T) {
+	g := genkit.Init(context.Background())
+	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "defer"}}
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", time.Second, nil)
+	_, ok := got.(*broker.DeferTriager)
+	require.True(t, ok, "selector 'defer' must produce *broker.DeferTriager unconditionally; got %T", got)
+}
+
+// TestBuildCommentTriager_SelectorGenkitExplicit covers the
+// belt-and-braces case: an operator who explicitly writes
+// triager = "genkit" should get the same behaviour as leaving the
+// field empty (the existing genkit-or-defer default).
+func TestBuildCommentTriager_SelectorGenkitExplicit(t *testing.T) {
+	g := genkit.Init(context.Background())
+	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "genkit"}}
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", time.Second, nil)
+	_, ok := got.(*broker.GenkitTriager)
+	require.True(t, ok, "explicit selector 'genkit' must select GenkitTriager; got %T", got)
+}
+
+// TestBuildCommentTriager_SelectorUnknownFallsBackToDefault pins the
+// fail-open posture for typos. An unknown selector must NOT refuse to
+// boot — it logs a WARN and returns the default (genkit-or-defer)
+// triager, so a misspelled config doesn't take the daemon down.
+func TestBuildCommentTriager_SelectorUnknownFallsBackToDefault(t *testing.T) {
+	g := genkit.Init(context.Background())
+	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "not-a-real-triager"}}
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", time.Second, nil)
+	_, ok := got.(*broker.GenkitTriager)
+	require.True(t, ok,
+		"unknown selector must fall back to the default (GenkitTriager when model is configured); got %T", got)
+}
+
+// TestBuildClaudeCLITriager_FallbackWhenBinaryMissing pins the
+// boot-time PATH probe. When `claude` is missing the wiring logs a
+// WARN and returns a DeferTriager so the daemon stays up. Refusing
+// to boot would be a worse failure mode: the PR Comments Agent is
+// one of many subsystems and an unrelated CLI gap should not block
+// the whole daemon.
+//
+// The test uses a PATH override via os.Setenv to ensure the lookup
+// can't succeed regardless of the host environment.
+func TestBuildClaudeCLITriager_FallbackWhenBinaryMissing(t *testing.T) {
+	// Replace PATH with an empty temp dir so exec.LookPath cannot
+	// find `claude`. Restored on cleanup.
+	t.Setenv("PATH", t.TempDir())
+
+	got := realBuildClaudeCLITriager(context.Background(), &config.Config{}, time.Second, nil)
+	_, ok := got.(*broker.DeferTriager)
+	require.True(t, ok,
+		"missing `claude` binary must fall back to DeferTriager; got %T", got)
+}
+
+// TestBuildClaudeCLITriager_UsesRepoRootForPromptOverride pins the
+// override-path resolution for the CLI prompt. Operators drop a
+// customised prompt into `<repo_root>/.honeycomb/prompts/pr-comment-cli.md`
+// and the triager must discover it by cfg.RepoRoot. The PATH probe
+// is shimmed by writing a fake `claude` executable into a temp dir
+// and prepending it to PATH so the lookup succeeds without depending
+// on a real install.
+func TestBuildClaudeCLITriager_UsesRepoRootForPromptOverride(t *testing.T) {
+	binDir := t.TempDir()
+	fakeBin := filepath.Join(binDir, "claude")
+	require.NoError(t, os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	t.Setenv("PATH", binDir)
+
+	repoRoot := t.TempDir()
+	cfg := &config.Config{
+		RepoRoot:   repoRoot,
+		PRComments: config.PRCommentsConfig{Triager: "claude-cli"},
+	}
+	got := realBuildClaudeCLITriager(context.Background(), cfg, 5*time.Second, nil)
+	ct, ok := got.(*broker.ClaudeCLITriager)
+	require.True(t, ok, "wiring must return *broker.ClaudeCLITriager when claude is on PATH; got %T", got)
+	wantPath := filepath.Join(repoRoot, ".honeycomb", "prompts", "pr-comment-cli.md")
+	assert.Equal(t, wantPath, ct.PromptPath,
+		"prompt override path must be rooted at cfg.RepoRoot so .honeycomb/prompts/pr-comment-cli.md is picked up")
+	assert.Equal(t, 5*time.Second, ct.Timeout, "timeout must flow through unchanged")
+	assert.NotNil(t, ct.Fallback, "wiring must always supply a Fallback so CLI failures never drop comments")
+	_, ok = ct.Fallback.(*broker.DeferTriager)
+	assert.True(t, ok, "default Fallback must be a DeferTriager (conservative)")
+}
+
 // fetcherWithoutCloser satisfies broker.TicketFetcher but NOT
 // broker.TicketCloser, exercising the "fetcher cannot close" branch
 // of pickTicketCloser. No compile-time guard is needed because Go's

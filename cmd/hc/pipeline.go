@@ -633,25 +633,44 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	return agent, observer, ghRepo
 }
 
+// triagerSelector* constants are the recognised values for
+// cfg.PRComments.Triager. Centralised so tests and the wiring layer
+// reference the same vocabulary, and a future selector value (e.g.
+// "anthropic-api") only requires a one-line addition.
+const (
+	triagerSelectorGenkit    = "genkit"
+	triagerSelectorClaudeCLI = "claude-cli"
+	triagerSelectorDefer     = "defer"
+)
+
 // buildCommentTriager picks the Triager implementation for the PR
-// Comments Agent based on whether the outer wiring produced a usable
-// Genkit instance + model. Extracted so the selection is directly
+// Comments Agent based on the operator's cfg.PRComments.Triager
+// selector and on whether the outer wiring produced a usable Genkit
+// instance + model. Extracted so the selection is directly
 // unit-testable without constructing a full pipeline.
 //
 // Selection rules:
 //
-//   - g != nil AND model != "" → GenkitTriager (LLM-backed) with a
-//     DeferTriager fallback. APPLY verdicts are NOT clamped: they
-//     flow through to claudeCodeFixRunner end-to-end so Copilot nits
-//     get auto-fixed. The runner's clean-worktree invariant is the
-//     safety net against sweeping unrelated dirty state into the
-//     auto-commit. The prompt path points at
+//   - cfg.PRComments.Triager == "claude-cli" → ClaudeCLITriager.
+//     Shells out to the operator's `claude` CLI for each batched
+//     triage call (subscription-billed). Requires the `claude`
+//     binary on PATH; if missing, the wiring logs a WARN and falls
+//     back to the next-best triager rather than refusing to boot.
+//     Also wires DeferTriager as the per-call Fallback so any CLI
+//     failure still produces a verdict.
+//   - cfg.PRComments.Triager == "defer" → DeferTriager unconditionally.
+//     Useful for dry-runs and for operators who want to disable LLM
+//     triage without unwiring the Genkit layer.
+//   - cfg.PRComments.Triager == "genkit" OR "" (default) →
+//     GenkitTriager when g != nil AND model != ""; DeferTriager
+//     otherwise. APPLY verdicts flow through to claudeCodeFixRunner
+//     end-to-end. The prompt path points at
 //     `<repo_root>/.honeycomb/prompts/pr-comment.md` when cfg.RepoRoot
 //     is set; when it isn't (greenfield invocation, tests), the path
 //     stays empty and the triager reads the embedded default.
-//   - Otherwise → DeferTriager. Matches the pre-LLM behaviour so an
-//     operator without an API key still gets follow-up-ticket tracking
-//     and idempotent event handling.
+//   - Unknown selector → WARN and fall back to the default selection
+//     (genkit-or-defer). Operators get a visible signal in the
+//     startup log without losing the daemon to a typo.
 //
 // The DisableApplyTriager wrapper has been removed from production
 // wiring now that claudeCodeFixRunner is wired end-to-end and has been
@@ -660,17 +679,34 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 // is covered by its own unit tests in
 // internal/broker/comment_triager_test.go.
 //
-// The timeout arg is consumed as-is; callers are responsible for
-// choosing a sensible default (SetupPipelineWithDeps mirrors the
-// coordinator's 30s when the config doesn't override it).
+// The timeout arg is consumed as-is by GenkitTriager; ClaudeCLITriager
+// uses its own larger default (defaultCLITriageTimeout) when the
+// supplied timeout is zero, since CLI cold-starts are heavier than
+// API calls and operators routinely run heavier models under their
+// Claude Code subscription.
 //
 // emit is the broker's BrokerEvent emit hook (b.Emit). It is wired
-// onto the GenkitTriager so an LLM fallback delegation surfaces as
+// onto the LLM-backed triager so a fallback delegation surfaces as
 // an EventTriagerFallback alongside stage and gate events. A nil
 // emit is tolerated (tests that exercise the selection logic
 // without a broker pass nil) — the triager falls back silently.
 func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genkit, model string, timeout time.Duration, emit func(broker.BrokerEvent)) broker.Triager {
 	logger := hclog.FromContext(ctx)
+	selector := strings.ToLower(strings.TrimSpace(cfg.PRComments.Triager))
+	switch selector {
+	case triagerSelectorClaudeCLI:
+		return buildClaudeCLITriager(ctx, cfg, timeout, emit)
+	case triagerSelectorDefer:
+		logger.InfoContext(ctx, "pr comments: using DeferTriager (operator selected 'defer')")
+		return &broker.DeferTriager{}
+	case triagerSelectorGenkit, "":
+		// Fall through to the default genkit-or-defer selection below.
+	default:
+		logger.WarnContext(ctx,
+			"pr comments: unknown triager selector; falling back to default",
+			"selector", cfg.PRComments.Triager)
+	}
+
 	if g == nil || strings.TrimSpace(model) == "" {
 		logger.InfoContext(ctx, "pr comments: using DeferTriager (no coordinator model configured)")
 		return &broker.DeferTriager{}
@@ -684,6 +720,57 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 	return &broker.GenkitTriager{
 		Genkit:     g,
 		Model:      model,
+		Timeout:    timeout,
+		PromptPath: promptPath,
+		Fallback:   &broker.DeferTriager{},
+		Emit:       emit,
+	}
+}
+
+// buildClaudeCLITriager constructs the ClaudeCLITriager wiring,
+// including the boot-time PATH probe for the `claude` binary.
+// Extracted from buildCommentTriager so the selector switch stays
+// readable and the binary-availability fallback is testable in
+// isolation.
+//
+// When the binary is missing the wiring logs a WARN and falls back
+// to a DeferTriager rather than refusing to boot — the daemon stays
+// up, the agent's idempotent event handling continues to mark
+// comments as seen, and the operator sees a clear signal in the
+// startup log telling them to install `claude` (or change the
+// selector). Refusing to boot would be a worse failure mode: the
+// PR Comments Agent is one of many subsystems, and an unrelated
+// CLI gap should not block the whole daemon.
+//
+// The PATH probe also lets us hand the test layer a clean
+// substitution point: tests that exercise the selector without
+// `claude` installed still get the configured triager (the seam is
+// shimmed via runClaudeCLITriager in the broker package); only the
+// boot-time probe is conditional on a real binary.
+//
+// Held as a package-level var so tests can substitute a fake that
+// always reports "binary present" without bringing the real claude
+// CLI into the test environment.
+var buildClaudeCLITriager = realBuildClaudeCLITriager
+
+func realBuildClaudeCLITriager(ctx context.Context, cfg *config.Config, timeout time.Duration, emit func(broker.BrokerEvent)) broker.Triager {
+	logger := hclog.FromContext(ctx)
+	if _, err := exec.LookPath("claude"); err != nil {
+		logger.WarnContext(ctx,
+			"pr comments: 'claude' binary not on PATH; falling back to DeferTriager (selector was 'claude-cli')",
+			hclog.KeyError, err)
+		return &broker.DeferTriager{}
+	}
+	var promptPath string
+	if root := strings.TrimSpace(cfg.RepoRoot); root != "" {
+		// PromptPath is the SINGLE-comment override path; the
+		// ClaudeCLITriager derives the batch override by swapping
+		// the filename, so a single config knob covers both prompts.
+		promptPath = filepath.Join(root, ".honeycomb", "prompts", "pr-comment-cli.md")
+	}
+	logger.InfoContext(ctx, "pr comments: using ClaudeCLITriager (claude CLI, subscription-billed)",
+		"prompt_override", promptPath, "timeout", timeout)
+	return &broker.ClaudeCLITriager{
 		Timeout:    timeout,
 		PromptPath: promptPath,
 		Fallback:   &broker.DeferTriager{},
