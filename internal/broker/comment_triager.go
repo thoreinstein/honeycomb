@@ -1255,8 +1255,11 @@ const claudeCLIStdoutTailLimit = 8 * 1024
 
 // ClaudeCLITriager is a Triager implementation that shells out to the
 // `claude` CLI in print mode (`-p`) for each (batched) triage call,
-// piping the rendered prompt as the trailing positional argument and
-// parsing stdout via TriageJSONParser / BatchTriageJSONParser.
+// piping the rendered prompt to the CLI on stdin and parsing stdout
+// via TriageJSONParser / BatchTriageJSONParser. Stdin transport (vs
+// trailing argv) keeps the triager safe against ARG_MAX on the batch
+// path, where the rendered prompt aggregates shared-article bodies
+// and every queued comment body — see defaultRunClaudeCLITriager.
 //
 // Selected by operators who want triage to run under their existing
 // Claude Code subscription instead of paying per-token via the
@@ -1324,6 +1327,16 @@ var runClaudeCLITriager = defaultRunClaudeCLITriager
 // would otherwise return — same pattern claudeCodeFixRunner uses for
 // the fix path.
 //
+// The rendered prompt is piped to the CLI on stdin rather than passed
+// as a positional argv element. Batch triage prompts include the full
+// shared-articles bodies plus every comment body, so on a busy PR the
+// rendered string can run to many tens of kilobytes — large enough to
+// trip the OS argv-size limit (ARG_MAX) and surface as an opaque exec
+// failure that would route every comment to the fallback. Sending on
+// stdin matches the transport used by the Claude stage-agent runner
+// in cmd/hc/agent.go (`--system-prompt-file` plus `cmd.Stdin`) and is
+// effectively unbounded for our purposes.
+//
 // Stdout is captured via a TailWriter ring buffer in case the CLI
 // streams progress markers in front of the JSON; the verdict parser
 // is robust against leading prose and one set of fences but a
@@ -1338,8 +1351,8 @@ func defaultRunClaudeCLITriager(ctx context.Context, prompt string) (string, err
 	cmd := exec.CommandContext(ctx, "claude",
 		"-p",
 		"--dangerously-skip-permissions",
-		prompt,
 	)
+	cmd.Stdin = strings.NewReader(prompt)
 	stdoutTail := NewTailWriter(claudeCLIStdoutTailLimit)
 	cmd.Stdout = stdoutTail
 	var stderr bytes.Buffer

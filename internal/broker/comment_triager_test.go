@@ -1457,12 +1457,14 @@ func TestClaudeCLITriager_TriageBatch_EmitsParseErrorReason(t *testing.T) {
 }
 
 func TestClaudeCLITriager_TriageBatch_PromptCarriesAllComments(t *testing.T) {
-	// The CLI sees the rendered prompt as its sole positional
-	// argument; the wrapper must enumerate every comment so the
-	// model has the per-entry text it needs to triage. Without this
-	// the CLI would be asked to return N verdicts with no idea what
-	// they were about. Capture the prompt the stub receives so we
-	// can assert each comment's body and the per-comment numbering.
+	// The CLI receives the rendered prompt on stdin (see
+	// defaultRunClaudeCLITriager — argv-form transport would trip
+	// ARG_MAX on busy batches); the wrapper must enumerate every
+	// comment so the model has the per-entry text it needs to
+	// triage. Without this the CLI would be asked to return N
+	// verdicts with no idea what they were about. Capture the prompt
+	// the stub receives so we can assert each comment's body and the
+	// per-comment numbering.
 	var captured atomic.Value
 	withStubCLIRunner(t, func(_ context.Context, prompt string) (string, error) {
 		captured.Store(prompt)
@@ -1639,4 +1641,66 @@ func TestClaudeCLITriager_RespectsCustomTimeout(t *testing.T) {
 	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 1, CommentBody: "?"})
 	require.NoError(t, err)
 	assert.Equal(t, TriageReply, got.Action)
+}
+
+// TestDefaultRunClaudeCLITriager_PromptArrivesOnStdin pins the
+// production transport: the rendered prompt MUST reach the CLI on
+// stdin, not as a positional argv element. Batch triage prompts
+// aggregate every queued comment body plus shared-article bodies,
+// so on a busy PR the rendered string can run to many tens of
+// kilobytes — large enough to trip the OS argv-size limit (ARG_MAX)
+// and surface as an opaque exec failure that routes every comment
+// to the fallback. A pure unit test against the runClaudeCLITriager
+// seam can't catch that regression because the seam abstracts over
+// the transport; this test stands a fake `claude` shell script on
+// PATH that records its argv and stdin separately, so a future edit
+// that re-introduces argv-form transport breaks here loudly.
+func TestDefaultRunClaudeCLITriager_PromptArrivesOnStdin(t *testing.T) {
+	// Build a fake `claude` binary that writes its argv to argv.txt
+	// and copies stdin verbatim to stdin.txt, then prints a canned
+	// JSON verdict so the runner returns successfully. Using a
+	// posix shell script keeps the test hermetic — no compilation
+	// step, no tooling assumptions beyond /bin/sh which the dev
+	// shell and CI both ship.
+	fakeDir := t.TempDir()
+	captureDir := t.TempDir()
+	argvPath := filepath.Join(captureDir, "argv.txt")
+	stdinPath := filepath.Join(captureDir, "stdin.txt")
+	// Quote the capture paths so spaces in t.TempDir() (rare on
+	// Linux, common on macOS under /var/folders/...) don't break
+	// the redirection.
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+cat > %q
+printf '%%s' '{"action":"REPLY","reply_body":"ok"}'
+`, argvPath, stdinPath)
+	fakeClaude := filepath.Join(fakeDir, "claude")
+	require.NoError(t, os.WriteFile(fakeClaude, []byte(script), 0o755))
+
+	// Prepend the fake binary's directory to PATH so exec.LookPath
+	// inside defaultRunClaudeCLITriager resolves to it. t.Setenv
+	// restores the original PATH when the test exits.
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	const sentinel = "STDIN_TRANSPORT_SENTINEL_4242"
+	prompt := "rendered prompt body containing " + sentinel + "\nwith multiple lines\n"
+	out, err := defaultRunClaudeCLITriager(t.Context(), prompt)
+	require.NoError(t, err, "fake claude must exit zero so the transport assertions run")
+	assert.Contains(t, out, "REPLY", "stdout from the fake claude must round-trip through the runner")
+
+	gotStdin, err := os.ReadFile(stdinPath)
+	require.NoError(t, err, "fake claude must have written its captured stdin")
+	assert.Equal(t, prompt, string(gotStdin),
+		"the rendered prompt must arrive on stdin verbatim — argv-form transport would trip ARG_MAX on busy batches")
+
+	gotArgv, err := os.ReadFile(argvPath)
+	require.NoError(t, err)
+	// argv.txt has one element per line, no $0 (we wrote $@ only).
+	// The expected argv is exactly the two flags; the prompt MUST
+	// NOT appear as a positional argument.
+	argv := strings.Split(strings.TrimSuffix(string(gotArgv), "\n"), "\n")
+	assert.Equal(t, []string{"-p", "--dangerously-skip-permissions"}, argv,
+		"argv must carry only the CLI flags; the prompt belongs on stdin")
+	assert.NotContains(t, string(gotArgv), sentinel,
+		"the prompt sentinel must not appear in argv — that would mean argv-form transport regressed")
 }
