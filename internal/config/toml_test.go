@@ -402,6 +402,25 @@ baseline_cutoff_window = "-1h"
 		err := mergeFromTOML(cfg, path)
 		require.Error(t, err)
 	})
+	t.Run("triager string surfaces verbatim", func(t *testing.T) {
+		// The wiring layer maps the string to a concrete Triager; the
+		// TOML loader only has to surface the operator's choice so
+		// downstream code can route on it. An unknown value is NOT
+		// rejected here because the wiring layer logs a WARN and
+		// falls back to the pipeline default rather than refusing
+		// to boot.
+		content := `
+[pr_comments]
+triager = "claude-cli"
+`
+		path := filepath.Join(t.TempDir(), "config.toml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		cfg := &Config{}
+		require.NoError(t, mergeFromTOML(cfg, path))
+		assert.Equal(t, "claude-cli", cfg.PRComments.Triager,
+			"TOML loader must surface the operator's triager selection verbatim")
+	})
 }
 
 // TestResolve_GitHubRateLimitLogEveryDefault pins the default

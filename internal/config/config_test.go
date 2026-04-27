@@ -98,6 +98,29 @@ func TestResolve_PRCommentsBaselineCutoffEnvOverride(t *testing.T) {
 	})
 }
 
+// TestResolve_PRCommentsTriagerEnvOverride pins the env override for
+// the PR-comments triager selector. The wiring layer is responsible
+// for mapping the string value to a concrete Triager; config only has
+// to surface the operator's choice verbatim. An unknown value is NOT
+// rejected here — the wiring layer logs a WARN and falls back to the
+// pipeline default so a typo doesn't refuse to boot the daemon.
+func TestResolve_PRCommentsTriagerEnvOverride(t *testing.T) {
+	envFunc := func(key string) string {
+		if key == "HONEYCOMB_PR_COMMENTS_TRIAGER" {
+			return "claude-cli"
+		}
+		return ""
+	}
+	cfg, err := Resolve(
+		WithHomeDir(t.TempDir()),
+		WithWorkDir(t.TempDir()),
+		WithEnvFunc(envFunc),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "claude-cli", cfg.PRComments.Triager,
+		"env override must surface the operator's triager selection verbatim")
+}
+
 func TestResolve_EnvOverrides(t *testing.T) {
 	envMap := map[string]string{
 		"HONEYCOMB_NNTP_PORT": "2000",

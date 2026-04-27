@@ -89,9 +89,9 @@ type KnowledgeConfig struct {
 }
 
 // PRCommentsConfig holds settings for the PR Comments Agent's intake
-// gates. Today only the baseline-cutoff gate is configurable; future
-// per-repo knobs (max iterations, label allow-lists) can extend this
-// section without renaming.
+// gates. Today the baseline-cutoff gate and the triager selector are
+// configurable; future per-repo knobs (max iterations, label allow-lists)
+// can extend this section without renaming.
 type PRCommentsConfig struct {
 	// BaselineCutoffWindow caps how far back a baseline-reset cohort
 	// event may reach before the agent drops it on intake. Events
@@ -105,6 +105,25 @@ type PRCommentsConfig struct {
 	// parser fix made the first successful poll re-emit every
 	// historical comment on every still-tracked run.
 	BaselineCutoffWindow time.Duration
+	// Triager selects the Triager implementation the PR Comments
+	// Agent uses to classify reviewer comments. Recognised values
+	// (case-insensitive, trimmed):
+	//
+	//   - "" (empty) — pipeline default. Today: GenkitTriager when a
+	//     coordinator model is configured, DeferTriager otherwise.
+	//   - "genkit" — explicitly request the GenkitTriager. Falls back
+	//     to DeferTriager when no coordinator model is configured.
+	//   - "claude-cli" — shell out to the operator's `claude` CLI for
+	//     each triage call. Requires the `claude` binary on PATH and an
+	//     active Claude Code login. Selected when the operator wants
+	//     subscription-billed triage instead of per-token API billing.
+	//   - "defer" — force the conservative DeferTriager regardless of
+	//     coordinator wiring. Useful for dry-runs.
+	//
+	// Unknown values fall back to the pipeline default at construction
+	// time and surface a WARN in the startup log so operators notice the
+	// typo without a hard boot failure.
+	Triager string
 }
 
 // Config holds all settings for honeycomb services.
@@ -318,6 +337,16 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 			return fmt.Errorf("HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW: %s must be >= 0", v)
 		}
 		cfg.PRComments.BaselineCutoffWindow = d
+	}
+	// Triager selector: string-typed because the recognised vocabulary
+	// is small and lives in the wiring layer (cmd/hc), not in config.
+	// Unknown values are intentionally NOT rejected here — the pipeline
+	// builder logs a WARN and falls back to the default so a typo
+	// doesn't refuse to boot the daemon. Trimming whitespace keeps the
+	// behaviour symmetric with the TOML loader, which already calls
+	// strings.TrimSpace at parse time.
+	if v := getenv("HONEYCOMB_PR_COMMENTS_TRIAGER"); v != "" {
+		cfg.PRComments.Triager = v
 	}
 	if v := getenv("HONEYCOMB_KNOWLEDGE_EMBEDDER_ENDPOINT"); v != "" {
 		cfg.Knowledge.EmbedderEndpoint = v

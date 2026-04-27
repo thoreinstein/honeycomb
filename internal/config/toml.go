@@ -57,14 +57,15 @@ type tomlKnowledge struct {
 	StoreFile            *string `toml:"store_file"`
 }
 
-// tomlPRComments backs the [pr_comments] section of the cascade. The
-// only knob today is the baseline-cutoff window — see
-// PRCommentsConfig.BaselineCutoffWindow for the operator-facing
-// rationale. Values are parsed as Go duration strings (e.g. "1h",
+// tomlPRComments backs the [pr_comments] section of the cascade.
+// BaselineCutoffWindow is parsed as a Go duration string (e.g. "1h",
 // "30m", "0") so an operator can disable the gate with "0" without
-// hunting for the right integer encoding.
+// hunting for the right integer encoding. Triager is a free-form
+// string the wiring layer maps to a concrete Triager implementation;
+// see PRCommentsConfig.Triager for the recognised vocabulary.
 type tomlPRComments struct {
 	BaselineCutoffWindow *string `toml:"baseline_cutoff_window"`
+	Triager              *string `toml:"triager"`
 }
 
 // mergeFromTOML reads a TOML file and merges non-nil fields into cfg.
@@ -142,6 +143,9 @@ func mergeFromTOML(cfg *Config, path string) error {
 				return fmt.Errorf("parse %s pr_comments.baseline_cutoff_window: must be >= 0", path)
 			}
 			cfg.PRComments.BaselineCutoffWindow = d
+		}
+		if p.Triager != nil {
+			cfg.PRComments.Triager = *p.Triager
 		}
 	}
 
