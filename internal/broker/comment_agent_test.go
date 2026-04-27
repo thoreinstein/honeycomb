@@ -373,10 +373,14 @@ func runCommentAgent(t *testing.T, agent *PRCommentsAgent) context.CancelFunc {
 }
 
 // waitFor polls cond() until it returns true or the timeout fires.
-// Keeps tests from racing the agent goroutine.
+// Keeps tests from racing the agent goroutine. The 5s ceiling
+// accommodates CI runners with high scheduler jitter (a 2s ceiling
+// flaked TestPRCommentsAgent_ApplyBatching_RebuffersOnFixerFailure on
+// PR #162 even though it passes 50× locally) while still failing fast
+// on a real hang.
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
