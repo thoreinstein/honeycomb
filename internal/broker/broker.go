@@ -1074,6 +1074,18 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// Authoritative collision check: rejecting a duplicate RunID under
+	// the write lock closes the AdoptRunByID TOCTOU window where two
+	// concurrent callers could both pass the outer RLock check and
+	// race to clobber each other's task in b.tasks. Anchoring the check
+	// here means EVERY adoption path — boot-time bulk adoption,
+	// targeted resurrection, future callers — gets the same atomic
+	// guarantee without depending on each caller pre-checking under
+	// the right lock.
+	if _, exists := b.tasks[r.RunID]; exists {
+		return fmt.Errorf("adopt run %s: already in active cohort", r.RunID)
+	}
+
 	b.tasks[r.RunID] = t
 	// Drop the stage slot for restart-bound runs: it points at the dead
 	// dispatch's article and dispatchStage → postAssignment will mint a
@@ -1142,7 +1154,14 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 //     argument. Callers don't need RunStore access.
 //   - Strict on existence: the in-memory map must NOT already contain
 //     the run. A collision is reported as an error rather than coerced
-//     into a re-adoption that would clobber live state.
+//     into a re-adoption that would clobber live state. The
+//     authoritative check is performed atomically inside AdoptRun
+//     under b.mu.Lock(); the RLock pre-check below is a fail-fast
+//     optimization that avoids unnecessary store I/O for the common
+//     case where the run is already in the cohort, but it is NOT the
+//     race-safe gate — two concurrent AdoptRunByID calls for the same
+//     RunID can both pass the pre-check, and AdoptRun's locked check
+//     is what guarantees exactly one wins.
 //   - Strict on state: the persisted record MUST be in task.StateFailed.
 //     Resurrection of completed / cancelled runs is not a supported
 //     contract — the operator should start a new run instead.
@@ -1168,6 +1187,11 @@ func (b *Broker) AdoptRunByID(ctx context.Context, runID string) (*task.Task, er
 		return nil, fmt.Errorf("adopt run by id %s: no run store configured", runID)
 	}
 
+	// Fail-fast optimization: skip the store lookup + worktree stat for
+	// runs that are already in the cohort. This is a performance hint,
+	// NOT the safety gate — the authoritative check lives inside
+	// AdoptRun under b.mu.Lock() so two concurrent callers for the same
+	// RunID race-safely resolve to exactly one success.
 	b.mu.RLock()
 	_, exists := b.tasks[runID]
 	b.mu.RUnlock()
