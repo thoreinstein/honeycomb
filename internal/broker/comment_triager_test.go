@@ -1428,6 +1428,8 @@ func TestClaudeCLITriager_TriageBatch_EmitsEventOnFallback(t *testing.T) {
 		"a single EventTriagerFallback must fire per failed batch (not one per request)")
 	e := captured[0]
 	assert.Equal(t, EventTriagerFallback, e.Type)
+	assert.Equal(t, "run-emit", e.RunID,
+		"event must carry the RunID so observers grouping by run can attribute the CLI batch failure")
 	assert.Equal(t, "t-emit", e.TicketID)
 	assert.Equal(t, 17, e.PRNumber)
 	assert.Equal(t, "cli error", e.FallbackReason,

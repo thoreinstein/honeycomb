@@ -1498,6 +1498,7 @@ func (t *ClaudeCLITriager) Triage(ctx context.Context, req TriageRequest) (Triag
 		t.Emit(BrokerEvent{
 			Type:           EventTriagerFallback,
 			TaskID:         req.RunID,
+			RunID:          req.RunID,
 			TicketID:       req.TicketID,
 			PRNumber:       req.PRNumber,
 			FallbackReason: "cli error",
@@ -1551,6 +1552,7 @@ func (t *ClaudeCLITriager) TriageBatch(ctx context.Context, reqs []TriageRequest
 		t.Emit(BrokerEvent{
 			Type:           EventTriagerFallback,
 			TaskID:         head.RunID,
+			RunID:          head.RunID,
 			TicketID:       head.TicketID,
 			PRNumber:       head.PRNumber,
 			FallbackReason: reason,
