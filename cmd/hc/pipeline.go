@@ -655,8 +655,14 @@ const (
 //     Shells out to the operator's `claude` CLI for each batched
 //     triage call (subscription-billed). Requires the `claude`
 //     binary on PATH; if missing, the wiring logs a WARN and falls
-//     back to the next-best triager rather than refusing to boot.
-//     Also wires DeferTriager as the per-call Fallback so any CLI
+//     through to the NEXT-BEST triager — that is, the same
+//     genkit-or-defer selection an operator would get with no
+//     selector set — rather than refusing to boot OR collapsing
+//     straight to DeferTriager. Hosts that happen to lose the CLI
+//     but still have a working Genkit configuration keep their
+//     automated triage running on Genkit instead of silently
+//     downgrading to DEFER. Also wires DeferTriager as the per-call
+//     Fallback inside the CLI triager itself so any RUNTIME CLI
 //     failure still produces a verdict.
 //   - cfg.PRComments.Triager == "defer" → DeferTriager unconditionally.
 //     Useful for dry-runs and for operators who want to disable LLM
@@ -695,7 +701,15 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 	selector := strings.ToLower(strings.TrimSpace(cfg.PRComments.Triager))
 	switch selector {
 	case triagerSelectorClaudeCLI:
-		return buildClaudeCLITriager(ctx, cfg, timeout, emit)
+		// Probe for the CLI; if present, return the configured
+		// ClaudeCLITriager. If absent, log WARN and fall through
+		// to the genkit-or-defer default — the operator selected
+		// claude-cli but the host can't satisfy it, so the
+		// next-best triager takes over rather than collapsing
+		// straight to DeferTriager.
+		if t, ok := buildClaudeCLITriager(ctx, cfg, timeout, emit); ok {
+			return t
+		}
 	case triagerSelectorDefer:
 		logger.InfoContext(ctx, "pr comments: using DeferTriager (operator selected 'defer')")
 		return &broker.DeferTriager{}
@@ -733,14 +747,17 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 // readable and the binary-availability fallback is testable in
 // isolation.
 //
-// When the binary is missing the wiring logs a WARN and falls back
-// to a DeferTriager rather than refusing to boot — the daemon stays
-// up, the agent's idempotent event handling continues to mark
-// comments as seen, and the operator sees a clear signal in the
-// startup log telling them to install `claude` (or change the
-// selector). Refusing to boot would be a worse failure mode: the
-// PR Comments Agent is one of many subsystems, and an unrelated
-// CLI gap should not block the whole daemon.
+// Returns (triager, true) when the `claude` binary is on PATH and a
+// CLI-backed triager has been wired. Returns (nil, false) when the
+// binary is missing — the caller is expected to fall through to its
+// next-best triager (genkit-or-defer) rather than refusing to boot
+// OR collapsing straight to DeferTriager. The daemon stays up, the
+// agent's idempotent event handling continues to mark comments as
+// seen, and the operator sees a clear WARN in the startup log
+// telling them to install `claude` (or change the selector).
+// Refusing to boot would be a worse failure mode: the PR Comments
+// Agent is one of many subsystems, and an unrelated CLI gap should
+// not block the whole daemon.
 //
 // The PATH probe also lets us hand the test layer a clean
 // substitution point: tests that exercise the selector without
@@ -753,13 +770,13 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 // CLI into the test environment.
 var buildClaudeCLITriager = realBuildClaudeCLITriager
 
-func realBuildClaudeCLITriager(ctx context.Context, cfg *config.Config, timeout time.Duration, emit func(broker.BrokerEvent)) broker.Triager {
+func realBuildClaudeCLITriager(ctx context.Context, cfg *config.Config, timeout time.Duration, emit func(broker.BrokerEvent)) (broker.Triager, bool) {
 	logger := hclog.FromContext(ctx)
 	if _, err := exec.LookPath("claude"); err != nil {
 		logger.WarnContext(ctx,
-			"pr comments: 'claude' binary not on PATH; falling back to DeferTriager (selector was 'claude-cli')",
+			"pr comments: 'claude' binary not on PATH; falling back to next-best triager (selector was 'claude-cli')",
 			hclog.KeyError, err)
-		return &broker.DeferTriager{}
+		return nil, false
 	}
 	var promptPath string
 	if root := strings.TrimSpace(cfg.RepoRoot); root != "" {
@@ -775,7 +792,7 @@ func realBuildClaudeCLITriager(ctx context.Context, cfg *config.Config, timeout 
 		PromptPath: promptPath,
 		Fallback:   &broker.DeferTriager{},
 		Emit:       emit,
-	}
+	}, true
 }
 
 // buildMergeCleanupAgent assembles a broker.MergeCleanupAgent plus its

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -917,8 +918,10 @@ func TestBuildCommentTriager_EmptyRepoRootLeavesPromptPathEmpty(t *testing.T) {
 // buildClaudeCLITriager package var so wiring tests can exercise the
 // "claude-cli" selector without depending on a real `claude` binary
 // on PATH. Restored on cleanup so tests don't leak state across the
-// suite.
-func withStubBuildClaudeCLITriager(t *testing.T, stub func(ctx context.Context, cfg *config.Config, timeout time.Duration, emit func(broker.BrokerEvent)) broker.Triager) {
+// suite. The stub returns (triager, true) to simulate the
+// binary-present path; tests that want to exercise the missing-
+// binary fallthrough should return (nil, false) instead.
+func withStubBuildClaudeCLITriager(t *testing.T, stub func(ctx context.Context, cfg *config.Config, timeout time.Duration, emit func(broker.BrokerEvent)) (broker.Triager, bool)) {
 	t.Helper()
 	orig := buildClaudeCLITriager
 	buildClaudeCLITriager = stub
@@ -933,9 +936,9 @@ func withStubBuildClaudeCLITriager(t *testing.T, stub func(ctx context.Context, 
 // their env, so the selector overrides the genkit default.
 func TestBuildCommentTriager_SelectorClaudeCLI(t *testing.T) {
 	var called int
-	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) broker.Triager {
+	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) (broker.Triager, bool) {
 		called++
-		return &broker.ClaudeCLITriager{}
+		return &broker.ClaudeCLITriager{}, true
 	})
 	g := genkit.Init(context.Background())
 	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "claude-cli"}}
@@ -951,8 +954,8 @@ func TestBuildCommentTriager_SelectorClaudeCLI(t *testing.T) {
 // canonical form. Operators copy-pasting from docs into TOML
 // shouldn't trip on a casing mismatch.
 func TestBuildCommentTriager_SelectorClaudeCLICaseInsensitive(t *testing.T) {
-	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) broker.Triager {
-		return &broker.ClaudeCLITriager{}
+	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) (broker.Triager, bool) {
+		return &broker.ClaudeCLITriager{}, true
 	})
 	g := genkit.Init(context.Background())
 	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "  Claude-CLI  "}}
@@ -999,10 +1002,11 @@ func TestBuildCommentTriager_SelectorUnknownFallsBackToDefault(t *testing.T) {
 
 // TestBuildClaudeCLITriager_FallbackWhenBinaryMissing pins the
 // boot-time PATH probe. When `claude` is missing the wiring logs a
-// WARN and returns a DeferTriager so the daemon stays up. Refusing
-// to boot would be a worse failure mode: the PR Comments Agent is
-// one of many subsystems and an unrelated CLI gap should not block
-// the whole daemon.
+// WARN and returns (nil, false) so the caller (buildCommentTriager)
+// can fall through to its NEXT-BEST triager — typically Genkit when
+// a model is configured. Refusing to boot would be a worse failure
+// mode: the PR Comments Agent is one of many subsystems and an
+// unrelated CLI gap should not block the whole daemon.
 //
 // The test uses a PATH override via os.Setenv to ensure the lookup
 // can't succeed regardless of the host environment.
@@ -1011,10 +1015,57 @@ func TestBuildClaudeCLITriager_FallbackWhenBinaryMissing(t *testing.T) {
 	// find `claude`. Restored on cleanup.
 	t.Setenv("PATH", t.TempDir())
 
-	got := realBuildClaudeCLITriager(context.Background(), &config.Config{}, time.Second, nil)
+	got, ok := realBuildClaudeCLITriager(context.Background(), &config.Config{}, time.Second, nil)
+	assert.False(t, ok,
+		"missing `claude` binary must signal fall-through (ok==false), not collapse straight to DeferTriager")
+	assert.Nil(t, got,
+		"missing `claude` binary must return nil so the caller routes through its next-best selection; got %T", got)
+}
+
+// TestBuildCommentTriager_ClaudeCLIMissingFallsBackToGenkit pins the
+// review-driven selector contract: when the operator selects
+// "claude-cli" but the binary isn't installed, the wiring must NOT
+// silently collapse to DeferTriager — it must fall through to the
+// SAME genkit-or-defer selection the default path would produce.
+// Hosts that happen to lose the CLI but still have a working Genkit
+// configuration keep their automated triage running on Genkit
+// instead of silently downgrading to DEFER on every comment.
+func TestBuildCommentTriager_ClaudeCLIMissingFallsBackToGenkit(t *testing.T) {
+	// Stub the CLI builder to report "binary missing" without
+	// actually probing PATH. Returning (nil, false) is the
+	// production contract realBuildClaudeCLITriager honours when
+	// exec.LookPath fails.
+	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) (broker.Triager, bool) {
+		return nil, false
+	})
+
+	g := genkit.Init(context.Background())
+	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "claude-cli"}}
+	got := buildCommentTriager(context.Background(), cfg, g, "openai/gpt-4o", time.Second, nil)
+	_, ok := got.(*broker.GenkitTriager)
+	require.True(t, ok,
+		"claude-cli selector with missing binary AND a configured Genkit model must fall through to GenkitTriager (the next-best triager); got %T", got)
+}
+
+// TestBuildCommentTriager_ClaudeCLIMissingFallsBackToDeferWhenNoModel
+// covers the second branch of the fall-through contract: when the
+// CLI is missing AND no Genkit model is configured, the next-best
+// triager IS DeferTriager — but it must arrive there by genuine
+// selection (no model) rather than by an early hardwire that would
+// also collapse the model-configured branch.
+func TestBuildCommentTriager_ClaudeCLIMissingFallsBackToDeferWhenNoModel(t *testing.T) {
+	withStubBuildClaudeCLITriager(t, func(_ context.Context, _ *config.Config, _ time.Duration, _ func(broker.BrokerEvent)) (broker.Triager, bool) {
+		return nil, false
+	})
+
+	cfg := &config.Config{PRComments: config.PRCommentsConfig{Triager: "claude-cli"}}
+	// nil genkit + empty model is the "no LLM configured" shape the
+	// default path collapses to DeferTriager — same contract the
+	// claude-cli fall-through must produce.
+	got := buildCommentTriager(context.Background(), cfg, nil, "", time.Second, nil)
 	_, ok := got.(*broker.DeferTriager)
 	require.True(t, ok,
-		"missing `claude` binary must fall back to DeferTriager; got %T", got)
+		"claude-cli selector with missing binary AND no Genkit model must fall through to DeferTriager via the default path; got %T", got)
 }
 
 // TestBuildClaudeCLITriager_UsesRepoRootForPromptOverride pins the
@@ -1024,7 +1075,15 @@ func TestBuildClaudeCLITriager_FallbackWhenBinaryMissing(t *testing.T) {
 // is shimmed by writing a fake `claude` executable into a temp dir
 // and prepending it to PATH so the lookup succeeds without depending
 // on a real install.
+//
+// macOS/Linux only — the synthetic binary uses /bin/sh shebang
+// semantics. Honeycomb's supported platforms are macOS and Linux
+// today (per the nix flake), so the skip is informational rather
+// than a coverage gap.
 func TestBuildClaudeCLITriager_UsesRepoRootForPromptOverride(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("synthetic claude binary uses /bin/sh shebang; Windows test runners cannot execute it")
+	}
 	binDir := t.TempDir()
 	fakeBin := filepath.Join(binDir, "claude")
 	require.NoError(t, os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
@@ -1035,16 +1094,17 @@ func TestBuildClaudeCLITriager_UsesRepoRootForPromptOverride(t *testing.T) {
 		RepoRoot:   repoRoot,
 		PRComments: config.PRCommentsConfig{Triager: "claude-cli"},
 	}
-	got := realBuildClaudeCLITriager(context.Background(), cfg, 5*time.Second, nil)
-	ct, ok := got.(*broker.ClaudeCLITriager)
-	require.True(t, ok, "wiring must return *broker.ClaudeCLITriager when claude is on PATH; got %T", got)
+	got, ok := realBuildClaudeCLITriager(context.Background(), cfg, 5*time.Second, nil)
+	require.True(t, ok, "wiring must signal success (ok==true) when claude is on PATH")
+	ct, isCLI := got.(*broker.ClaudeCLITriager)
+	require.True(t, isCLI, "wiring must return *broker.ClaudeCLITriager when claude is on PATH; got %T", got)
 	wantPath := filepath.Join(repoRoot, ".honeycomb", "prompts", "pr-comment-cli.md")
 	assert.Equal(t, wantPath, ct.PromptPath,
 		"prompt override path must be rooted at cfg.RepoRoot so .honeycomb/prompts/pr-comment-cli.md is picked up")
 	assert.Equal(t, 5*time.Second, ct.Timeout, "timeout must flow through unchanged")
 	assert.NotNil(t, ct.Fallback, "wiring must always supply a Fallback so CLI failures never drop comments")
-	_, ok = ct.Fallback.(*broker.DeferTriager)
-	assert.True(t, ok, "default Fallback must be a DeferTriager (conservative)")
+	_, isDefer := ct.Fallback.(*broker.DeferTriager)
+	assert.True(t, isDefer, "default Fallback must be a DeferTriager (conservative)")
 }
 
 // fetcherWithoutCloser satisfies broker.TicketFetcher but NOT

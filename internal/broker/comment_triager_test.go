@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1655,7 +1656,14 @@ func TestClaudeCLITriager_RespectsCustomTimeout(t *testing.T) {
 // the transport; this test stands a fake `claude` shell script on
 // PATH that records its argv and stdin separately, so a future edit
 // that re-introduces argv-form transport breaks here loudly.
+//
+// Skipped on Windows because the fake CLI uses /bin/sh shebang
+// semantics; honeycomb's supported runtime is macOS/Linux per the
+// nix flake.
 func TestDefaultRunClaudeCLITriager_PromptArrivesOnStdin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake claude script uses /bin/sh shebang; Windows test runners cannot execute it")
+	}
 	// Build a fake `claude` binary that writes its argv to argv.txt
 	// and copies stdin verbatim to stdin.txt, then prints a canned
 	// JSON verdict so the runner returns successfully. Using a
@@ -1703,4 +1711,147 @@ printf '%%s' '{"action":"REPLY","reply_body":"ok"}'
 		"argv must carry only the CLI flags; the prompt belongs on stdin")
 	assert.NotContains(t, string(gotArgv), sentinel,
 		"the prompt sentinel must not appear in argv — that would mean argv-form transport regressed")
+}
+
+// TestDefaultRunClaudeCLITriager_LargeStdoutRoundTripsIntact is the
+// regression cover for the review-found stdout truncation: an earlier
+// revision captured stdout via TailWriter (8 KiB ring), which dropped
+// the LEADING bytes of any batch JSON whose body exceeded that limit.
+// A 10-comment flush with a few KiB of reasoning per verdict can
+// easily exceed 8 KiB, at which point BatchTriageJSONParser is asked
+// to unmarshal a fragment whose opening `{` has been evicted, and the
+// whole batch routes to the fallback despite a successful CLI run.
+//
+// The test stands a fake `claude` script on PATH that emits a JSON
+// envelope around a payload chunk much larger than the old 8 KiB
+// limit (and larger than any single os/exec pipe write, so the
+// boundedBuffer's wrap arithmetic is exercised across multiple
+// Writes). The runner MUST return the FULL stdout — not a tail —
+// and the JSON parser MUST accept it without error.
+//
+// Skipped on Windows because the fake CLI uses /bin/sh shebang
+// semantics; honeycomb's supported runtime is macOS/Linux per the
+// nix flake.
+func TestDefaultRunClaudeCLITriager_LargeStdoutRoundTripsIntact(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake claude script uses /bin/sh shebang; Windows test runners cannot execute it")
+	}
+	// Pick a payload size comfortably larger than the old 8 KiB
+	// stdout-tail limit and the OS pipe buffer (~64 KiB on Linux),
+	// so the runner sees multiple Writes and any head-truncation
+	// regression would manifest as a missing opening brace.
+	const reasonPayloadBytes = 64 * 1024
+	largeReason := strings.Repeat("X", reasonPayloadBytes)
+
+	fakeDir := t.TempDir()
+	fakeClaude := filepath.Join(fakeDir, "claude")
+	// The fake binary discards its stdin (the rendered prompt) and
+	// emits a single JSON object whose `verdicts` array contains one
+	// REPLY verdict with a reason string of `reasonPayloadBytes`
+	// bytes. Using printf with explicit format strings (not echo) so
+	// the runner sees deterministic output across shell variants.
+	script := fmt.Sprintf(`#!/bin/sh
+cat > /dev/null
+printf '{"verdicts":[{"action":"REPLY","reason":"%s","reply_body":"ok"}]}'
+`, largeReason)
+	require.NoError(t, os.WriteFile(fakeClaude, []byte(script), 0o755))
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	out, err := defaultRunClaudeCLITriager(t.Context(), "ignored prompt body")
+	require.NoError(t, err, "fake claude must succeed so the round-trip assertions run")
+
+	// The captured stdout must START with the JSON object's opening
+	// brace — i.e. NO leading bytes were evicted by a head-bounded
+	// capture. A regression to the 8 KiB tail behaviour would drop
+	// the `{"verdicts":...` prefix and leave us with the trailing
+	// slice instead.
+	assert.Truef(t, strings.HasPrefix(out, `{"verdicts":`),
+		"captured stdout must keep the JSON envelope's opening bytes; head-truncation regressed (first 64 chars: %q)",
+		firstNRunes(out, 64),
+	)
+	// And the parser must accept the full payload without error.
+	verdicts, err := BatchTriageJSONParser(out)
+	require.NoError(t, err, "BatchTriageJSONParser must accept the full stdout payload — head-truncation would force a parse error")
+	require.Len(t, verdicts, 1, "stub returned exactly one verdict")
+	assert.Equal(t, TriageReply, verdicts[0].Action)
+	// Sanity: the long reason field round-tripped intact, proving
+	// the payload wasn't truncated mid-body either.
+	assert.Equal(t, reasonPayloadBytes, len(verdicts[0].Reason),
+		"reason field must round-trip without truncation — a body-side cap would shorten it")
+}
+
+// firstNRunes returns up to n leading runes of s. Used by the
+// large-stdout regression test to render a stable, log-readable
+// excerpt of the captured stdout when the head-truncation assertion
+// fails.
+func firstNRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// TestBoundedBuffer_PreservesPrefixAndFlagsTruncation pins the
+// boundedBuffer's documented contract: writes up to `max` bytes are
+// captured verbatim, anything beyond is dropped, the writer always
+// reports the caller's full byte count back (so os/exec doesn't see
+// a short-write error), and Truncated reports overflow. Distinct
+// from TailWriter, which retains only the trailing slice — the CLI
+// triage path needs the LEADING bytes for JSON parsing, so the head-
+// bounded shape is intentional.
+func TestBoundedBuffer_PreservesPrefixAndFlagsTruncation(t *testing.T) {
+	b := newBoundedBuffer(8)
+
+	n, err := b.Write([]byte("abcd"))
+	require.NoError(t, err)
+	assert.Equal(t, 4, n, "Write must echo the caller's byte count even when no truncation occurred")
+	assert.Equal(t, "abcd", b.String())
+	assert.False(t, b.Truncated(), "no overflow yet")
+
+	// This second write straddles the cap: 4 bytes fit, the next 4
+	// must be dropped and the truncated flag flipped.
+	n, err = b.Write([]byte("efghIJKL"))
+	require.NoError(t, err)
+	assert.Equal(t, 8, n, "Write MUST report the caller's full count even when bytes are dropped — os/exec treats short writes as errors")
+	assert.Equal(t, "abcdefgh", b.String(), "captured prefix must contain the LEADING 8 bytes; trailing bytes are dropped")
+	assert.True(t, b.Truncated(), "overflow must flip Truncated so callers can render a marker")
+
+	// A subsequent write after the buffer is already saturated must
+	// not error and must not shift the captured prefix.
+	n, err = b.Write([]byte("xyz"))
+	require.NoError(t, err)
+	assert.Equal(t, 3, n)
+	assert.Equal(t, "abcdefgh", b.String(), "saturated buffer must hold its prefix; later bytes never appear")
+	assert.True(t, b.Truncated())
+}
+
+// TestStdoutTailString_PrefixesMarkerOnTruncation pins the helper
+// the runner uses to produce the stdout_tail fragment in wrapped
+// errors. The "..." marker mirrors TailWriter.String()'s contract so
+// log readers can tell at a glance whether they're looking at the
+// full payload or a trailing slice.
+func TestStdoutTailString_PrefixesMarkerOnTruncation(t *testing.T) {
+	short := []byte("a small payload")
+	assert.Equal(t, "a small payload", stdoutTailString(short, 1024, false),
+		"payload smaller than n with no capture-side truncation must be returned verbatim")
+
+	// captureTruncated=true with a payload smaller than n means the
+	// boundedBuffer dropped bytes from the SUFFIX even though the
+	// retained prefix fits in n; the marker must still appear.
+	assert.Equal(t, "...a small payload", stdoutTailString(short, 1024, true),
+		"capture-side truncation must surface the '...' marker even when the retained tail fits in n")
+
+	// Payload longer than n — the trailing n bytes are returned with
+	// the marker prefixed.
+	long := []byte(strings.Repeat("Q", 100) + "TAIL_MARKER_OK")
+	got := stdoutTailString(long, 14, false)
+	assert.Equal(t, "...TAIL_MARKER_OK", got,
+		"payload larger than n must be returned as the trailing n bytes with a '...' marker prefixed")
 }

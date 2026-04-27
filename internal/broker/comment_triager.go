@@ -1246,12 +1246,24 @@ const cliBatchTriagePromptOverrideName = "pr-comment-batch-cli.md"
 // truncating a slow but otherwise successful triage.
 const defaultCLITriageTimeout = 2 * time.Minute
 
-// claudeCLIStdoutTailLimit bounds the trailing slice of the CLI's
-// stdout retained for failure diagnostics. 8 KiB is generous enough
-// to keep a full JSON verdict object (or a meaningful error tail) but
-// small enough that a runaway transcript can't pressure the broker's
-// memory.
-const claudeCLIStdoutTailLimit = 8 * 1024
+// claudeCLIStdoutMaxBytes bounds the in-memory capture of the CLI's
+// stdout. The verdict parser MUST see the FULL JSON object — not a
+// trailing slice — to unmarshal a batch of up to ten verdicts plus
+// any leading prose / fences the model may emit before the JSON. A
+// truncated head means BatchTriageJSONParser is asked to unmarshal a
+// fragment, and the entire batch routes to the fallback despite a
+// successful CLI run. 1 MiB leaves generous headroom for the largest
+// realistic batch (10 verdicts × a few KiB each, plus prose) while
+// still defending against a runaway transcript that would otherwise
+// pressure the broker's memory.
+const claudeCLIStdoutMaxBytes = 1024 * 1024
+
+// claudeCLIStdoutTailBytes is the trailing slice of captured stdout
+// retained for failure diagnostics in error-message format strings.
+// Smaller than the capture cap so wrapped errors stay readable in
+// logs but big enough to keep a verdict-sized JSON object intact for
+// post-mortem analysis.
+const claudeCLIStdoutTailBytes = 8 * 1024
 
 // ClaudeCLITriager is a Triager implementation that shells out to the
 // `claude` CLI in print mode (`-p`) for each (batched) triage call,
@@ -1337,13 +1349,22 @@ var runClaudeCLITriager = defaultRunClaudeCLITriager
 // in cmd/hc/agent.go (`--system-prompt-file` plus `cmd.Stdin`) and is
 // effectively unbounded for our purposes.
 //
-// Stdout is captured via a TailWriter ring buffer in case the CLI
-// streams progress markers in front of the JSON; the verdict parser
-// is robust against leading prose and one set of fences but a
-// runaway transcript would otherwise pressure the broker's memory.
+// Stdout is captured into a bounded buffer (capped at
+// claudeCLIStdoutMaxBytes) and returned IN FULL on success so the
+// verdict parser sees the entire JSON object. An earlier revision
+// captured only the trailing slice via TailWriter; that worked for
+// the single-comment path (responses fit in a few hundred bytes) but
+// truncated the LEADING bytes of a batch JSON whose body could
+// exceed 8 KiB on a 10-comment flush, forcing the whole batch into
+// the fallback despite a successful CLI run. The bounded buffer
+// keeps the runner's memory footprint capped against a runaway
+// transcript while still preserving the full payload the parser
+// requires.
+//
 // On a non-zero exit the returned error embeds both stderr AND the
-// stdout tail so failures whose cause was printed to either stream
-// remain diagnosable from logs.
+// trailing claudeCLIStdoutTailBytes of stdout so failures whose
+// cause was printed to either stream remain diagnosable from logs
+// without bloating the wrapped-error string.
 func defaultRunClaudeCLITriager(ctx context.Context, prompt string) (string, error) {
 	if _, err := exec.LookPath("claude"); err != nil {
 		return "", fmt.Errorf("claude binary not on PATH: %w", err)
@@ -1353,18 +1374,92 @@ func defaultRunClaudeCLITriager(ctx context.Context, prompt string) (string, err
 		"--dangerously-skip-permissions",
 	)
 	cmd.Stdin = strings.NewReader(prompt)
-	stdoutTail := NewTailWriter(claudeCLIStdoutTailLimit)
-	cmd.Stdout = stdoutTail
+	stdout := newBoundedBuffer(claudeCLIStdoutMaxBytes)
+	cmd.Stdout = stdout
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("claude: %w: stderr=%q stdout_tail=%q",
 			err,
 			strings.TrimSpace(stderr.String()),
-			strings.TrimSpace(stdoutTail.String()),
+			strings.TrimSpace(stdoutTailString(stdout.Bytes(), claudeCLIStdoutTailBytes, stdout.Truncated())),
 		)
 	}
-	return stdoutTail.String(), nil
+	return stdout.String(), nil
+}
+
+// boundedBuffer is an io.Writer that captures up to max bytes into
+// an internal bytes.Buffer. Writes that would push the buffer past
+// max are clipped to the remaining capacity and the writer flips its
+// truncated flag; subsequent writes succeed silently (returning the
+// caller's full byte count) so the os/exec runtime never sees a
+// short write. Distinct from TailWriter, which retains only the
+// TRAILING slice — the triage path needs the LEADING bytes of stdout
+// (the JSON object's opening brace) for parsing, so a head-bounded
+// buffer is the correct shape here.
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+// newBoundedBuffer constructs a boundedBuffer with the given byte
+// cap. A non-positive cap panics — a zero-byte capture would defeat
+// the entire purpose of capturing stdout, and silently substituting
+// a default would mask the bug.
+func newBoundedBuffer(max int) *boundedBuffer {
+	if max <= 0 {
+		panic("broker: newBoundedBuffer requires a positive max")
+	}
+	return &boundedBuffer{max: max}
+}
+
+// Write captures up to max - buf.Len() bytes from p into the
+// underlying buffer; any overflow is dropped and the truncated flag
+// is flipped. Always returns (len(p), nil) so the os/exec runtime
+// doesn't observe a short write — short-write errors from os/exec
+// would surface as confusing "io: short write" diagnostics that
+// obscure the real (CLI-side) failure mode.
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	remain := b.max - b.buf.Len()
+	switch {
+	case remain <= 0:
+		b.truncated = true
+	case n > remain:
+		b.buf.Write(p[:remain])
+		b.truncated = true
+	default:
+		b.buf.Write(p)
+	}
+	return n, nil
+}
+
+// Bytes returns the captured prefix as a byte slice. The returned
+// slice aliases the underlying buffer; callers who need to retain
+// the bytes past subsequent Writes must copy them.
+func (b *boundedBuffer) Bytes() []byte { return b.buf.Bytes() }
+
+// String returns the captured prefix as a string.
+func (b *boundedBuffer) String() string { return b.buf.String() }
+
+// Truncated reports whether any bytes were dropped by the cap.
+func (b *boundedBuffer) Truncated() bool { return b.truncated }
+
+// stdoutTailString returns the trailing n bytes of out as a string
+// for use in wrapped-error format strings. When the underlying
+// capture was truncated by the boundedBuffer cap, OR when out itself
+// is longer than n, the result is prefixed with "..." so a log
+// reader can tell the value is the trailing fragment of a larger
+// payload — analogous to TailWriter.String()'s truncation marker.
+func stdoutTailString(out []byte, n int, captureTruncated bool) string {
+	if len(out) <= n {
+		if captureTruncated {
+			return "..." + string(out)
+		}
+		return string(out)
+	}
+	return "..." + string(out[len(out)-n:])
 }
 
 // fallback returns the configured Fallback or a default DeferTriager
