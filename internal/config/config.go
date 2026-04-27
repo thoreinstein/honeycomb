@@ -342,9 +342,12 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 	// is small and lives in the wiring layer (cmd/hc), not in config.
 	// Unknown values are intentionally NOT rejected here — the pipeline
 	// builder logs a WARN and falls back to the default so a typo
-	// doesn't refuse to boot the daemon. Trimming whitespace keeps the
-	// behaviour symmetric with the TOML loader, which already calls
-	// strings.TrimSpace at parse time.
+	// doesn't refuse to boot the daemon. The value is stored verbatim
+	// here for symmetry with the TOML loader (mergeFromTOML), which
+	// also surfaces the operator's choice raw; normalisation
+	// (TrimSpace + ToLower) is the wiring layer's job in
+	// cmd/hc.buildCommentTriager so the original input is preserved
+	// for diagnostics.
 	if v := getenv("HONEYCOMB_PR_COMMENTS_TRIAGER"); v != "" {
 		cfg.PRComments.Triager = v
 	}
