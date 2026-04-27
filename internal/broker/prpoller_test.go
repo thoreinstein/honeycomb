@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,7 +19,14 @@ import (
 // Only the methods the sink exercises are implemented; the rest return
 // nil/zero so the interface is satisfied without accidentally covering
 // behaviour that isn't under test.
+//
+// mu guards Get/Upsert so concurrency-sensitive tests (e.g.
+// TestAdoptRunByID_Concurrency) can run under -race without spurious
+// data-race reports on the test fixture itself. Single-threaded tests
+// that read records / gets / upserts directly are unaffected — they
+// don't contend on mu.
 type memRunStore struct {
+	mu      sync.Mutex
 	records map[string]RunRecord
 	getErr  error
 	upErr   error
@@ -56,6 +64,8 @@ func (m *memRunStore) Active(_ context.Context) ([]RunRecord, error) {
 }
 
 func (m *memRunStore) Get(_ context.Context, id string) (RunRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.gets++
 	if m.getErr != nil {
 		return RunRecord{}, m.getErr

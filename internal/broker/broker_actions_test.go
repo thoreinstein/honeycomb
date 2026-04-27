@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -594,6 +596,95 @@ func TestAdoptRunByID(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "empty runID")
 	})
+}
+
+// TestAdoptRunByID_Concurrency pins the TOCTOU fix: many goroutines
+// racing on the same RunID must converge on exactly one successful
+// adoption, with every losing caller surfacing the structured
+// "already in active cohort" error rather than silently clobbering the
+// winner's task in b.tasks. Before the fix, the RLock pre-check ran
+// before the store lookup and worktree stat, releasing the lock long
+// enough for two callers to both observe "not present" and both reach
+// AdoptRun where the second caller's b.tasks[r.RunID] = t silently
+// overwrote the first. Anchoring the authoritative collision check
+// inside AdoptRun under b.mu.Lock() collapses that window.
+//
+// We launch the workers behind a barrier (close(start)) so they
+// contend on the lock as simultaneously as the runtime allows; without
+// the barrier, sequential goroutine startup would let the winner finish
+// before the losers even begin, defeating the point of the test.
+func TestAdoptRunByID_Concurrency(t *testing.T) {
+	const (
+		runID   = "run-race"
+		workers = 16
+	)
+
+	store := newMemStore(RunRecord{
+		RunID:    runID,
+		TicketID: "ticket-race",
+		State:    task.StateFailed,
+		// Refine is not in the configured worktreeStages map, so the
+		// strict worktree existence check is skipped — keeping the
+		// test focused on the lock-window race rather than worktree
+		// setup.
+		Stage: protocol.StageRefine,
+	})
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithRunStore(store)
+
+	ctx := context.Background()
+
+	// Barrier-released contention: every worker blocks on <-start, so
+	// close(start) releases them all in the same scheduler tick. This
+	// maximizes the chance of multiple goroutines passing the RLock
+	// pre-check before any reach AdoptRun's locked section, which is
+	// exactly the race condition the fix targets.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, err := b.AdoptRunByID(ctx, runID)
+			errs[idx] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	successes := 0
+	collisions := 0
+	for _, err := range errs {
+		if err == nil {
+			successes++
+			continue
+		}
+		// All non-nil errors must be the structured collision sentinel.
+		// Any other error shape (store I/O, worktree stat, …) would
+		// indicate a regression in the adoption path itself, not the
+		// race we're testing.
+		if strings.Contains(err.Error(), "already in active cohort") {
+			collisions++
+			continue
+		}
+		t.Fatalf("unexpected error from AdoptRunByID: %v", err)
+	}
+
+	assert.Equal(t, 1, successes,
+		"exactly one goroutine must win the race; more than one means b.tasks was clobbered")
+	assert.Equal(t, workers-1, collisions,
+		"every losing goroutine must surface the structured collision error")
+
+	// Crosscheck against the broker's actual state: even if the error
+	// counts looked right, a buggy adoption path could in principle
+	// leave duplicate or zero tasks in the cohort. The Tasks() snapshot
+	// is the ground truth.
+	statuses := b.Tasks()
+	require.Len(t, statuses, 1, "exactly one task must be registered for the contended RunID")
+	assert.Equal(t, runID, statuses[0].ID)
 }
 
 // TestRetryStage_Resurrects covers the daemon-restart UX hole: when an
