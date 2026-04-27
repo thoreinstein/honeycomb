@@ -349,6 +349,7 @@ func (t *GenkitTriager) Triage(ctx context.Context, req TriageRequest) (TriageVe
 		t.Emit(BrokerEvent{
 			Type:           EventTriagerFallback,
 			TaskID:         req.RunID,
+			RunID:          req.RunID,
 			TicketID:       req.TicketID,
 			PRNumber:       req.PRNumber,
 			FallbackReason: "llm error",
@@ -415,6 +416,7 @@ func (t *GenkitTriager) TriageBatch(ctx context.Context, reqs []TriageRequest) (
 		t.Emit(BrokerEvent{
 			Type:           EventTriagerFallback,
 			TaskID:         head.RunID,
+			RunID:          head.RunID,
 			TicketID:       head.TicketID,
 			PRNumber:       head.PRNumber,
 			FallbackReason: reason,
