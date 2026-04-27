@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"text/template"
@@ -1208,6 +1209,415 @@ func disableApplyDemoteTitle(req TriageRequest) string {
 // against the Triager contract so a signature drift breaks here
 // rather than at wiring time.
 var _ Triager = (*DisableApplyTriager)(nil)
+
+// embeddedCLITriagePromptPath is the path inside defaults.FS that
+// holds the CLI-specific single-comment triage prompt. The CLI flow
+// has no built-in tool-call wrapper, so the embedded prompt leans
+// harder on "emit one bare JSON object, no fences, no preamble" than
+// the GenkitTriager prompts do — see prompts/pr-comment-cli.md.
+const embeddedCLITriagePromptPath = "prompts/pr-comment-cli.md"
+
+// embeddedCLIBatchTriagePromptPath is the CLI-specific multi-comment
+// counterpart to embeddedCLITriagePromptPath. Mirrors the
+// embeddedBatchTriagePromptPath / embeddedTriagePromptPath pairing
+// used by GenkitTriager.
+const embeddedCLIBatchTriagePromptPath = "prompts/pr-comment-batch-cli.md"
+
+// cliTriagePromptOverrideName is the on-disk override filename the
+// ClaudeCLITriager looks for in the same .honeycomb/prompts/ directory
+// the GenkitTriager uses. Storing the name in a constant keeps the
+// override discovery rule consistent across triagers and lets future
+// docs / migration tooling reference it without grepping path-builder
+// code. The override applies to the single-comment path; the batch
+// path uses cliBatchTriagePromptOverrideName.
+const cliTriagePromptOverrideName = "pr-comment-cli.md"
+
+// cliBatchTriagePromptOverrideName is the batch-prompt override
+// filename (see cliTriagePromptOverrideName for the rationale).
+const cliBatchTriagePromptOverrideName = "pr-comment-batch-cli.md"
+
+// defaultCLITriageTimeout is used when a ClaudeCLITriager is
+// constructed without an explicit Timeout. Larger than the
+// GenkitTriager default (defaultTriageTimeout) because the CLI cold-
+// starts a subprocess on every call and the operator's real Claude
+// account routinely uses a heavier model than the cheap triage models
+// operators wire for the Genkit path. Two minutes still bounds the
+// failure mode (the agent's flush loop waits on this) without
+// truncating a slow but otherwise successful triage.
+const defaultCLITriageTimeout = 2 * time.Minute
+
+// claudeCLIStdoutTailLimit bounds the trailing slice of the CLI's
+// stdout retained for failure diagnostics. 8 KiB is generous enough
+// to keep a full JSON verdict object (or a meaningful error tail) but
+// small enough that a runaway transcript can't pressure the broker's
+// memory.
+const claudeCLIStdoutTailLimit = 8 * 1024
+
+// ClaudeCLITriager is a Triager implementation that shells out to the
+// `claude` CLI in print mode (`-p`) for each (batched) triage call,
+// piping the rendered prompt as the trailing positional argument and
+// parsing stdout via TriageJSONParser / BatchTriageJSONParser.
+//
+// Selected by operators who want triage to run under their existing
+// Claude Code subscription instead of paying per-token via the
+// Anthropic API directly. The flag set deliberately mirrors
+// claudeCodeFixRunner so the triager shares the same keychain-OAuth
+// auth path: `--dangerously-skip-permissions` is required because the
+// daemon runs without a TTY to click through prompts; `--bare` is NOT
+// used because it would skip the keychain read and force
+// ANTHROPIC_API_KEY auth, which the daemon's environment does not
+// carry by default.
+//
+// Fail-conservative posture mirrors GenkitTriager: any error along the
+// way — binary missing, exec failure, parse error, count mismatch —
+// resolves to N verdicts produced by the configured Fallback (default
+// DeferTriager) rather than bubbling out, so the agent's flush step
+// still has something to dispatch. EventTriagerFallback is emitted
+// exactly once per failed call with FallbackReason set so operators
+// can distinguish exec failures from parse errors without grepping
+// WARN logs.
+type ClaudeCLITriager struct {
+	// Timeout bounds a single CLI invocation. Zero picks
+	// defaultCLITriageTimeout so a half-configured triager still
+	// behaves.
+	Timeout time.Duration
+	// PromptPath is the on-disk override path for the single-comment
+	// prompt (typically `<repo_root>/.honeycomb/prompts/pr-comment-cli.md`).
+	// Empty means "always use the embedded default". A non-empty path
+	// that does not exist on disk transparently falls back to the
+	// embedded default — same posture as GenkitTriager.PromptPath so
+	// operators can add or remove overrides without restarting the
+	// pipeline. The batch override is derived by swapping the filename
+	// to cliBatchTriagePromptOverrideName so a single config knob
+	// covers both paths.
+	PromptPath string
+	// Fallback is delegated to when the CLI path fails. Nil resolves
+	// to a zero-value &DeferTriager{} via the fallback() helper so a
+	// misconfigured triager still produces a safe verdict.
+	Fallback Triager
+	// Emit, when non-nil, is called with an EventTriagerFallback
+	// BrokerEvent every time TriageBatch (or Triage) delegates to the
+	// configured Fallback. Wired to broker.Broker.Emit at pipeline
+	// construction time so observers see fallback events on the same
+	// channel as stage and gate events.
+	Emit func(BrokerEvent)
+}
+
+// guardClaudeCLITriagerSatisfiesTriager pins *ClaudeCLITriager against
+// the Triager contract so a future signature drift breaks here rather
+// than at the pipeline wiring site.
+var _ Triager = (*ClaudeCLITriager)(nil)
+
+// runClaudeCLITriager is the seam tests substitute to avoid spawning
+// the real `claude` binary. Production wiring keeps it pointed at
+// defaultRunClaudeCLITriager. The function returns the model's stdout
+// (the JSON payload) on success, or a wrapped error on any failure
+// mode (binary missing, non-zero exit, timeout). stderr is folded
+// into the error so operators can see the cause without re-reading
+// the transcript.
+var runClaudeCLITriager = defaultRunClaudeCLITriager
+
+// defaultRunClaudeCLITriager shells out to the real `claude` binary.
+// Probes PATH up-front so a missing deployment prerequisite surfaces
+// as a named error rather than the opaque
+// `exec: "claude": executable file not found` exec.CommandContext
+// would otherwise return — same pattern claudeCodeFixRunner uses for
+// the fix path.
+//
+// Stdout is captured via a TailWriter ring buffer in case the CLI
+// streams progress markers in front of the JSON; the verdict parser
+// is robust against leading prose and one set of fences but a
+// runaway transcript would otherwise pressure the broker's memory.
+// On a non-zero exit the returned error embeds both stderr AND the
+// stdout tail so failures whose cause was printed to either stream
+// remain diagnosable from logs.
+func defaultRunClaudeCLITriager(ctx context.Context, prompt string) (string, error) {
+	if _, err := exec.LookPath("claude"); err != nil {
+		return "", fmt.Errorf("claude binary not on PATH: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, "claude",
+		"-p",
+		"--dangerously-skip-permissions",
+		prompt,
+	)
+	stdoutTail := NewTailWriter(claudeCLIStdoutTailLimit)
+	cmd.Stdout = stdoutTail
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("claude: %w: stderr=%q stdout_tail=%q",
+			err,
+			strings.TrimSpace(stderr.String()),
+			strings.TrimSpace(stdoutTail.String()),
+		)
+	}
+	return stdoutTail.String(), nil
+}
+
+// fallback returns the configured Fallback or a default DeferTriager
+// when none is set. Centralised so the nil check is in one place and
+// matches GenkitTriager.fallback's posture.
+func (t *ClaudeCLITriager) fallback() Triager {
+	if t.Fallback != nil {
+		return t.Fallback
+	}
+	return &DeferTriager{}
+}
+
+// Triage routes a single TriageRequest through the CLI as a one-element
+// batch. Kept as a concrete-type method (not on the Triager interface)
+// so direct unit tests stay one-liners; production code paths route
+// through TriageBatch instead. On failure delegates to fallback exactly
+// like GenkitTriager.Triage so the dispatch path always has a verdict.
+func (t *ClaudeCLITriager) Triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
+	verdict, err := t.triage(ctx, req)
+	if err == nil {
+		return verdict, nil
+	}
+	fb := t.fallback()
+	fallbackType := fmt.Sprintf("%T", fb)
+	hclog.FromContext(ctx).WarnContext(ctx,
+		"pr comments: claude-cli triage failed, falling back to configured triager",
+		hclog.KeyError, err,
+		hclog.KeyRunID, req.RunID,
+		hclog.KeyTicketID, req.TicketID,
+		"pr_number", req.PRNumber,
+		"fallback_triager", fallbackType,
+	)
+	if t.Emit != nil {
+		t.Emit(BrokerEvent{
+			Type:           EventTriagerFallback,
+			TaskID:         req.RunID,
+			TicketID:       req.TicketID,
+			PRNumber:       req.PRNumber,
+			FallbackReason: "cli error",
+			FallbackError:  truncateFallbackError(err.Error()),
+			FallbackType:   fallbackType,
+			Timestamp:      time.Now(),
+		})
+	}
+	verdicts, fbErr := fb.TriageBatch(ctx, []TriageRequest{req})
+	if fbErr != nil {
+		return TriageVerdict{}, fbErr
+	}
+	if len(verdicts) != 1 {
+		return TriageVerdict{}, fmt.Errorf("triage fallback: expected 1 verdict, got %d", len(verdicts))
+	}
+	return verdicts[0], nil
+}
+
+// TriageBatch is the production path the PRCommentsAgent calls. Renders
+// the multi-comment CLI prompt covering every entry in reqs, shells out
+// to the claude binary, parses the response as a JSON object whose
+// `verdicts` array holds one entry per request, and returns them in
+// input order.
+//
+// An empty reqs slice short-circuits to (nil, nil) so callers don't
+// have to guard the call site — matches GenkitTriager.TriageBatch's
+// posture for the agent's flush helper, which may briefly hold an
+// empty slot.
+func (t *ClaudeCLITriager) TriageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	verdicts, reason, err := t.triageBatch(ctx, reqs)
+	if err == nil {
+		return verdicts, nil
+	}
+	fb := t.fallback()
+	fallbackType := fmt.Sprintf("%T", fb)
+	head := reqs[0]
+	hclog.FromContext(ctx).WarnContext(ctx,
+		"pr comments: claude-cli batch triage failed, falling back to configured triager",
+		hclog.KeyError, err,
+		hclog.KeyRunID, head.RunID,
+		hclog.KeyTicketID, head.TicketID,
+		"pr_number", head.PRNumber,
+		"batch_size", len(reqs),
+		"fallback_reason", reason,
+		"fallback_triager", fallbackType,
+	)
+	if t.Emit != nil {
+		t.Emit(BrokerEvent{
+			Type:           EventTriagerFallback,
+			TaskID:         head.RunID,
+			TicketID:       head.TicketID,
+			PRNumber:       head.PRNumber,
+			FallbackReason: reason,
+			FallbackError:  truncateFallbackError(err.Error()),
+			FallbackType:   fallbackType,
+			BatchCount:     len(reqs),
+			Timestamp:      time.Now(),
+		})
+	}
+	return fb.TriageBatch(ctx, reqs)
+}
+
+// triage is the error-returning core of the single-comment path.
+// Loads the CLI prompt template (override or embedded), renders it,
+// invokes the CLI, and parses the response. Any error short-circuits
+// the wrapper into the fallback delegation.
+func (t *ClaudeCLITriager) triage(ctx context.Context, req TriageRequest) (TriageVerdict, error) {
+	prompt, err := t.buildPrompt(req)
+	if err != nil {
+		return TriageVerdict{}, err
+	}
+
+	timeout := t.Timeout
+	if timeout <= 0 {
+		timeout = defaultCLITriageTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	out, err := runClaudeCLITriager(runCtx, prompt)
+	if err != nil {
+		return TriageVerdict{}, fmt.Errorf("triage cli: %w", err)
+	}
+	verdict, err := TriageJSONParser(out)
+	if err != nil {
+		return TriageVerdict{}, fmt.Errorf("triage cli parse: %w", err)
+	}
+	return verdict, nil
+}
+
+// triageBatch is the error-returning core of the batched CLI path.
+// Mirrors GenkitTriager.triageBatch's reason-string contract so the
+// public TriageBatch wrapper can layer the fallback delegation as a
+// pure error-handling shell. The second return value classifies the
+// failure ("prompt error", "cli error", "parse error", "count mismatch")
+// for the EventTriagerFallback observer event.
+func (t *ClaudeCLITriager) triageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, string, error) {
+	prompt, err := t.buildBatchPrompt(reqs)
+	if err != nil {
+		return nil, "prompt error", err
+	}
+
+	timeout := t.Timeout
+	if timeout <= 0 {
+		timeout = defaultCLITriageTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	out, err := runClaudeCLITriager(runCtx, prompt)
+	if err != nil {
+		return nil, "cli error", fmt.Errorf("triage cli batch: %w", err)
+	}
+	verdicts, err := BatchTriageJSONParser(out)
+	if err != nil {
+		return nil, "parse error", fmt.Errorf("triage cli batch parse: %w", err)
+	}
+	if len(verdicts) != len(reqs) {
+		return nil, "count mismatch", fmt.Errorf("triage cli batch: expected %d verdicts, got %d", len(reqs), len(verdicts))
+	}
+	return verdicts, "", nil
+}
+
+// buildPrompt loads the single-comment CLI prompt template, renders it
+// against TriagePromptData, and appends the deterministic Request
+// Context block so the model sees the request fields even when the
+// operator's override has no template directives. The Request Context
+// block is shared with GenkitTriager (appendTriageContext) so the two
+// triager flavours produce structurally identical context — only the
+// instruction preamble differs.
+func (t *ClaudeCLITriager) buildPrompt(req TriageRequest) (string, error) {
+	tmplText, err := t.loadPromptText()
+	if err != nil {
+		return "", fmt.Errorf("load cli prompt: %w", err)
+	}
+	data := triagePromptData(req)
+	rendered, err := renderTriageTemplate(tmplText, data)
+	if err != nil {
+		return "", fmt.Errorf("render cli prompt: %w", err)
+	}
+	return appendTriageContext(rendered, data), nil
+}
+
+// buildBatchPrompt is the multi-comment counterpart to buildPrompt.
+// Reuses appendBatchTriageContext so the per-comment numbering and
+// shared-articles block stay identical to the GenkitTriager batch path.
+func (t *ClaudeCLITriager) buildBatchPrompt(reqs []TriageRequest) (string, error) {
+	tmplText, err := t.loadBatchPromptText()
+	if err != nil {
+		return "", fmt.Errorf("load cli batch prompt: %w", err)
+	}
+	data := batchTriagePromptData(reqs)
+	rendered, err := renderBatchTriageTemplate(tmplText, data)
+	if err != nil {
+		return "", fmt.Errorf("render cli batch prompt: %w", err)
+	}
+	return appendBatchTriageContext(rendered, data), nil
+}
+
+// loadPromptText reads the on-disk override first, falling back to the
+// embedded CLI default when the override is missing. A non-NotExist
+// error on the override is surfaced so the operator notices a real
+// permissions / filesystem problem instead of silently getting the
+// default — same posture as GenkitTriager.loadPromptText.
+//
+// PromptPath is interpreted as the single-comment override path; the
+// batch override is derived by swapping the filename so operators
+// configure one path and get both prompts.
+func (t *ClaudeCLITriager) loadPromptText() (string, error) {
+	if override := t.cliPromptOverridePath(); override != "" {
+		data, err := os.ReadFile(override)
+		if err == nil {
+			return string(data), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("read cli override %s: %w", override, err)
+		}
+	}
+	data, err := defaults.FS.ReadFile(embeddedCLITriagePromptPath)
+	if err != nil {
+		return "", fmt.Errorf("read embedded cli default: %w", err)
+	}
+	return string(data), nil
+}
+
+// loadBatchPromptText reads the on-disk batch override first, falling
+// back to the embedded CLI batch default when the override is missing.
+// Mirrors loadPromptText for the batch path.
+func (t *ClaudeCLITriager) loadBatchPromptText() (string, error) {
+	if override := t.cliBatchPromptOverridePath(); override != "" {
+		data, err := os.ReadFile(override)
+		if err == nil {
+			return string(data), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("read cli batch override %s: %w", override, err)
+		}
+	}
+	data, err := defaults.FS.ReadFile(embeddedCLIBatchTriagePromptPath)
+	if err != nil {
+		return "", fmt.Errorf("read embedded cli batch default: %w", err)
+	}
+	return string(data), nil
+}
+
+// cliPromptOverridePath returns the on-disk override path for the
+// single-comment CLI prompt, or "" when no override is configured.
+// Derives the path from PromptPath by swapping the filename so an
+// operator pointing PromptPath at the GenkitTriager prompt directory
+// (or anywhere else) gets the CLI override resolved consistently.
+func (t *ClaudeCLITriager) cliPromptOverridePath() string {
+	if strings.TrimSpace(t.PromptPath) == "" {
+		return ""
+	}
+	dir := filepath.Dir(t.PromptPath)
+	return filepath.Join(dir, cliTriagePromptOverrideName)
+}
+
+// cliBatchPromptOverridePath is the batch counterpart to
+// cliPromptOverridePath.
+func (t *ClaudeCLITriager) cliBatchPromptOverridePath() string {
+	if strings.TrimSpace(t.PromptPath) == "" {
+		return ""
+	}
+	dir := filepath.Dir(t.PromptPath)
+	return filepath.Join(dir, cliBatchTriagePromptOverrideName)
+}
 
 // matchingBraceEnd returns the index (exclusive) of the closing
 // brace that matches the first opening brace in s, or 0 if none

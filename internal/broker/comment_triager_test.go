@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1246,4 +1247,396 @@ func TestGenkitTriager_TriageBatch_RendersAllCommentsInPrompt(t *testing.T) {
 	assert.Contains(t, got, "alice", "first comment author must appear in the prompt")
 	assert.Contains(t, got, "Comment 1 of 3", "comments must be numbered for ordered verdict matching")
 	assert.Contains(t, got, "Comment 3 of 3", "all comments must carry their position in the batch")
+}
+
+// withStubCLIRunner installs a stub for runClaudeCLITriager for the
+// duration of the test, restoring the original on cleanup. The stub
+// receives the rendered prompt and returns the (output, error) the
+// test wants the CLI to have produced. Centralised so each
+// ClaudeCLITriager test stays a one-liner around the behaviour it
+// exercises rather than re-doing the save/restore dance.
+func withStubCLIRunner(t *testing.T, stub func(ctx context.Context, prompt string) (string, error)) {
+	t.Helper()
+	orig := runClaudeCLITriager
+	runClaudeCLITriager = stub
+	t.Cleanup(func() { runClaudeCLITriager = orig })
+}
+
+func TestClaudeCLITriager_TriageBatch_Happy(t *testing.T) {
+	// Happy path: stub returns a well-formed batch JSON and the
+	// triager produces one verdict per request, in order, without
+	// touching the fallback.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return `{"verdicts":[
+			{"action":"REPLY","reply_body":"first"},
+			{"action":"DEFER","defer_title":"second","reply_body":"tracking"}
+		]}`, nil
+	})
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{Fallback: fallback}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1, CommentBody: "first comment"},
+		{RunID: "r", PRNumber: 1, CommentBody: "second comment"},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, TriageReply, got[0].Action)
+	assert.Equal(t, "first", got[0].ReplyBody)
+	assert.Equal(t, TriageDefer, got[1].Action)
+	assert.Equal(t, "second", got[1].DeferTitle)
+	assert.Equal(t, 0, fallback.Calls(),
+		"fallback must not fire on a well-formed CLI response")
+}
+
+func TestClaudeCLITriager_Triage_Happy(t *testing.T) {
+	// Single-comment path goes through the same CLI invocation but
+	// uses the single-comment prompt and TriageJSONParser. Pin it
+	// independently so a regression on the one-element shape doesn't
+	// hide behind the batch test.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return `{
+			"action":"APPLY",
+			"reason":"typo",
+			"fix_prompt":"Rename Configurtion to Configuration in foo.go"
+		}`, nil
+	})
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{Fallback: fallback}
+	got, err := tr.Triage(t.Context(), TriageRequest{
+		RunID:       "run-1",
+		TicketID:    "t-42",
+		PRNumber:    7,
+		CommentBody: "Fix the typo `Configurtion`.",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageApply, got.Action)
+	assert.Contains(t, got.FixPrompt, "Configuration")
+	assert.Equal(t, 0, fallback.Calls(),
+		"fallback must not fire when the CLI returns valid JSON")
+}
+
+func TestClaudeCLITriager_TriageBatch_FallsBackOnExecError(t *testing.T) {
+	// Exec failure (binary missing, non-zero exit, transport break)
+	// must delegate to the fallback so every comment in the batch
+	// gets a conservative DEFER verdict rather than silently
+	// dropping. Mirrors the LLM-error coverage on GenkitTriager.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return "", errors.New("claude: exit status 1")
+	})
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{Fallback: fallback}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1},
+		{RunID: "r", PRNumber: 1},
+	})
+	require.NoError(t, err, "fallback wrapper must swallow exec errors")
+	require.Len(t, got, 2)
+	for _, v := range got {
+		assert.Equal(t, TriageDefer, v.Action,
+			"recordingFallback default is DEFER — every comment ends up tracked as a follow-up")
+	}
+	assert.Equal(t, 2, fallback.Calls())
+}
+
+func TestClaudeCLITriager_TriageBatch_FallsBackOnInvalidJSON(t *testing.T) {
+	// CLI sometimes prints a banner / progress text before crashing;
+	// even when exec succeeds, an unparseable body must route through
+	// the fallback rather than burying the failure.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return "this is not JSON at all", nil
+	})
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{Fallback: fallback}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDefer, got[0].Action)
+	assert.Equal(t, 1, fallback.Calls())
+}
+
+func TestClaudeCLITriager_TriageBatch_FallsBackOnCountMismatch(t *testing.T) {
+	// CLI returned valid JSON but with the wrong number of verdicts.
+	// The whole batch must be deferred via the fallback so the agent
+	// opens follow-up tickets for every comment rather than
+	// dispatching a partial result that doesn't line up index-for-
+	// index with the request slice.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return `{"verdicts":[
+			{"action":"REPLY","reply_body":"only one verdict"}
+		]}`, nil
+	})
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{Fallback: fallback}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1, CommentBody: "first"},
+		{RunID: "r", PRNumber: 1, CommentBody: "second"},
+	})
+	require.NoError(t, err, "fallback wrapper must swallow count-mismatch errors")
+	require.Len(t, got, 2, "fallback returns one verdict per request")
+	for _, v := range got {
+		assert.Equal(t, TriageDefer, v.Action)
+	}
+	assert.Equal(t, 2, fallback.Calls())
+}
+
+func TestClaudeCLITriager_TriageBatch_EmptyBatchShortCircuits(t *testing.T) {
+	// Empty input must not invoke the CLI — flushOneTriage holds an
+	// empty slot only briefly during the flush split, and shelling
+	// out for nothing would burn the operator's Claude quota on a
+	// no-op.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		t.Fatal("CLI must not be invoked on an empty batch")
+		return "", nil
+	})
+	tr := &ClaudeCLITriager{}
+	got, err := tr.TriageBatch(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestClaudeCLITriager_TriageBatch_EmitsEventOnFallback(t *testing.T) {
+	// A single EventTriagerFallback must fire per failed batch (not
+	// one per request), with FallbackReason classifying the failure
+	// mode so operators can distinguish exec failures from parse
+	// failures without grepping the truncated error string. Mirrors
+	// the GenkitTriager batch-emit test so observers see consistent
+	// shapes regardless of which triager produced the event.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return "", errors.New("claude: exit status 2")
+	})
+	var captured []BrokerEvent
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{
+		Fallback: fallback,
+		Emit:     func(e BrokerEvent) { captured = append(captured, e) },
+	}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "run-emit", TicketID: "t-emit", PRNumber: 17},
+		{RunID: "run-emit", TicketID: "t-emit", PRNumber: 17},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+
+	require.Len(t, captured, 1,
+		"a single EventTriagerFallback must fire per failed batch (not one per request)")
+	e := captured[0]
+	assert.Equal(t, EventTriagerFallback, e.Type)
+	assert.Equal(t, "t-emit", e.TicketID)
+	assert.Equal(t, 17, e.PRNumber)
+	assert.Equal(t, "cli error", e.FallbackReason,
+		"CLI exec failures must surface as 'cli error' so operators can route the alert")
+	assert.Equal(t, 2, e.BatchCount,
+		"BatchCount must reflect the failed batch size for operator triage")
+	assert.Contains(t, e.FallbackError, "exit status 2",
+		"FallbackError must carry the underlying exec error tail")
+}
+
+func TestClaudeCLITriager_TriageBatch_EmitsParseErrorReason(t *testing.T) {
+	// A successful exec but unparseable body must surface as
+	// "parse error" — distinct from "cli error" — so the operator
+	// can tell at a glance whether to look at infrastructure (exec
+	// failure) or prompt drift (model returned malformed JSON).
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return "definitely not json", nil
+	})
+	var captured []BrokerEvent
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{
+		Fallback: fallback,
+		Emit:     func(e BrokerEvent) { captured = append(captured, e) },
+	}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Len(t, captured, 1)
+	assert.Equal(t, "parse error", captured[0].FallbackReason)
+}
+
+func TestClaudeCLITriager_TriageBatch_PromptCarriesAllComments(t *testing.T) {
+	// The CLI sees the rendered prompt as its sole positional
+	// argument; the wrapper must enumerate every comment so the
+	// model has the per-entry text it needs to triage. Without this
+	// the CLI would be asked to return N verdicts with no idea what
+	// they were about. Capture the prompt the stub receives so we
+	// can assert each comment's body and the per-comment numbering.
+	var captured atomic.Value
+	withStubCLIRunner(t, func(_ context.Context, prompt string) (string, error) {
+		captured.Store(prompt)
+		return `{"verdicts":[
+			{"action":"REPLY","reply_body":"a"},
+			{"action":"REPLY","reply_body":"b"},
+			{"action":"REPLY","reply_body":"c"}
+		]}`, nil
+	})
+	tr := &ClaudeCLITriager{}
+	_, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 42, CommentAuthor: "alice", CommentBody: "first comment SENTINEL_A"},
+		{RunID: "r", PRNumber: 42, CommentAuthor: "bob", CommentBody: "second comment SENTINEL_B"},
+		{RunID: "r", PRNumber: 42, CommentAuthor: "carol", CommentBody: "third comment SENTINEL_C"},
+	})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, "SENTINEL_A")
+	assert.Contains(t, got, "SENTINEL_B")
+	assert.Contains(t, got, "SENTINEL_C")
+	assert.Contains(t, got, "alice", "first comment author must appear in the prompt")
+	assert.Contains(t, got, "Comment 1 of 3")
+	assert.Contains(t, got, "Comment 3 of 3")
+}
+
+func TestClaudeCLITriager_PromptCarriesCLIDiscipline(t *testing.T) {
+	// The CLI prompt template ships with an "Output discipline
+	// (CLI-specific)" section that tells the model to emit one bare
+	// JSON object — no fences, no preamble. If the embedded prompt
+	// ever loses that section the parse-success rate craters because
+	// a plain ` ``` ` fence still slips through fine but a leading
+	// "Sure, here's the verdict:" preamble pushes the JSON past
+	// matchingBraceEnd's anchor. Pin the marker so a well-meaning
+	// edit notices it has to update both prompts (single + batch)
+	// or risk silent regression.
+	var captured atomic.Value
+	withStubCLIRunner(t, func(_ context.Context, prompt string) (string, error) {
+		captured.Store(prompt)
+		return `{"action":"REPLY","reply_body":"ok"}`, nil
+	})
+	tr := &ClaudeCLITriager{}
+	_, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 1, CommentBody: "?"})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, "Output discipline (CLI-specific)",
+		"single-comment CLI prompt must lead with the discipline section so the model emits one bare JSON object")
+}
+
+func TestClaudeCLITriager_BatchPromptCarriesCLIDiscipline(t *testing.T) {
+	// Batch counterpart to TestClaudeCLITriager_PromptCarriesCLIDiscipline.
+	var captured atomic.Value
+	withStubCLIRunner(t, func(_ context.Context, prompt string) (string, error) {
+		captured.Store(prompt)
+		return `{"verdicts":[{"action":"REPLY","reply_body":"a"}]}`, nil
+	})
+	tr := &ClaudeCLITriager{}
+	_, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{PRNumber: 1, CommentBody: "?"},
+	})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, "Output discipline (CLI-specific)",
+		"batch CLI prompt must lead with the discipline section so the model emits one bare JSON object")
+}
+
+func TestClaudeCLITriager_PromptOverrideOnDiskUsed(t *testing.T) {
+	// Operators drop a customised prompt into
+	// `<repo_root>/.honeycomb/prompts/pr-comment-cli.md` and the
+	// triager must discover it by PromptPath. The override path is
+	// derived by swapping the filename, so PromptPath can point at
+	// any file in that directory and both single + batch overrides
+	// resolve consistently.
+	dir := t.TempDir()
+	promptPath := filepath.Join(dir, "pr-comment-cli.md")
+	const sentinel = "## Overridden CLI prompt — SENTINEL_CLI_XYZ_789"
+	require.NoError(t, os.WriteFile(promptPath, []byte(sentinel+"\n"), 0o600))
+
+	var captured atomic.Value
+	withStubCLIRunner(t, func(_ context.Context, prompt string) (string, error) {
+		captured.Store(prompt)
+		return `{"action":"REPLY","reply_body":"ok"}`, nil
+	})
+	tr := &ClaudeCLITriager{PromptPath: promptPath}
+	_, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 6, CommentBody: "thoughts?"})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, sentinel,
+		"the override file content must be present in the rendered CLI prompt")
+}
+
+func TestClaudeCLITriager_MissingOverrideFallsBackToEmbedded(t *testing.T) {
+	// Pointing PromptPath at a non-existent file must transparently
+	// fall back to the embedded default — same posture as
+	// GenkitTriager / engine.resolvePrompt — so operators can delete
+	// their override file and keep running without restarting.
+	nonExistent := filepath.Join(t.TempDir(), "does-not-exist.md")
+	var captured atomic.Value
+	withStubCLIRunner(t, func(_ context.Context, prompt string) (string, error) {
+		captured.Store(prompt)
+		return `{"action":"REPLY","reply_body":"ok"}`, nil
+	})
+	fallback := &recordingFallback{}
+	tr := &ClaudeCLITriager{PromptPath: nonExistent, Fallback: fallback}
+	_, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 7})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, "# PR Comment Triage (CLI)",
+		"missing override must fall back to the embedded CLI default prompt")
+	assert.Equal(t, 0, fallback.Calls())
+}
+
+func TestClaudeCLITriager_BatchOverrideDerivedFromPromptPath(t *testing.T) {
+	// PromptPath is the SINGLE-comment override path; the batch
+	// override is derived by swapping the filename. An operator
+	// configures one path and gets both overrides — pin that
+	// derivation so a future refactor doesn't accidentally require
+	// a separate batch knob.
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pr-comment-cli.md"), []byte("single override"), 0o600))
+	const batchSentinel = "BATCH_OVERRIDE_SENTINEL_42"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pr-comment-batch-cli.md"), []byte("batch "+batchSentinel), 0o600))
+
+	var captured atomic.Value
+	withStubCLIRunner(t, func(_ context.Context, prompt string) (string, error) {
+		captured.Store(prompt)
+		return `{"verdicts":[{"action":"REPLY","reply_body":"ok"}]}`, nil
+	})
+	tr := &ClaudeCLITriager{PromptPath: filepath.Join(dir, "pr-comment-cli.md")}
+	_, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{PRNumber: 1, CommentBody: "?"},
+	})
+	require.NoError(t, err)
+	got, _ := captured.Load().(string)
+	assert.Contains(t, got, batchSentinel,
+		"batch override path must be derived from PromptPath by swapping the filename")
+}
+
+func TestClaudeCLITriager_NilFallbackResolvesToDeferTriager(t *testing.T) {
+	// A misconfigured triager (nil Fallback) must still produce a
+	// safe verdict by resolving to a zero-value DeferTriager — the
+	// fallback() helper centralises that. Mirrors the GenkitTriager
+	// posture.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return "", errors.New("synthetic exec failure")
+	})
+	tr := &ClaudeCLITriager{} // Fallback intentionally nil
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{
+		{RunID: "r", PRNumber: 1},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDefer, got[0].Action,
+		"nil Fallback must still produce a conservative DEFER via the implicit DeferTriager")
+}
+
+func TestClaudeCLITriager_RespectsCustomTimeout(t *testing.T) {
+	// The wrapper installs a context.WithTimeout around the runner
+	// using either Timeout or defaultCLITriageTimeout. Pin that the
+	// custom value flows through by verifying the deadline the stub
+	// sees is shorter than the default. The exact deadline depends
+	// on scheduling; a non-zero deadline shorter than 30s is enough
+	// to prove the custom timeout was applied (default is 2 minutes).
+	withStubCLIRunner(t, func(ctx context.Context, _ string) (string, error) {
+		dl, ok := ctx.Deadline()
+		if !ok {
+			return "", errors.New("no deadline on runner ctx")
+		}
+		if remaining := time.Until(dl); remaining > 30*time.Second {
+			return "", fmt.Errorf("deadline too far out: %s", remaining)
+		}
+		return `{"action":"REPLY","reply_body":"ok"}`, nil
+	})
+	tr := &ClaudeCLITriager{Timeout: 5 * time.Second}
+	got, err := tr.Triage(t.Context(), TriageRequest{PRNumber: 1, CommentBody: "?"})
+	require.NoError(t, err)
+	assert.Equal(t, TriageReply, got.Action)
 }
