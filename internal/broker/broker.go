@@ -781,6 +781,18 @@ func (b *Broker) WithDaemonMode() *Broker {
 // longer managing the run's lifecycle, so dropping the signal is the
 // correct behavior rather than a lost-signal bug.
 func (b *Broker) emit(e BrokerEvent) {
+	// Defensive RunID mirror: BrokerEvent.RunID is documented as a
+	// mirror of TaskID (see observer.go), and downstream observers like
+	// the TUI's Run Details view filter/group on RunID. Most emission
+	// sites set both fields explicitly, but this guard ensures any
+	// future callers — or any site we missed — still produce a
+	// well-formed event. Only mirror when RunID is empty so any
+	// caller that intentionally sets a different value (e.g., to
+	// reference a different run from a fan-out event) is preserved.
+	if e.RunID == "" && e.TaskID != "" {
+		e.RunID = e.TaskID
+	}
+
 	// Route lifecycle events that may complete an observation stage (and
 	// the legacy EventRunComplete that closes out StatePendingMerge) to
 	// the internal loop. handleInternalEvent dispatches based on event

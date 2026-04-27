@@ -21,8 +21,12 @@ func TestBroker_EmitToMultipleObservers(t *testing.T) {
 		WithObserver(o2)
 
 	e := BrokerEvent{
-		Type:      EventStageStarted,
-		TaskID:    "task-1",
+		Type:   EventStageStarted,
+		TaskID: "task-1",
+		// RunID mirrors TaskID so the deep-equality assertion below
+		// reflects the post-emit() shape (the guard fills RunID when
+		// callers leave it empty; cf. TestBroker_EmitPopulatesRunID).
+		RunID:     "task-1",
 		TicketID:  "ticket-42",
 		State:     task.StateRunning,
 		Stage:     protocol.StageRefine,
@@ -70,6 +74,78 @@ func TestBroker_EmitDropsWhenFull(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timeout waiting for observer event")
 	}
+}
+
+func TestBroker_EmitPopulatesRunID(t *testing.T) {
+	// Defensive guard: BrokerEvent.RunID is documented as a mirror of
+	// TaskID. Most emission sites set both fields explicitly, but the
+	// emit() guard is the safety net that catches any caller (current
+	// or future) that forgets RunID. Observers like the TUI's Run
+	// Details view filter on RunID, so a missing value silently drops
+	// the event from run-scoped logs.
+	t.Run("mirrors TaskID into empty RunID", func(t *testing.T) {
+		procMgr := process.NewManager()
+		o := NewObserver(64)
+		b := NewBroker(procMgr, defaultStages).WithObserver(o)
+
+		b.emit(BrokerEvent{
+			Type:      EventStageStarted,
+			TaskID:    "run-abc123",
+			TicketID:  "ticket-1",
+			Timestamp: time.Now(),
+		})
+
+		select {
+		case got := <-o.Events():
+			assert.Equal(t, "run-abc123", got.TaskID)
+			assert.Equal(t, "run-abc123", got.RunID, "emit must mirror TaskID into empty RunID")
+		case <-time.After(time.Second):
+			t.Fatal("timeout waiting for observer event")
+		}
+	})
+
+	t.Run("preserves explicitly set RunID", func(t *testing.T) {
+		procMgr := process.NewManager()
+		o := NewObserver(64)
+		b := NewBroker(procMgr, defaultStages).WithObserver(o)
+
+		b.emit(BrokerEvent{
+			Type:      EventStageStarted,
+			TaskID:    "run-abc123",
+			RunID:     "run-xyz789",
+			TicketID:  "ticket-1",
+			Timestamp: time.Now(),
+		})
+
+		select {
+		case got := <-o.Events():
+			assert.Equal(t, "run-abc123", got.TaskID)
+			assert.Equal(t, "run-xyz789", got.RunID, "emit must not overwrite a non-empty RunID")
+		case <-time.After(time.Second):
+			t.Fatal("timeout waiting for observer event")
+		}
+	})
+
+	t.Run("leaves RunID empty when TaskID is empty", func(t *testing.T) {
+		procMgr := process.NewManager()
+		o := NewObserver(64)
+		b := NewBroker(procMgr, defaultStages).WithObserver(o)
+
+		// Heartbeat-style events (e.g. EventPRPollerTick) don't have a
+		// task context. Guard must not invent one.
+		b.emit(BrokerEvent{
+			Type:      EventPRPollerTick,
+			Timestamp: time.Now(),
+		})
+
+		select {
+		case got := <-o.Events():
+			assert.Empty(t, got.TaskID)
+			assert.Empty(t, got.RunID, "emit must not synthesise a RunID when TaskID is empty")
+		case <-time.After(time.Second):
+			t.Fatal("timeout waiting for observer event")
+		}
+	})
 }
 
 func TestNewObserver_CoercesMinBuffer(t *testing.T) {
