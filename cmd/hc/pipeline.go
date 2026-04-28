@@ -435,9 +435,15 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		// Terminal cleanup of the knowledge store. Closing the store
 		// releases any resources (file handles, DB connections) used
 		// for persistence. Sequenced after the indexer shutdown to
-		// ensure no background Upsert is in flight.
+		// ensure no background Upsert is in flight. A Close failure
+		// here typically indicates a stuck file handle or DB
+		// connection — surface it on stderr so the operator can see
+		// it; the structured logger may already be drained by the
+		// time cleanup runs.
 		if knowledgeStore != nil {
-			_ = knowledgeStore.Close()
+			if err := knowledgeStore.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to close knowledge store: %v\n", err)
+			}
 		}
 	}
 
