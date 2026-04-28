@@ -101,6 +101,8 @@ func (m *memRunStore) SetMergeCleanupState(context.Context, string, CleanupState
 }
 
 func (m *memRunStore) SetPRState(_ context.Context, id string, number int, state string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	r, ok := m.records[id]
 	if !ok {
 		return ErrRunNotFound
@@ -115,6 +117,8 @@ func (m *memRunStore) SetPRState(_ context.Context, id string, number int, state
 }
 
 func (m *memRunStore) AppendSeenCommentIDs(_ context.Context, id string, ids []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	r, ok := m.records[id]
 	if !ok {
 		return ErrRunNotFound
@@ -150,6 +154,8 @@ func (m *memRunStore) AppendSeenCommentIDs(_ context.Context, id string, ids []s
 // PRState.SeenReviewIDs slice so review-namespace dedup is testable
 // against the same in-memory store.
 func (m *memRunStore) AppendSeenReviewIDs(_ context.Context, id string, ids []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	r, ok := m.records[id]
 	if !ok {
 		return ErrRunNotFound
