@@ -1,0 +1,639 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeCheckFixTriager returns canned verdicts keyed by check name,
+// falling back to a default verdict when the name is unknown.
+// Invocations are captured for assertion.
+type fakeCheckFixTriager struct {
+	mu       sync.Mutex
+	verdicts map[string]CheckFixVerdict
+	defaultV CheckFixVerdict
+	err      error
+	requests []CheckFixTriageRequest
+}
+
+func (f *fakeCheckFixTriager) TriageCheckFailure(_ context.Context, req CheckFixTriageRequest) (CheckFixVerdict, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
+	if f.err != nil {
+		return CheckFixVerdict{}, f.err
+	}
+	if v, ok := f.verdicts[req.CheckName]; ok {
+		return v, nil
+	}
+	return f.defaultV, nil
+}
+
+// fakeFailedJobLogsFetcher returns canned log payloads keyed by run
+// id. An empty body matches the gh "no failed jobs" no-op.
+type fakeFailedJobLogsFetcher struct {
+	mu     sync.Mutex
+	bodies map[string]string
+	err    error
+	calls  []string
+}
+
+func (f *fakeFailedJobLogsFetcher) GetFailedJobLogs(_ context.Context, runID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, runID)
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.bodies[runID], nil
+}
+
+// newCheckFixAgentForTest wires a PRCheckFixAgent + its dependencies
+// against a shared *commentAgentRunStore so tests can pre-seed
+// records and inspect persisted CheckFixIterations after dispatch.
+type checkFixAgentDeps struct {
+	store    *commentAgentRunStore
+	logs     *fakeFailedJobLogsFetcher
+	triager  *fakeCheckFixTriager
+	fixer    *fakeFixer
+	tickets  *fakeTicketCreator
+	observer *Observer
+	emits    []BrokerEvent
+	mu       sync.Mutex
+}
+
+func (d *checkFixAgentDeps) emit(e BrokerEvent) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.emits = append(d.emits, e)
+}
+
+func (d *checkFixAgentDeps) emitsByType(t BrokerEventType) []BrokerEvent {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]BrokerEvent, 0)
+	for _, e := range d.emits {
+		if e.Type == t {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func newCheckFixAgentForTest(t *testing.T, opts ...PRCheckFixAgentOption) (*PRCheckFixAgent, *checkFixAgentDeps) {
+	t.Helper()
+	deps := &checkFixAgentDeps{
+		store:    newCommentAgentRunStore(),
+		logs:     &fakeFailedJobLogsFetcher{bodies: map[string]string{}},
+		triager:  &fakeCheckFixTriager{verdicts: map[string]CheckFixVerdict{}},
+		fixer:    &fakeFixer{},
+		tickets:  &fakeTicketCreator{},
+		observer: NewObserver(64),
+	}
+	agent, err := NewPRCheckFixAgent(
+		deps.observer,
+		deps.store,
+		deps.logs,
+		deps.triager,
+		deps.tickets,
+		deps.fixer,
+		deps.emit,
+		"my-repo",
+		opts...,
+	)
+	require.NoError(t, err)
+	return agent, deps
+}
+
+// failureEvent builds a minimal EventPRStatusCheck the agent would
+// see from the translator. Tests override fields per case.
+func failureEvent(runID, checkName, conclusion, detailsURL string) BrokerEvent {
+	return BrokerEvent{
+		Type:              EventPRStatusCheck,
+		TaskID:            runID,
+		RunID:             runID,
+		TicketID:          "ticket-1",
+		PRNumber:          7,
+		PRURL:             "https://github.com/owner/repo/pull/7",
+		PRCheckName:       checkName,
+		PRCheckConclusion: conclusion,
+		PRCheckDetailsURL: detailsURL,
+		Timestamp:         time.Now(),
+	}
+}
+
+// TestPRCheckFixAgent_ShouldHandle pins the gating contract — the
+// agent must only react to terminal failure conclusions on
+// non-empty status-check events. SUCCESS, in-flight, mismatched
+// types, and empty-name events all fall through.
+func TestPRCheckFixAgent_ShouldHandle(t *testing.T) {
+	agent, _ := newCheckFixAgentForTest(t)
+
+	cases := []struct {
+		name string
+		e    BrokerEvent
+		want bool
+	}{
+		{
+			name: "failure conclusion handled",
+			e:    failureEvent("run-1", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123"),
+			want: true,
+		},
+		{
+			name: "timed out conclusion handled",
+			e:    failureEvent("run-1", "build", "TIMED_OUT", "https://github.com/owner/repo/actions/runs/123"),
+			want: true,
+		},
+		{
+			name: "action_required conclusion handled",
+			e:    failureEvent("run-1", "build", "ACTION_REQUIRED", "https://github.com/owner/repo/actions/runs/123"),
+			want: true,
+		},
+		{
+			name: "success ignored",
+			e:    failureEvent("run-1", "build", "SUCCESS", "https://github.com/owner/repo/actions/runs/123"),
+			want: false,
+		},
+		{
+			name: "skipped ignored",
+			e:    failureEvent("run-1", "build", "SKIPPED", "https://github.com/owner/repo/actions/runs/123"),
+			want: false,
+		},
+		{
+			name: "cancelled ignored",
+			e:    failureEvent("run-1", "build", "CANCELLED", "https://github.com/owner/repo/actions/runs/123"),
+			want: false,
+		},
+		{
+			name: "empty conclusion ignored",
+			e:    failureEvent("run-1", "build", "", "https://github.com/owner/repo/actions/runs/123"),
+			want: false,
+		},
+		{
+			name: "empty check name ignored",
+			e:    failureEvent("run-1", "", "FAILURE", "https://github.com/owner/repo/actions/runs/123"),
+			want: false,
+		},
+		{
+			name: "empty run id ignored",
+			e:    failureEvent("", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123"),
+			want: false,
+		},
+		{
+			name: "non-status-check event ignored",
+			e: func() BrokerEvent {
+				e := failureEvent("run-1", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+				e.Type = EventPRCommented
+				return e
+			}(),
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, agent.shouldHandle(tc.e))
+		})
+	}
+}
+
+// seedRun pre-populates the run store with a record holding a
+// known PR number + iteration map so tests can verify the loop
+// guard's read-side and the bump's write-side.
+func seedRun(t *testing.T, deps *checkFixAgentDeps, runID string, iters map[string]int) {
+	t.Helper()
+	deps.store.Upsert(t.Context(), RunRecord{ //nolint:errcheck // test fake never errors here
+		RunID:    runID,
+		TicketID: "ticket-1",
+		PRState: PRState{
+			PRNumber:           7,
+			LastState:          "open",
+			CheckFixIterations: iters,
+		},
+	})
+}
+
+// TestPRCheckFixAgent_ApplyHappyPath confirms the full APPLY arc:
+// the triager returns a fix prompt, the fixer is invoked with the
+// reflected RunID + branch, and the persisted CheckFixIterations
+// is bumped.
+func TestPRCheckFixAgent_ApplyHappyPath(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.bodies["123"] = "FAIL: assertion failed at line 42"
+	deps.triager.verdicts["build"] = CheckFixVerdict{
+		Action:    TriageApply,
+		Reason:    "missing nil check",
+		FixPrompt: "Add a nil guard before dereferencing config.Endpoint.",
+	}
+	deps.fixer.result = CodeFixResult{CommitSHA: "abcdef0"}
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	require.Len(t, deps.fixer.calls, 1, "fixer must be invoked exactly once")
+	got := deps.fixer.calls[0]
+	assert.Equal(t, "run-abc", got.RunID)
+	assert.Equal(t, branchForRun("run-abc"), got.Branch)
+	require.Len(t, got.Fixes, 1)
+	assert.Contains(t, got.Fixes[0].FixPrompt, "Add a nil guard")
+	assert.Contains(t, got.Fixes[0].FixPrompt, "build",
+		"prompt header must mention the failing check name so the runner sees the context")
+
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Equal(t, 1, rec.PRState.CheckFixIterations["build"],
+		"successful APPLY must bump CheckFixIterations")
+
+	// EventDispatchSucceeded with the commit SHA must surface for the
+	// Events Log.
+	successes := deps.emitsByType(EventDispatchSucceeded)
+	require.Len(t, successes, 1)
+	assert.Equal(t, "abcdef0", successes[0].ArtifactRef)
+	assert.Equal(t, "apply", successes[0].Action)
+}
+
+// TestPRCheckFixAgent_DeferRoutesToTickets confirms the DEFER arc:
+// no fixer call, a follow-up ticket is filed, and the iteration
+// counter is bumped.
+func TestPRCheckFixAgent_DeferRoutesToTickets(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.bodies["123"] = "panic: recovering test"
+	deps.triager.verdicts["flaky-e2e"] = CheckFixVerdict{
+		Action:     TriageDefer,
+		Reason:     "looks like a flaky e2e",
+		DeferTitle: "Investigate flaky e2e test on PR #7",
+		DeferBody:  "context body",
+		DeferLabels: []string{
+			"flaky", "ci",
+		},
+	}
+	deps.tickets.returnID = "bd-99"
+
+	e := failureEvent("run-abc", "flaky-e2e", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.fixer.calls, "DEFER must not invoke the fixer")
+	require.Len(t, deps.tickets.calls, 1)
+	assert.Equal(t, "Investigate flaky e2e test on PR #7", deps.tickets.calls[0].Title)
+	assert.Equal(t, []string{"flaky", "ci"}, deps.tickets.calls[0].Labels)
+	assert.Equal(t, "ticket-1", deps.tickets.calls[0].ParentID)
+
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Equal(t, 1, rec.PRState.CheckFixIterations["flaky-e2e"])
+}
+
+// TestPRCheckFixAgent_DropIsRecorded confirms a DROP verdict marks
+// the check as processed (counter bump + in-memory dedup) without
+// invoking the fixer or filing a ticket.
+func TestPRCheckFixAgent_DropIsRecorded(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.bodies["123"] = "transient registry error"
+	deps.triager.verdicts["build"] = CheckFixVerdict{
+		Action: TriageDrop,
+		Reason: "transient registry hiccup",
+	}
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.fixer.calls, "DROP must not invoke the fixer")
+	assert.Empty(t, deps.tickets.calls, "DROP must not file a ticket")
+
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Equal(t, 1, rec.PRState.CheckFixIterations["build"],
+		"DROP still counts against the per-check budget so the LLM isn't re-billed for the same flake")
+
+	dropped := deps.emitsByType(EventTriageDropped)
+	require.Len(t, dropped, 1)
+}
+
+// TestPRCheckFixAgent_RetryBudgetEnforced exercises the loop guard:
+// once a check name has hit defaultMaxCheckFixIterations attempts,
+// the next event is short-circuited without calling the triager or
+// the fixer.
+func TestPRCheckFixAgent_RetryBudgetEnforced(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", map[string]int{"build": defaultMaxCheckFixIterations})
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.triager.requests,
+		"triager must not be invoked once the per-check budget is exhausted")
+	assert.Empty(t, deps.fixer.calls)
+	assert.Empty(t, deps.tickets.calls)
+	assert.Empty(t, deps.logs.calls,
+		"the agent must not even fetch logs once the budget is exhausted")
+}
+
+// TestPRCheckFixAgent_IterationBudgetIsThreeAttempts confirms the
+// agent will dispatch through three apply attempts before the budget
+// bites — the smallest value that still allows a "two-step" fix to
+// land. A test running a regression test against the cap matters
+// because lowering it silently would break recovery for any check
+// that needs a second commit to settle.
+func TestPRCheckFixAgent_IterationBudgetIsThreeAttempts(t *testing.T) {
+	assert.Equal(t, 3, defaultMaxCheckFixIterations,
+		"plan calls for 3 attempts per check; lowering this silently breaks recovery for two-step fixes")
+}
+
+// TestPRCheckFixAgent_DefersOnNonActionsURL covers the
+// "ParseActionsRunID returned false" branch: the agent must DEFER
+// (file a ticket) without invoking GetFailedJobLogs because there
+// is no run id to fetch.
+func TestPRCheckFixAgent_DefersOnNonActionsURL(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://travis-ci.example.com/owner/repo/builds/9001")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.logs.calls,
+		"logs must not be fetched when the URL has no Actions run id")
+	assert.Empty(t, deps.fixer.calls)
+	require.Len(t, deps.tickets.calls, 1)
+	assert.Contains(t, deps.tickets.calls[0].Title, "non-Actions URL")
+
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Equal(t, 1, rec.PRState.CheckFixIterations["build"])
+}
+
+// TestPRCheckFixAgent_TerminalPRSkipped confirms the merged/closed
+// gate: a failure event for a PR whose worktree may have been
+// reaped is dropped without calling the triager.
+func TestPRCheckFixAgent_TerminalPRSkipped(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	deps.store.Upsert(t.Context(), RunRecord{ //nolint:errcheck // test fake never errors here
+		RunID:    "run-abc",
+		TicketID: "ticket-1",
+		PRState:  PRState{PRNumber: 7, LastState: "merged"},
+	})
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.triager.requests)
+	assert.Empty(t, deps.fixer.calls)
+	assert.Empty(t, deps.tickets.calls)
+}
+
+// TestPRCheckFixAgent_FixerErrorRetries exercises the apply-failure
+// path: a fixer error must NOT mark the event as processed in the
+// persistent counter, so the next poller tick can retry. The
+// in-memory dedup is also left untouched for the same reason.
+func TestPRCheckFixAgent_FixerErrorRetries(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.bodies["123"] = "FAIL"
+	deps.triager.verdicts["build"] = CheckFixVerdict{
+		Action:    TriageApply,
+		FixPrompt: "ensure config is non-nil",
+	}
+	deps.fixer.err = errors.New("subagent crashed")
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Zero(t, rec.PRState.CheckFixIterations["build"],
+		"transient fixer failure must not consume retry budget")
+
+	failed := deps.emitsByType(EventDispatchFailed)
+	require.Len(t, failed, 1)
+	assert.True(t, failed[0].Recoverable,
+		"a transient fixer failure must surface as Recoverable=true so operators don't intervene prematurely")
+}
+
+// TestPRCheckFixAgent_LogFetchErrorRetries covers the gh log fetch
+// failure: the next poller tick must retry, so neither the
+// in-memory dedup nor the persistent counter advance.
+func TestPRCheckFixAgent_LogFetchErrorRetries(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.err = fmt.Errorf("gh: rate limited")
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.triager.requests,
+		"triager must not be invoked when log fetch fails — there is no payload to triage")
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Zero(t, rec.PRState.CheckFixIterations["build"])
+}
+
+// TestPRCheckFixAgent_LockerSerialisesApplyOnSameRun confirms the
+// per-RunID worktree lock is held through the fixer call. We start
+// two handleEvent calls on the same run; the second must wait for
+// the first to release the lock before invoking its fixer.
+func TestPRCheckFixAgent_LockerSerialisesApplyOnSameRun(t *testing.T) {
+	lk := NewKeyedLocker()
+	agent, deps := newCheckFixAgentForTest(t, WithCheckFixLocker(lk))
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.bodies["123"] = "FAIL"
+	deps.triager.verdicts["build"] = CheckFixVerdict{Action: TriageApply, FixPrompt: "fix"}
+	deps.triager.verdicts["lint"] = CheckFixVerdict{Action: TriageApply, FixPrompt: "fix"}
+
+	// Hold the lock externally so the agent's apply call blocks; we
+	// observe that the fixer was NOT yet called, then release and
+	// confirm it lands.
+	lk.Lock("run-abc")
+
+	done := make(chan struct{})
+	go func() {
+		agent.handleEvent(t.Context(), failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123"))
+		close(done)
+	}()
+
+	// Give the goroutine time to enter handleApply and block on the
+	// lock. 50ms is well over the test's hot path; if the fixer ever
+	// runs while we hold the lock the assertion below fires.
+	time.Sleep(50 * time.Millisecond)
+	deps.fixer.mu.Lock()
+	got := len(deps.fixer.calls)
+	deps.fixer.mu.Unlock()
+	assert.Zero(t, got, "fixer must not run while another holder owns the keyed lock")
+
+	lk.Unlock("run-abc")
+	<-done
+
+	deps.fixer.mu.Lock()
+	got = len(deps.fixer.calls)
+	deps.fixer.mu.Unlock()
+	assert.Equal(t, 1, got, "fixer must run after the keyed lock is released")
+}
+
+// TestPRCheckFixAgent_DefersWhenApplyHasEmptyPrompt prevents a
+// degenerate APPLY (no instruction) from silently dropping a real
+// CI failure. Empty-FixPrompt would otherwise hand the runner an
+// empty string and either no-op or crash the subagent.
+func TestPRCheckFixAgent_DefersWhenApplyHasEmptyPrompt(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.bodies["123"] = "FAIL"
+	deps.triager.verdicts["build"] = CheckFixVerdict{
+		Action:    TriageApply,
+		FixPrompt: "   ",
+	}
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.fixer.calls, "empty-prompt APPLY must not invoke the fixer")
+	failed := deps.emitsByType(EventDispatchFailed)
+	require.Len(t, failed, 1)
+}
+
+// TestPRCheckFixAgent_DefaultTriagerProducesDefer confirms the
+// fallback triager always returns a DEFER with a sensible title
+// and body. This is the safe-default an operator without an LLM
+// configured ends up with.
+func TestPRCheckFixAgent_DefaultTriagerProducesDefer(t *testing.T) {
+	tr := DeferCheckFixTriager{}
+	v, err := tr.TriageCheckFailure(t.Context(), CheckFixTriageRequest{
+		RunID:      "run-abc",
+		PRNumber:   7,
+		CheckName:  "build",
+		Conclusion: "FAILURE",
+		FailedLogs: "FAIL: assertion line 42",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TriageDefer, v.Action)
+	assert.Contains(t, v.DeferTitle, "build")
+	assert.Contains(t, v.DeferBody, "FAILURE")
+	assert.Contains(t, v.DeferBody, "assertion line 42",
+		"failing-job log tail must appear in the defer body so the operator has context")
+}
+
+// TestPRCheckFixAgent_RejectsNilDependencies confirms construction
+// surfaces every missing dependency at wiring time rather than at
+// the first event. Mirrors NewPRCommentsAgent's nil-guard test.
+func TestPRCheckFixAgent_RejectsNilDependencies(t *testing.T) {
+	obs := NewObserver(1)
+	store := newCommentAgentRunStore()
+	logs := &fakeFailedJobLogsFetcher{}
+	tri := DeferCheckFixTriager{}
+	tickets := &fakeTicketCreator{}
+	fixer := &fakeFixer{}
+	emit := func(BrokerEvent) {}
+
+	cases := []struct {
+		name    string
+		make    func() (*PRCheckFixAgent, error)
+		wantErr string
+	}{
+		{
+			name: "nil observer",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(nil, store, logs, tri, tickets, fixer, emit, "r")
+			},
+			wantErr: "observer",
+		},
+		{
+			name: "nil store",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(obs, nil, logs, tri, tickets, fixer, emit, "r")
+			},
+			wantErr: "store",
+		},
+		{
+			name: "nil logs",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(obs, store, nil, tri, tickets, fixer, emit, "r")
+			},
+			wantErr: "logs",
+		},
+		{
+			name: "nil triager",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(obs, store, logs, nil, tickets, fixer, emit, "r")
+			},
+			wantErr: "triager",
+		},
+		{
+			name: "nil tickets",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(obs, store, logs, tri, nil, fixer, emit, "r")
+			},
+			wantErr: "tickets",
+		},
+		{
+			name: "nil fixer",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(obs, store, logs, tri, tickets, nil, emit, "r")
+			},
+			wantErr: "fixer",
+		},
+		{
+			name: "nil emit",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(obs, store, logs, tri, tickets, fixer, nil, "r")
+			},
+			wantErr: "emit",
+		},
+		{
+			name: "empty repo",
+			make: func() (*PRCheckFixAgent, error) {
+				return NewPRCheckFixAgent(obs, store, logs, tri, tickets, fixer, emit, "  ")
+			},
+			wantErr: "repo",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.make()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+// TestPRCheckFixAgent_RunStopsOnContextCancel confirms the Run
+// loop returns ctx.Err() promptly when the parent context is
+// cancelled — important for clean shutdown via the pipeline's
+// Cleanup closure.
+func TestPRCheckFixAgent_RunStopsOnContextCancel(t *testing.T) {
+	agent, _ := newCheckFixAgentForTest(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- agent.Run(ctx) }()
+
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, context.Canceled))
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return after ctx cancel")
+	}
+}
+
+// TestPRCheckFixAgent_BuildApplyPromptIncludesContext exercises the
+// prompt assembly directly so a future regression to
+// buildApplyPrompt's wording is caught without the full handleEvent
+// path.
+func TestPRCheckFixAgent_BuildApplyPromptIncludesContext(t *testing.T) {
+	agent, _ := newCheckFixAgentForTest(t)
+	got := agent.buildApplyPrompt(
+		CheckFixTriageRequest{CheckName: "go-test", Conclusion: "FAILURE"},
+		CheckFixVerdict{FixPrompt: "Add a nil check before calling cfg.Endpoint"},
+	)
+	assert.True(t, strings.Contains(got, "go-test"),
+		"prompt must mention the failing check so the runner has scope")
+	assert.True(t, strings.Contains(got, "Add a nil check"),
+		"prompt must preserve the triager's instruction verbatim")
+}
