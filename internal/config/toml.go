@@ -27,11 +27,13 @@ type tomlSubstrate struct {
 }
 
 type tomlCoordinator struct {
-	Model            *string `toml:"model"`
-	Endpoint         *string `toml:"endpoint"`
-	TimeoutSeconds   *int    `toml:"timeout_seconds"`
-	SystemPromptPath *string `toml:"system_prompt_path"`
-	ChatPromptPath   *string `toml:"chat_prompt_path"`
+	Model                  *string `toml:"model"`
+	Endpoint               *string `toml:"endpoint"`
+	TimeoutSeconds         *int    `toml:"timeout_seconds"`
+	SystemPromptPath       *string `toml:"system_prompt_path"`
+	ChatPromptPath         *string `toml:"chat_prompt_path"`
+	MaxToolRounds          *int    `toml:"max_tool_rounds"`
+	ToolCallTimeoutSeconds *int    `toml:"tool_call_timeout_seconds"`
 }
 
 // tomlGitHub backs the [github] section of the cascade. PR polling is
@@ -116,6 +118,12 @@ func mergeFromTOML(cfg *Config, path string) error {
 		}
 		if c.ChatPromptPath != nil {
 			cfg.Coordinator.ChatPromptPath = *c.ChatPromptPath
+		}
+		if c.MaxToolRounds != nil {
+			cfg.Coordinator.MaxToolRounds = *c.MaxToolRounds
+		}
+		if c.ToolCallTimeoutSeconds != nil {
+			cfg.Coordinator.ToolCallTimeoutSeconds = *c.ToolCallTimeoutSeconds
 		}
 	}
 

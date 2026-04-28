@@ -237,6 +237,54 @@ model = "ollama/llama3"
 	assert.Empty(t, cfg.Coordinator.Endpoint)
 }
 
+func TestMergeFromTOML_CoordinatorToolBudget(t *testing.T) {
+	// The [coordinator] section exposes the chatter's tool-loop budget
+	// (max_tool_rounds, tool_call_timeout_seconds) so an operator can
+	// grow the loop for legitimately complex multi-step prompts. The
+	// merge-only test pins the decode; range validation lives in
+	// Resolve and is exercised in config_test.go.
+	content := `
+[coordinator]
+max_tool_rounds = 40
+tool_call_timeout_seconds = 15
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	cfg := &Config{Coordinator: CoordinatorConfig{
+		MaxToolRounds:          20,
+		ToolCallTimeoutSeconds: 5,
+	}}
+	require.NoError(t, mergeFromTOML(cfg, path))
+
+	assert.Equal(t, 40, cfg.Coordinator.MaxToolRounds)
+	assert.Equal(t, 15, cfg.Coordinator.ToolCallTimeoutSeconds)
+}
+
+// TestResolve_CoordinatorToolBudgetTOMLRejectedOnBounds proves that
+// bounds validation fires on the merged value — not just on env input —
+// so a misconfigured TOML can't slip through. The error surfaces the
+// canonical TOML key (coordinator.max_tool_rounds), so the operator can
+// jump straight to the offending line.
+func TestResolve_CoordinatorToolBudgetTOMLRejectedOnBounds(t *testing.T) {
+	home := t.TempDir()
+	configDir := filepath.Join(home, ".config", "honeycomb")
+	require.NoError(t, os.MkdirAll(configDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(`
+[coordinator]
+max_tool_rounds = 999
+`), 0600))
+
+	_, err := Resolve(
+		WithHomeDir(home),
+		WithWorkDir(t.TempDir()),
+		WithEnvFunc(noEnv),
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "coordinator.max_tool_rounds")
+	assert.Contains(t, err.Error(), "out of range")
+}
+
 func TestMergeFromTOML_CoordinatorChatPromptPath(t *testing.T) {
 	content := `
 [coordinator]

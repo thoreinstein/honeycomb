@@ -11,14 +11,56 @@ import (
 )
 
 // CoordinatorConfig holds settings for the coordinator LLM.
+//
+// MaxToolRounds and ToolCallTimeoutSeconds expose the chatter's tool-loop
+// budget so an operator can grow it for legitimately complex multi-step
+// prompts (compound knowledge synthesis, deep run audits) without editing
+// the binary. Both knobs are validated to a sane range during Resolve so a
+// misconfigured value can never start the daemon with a hung-tool budget
+// or a one-round limit that effectively disables tool use.
+//
+// MaxToolRounds bounds the number of generate/tool-call iterations per
+// chat turn — beyond this the chatter refuses to keep calling tools.
+// Allowed range: 1..200.
+//
+// ToolCallTimeoutSeconds bounds each individual tool invocation,
+// separately from the overall chat timeout (TimeoutSeconds). Allowed
+// range: 1..300.
 type CoordinatorConfig struct {
-	Model            string
-	Endpoint         string
-	APIKey           string
-	TimeoutSeconds   int
-	SystemPromptPath string
-	ChatPromptPath   string
+	Model                  string
+	Endpoint               string
+	APIKey                 string
+	TimeoutSeconds         int
+	SystemPromptPath       string
+	ChatPromptPath         string
+	MaxToolRounds          int
+	ToolCallTimeoutSeconds int
 }
+
+// Coordinator validation bounds. Exported as constants so the wiring
+// layer (cmd/hc) can reuse them in error messages and so tests can pin
+// behaviour at the edges.
+const (
+	// MinCoordinatorMaxToolRounds is the smallest legal MaxToolRounds.
+	// One round = one generate + one tool execution; lower than this
+	// would never invoke a tool at all.
+	MinCoordinatorMaxToolRounds = 1
+	// MaxCoordinatorMaxToolRounds caps how generous the tool-loop budget
+	// can grow before we treat it as a misconfiguration. Real prompts
+	// settle well under this number; values above 200 almost always
+	// indicate a typo or a model loop the operator wants to cap, not
+	// uncap.
+	MaxCoordinatorMaxToolRounds = 200
+	// MinCoordinatorToolCallTimeoutSeconds is the smallest legal per-tool
+	// timeout. Anything lower than 1s would race the tool start and
+	// produce flaky deadline errors before the call can do useful work.
+	MinCoordinatorToolCallTimeoutSeconds = 1
+	// MaxCoordinatorToolCallTimeoutSeconds caps the per-tool timeout at
+	// 5 minutes. The overall chat timeout (TimeoutSeconds) bounds total
+	// turn duration; allowing a single tool to hold the budget for
+	// longer would starve the rest of the conversation.
+	MaxCoordinatorToolCallTimeoutSeconds = 300
+)
 
 // GitHubConfig holds settings for the local-first GitHub PR poller
 // (hc-4ni.1). PollIntervalSeconds is the broker's nominal tick cadence;
@@ -239,6 +281,14 @@ func Resolve(opts ...Option) (*Config, error) {
 		User:     u.Username,
 	}
 	cfg.Coordinator.TimeoutSeconds = 30
+	// Coordinator tool-loop budget defaults. Twenty rounds is enough
+	// headroom for legitimately complex multi-step turns (compound
+	// knowledge synthesis, deep run audits) while still catching a
+	// runaway model loop in the same turn. Five seconds per tool keeps
+	// pace with local NNTP/Dolt reads; operators with slower backends
+	// can lift it via TOML/env, validated against the bounds above.
+	cfg.Coordinator.MaxToolRounds = 20
+	cfg.Coordinator.ToolCallTimeoutSeconds = 5
 	// Rate-limit INFO heartbeat is OFF by default (N=0). The broker
 	// always logs a per-tick DEBUG heartbeat and a one-shot WARN
 	// when headroom dips below the auto-derived floor, so the legacy
@@ -305,7 +355,38 @@ func Resolve(opts ...Option) (*Config, error) {
 		return nil, err
 	}
 
+	// Validate coordinator tool-loop budget. We surface the breach with
+	// the canonical TOML key so the operator can grep the message back
+	// to the cascade layer they need to edit, regardless of whether the
+	// value came from TOML or env.
+	if err := validateRange(
+		"coordinator.max_tool_rounds",
+		cfg.Coordinator.MaxToolRounds,
+		MinCoordinatorMaxToolRounds,
+		MaxCoordinatorMaxToolRounds,
+	); err != nil {
+		return nil, err
+	}
+	if err := validateRange(
+		"coordinator.tool_call_timeout_seconds",
+		cfg.Coordinator.ToolCallTimeoutSeconds,
+		MinCoordinatorToolCallTimeoutSeconds,
+		MaxCoordinatorToolCallTimeoutSeconds,
+	); err != nil {
+		return nil, err
+	}
+
 	return cfg, nil
+}
+
+// validateRange returns an error when v is outside [min, max]. The name
+// is reported verbatim so callers can choose a key string the operator
+// will recognise from their TOML / env vocabulary.
+func validateRange(name string, v, minVal, maxVal int) error {
+	if v < minVal || v > maxVal {
+		return fmt.Errorf("%s: %d out of range (%d-%d)", name, v, minVal, maxVal)
+	}
+	return nil
 }
 
 func validatePort(name string, port int) error {
@@ -327,6 +408,18 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 	}
 	if v := getenv("HONEYCOMB_COORDINATOR_API_KEY"); v != "" {
 		cfg.Coordinator.APIKey = v
+	}
+	// Tool-loop budget env overrides. We let the operator provide an
+	// out-of-range value here and surface the violation in the post-merge
+	// validateRange call, rather than rejecting it inline — that way the
+	// error message uses the canonical config key (the same one the TOML
+	// loader uses) instead of the env-var name, keeping the diagnostic
+	// vocabulary consistent across cascade layers.
+	if err := envInt("HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS", &cfg.Coordinator.MaxToolRounds, getenv); err != nil {
+		return err
+	}
+	if err := envInt("HONEYCOMB_COORDINATOR_TOOL_CALL_TIMEOUT_SECONDS", &cfg.Coordinator.ToolCallTimeoutSeconds, getenv); err != nil {
+		return err
 	}
 	if v := getenv("HONEYCOMB_PR_COMMENTS_BASELINE_CUTOFF_WINDOW"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -382,6 +475,22 @@ func envPort(key string, dst *int, getenv func(string) string) error {
 		return fmt.Errorf("%s: port %d out of range (1-65535)", key, port)
 	}
 	*dst = port
+	return nil
+}
+
+// envInt reads a non-port integer override. Range validation is the
+// caller's responsibility — envInt only rejects unparseable input so
+// every numeric knob in this package can share a single parser.
+func envInt(key string, dst *int, getenv func(string) string) error {
+	v := getenv(key)
+	if v == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fmt.Errorf("%s: invalid integer %q: %w", key, v, err)
+	}
+	*dst = n
 	return nil
 }
 

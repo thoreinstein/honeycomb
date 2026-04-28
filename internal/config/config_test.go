@@ -237,6 +237,163 @@ func TestResolve_CoordinatorDefaults(t *testing.T) {
 	assert.Equal(t, 30, cfg.Coordinator.TimeoutSeconds)
 	assert.Empty(t, cfg.Coordinator.Model)
 	assert.Empty(t, cfg.Coordinator.APIKey)
+	// Tool-loop budget defaults: 20 rounds and 5s per tool. Pinning the
+	// exact values here keeps a future refactor that "rounds them down a
+	// bit" from silently regressing the operator-visible budget.
+	assert.Equal(t, 20, cfg.Coordinator.MaxToolRounds,
+		"MaxToolRounds default should be 20 — the budget the chatter ships with")
+	assert.Equal(t, 5, cfg.Coordinator.ToolCallTimeoutSeconds,
+		"ToolCallTimeoutSeconds default should be 5 — matches the legacy hardcoded value")
+}
+
+// TestResolve_CoordinatorToolBudgetEnvOverrides pins the env override
+// path and the post-merge validation. We intentionally do NOT reject
+// out-of-range values inside applyEnvOverrides — the validation runs
+// after all cascade layers have merged so the error message reports
+// the canonical TOML key, regardless of which layer set the value.
+func TestResolve_CoordinatorToolBudgetEnvOverrides(t *testing.T) {
+	t.Run("explicit values", func(t *testing.T) {
+		envFunc := func(key string) string {
+			switch key {
+			case "HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS":
+				return "30"
+			case "HONEYCOMB_COORDINATOR_TOOL_CALL_TIMEOUT_SECONDS":
+				return "10"
+			}
+			return ""
+		}
+		cfg, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, 30, cfg.Coordinator.MaxToolRounds)
+		assert.Equal(t, 10, cfg.Coordinator.ToolCallTimeoutSeconds)
+	})
+	t.Run("unparseable rounds errors", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS" {
+				return "garbage"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS")
+	})
+	t.Run("zero rounds rejected", func(t *testing.T) {
+		// A one-round budget would still call the model once but never
+		// invoke a tool — zero is unambiguously a misconfiguration.
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS" {
+				return "0"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "coordinator.max_tool_rounds")
+		assert.Contains(t, err.Error(), "out of range")
+	})
+	t.Run("rounds above max rejected", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS" {
+				return "201"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "coordinator.max_tool_rounds")
+	})
+	t.Run("rounds at min boundary accepted", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS" {
+				return "1"
+			}
+			return ""
+		}
+		cfg, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, 1, cfg.Coordinator.MaxToolRounds)
+	})
+	t.Run("rounds at max boundary accepted", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS" {
+				return "200"
+			}
+			return ""
+		}
+		cfg, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, 200, cfg.Coordinator.MaxToolRounds)
+	})
+	t.Run("zero timeout rejected", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_TOOL_CALL_TIMEOUT_SECONDS" {
+				return "0"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "coordinator.tool_call_timeout_seconds")
+	})
+	t.Run("timeout above max rejected", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_TOOL_CALL_TIMEOUT_SECONDS" {
+				return "301"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "coordinator.tool_call_timeout_seconds")
+	})
+	t.Run("unparseable timeout errors", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_COORDINATOR_TOOL_CALL_TIMEOUT_SECONDS" {
+				return "abc"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "HONEYCOMB_COORDINATOR_TOOL_CALL_TIMEOUT_SECONDS")
+	})
 }
 
 func TestResolve_RepoRootSetWhenConfigFound(t *testing.T) {
