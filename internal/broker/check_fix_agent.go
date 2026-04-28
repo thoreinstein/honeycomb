@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	hclog "github.com/theappiary/honeycomb/internal/log"
@@ -143,10 +142,21 @@ type FailedJobLogsFetcher interface {
 // terminal failure conclusion, fetches the failed-job logs from
 // GitHub Actions, triages them via an LLM, and (on APPLY) dispatches
 // a CodeFixer to apply a remediating commit. Wired via an Observer
-// the same way PRCommentsAgent is — no direct broker coupling — and
-// idempotent per (runID, checkName): a retry budget tracked in
-// PRState.CheckFixIterations bounds how many fix attempts the agent
-// will make before deferring.
+// the same way PRCommentsAgent is — no direct broker coupling.
+//
+// Loop bound: PRState.CheckFixIterations[checkName] tracks how many
+// remediation attempts have been made for a given check across the
+// run's lifetime. Once a check name has consumed
+// defaultMaxCheckFixIterations attempts, further terminal-failure
+// events for the same name are dropped with an INFO log. The counter
+// is persistent (RunStore-backed) so a perpetually-broken CI step
+// cannot recover budget by bouncing the broker, and re-emission of
+// the same event for the same conclusion is naturally suppressed by
+// the translator's CompletedCheckNames dedup — the only events that
+// cross our threshold are FRESH terminal transitions (CI re-ran the
+// check; it failed again). Each such re-run consumes one slot of
+// budget, so the advertised "3 attempts per check" budget covers
+// three end-to-end fix-and-rerun cycles.
 //
 // Concurrency: when a *KeyedLocker is wired (via WithCheckFixLocker),
 // the agent serialises its CodeFixer.Fix calls on the run ID against
@@ -157,10 +167,10 @@ type FailedJobLogsFetcher interface {
 // agent's mid-flight edits would look like a dirty worktree to the
 // other.
 //
-// Failure mode: any handler error emits a diagnostic log, and the
-// dedup map is NOT updated for that pair so the next poller tick
-// picks up the same event and retries naturally. Same posture as
-// PRCommentsAgent.
+// Failure mode: any handler error emits a diagnostic log and leaves
+// the persistent counter untouched for that event so the next poller
+// tick picks up the same event and retries naturally. Same posture
+// as PRCommentsAgent.
 type PRCheckFixAgent struct {
 	observer *Observer
 	store    RunStore
@@ -176,13 +186,6 @@ type PRCheckFixAgent struct {
 	// maxIterations is the per-check ceiling on automated fix
 	// attempts. Defaults to defaultMaxCheckFixIterations.
 	maxIterations int
-
-	// processed tracks (runID, checkName) pairs the agent has
-	// already handled this lifetime. A restart resets this; the
-	// persistent CheckFixIterations counter is the cross-restart
-	// loop guard.
-	mu        sync.Mutex
-	processed map[string]bool
 }
 
 // PRCheckFixAgentOption configures a PRCheckFixAgent.
@@ -259,7 +262,6 @@ func NewPRCheckFixAgent(
 		emit:          emit,
 		repo:          repo,
 		maxIterations: defaultMaxCheckFixIterations,
-		processed:     make(map[string]bool),
 	}
 	for _, o := range opts {
 		o(a)
@@ -322,29 +324,26 @@ func (a *PRCheckFixAgent) shouldHandle(e BrokerEvent) bool {
 	return ok
 }
 
-// checkFixDedupKey combines runID + checkName into the in-memory
-// dedup key used by `processed`. The "#" separator is unambiguous
-// because run IDs and check names are GitHub-controlled identifiers
-// in practice; even if a check name contains "#" the worst case is
-// two different checks sharing a key (the budget would still cap
-// at maxIterations across both).
-func checkFixDedupKey(runID, checkName string) string {
-	return runID + "#" + checkName
-}
-
 // handleEvent runs the per-event pipeline:
 //
-//  1. dedup check (in-memory and persistent budget)
-//  2. fetch run record + reject if PR is in a terminal state
+//  1. fetch run record + reject if PR is in a terminal state
+//  2. enforce per-check retry budget via PRState.CheckFixIterations
 //  3. parse Actions run id from DetailsURL — DEFER if unrecognised
-//  4. fetch failed-job logs — DEFER on gh failure
+//  4. fetch failed-job logs — retry on gh failure
 //  5. triage via CheckFixTriager
 //  6. dispatch APPLY / DEFER / DROP via dispatch helpers
-//  7. on success, bump CheckFixIterations and mark processed
+//  7. on success, bump CheckFixIterations
 //
-// Every failure path logs and returns; the per-event dedup map is
-// updated only on successful handling so a transient failure
-// (network blip, LLM timeout) retries on the next poller tick.
+// Every failure path logs and returns without bumping
+// CheckFixIterations so a transient failure (network blip, LLM
+// timeout) retries on the next poller tick. There is no in-memory
+// "processed" gate: each fresh terminal-conclusion transition
+// emitted by the translator legitimately consumes one slot of the
+// per-check budget, and the persistent counter is the only thing
+// that bounds total attempts. Re-emission of the same event in a
+// single poll cycle is suppressed upstream by the translator's
+// CompletedCheckNames dedup, which keeps the agent from being
+// spammed with duplicate work.
 func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	logger := hclog.FromContext(ctx).With(
 		hclog.KeyRunID, e.TaskID, hclog.KeyTicketID, e.TicketID,
@@ -352,15 +351,6 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		"check_name", e.PRCheckName,
 		"conclusion", e.PRCheckConclusion,
 	)
-
-	key := checkFixDedupKey(e.TaskID, e.PRCheckName)
-	a.mu.Lock()
-	alreadyProcessed := a.processed[key]
-	a.mu.Unlock()
-	if alreadyProcessed {
-		logger.DebugContext(ctx, "pr check-fix: already processed this lifetime")
-		return
-	}
 
 	record, err := a.store.Get(ctx, e.TaskID)
 	if err != nil {
@@ -374,16 +364,15 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 
 	// Skip events on PRs in terminal states — the worktree may have
 	// been reaped by MergeCleanupAgent and a fix commit would have
-	// nowhere to land. Mark processed so the next poller tick does
-	// not re-fire the same event.
+	// nowhere to land. The translator should not re-emit the same
+	// terminal-check event after the PR's lifecycle moves to merged/
+	// closed (CompletedCheckNames is persisted), so this gate is a
+	// belt-and-braces guard that costs us nothing.
 	if isTerminalPRState(record.PRState.LastState) {
 		logger.InfoContext(ctx, "pr check-fix: skipping terminal pr",
 			"pr_number", record.PRState.PRNumber,
 			"last_state", strings.ToLower(strings.TrimSpace(record.PRState.LastState)),
 		)
-		a.mu.Lock()
-		a.processed[key] = true
-		a.mu.Unlock()
 		return
 	}
 
@@ -397,9 +386,6 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	if already >= a.maxIterations {
 		logger.InfoContext(ctx, "pr check-fix: loop guard reached, skipping",
 			"iterations", already, "max", a.maxIterations)
-		a.mu.Lock()
-		a.processed[key] = true
-		a.mu.Unlock()
 		return
 	}
 
@@ -421,27 +407,45 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	if err != nil {
 		logger.WarnContext(ctx, "pr check-fix: failed to fetch job logs; will retry on next tick",
 			hclog.KeyError, err)
-		// Do NOT mark processed — a transient gh failure should
-		// retry naturally on the next poller tick. The translator's
-		// dedup keeps us from re-emitting the same terminal-check
-		// event, but the next tick's diff against the persisted set
-		// will re-evaluate the conclusion.
+		// A transient gh failure should retry on the next poller
+		// tick. The translator's CompletedCheckNames dedup prevents
+		// the same conclusion from re-firing; a true CI re-run will
+		// produce a fresh transition the agent picks up naturally.
 		return
 	}
 
 	branch := branchForRun(record.RunID)
+	prNumber := e.PRNumber
+	if prNumber == 0 {
+		prNumber = record.PRState.PRNumber
+	}
 	req := CheckFixTriageRequest{
 		RunID:      record.RunID,
 		TicketID:   record.TicketID,
-		PRNumber:   e.PRNumber,
+		PRNumber:   prNumber,
 		Branch:     branch,
 		CheckName:  e.PRCheckName,
 		Conclusion: e.PRCheckConclusion,
 		DetailsURL: e.PRCheckDetailsURL,
 		FailedLogs: logsBody,
 	}
-	if req.PRNumber == 0 {
-		req.PRNumber = record.PRState.PRNumber
+
+	// Empty failed-job logs are gh's documented "no failed jobs"
+	// signal — the run finished, but no individual job was in a
+	// failed state by the time we asked for the body (a re-run
+	// between the poll and our fetch is the canonical case). Without
+	// the failure stanza the triager has no remediation context, so
+	// we DEFER straight away rather than burn an LLM call on an
+	// empty body. The persistent counter is bumped on success so a
+	// degenerate "always empty" body cannot loop indefinitely; the
+	// translator's CompletedCheckNames dedup keeps a single poll
+	// cycle from re-emitting the same conclusion.
+	if strings.TrimSpace(req.FailedLogs) == "" {
+		logger.InfoContext(ctx, "pr check-fix: failed-job logs were empty; deferring",
+			"actions_run_id", runID,
+		)
+		a.deferEmptyLogs(ctx, record, e, req)
+		return
 	}
 
 	verdict, err := a.triager.TriageCheckFailure(ctx, req)
@@ -518,13 +522,45 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 	if err := a.bumpCheckIteration(ctx, record, e.PRCheckName); err != nil {
 		logger.WarnContext(ctx, "pr check-fix: persist iteration bump failed",
 			hclog.KeyError, err)
-		// Leaving `processed` flipped means a restart could re-fire
-		// once before the persisted budget catches up; that's the
-		// same posture as PRCommentsAgent's bumpIteration.
+		// A bump failure is observable but not retried inline: the
+		// dispatch above already produced its side effect (commit,
+		// follow-up ticket). The next translator emission for the same
+		// check (i.e. another CI re-run) would pick up the unbumped
+		// counter and reattempt — that mirrors PRCommentsAgent's
+		// bumpIteration posture.
 	}
-	a.mu.Lock()
-	a.processed[key] = true
-	a.mu.Unlock()
+}
+
+// deferEmptyLogs files a follow-up ticket when GetFailedJobLogs
+// returned ("", nil) — gh's documented "no failed jobs" signal. The
+// remediation context is the empty payload, so the triager has
+// nothing useful to act on; we synthesize a DEFER verdict whose
+// title pins the check name and whose body explains why no logs
+// were available, then bump the persistent counter so the per-check
+// budget bounds how many follow-up tickets the agent will file for
+// a degenerate "always empty" body. Mirrors deferUnrecognisedURL's
+// posture: no triager call, no fixer call, just the ticket + bump.
+func (a *PRCheckFixAgent) deferEmptyLogs(ctx context.Context, record RunRecord, e BrokerEvent, req CheckFixTriageRequest) {
+	logger := hclog.FromContext(ctx)
+	v := CheckFixVerdict{
+		Action:     TriageDefer,
+		Reason:     "gh returned no failed-job logs; nothing to triage",
+		DeferTitle: fmt.Sprintf("CI: %s failed on PR #%d (no log payload)", e.PRCheckName, req.PRNumber),
+		DeferBody: fmt.Sprintf(
+			"Check `%s` reported `%s` on PR #%d but `gh run view --log-failed` returned no payload. "+
+				"This usually means CI re-ran the workflow between the poll and our fetch and the latest run has no failed jobs. "+
+				"Investigate manually if the failure persists.\n\nDetails: %s",
+			e.PRCheckName, e.PRCheckConclusion, req.PRNumber, e.PRCheckDetailsURL),
+	}
+	if err := a.handleDefer(ctx, req, v); err != nil {
+		logger.WarnContext(ctx, "pr check-fix: defer (empty logs) failed; will retry on next tick",
+			hclog.KeyError, err)
+		return
+	}
+	if err := a.bumpCheckIteration(ctx, record, e.PRCheckName); err != nil {
+		logger.WarnContext(ctx, "pr check-fix: persist iteration bump failed",
+			hclog.KeyError, err)
+	}
 }
 
 // deferUnrecognisedURL files a follow-up ticket when the
@@ -533,9 +569,12 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 // signal we can hand the operator is the check name + conclusion +
 // URL; everything else is best left to whoever opens the ticket.
 //
-// Iteration is bumped + processed flipped on success so a poller
-// re-emit doesn't keep filing duplicate tickets for the same
-// unrecognisable URL on every tick.
+// CheckFixIterations is bumped on success so the persistent budget
+// caps how many follow-up tickets the agent will file for the same
+// non-Actions URL — three tickets across the run's lifetime, matching
+// the APPLY budget. The translator's CompletedCheckNames dedup
+// already prevents a single poll cycle from re-emitting the same
+// terminal-conclusion event, so this gate is the cross-cycle bound.
 func (a *PRCheckFixAgent) deferUnrecognisedURL(ctx context.Context, record RunRecord, e BrokerEvent) {
 	logger := hclog.FromContext(ctx)
 	prNumber := e.PRNumber
@@ -567,9 +606,6 @@ func (a *PRCheckFixAgent) deferUnrecognisedURL(ctx context.Context, record RunRe
 		logger.WarnContext(ctx, "pr check-fix: persist iteration bump failed",
 			hclog.KeyError, err)
 	}
-	a.mu.Lock()
-	a.processed[checkFixDedupKey(e.TaskID, e.PRCheckName)] = true
-	a.mu.Unlock()
 }
 
 // handleApply hands the verdict's FixPrompt to the configured

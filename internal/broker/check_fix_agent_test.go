@@ -293,8 +293,8 @@ func TestPRCheckFixAgent_DeferRoutesToTickets(t *testing.T) {
 }
 
 // TestPRCheckFixAgent_DropIsRecorded confirms a DROP verdict marks
-// the check as processed (counter bump + in-memory dedup) without
-// invoking the fixer or filing a ticket.
+// the check as processed (counter bump) without invoking the fixer
+// or filing a ticket.
 func TestPRCheckFixAgent_DropIsRecorded(t *testing.T) {
 	agent, deps := newCheckFixAgentForTest(t)
 	seedRun(t, deps, "run-abc", nil)
@@ -336,6 +336,130 @@ func TestPRCheckFixAgent_RetryBudgetEnforced(t *testing.T) {
 	assert.Empty(t, deps.tickets.calls)
 	assert.Empty(t, deps.logs.calls,
 		"the agent must not even fetch logs once the budget is exhausted")
+}
+
+// TestPRCheckFixAgent_SecondFailureSameCheckIsHandled is the explicit
+// regression test for the lifetime-dedup bug the previous review
+// flagged: a fresh terminal-conclusion event for a check name that
+// already had a successful APPLY landed against it MUST be processed
+// (not silently dropped) up to the per-check budget. The translator
+// only re-emits when CI re-runs and the check transitions
+// in-flight → terminal again, so each emission is a genuine new
+// failure that deserves another attempt while budget remains.
+func TestPRCheckFixAgent_SecondFailureSameCheckIsHandled(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.logs.bodies["123"] = "FAIL: assertion failed at line 42"
+	deps.logs.bodies["456"] = "FAIL: assertion still failing at line 42"
+	deps.triager.verdicts["build"] = CheckFixVerdict{
+		Action:    TriageApply,
+		Reason:    "missing nil check",
+		FixPrompt: "Add a nil guard before dereferencing config.Endpoint.",
+	}
+	deps.fixer.result = CodeFixResult{CommitSHA: "abcdef0"}
+
+	// First failure: success path lands a fix commit and bumps to 1.
+	e1 := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e1)
+
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	require.Equal(t, 1, rec.PRState.CheckFixIterations["build"],
+		"first attempt must bump iteration to 1")
+	require.Len(t, deps.fixer.calls, 1, "fixer must run for the first attempt")
+
+	// Second failure on the SAME check (CI re-ran, fix didn't fully
+	// land). The translator emits a fresh event because the check
+	// transitioned in-flight → terminal again. The agent MUST process
+	// it: budget remains (1 < 3), so triager + fixer fire and the
+	// counter advances to 2.
+	e2 := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/456")
+	agent.handleEvent(t.Context(), e2)
+
+	rec, err = deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Equal(t, 2, rec.PRState.CheckFixIterations["build"],
+		"second attempt while budget remains must bump iteration to 2")
+	require.Len(t, deps.fixer.calls, 2,
+		"fixer must run again on a fresh failure for the same check while budget remains")
+	require.Len(t, deps.triager.requests, 2,
+		"triager must be re-invoked on a fresh failure for the same check")
+}
+
+// TestPRCheckFixAgent_BudgetExhaustsAcrossSequentialEvents drives the
+// agent end-to-end through every slot of the per-check budget by
+// firing the full sequence of events the translator would produce
+// across N CI re-runs. Slot N+1 must be capped without dispatching.
+// Complements RetryBudgetEnforced (which pre-seeds the counter) by
+// proving the cap is reached organically.
+func TestPRCheckFixAgent_BudgetExhaustsAcrossSequentialEvents(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	deps.triager.verdicts["build"] = CheckFixVerdict{
+		Action:    TriageApply,
+		FixPrompt: "fix",
+	}
+	deps.fixer.result = CodeFixResult{CommitSHA: "deadbeef"}
+	for i := 1; i <= defaultMaxCheckFixIterations+1; i++ {
+		deps.logs.bodies[fmt.Sprintf("%d", i)] = "FAIL"
+	}
+
+	for i := 1; i <= defaultMaxCheckFixIterations; i++ {
+		e := failureEvent("run-abc", "build", "FAILURE", fmt.Sprintf("https://github.com/owner/repo/actions/runs/%d", i))
+		agent.handleEvent(t.Context(), e)
+	}
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	require.Equal(t, defaultMaxCheckFixIterations, rec.PRState.CheckFixIterations["build"],
+		"each successful attempt must consume exactly one slot of budget")
+	require.Len(t, deps.fixer.calls, defaultMaxCheckFixIterations,
+		"every attempt within budget must dispatch the fixer")
+
+	// Slot N+1: budget is exhausted. The cap fires; no log fetch, no
+	// triager, no fixer.
+	prevTriagerCalls := len(deps.triager.requests)
+	prevFixerCalls := len(deps.fixer.calls)
+	prevLogCalls := len(deps.logs.calls)
+	exhausted := failureEvent("run-abc", "build", "FAILURE",
+		fmt.Sprintf("https://github.com/owner/repo/actions/runs/%d", defaultMaxCheckFixIterations+1))
+	agent.handleEvent(t.Context(), exhausted)
+
+	assert.Equal(t, prevTriagerCalls, len(deps.triager.requests),
+		"triager must NOT be re-invoked once the budget is exhausted")
+	assert.Equal(t, prevFixerCalls, len(deps.fixer.calls),
+		"fixer must NOT run once the budget is exhausted")
+	assert.Equal(t, prevLogCalls, len(deps.logs.calls),
+		"logs must NOT be fetched once the budget is exhausted")
+}
+
+// TestPRCheckFixAgent_DefersOnEmptyFailedLogs covers the documented
+// gh "no failed jobs" contract (`GetFailedJobLogs` returns `("", nil)`
+// when the latest run has no failed jobs — typically a CI re-run
+// completed between the poll and our fetch). The agent MUST DEFER
+// without calling the triager because there is no remediation
+// payload to act on, and the per-check counter MUST advance so a
+// degenerate "always empty" body cannot loop forever.
+func TestPRCheckFixAgent_DefersOnEmptyFailedLogs(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-abc", nil)
+	// Bodies map intentionally has no entry for "123": the fake
+	// returns "" without error, mirroring gh's empty-stdout contract.
+
+	e := failureEvent("run-abc", "build", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	agent.handleEvent(t.Context(), e)
+
+	assert.Empty(t, deps.triager.requests,
+		"empty logs leave the triager with no payload; it must not be called")
+	assert.Empty(t, deps.fixer.calls,
+		"empty logs preclude APPLY; the fixer must not run")
+	require.Len(t, deps.tickets.calls, 1,
+		"empty logs must DEFER and file a single follow-up ticket")
+	assert.Contains(t, deps.tickets.calls[0].Title, "no log payload")
+
+	rec, err := deps.store.Get(t.Context(), "run-abc")
+	require.NoError(t, err)
+	assert.Equal(t, 1, rec.PRState.CheckFixIterations["build"],
+		"empty-logs DEFER must consume one slot of budget so a degenerate body cannot loop forever")
 }
 
 // TestPRCheckFixAgent_IterationBudgetIsThreeAttempts confirms the
