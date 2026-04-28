@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1627,14 +1629,70 @@ func TestSetupPipeline_ClosesKnowledgeStoreOnCleanup(t *testing.T) {
 	assert.Equal(t, 1, mockStore.closeCalls, "VectorStore.Close() must be called exactly once during pipeline cleanup")
 }
 
+// TestSetupPipeline_KnowledgeStoreCloseErrorSurfacesToStderr verifies that a
+// failure to close the knowledge store during pipeline cleanup results in a
+// warning message written to os.Stderr. This is the regression cover for the
+// diagnostic reporting requirement.
+func TestSetupPipeline_KnowledgeStoreCloseErrorSurfacesToStderr(t *testing.T) {
+	// 1. Setup mock store that returns an error on Close
+	closeErr := errors.New("disk sync failure")
+	mockStore := &mockVectorStore{closeErr: closeErr}
+
+	// 2. Inject mock store via buildKnowledgeIndexer stub
+	prevIndexer := buildKnowledgeIndexer
+	t.Cleanup(func() { buildKnowledgeIndexer = prevIndexer })
+
+	buildKnowledgeIndexer = func(ctx context.Context, cfg *config.Config, fetcher broker.NNTPFetcher, b *broker.Broker) (*broker.KnowledgeIndexer, *broker.Observer, knowledge.VectorStore, string) {
+		// Return a non-nil indexer so SetupPipelineWithDeps treats it as enabled
+		// and captures the store in its cleanup closure.
+		indexer, _ := broker.NewKnowledgeIndexer(broker.NewObserver(1), pipelineFakeFetcher{}, &knowledge.FakeEmbedder{}, mockStore)
+		return indexer, broker.NewObserver(1), mockStore, "mock"
+	}
+
+	cfg := &config.Config{
+		DataDir: t.TempDir(),
+		Knowledge: config.KnowledgeConfig{
+			EmbedderModel: "mock",
+		},
+	}
+
+	// 3. Capture os.Stderr
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	// 4. Run pipeline cleanup
+	mgr := substrate.NewManager(cfg)
+	setup, err := SetupPipelineWithDeps(context.Background(), cfg, mgr, nil, &broker.NoopRunStore{}, &brokerPoster{}, &brokerPoster{})
+	require.NoError(t, err)
+
+	setup.Cleanup()
+
+	// 5. Verify stderr output
+	require.NoError(t, w.Close())
+	var buf bytes.Buffer
+	_, err = io.Copy(&buf, r)
+	require.NoError(t, err)
+
+	output := buf.String()
+	assert.Contains(t, output, "warning: failed to close knowledge store:",
+		"stderr output must contain the canonical warning prefix")
+	assert.Contains(t, output, closeErr.Error(),
+		"stderr output must contain the specific error returned by the store")
+	assert.Equal(t, 1, mockStore.closeCalls)
+}
+
 type mockVectorStore struct {
 	knowledge.VectorStore
 	closeCalls int
+	closeErr   error
 }
 
 func (m *mockVectorStore) Close() error {
 	m.closeCalls++
-	return nil
+	return m.closeErr
 }
 
 func (m *mockVectorStore) Upsert(context.Context, knowledge.Entry) error { return nil }
