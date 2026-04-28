@@ -32,6 +32,13 @@ import (
 // Broker via NewBroker.
 var ErrBrokerAlreadyRun = errors.New("broker: Run may only be called once per Broker instance")
 
+// ErrAlreadyInCohort is returned when an adoption call (AdoptRun or
+// AdoptRunByID) targets a RunID that is already registered in the
+// in-memory task cohort. Callers use errors.Is to distinguish a
+// duplicate-adoption collision from genuine I/O or validation failures
+// without depending on the exact wording of the wrapped message.
+var ErrAlreadyInCohort = errors.New("run is already in active cohort")
+
 // NNTPPoster posts articles to the NNTP substrate.
 // Returns the message-ID on success.
 type NNTPPoster interface {
@@ -1096,7 +1103,7 @@ func (b *Broker) AdoptRun(ctx context.Context, r RunRecord) error {
 	// guarantee without depending on each caller pre-checking under
 	// the right lock.
 	if _, exists := b.tasks[r.RunID]; exists {
-		return fmt.Errorf("adopt run %s: already in active cohort", r.RunID)
+		return fmt.Errorf("adopt run %s: %w", r.RunID, ErrAlreadyInCohort)
 	}
 
 	b.tasks[r.RunID] = t
@@ -1209,7 +1216,7 @@ func (b *Broker) AdoptRunByID(ctx context.Context, runID string) (*task.Task, er
 	_, exists := b.tasks[runID]
 	b.mu.RUnlock()
 	if exists {
-		return nil, fmt.Errorf("adopt run by id %s: already in active cohort", runID)
+		return nil, fmt.Errorf("adopt run by id %s: %w", runID, ErrAlreadyInCohort)
 	}
 
 	rec, err := b.store.Get(ctx, runID)

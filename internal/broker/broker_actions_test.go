@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 
@@ -585,7 +584,8 @@ func TestAdoptRunByID(t *testing.T) {
 		// Second adoption must fail rather than clobber the live task.
 		_, err = b.AdoptRunByID(context.Background(), "run-active")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "already in active cohort")
+		require.ErrorIs(t, err, ErrAlreadyInCohort,
+			"collision must wrap ErrAlreadyInCohort so callers can match the sentinel via errors.Is rather than the exact message")
 	})
 
 	t.Run("empty run id is rejected", func(t *testing.T) {
@@ -666,7 +666,7 @@ func TestAdoptRunByID_Concurrency(t *testing.T) {
 		// Any other error shape (store I/O, worktree stat, …) would
 		// indicate a regression in the adoption path itself, not the
 		// race we're testing.
-		if strings.Contains(err.Error(), "already in active cohort") {
+		if errors.Is(err, ErrAlreadyInCohort) {
 			collisions++
 			continue
 		}
