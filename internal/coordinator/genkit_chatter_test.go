@@ -17,10 +17,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testMaxToolRounds is the round budget every test in this file runs
+// with unless the test overrides it via newTestChatterWithBudget. We
+// pin it here (rather than hard-coding 5 inline) so a test that wants
+// to verify "ran exactly the round budget" can refer to a single
+// authoritative value, and so a future change to the round budget the
+// suite exercises only needs to touch one constant.
+const testMaxToolRounds = 5
+
+// testToolCallTimeout is the per-tool deadline the suite uses by
+// default. Matches the pre-configurable hardcoded constant so the
+// timeout-edge tests still exercise the same window.
+const testToolCallTimeout = 5 * time.Second
+
 // newTestChatter wires a GenkitChatter against an in-memory model registered
 // with the supplied responder. The responder is called with the sequence of
 // ModelRequests the chatter issues; it returns one ModelResponse per call.
 func newTestChatter(t *testing.T, timeout time.Duration, responder func(*ai.ModelRequest) *ai.ModelResponse) *GenkitChatter {
+	t.Helper()
+	return newTestChatterWithBudget(t, timeout, testMaxToolRounds, testToolCallTimeout, responder)
+}
+
+// newTestChatterWithBudget is the override entry point for tests that
+// need to vary the round budget or per-tool timeout (e.g. round-limit
+// edge cases). The default constructor delegates here with the suite
+// constants so adding a budget-specific test never silently changes
+// what the rest of the suite runs.
+func newTestChatterWithBudget(t *testing.T, timeout time.Duration, maxToolRounds int, toolCallTimeout time.Duration, responder func(*ai.ModelRequest) *ai.ModelResponse) *GenkitChatter {
 	t.Helper()
 
 	const modelName = "test/echo"
@@ -44,7 +67,7 @@ func newTestChatter(t *testing.T, timeout time.Duration, responder func(*ai.Mode
 	promptPath := filepath.Join(t.TempDir(), "chat.prompt")
 	require.NoError(t, os.WriteFile(promptPath, []byte("you are a test"), 0600))
 
-	return NewGenkitChatter(g, modelName, timeout, promptPath)
+	return NewGenkitChatter(g, modelName, timeout, promptPath, maxToolRounds, toolCallTimeout)
 }
 
 // toolRequestResponse builds a ModelResponse containing a single tool request.
@@ -197,8 +220,40 @@ func TestGenkitChatter_ToolLoop_RoundLimit(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, resp)
 	assert.Contains(t, err.Error(), "exceeded max tool-call rounds")
-	assert.EqualValues(t, maxToolRounds, round.Load(),
-		"should have run exactly maxToolRounds generate calls before giving up")
+	assert.Contains(t, err.Error(), "max_tool_rounds",
+		"exhaustion error should hint at the config knob the operator can raise")
+	assert.EqualValues(t, testMaxToolRounds, round.Load(),
+		"should have run exactly the configured round budget before giving up")
+}
+
+// TestGenkitChatter_ToolLoop_RoundLimit_HonoursConfigured pins the
+// configurable budget end-to-end: a chatter built with a low
+// maxToolRounds (2) must hit the cap on the second round, exercising
+// the new struct-field path rather than relying on a process-global
+// constant.
+func TestGenkitChatter_ToolLoop_RoundLimit_HonoursConfigured(t *testing.T) {
+	const customBudget = 2
+
+	loopy := ai.NewTool("loopy", "always called", func(_ *ai.ToolContext, _ map[string]any) (map[string]any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+
+	var round atomic.Int32
+	c := newTestChatterWithBudget(t, 5*time.Second, customBudget, testToolCallTimeout, func(_ *ai.ModelRequest) *ai.ModelResponse {
+		round.Add(1)
+		return toolRequestResponse("loopy", map[string]any{})
+	})
+
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "loop forever"}},
+	}, &ToolSet{Tools: []ai.Tool{loopy}})
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Contains(t, err.Error(), "exceeded max tool-call rounds")
+	assert.Contains(t, err.Error(), "(2)",
+		"error should report the configured budget so the operator sees what value to raise")
+	assert.EqualValues(t, customBudget, round.Load(),
+		"should have called generate exactly the configured number of times")
 }
 
 func TestGenkitChatter_ToolLoop_ToolTimeout(t *testing.T) {
@@ -748,8 +803,8 @@ func TestGenkitChatter_ToolLoop_RoundLimit_SkipsLastRoundExecution(t *testing.T)
 	}, &ToolSet{Tools: []ai.Tool{loopy}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeded max tool-call rounds")
-	assert.EqualValues(t, maxToolRounds, generateCalls.Load(),
-		"generate should still be called exactly maxToolRounds times")
-	assert.EqualValues(t, maxToolRounds-1, toolCalls.Load(),
+	assert.EqualValues(t, testMaxToolRounds, generateCalls.Load(),
+		"generate should still be called exactly testMaxToolRounds times")
+	assert.EqualValues(t, testMaxToolRounds-1, toolCalls.Load(),
 		"tool must not execute on the final round because its output would be discarded")
 }

@@ -12,31 +12,40 @@ import (
 	"github.com/firebase/genkit/go/genkit"
 )
 
-const (
-	// maxToolRounds caps the number of generate/tool-call iterations per
-	// chat turn. Beyond this we refuse to keep calling tools to stop a
-	// malfunctioning model from looping.
-	maxToolRounds = 5
-	// toolCallTimeout bounds each individual tool invocation, separately
-	// from the overall chat timeout.
-	toolCallTimeout = 5 * time.Second
-)
-
 // GenkitChatter implements Chatter using Firebase Genkit.
+//
+// maxToolRounds caps the number of generate/tool-call iterations per chat
+// turn — beyond this the chatter refuses to keep calling tools so a
+// malfunctioning model can't loop forever. toolCallTimeout bounds each
+// individual tool invocation, separately from the overall chat timeout
+// (timeout). Both come in via NewGenkitChatter so the operator-visible
+// values from internal/config flow through and the chatter never reads
+// process-global state.
 type GenkitChatter struct {
-	g          *genkit.Genkit
-	model      string
-	timeout    time.Duration
-	promptPath string
+	g               *genkit.Genkit
+	model           string
+	timeout         time.Duration
+	promptPath      string
+	maxToolRounds   int
+	toolCallTimeout time.Duration
 }
 
 // NewGenkitChatter creates a chatter backed by a Genkit instance.
-func NewGenkitChatter(g *genkit.Genkit, model string, timeout time.Duration, promptPath string) *GenkitChatter {
+//
+// maxToolRounds and toolCallTimeout encode the per-turn tool-loop budget.
+// The caller is responsible for validating the values (see
+// internal/config.CoordinatorConfig). Construction accepts the values as
+// given so unit tests can pin small budgets without wiring through the
+// full config cascade; misconfigured production values are caught at
+// daemon boot in cmd/hc, not here.
+func NewGenkitChatter(g *genkit.Genkit, model string, timeout time.Duration, promptPath string, maxToolRounds int, toolCallTimeout time.Duration) *GenkitChatter {
 	return &GenkitChatter{
-		g:          g,
-		model:      model,
-		timeout:    timeout,
-		promptPath: promptPath,
+		g:               g,
+		model:           model,
+		timeout:         timeout,
+		promptPath:      promptPath,
+		maxToolRounds:   maxToolRounds,
+		toolCallTimeout: toolCallTimeout,
 	}
 }
 
@@ -115,7 +124,7 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 	// round and the last one will surface.
 	var finalProposal *ToolProposal
 
-	for i := range maxToolRounds {
+	for i := range c.maxToolRounds {
 		opts := []ai.GenerateOption{
 			ai.WithSystemFn(func(_ context.Context, _ any) (string, error) {
 				return systemPrompt, nil
@@ -146,6 +155,16 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 			if content == "" {
 				finalProposal = nil
 			}
+			// Log rounds-consumed-vs-budget at DEBUG so an operator
+			// running with -v can see how close a turn came to the cap
+			// without polluting INFO. Useful when tuning
+			// max_tool_rounds: if turns routinely settle near the
+			// budget the operator knows it's worth raising before they
+			// hit the exhaustion error.
+			slog.Debug("coordinator chat turn complete",
+				"rounds_used", i+1,
+				"max_tool_rounds", c.maxToolRounds,
+			)
 			return &ChatResponse{
 				Content:      content,
 				ToolProposal: finalProposal,
@@ -157,8 +176,11 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 		// real side effects (DB writes, API calls) whose results we're
 		// about to discard because there's no next generate call to feed
 		// the tool responses into.
-		if i == maxToolRounds-1 {
-			return nil, fmt.Errorf("chatter: exceeded max tool-call rounds (%d)", maxToolRounds)
+		if i == c.maxToolRounds-1 {
+			return nil, fmt.Errorf(
+				"chatter: exceeded max tool-call rounds (%d); raise [coordinator] max_tool_rounds in config or set HONEYCOMB_COORDINATOR_MAX_TOOL_ROUNDS to allow more iterations",
+				c.maxToolRounds,
+			)
 		}
 
 		// Preserve the model's tool-request message in history so the next
@@ -193,7 +215,7 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 				"tool", tr.Name,
 				"input", tr.Input,
 			)
-			output := runCoordinatorTool(ctx, toolsByName, tr)
+			output := c.runCoordinatorTool(ctx, toolsByName, tr)
 
 			if isToolErrorEnvelope(output) {
 				roundHasError = true
@@ -236,15 +258,17 @@ func (c *GenkitChatter) Chat(ctx context.Context, req ChatRequest, toolSets ...*
 	}
 
 	// Unreachable: the in-loop check on the final round always returns, and
-	// maxToolRounds is a compile-time constant ≥ 1 so the loop always executes
-	// at least once. Kept to satisfy Go's flow analysis.
+	// c.maxToolRounds is validated at construction (≥ 1) so the loop always
+	// executes at least once. Kept to satisfy Go's flow analysis.
 	return nil, fmt.Errorf("chatter: tool loop terminated unexpectedly")
 }
 
-// runCoordinatorTool dispatches a single tool request, applying the per-call
-// timeout and translating any error into structured output the model can
-// reason about on the next turn.
-func runCoordinatorTool(ctx context.Context, tools map[string]ai.Tool, tr *ai.ToolRequest) any {
+// runCoordinatorTool dispatches a single tool request, applying the
+// per-call timeout (c.toolCallTimeout) and translating any error into
+// structured output the model can reason about on the next turn. Method
+// receiver so the per-tool deadline tracks the operator-configured value
+// rather than a process-global constant.
+func (c *GenkitChatter) runCoordinatorTool(ctx context.Context, tools map[string]ai.Tool, tr *ai.ToolRequest) any {
 	tool, ok := tools[tr.Name]
 	if !ok {
 		msg := fmt.Sprintf("unknown tool %q", tr.Name)
@@ -255,7 +279,7 @@ func runCoordinatorTool(ctx context.Context, tools map[string]ai.Tool, tr *ai.To
 		return map[string]any{"error": msg}
 	}
 
-	toolCtx, cancel := context.WithTimeout(ctx, toolCallTimeout)
+	toolCtx, cancel := context.WithTimeout(ctx, c.toolCallTimeout)
 	defer cancel()
 
 	result, err := tool.RunRaw(toolCtx, tr.Input)

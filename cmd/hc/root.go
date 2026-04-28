@@ -253,7 +253,20 @@ func cmdTUI(ctx context.Context) error {
 			timeoutSec = 30
 		}
 		timeout := time.Duration(timeoutSec) * time.Second
-		chatter = coordinator.NewGenkitChatter(g, modelName, timeout, cfg.Coordinator.ChatPromptPath)
+		// MaxToolRounds and ToolCallTimeoutSeconds come pre-validated from
+		// config.Resolve (see CoordinatorConfig bounds), so we trust the
+		// values here without re-clamping. The chatter records them on
+		// construction and never reads process-global state, which keeps
+		// this constructor's semantics testable in isolation.
+		toolCallTimeout := time.Duration(cfg.Coordinator.ToolCallTimeoutSeconds) * time.Second
+		chatter = coordinator.NewGenkitChatter(
+			g,
+			modelName,
+			timeout,
+			cfg.Coordinator.ChatPromptPath,
+			cfg.Coordinator.MaxToolRounds,
+			toolCallTimeout,
+		)
 
 		// Register observability tools for the coordinator.
 		// These tools provide read-only visibility into runs, history, outputs, and logs.
