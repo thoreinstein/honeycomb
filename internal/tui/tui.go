@@ -847,20 +847,83 @@ func brokerEventStatusMessage(msg pipeline.BrokerEventMsg) string {
 // when both PR number and reason are populated, gracefully degrading
 // when either piece is missing so the line stays parseable. Pulled
 // out of brokerEventStatusMessage so the formatting is directly
-// unit-testable and so a future change (e.g. appending a truncated
-// FallbackError when verbose mode is on) is a one-place edit.
+// unit-testable.
+//
+// When the broker captured the model's raw stdout (parse-error and
+// count-mismatch failure modes), a short trailing fragment is
+// appended to the line so the operator can tell at a glance whether
+// the model emitted prose, a half-formed JSON object, or refused
+// outright — without flipping to structured logs. Newlines in the
+// captured fragment are squashed to spaces so the Events Log stays
+// one-line per entry.
 func triagerFallbackStatusMessage(e broker.BrokerEvent) string {
 	reason := strings.TrimSpace(e.FallbackReason)
+	var base string
 	switch {
 	case e.PRNumber > 0 && reason != "":
-		return fmt.Sprintf("triager fallback: PR #%d — %s", e.PRNumber, reason)
+		base = fmt.Sprintf("triager fallback: PR #%d — %s", e.PRNumber, reason)
 	case e.PRNumber > 0:
-		return fmt.Sprintf("triager fallback: PR #%d", e.PRNumber)
+		base = fmt.Sprintf("triager fallback: PR #%d", e.PRNumber)
 	case reason != "":
-		return "triager fallback: " + reason
+		base = "triager fallback: " + reason
 	default:
-		return "triager fallback"
+		base = "triager fallback"
 	}
+	if hint := triagerFallbackStdoutHint(e.FallbackStdoutTail); hint != "" {
+		base += " — stdout: " + hint
+	}
+	return base
+}
+
+// triagerFallbackStdoutHintMax bounds the inline stdout fragment
+// appended to the Events Log line. Sized to fit on a typical
+// terminal width without wrapping the rest of the entry; the full
+// FallbackStdoutTail (capped at the broker side) remains available
+// to consumers reading the BrokerEvent directly.
+const triagerFallbackStdoutHintMax = 80
+
+// triagerFallbackStdoutHint returns a short, single-line snippet
+// derived from a captured stdout tail. Empty input → empty hint.
+// Newlines, carriage returns, and tabs are squashed to single
+// spaces so the Events Log stays one-line per entry; runs of
+// whitespace collapse to a single space; the result is then
+// truncated (rune-safe) to triagerFallbackStdoutHintMax with a
+// trailing ellipsis when truncation actually happens.
+func triagerFallbackStdoutHint(tail string) string {
+	if tail == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(tail))
+	prevSpace := false
+	for _, r := range tail {
+		switch r {
+		case '\n', '\r', '\t':
+			r = ' '
+		}
+		if r == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return ""
+	}
+	runes := []rune(cleaned)
+	if len(runes) <= triagerFallbackStdoutHintMax {
+		return cleaned
+	}
+	// Keep the trailing fragment — the parse-error landmark
+	// (closing brace, model commentary) is at the END of the
+	// captured tail, not the start. Prefix with "..." so the line
+	// reader can tell the inline value is a fragment.
+	return "..." + string(runes[len(runes)-triagerFallbackStdoutHintMax:])
 }
 
 // brokerEventToast returns a message + severity pair for surfacing a broker

@@ -898,8 +898,26 @@ func buildCommentTriager(ctx context.Context, cfg *config.Config, g *genkit.Genk
 		Model:      model,
 		Timeout:    timeout,
 		PromptPath: promptPath,
-		Fallback:   &broker.DeferTriager{},
+		Fallback:   buildTriagerFallback(emit),
 		Emit:       emit,
+	}
+}
+
+// buildTriagerFallback assembles the conservative-but-noise-aware
+// fallback chain wired into both LLM-backed triagers' Fallback
+// fields. The chain is HeuristicDropTriager → DeferTriager: known
+// non-actionable shapes (bot-authored review-level summaries) DROP
+// without opening a ticket; everything else flows to the bare
+// DeferTriager and gets a follow-up ticket the operator can close.
+//
+// Centralised so the two Fallback wirings (Genkit and Claude CLI)
+// stay structurally identical — drift between them would mean the
+// operator's noise level depends on which triager selector they
+// chose, which is a foot-gun.
+func buildTriagerFallback(emit func(broker.BrokerEvent)) broker.Triager {
+	return &broker.HeuristicDropTriager{
+		Inner: &broker.DeferTriager{},
+		Emit:  emit,
 	}
 }
 
@@ -952,7 +970,7 @@ func realBuildClaudeCLITriager(ctx context.Context, cfg *config.Config, timeout 
 	return &broker.ClaudeCLITriager{
 		Timeout:    timeout,
 		PromptPath: promptPath,
-		Fallback:   &broker.DeferTriager{},
+		Fallback:   buildTriagerFallback(emit),
 		Emit:       emit,
 	}, true
 }

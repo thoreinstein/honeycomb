@@ -285,9 +285,20 @@ type BrokerEvent struct {
 	// keep the Events Log readable); FallbackType is the
 	// fmt.Sprintf("%T", ...) of the concrete delegate the wrapper
 	// fell back to. All three are empty on every non-fallback event.
-	FallbackReason string
-	FallbackError  string
-	FallbackType   string
+	//
+	// FallbackStdoutTail carries the trailing bytes of the LLM
+	// process's raw stdout when FallbackReason is "parse error" or
+	// "count mismatch" — the two failure modes where the underlying
+	// error string alone ("triage cli batch parse: …") doesn't tell
+	// the operator what the model actually emitted. Capped at
+	// triagerFallbackStdoutTailMax runes with an ellipsis prefix so
+	// log readers can tell the value is the trailing fragment of a
+	// larger payload. Empty on every other failure mode and on every
+	// non-fallback event.
+	FallbackReason     string
+	FallbackError      string
+	FallbackType       string
+	FallbackStdoutTail string
 
 	// BaselineResetCohort marks an event the translator emitted while
 	// `baselineReset == true` — the cold-start, PR-retarget, or

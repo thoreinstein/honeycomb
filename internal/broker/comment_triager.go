@@ -40,6 +40,15 @@ const defaultTriageTimeout = 30 * time.Second
 // Events Log readable without dropping the leading diagnostic.
 const triagerFallbackErrorMax = 200
 
+// triagerFallbackStdoutTailMax bounds the FallbackStdoutTail string
+// the LLM-backed Triagers attach to EventTriagerFallback on
+// "parse error" / "count mismatch" — the failure modes where the
+// raw model output is the diagnostic that matters. Sized larger than
+// the error cap because a useful tail typically needs to show the
+// closing brace of the JSON object the parser couldn't complete,
+// plus any trailing model commentary that hints at why.
+const triagerFallbackStdoutTailMax = 512
+
 // DeferTriager is a conservative fallback Triager that classifies
 // every incoming comment as DEFER — it opens a follow-up ticket
 // acknowledging the feedback but never attempts an automated code
@@ -120,6 +129,155 @@ func (t *DeferTriager) deferVerdict(req TriageRequest) TriageVerdict {
 // Triager contract so a future signature drift breaks here rather
 // than at the pipeline wiring site.
 var _ Triager = (*DeferTriager)(nil)
+
+// HeuristicDropTriager wraps an inner Triager and short-circuits
+// requests that match a small set of unambiguously non-actionable
+// shapes — currently just bot-authored review-level summary bodies
+// (the "PR overview" Copilot posts on every review). Matched
+// requests resolve to a DROP verdict; everything else is delegated
+// to Inner verbatim, preserving the inner triager's batch semantics
+// and per-request ordering.
+//
+// Designed as a fallback-side filter so the noise reduction holds
+// even when the LLM-backed triager fails parsing — that's the
+// exact scenario where DeferTriager-only would open a ticket per
+// comment in the batch (see PR #164 for the empirical case). The
+// LLM-side prompt also classifies these as DROP on the happy path,
+// so when the LLM succeeds this wrapper is a no-op (Inner sees
+// every request and returns the LLM's verdict).
+//
+// Heuristics are deliberately conservative — false-negative is
+// preferred over false-positive. A request that doesn't obviously
+// match falls through to Inner; the inner triager (typically
+// DeferTriager) handles ambiguous cases by opening a ticket the
+// operator can close, which costs less than silently stranding
+// reviewer feedback.
+type HeuristicDropTriager struct {
+	// Inner is the fallback Triager handed every request that
+	// doesn't match a heuristic. Required — a nil Inner panics at
+	// TriageBatch time rather than silently dropping every request,
+	// matching the "fail loud at boundary" posture of the rest of
+	// the broker package.
+	Inner Triager
+	// Emit is the optional broker event sink. When set,
+	// HeuristicDropTriager fires EventTriageDropped with the
+	// matched comment ID and a short reason string so the TUI /
+	// Events Log surfaces the drop alongside other triage outcomes.
+	// Leaving it nil is fine — the drop is still recorded by the
+	// agent's normal AppendSeenCommentIDs path; the event just
+	// gives operators visibility.
+	Emit func(BrokerEvent)
+}
+
+var _ Triager = (*HeuristicDropTriager)(nil)
+
+// TriageBatch walks reqs and resolves each to either a DROP verdict
+// (when a heuristic matches) or the inner triager's verdict (for
+// everything else). The inner call is made once with all
+// non-matched requests so batch-amortising triagers — a future
+// LLM-backed Inner, for example — keep their O(1) call shape;
+// returned verdicts are stitched back into input order so the
+// caller sees a slice with len == len(reqs) and verdicts[i]
+// applies to reqs[i].
+func (t *HeuristicDropTriager) TriageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if t.Inner == nil {
+		return nil, errors.New("heuristic drop triager: inner is nil")
+	}
+
+	verdicts := make([]TriageVerdict, len(reqs))
+	delegateIndices := make([]int, 0, len(reqs))
+	delegateReqs := make([]TriageRequest, 0, len(reqs))
+	for i, req := range reqs {
+		if reason, ok := heuristicDropReason(req); ok {
+			verdicts[i] = TriageVerdict{
+				Action: TriageDrop,
+				Reason: reason,
+			}
+			t.emitDropped(req, reason)
+			continue
+		}
+		delegateIndices = append(delegateIndices, i)
+		delegateReqs = append(delegateReqs, req)
+	}
+
+	if len(delegateReqs) == 0 {
+		return verdicts, nil
+	}
+
+	inner, err := t.Inner.TriageBatch(ctx, delegateReqs)
+	if err != nil {
+		return nil, err
+	}
+	if len(inner) != len(delegateReqs) {
+		return nil, fmt.Errorf("heuristic drop triager: inner returned %d verdicts for %d requests", len(inner), len(delegateReqs))
+	}
+	for j, idx := range delegateIndices {
+		verdicts[idx] = inner[j]
+	}
+	return verdicts, nil
+}
+
+// emitDropped fires EventTriageDropped for a heuristic-matched req.
+// Mirrors the event the PRCommentsAgent emits when the LLM itself
+// returned a DROP verdict so the TUI / Events Log can't tell the
+// two sources apart from the consumer's perspective — the audit
+// trail is "comment was dropped, here's why", not "which layer
+// chose to drop it".
+func (t *HeuristicDropTriager) emitDropped(req TriageRequest, reason string) {
+	if t.Emit == nil {
+		return
+	}
+	t.Emit(BrokerEvent{
+		Type:         EventTriageDropped,
+		TaskID:       req.RunID,
+		RunID:        req.RunID,
+		TicketID:     req.TicketID,
+		PRNumber:     req.PRNumber,
+		PRCommentID:  req.CommentID,
+		TriageAction: string(TriageDrop),
+		Action:       "drop",
+		Reason:       reason,
+		Timestamp:    time.Now(),
+	})
+}
+
+// heuristicDropReason returns a short reason string and true when
+// req matches a known non-actionable shape; ("", false) otherwise.
+//
+// v1 match: bot-authored review-level summary body — empty
+// CommentPath (so the comment is the review submission itself, not
+// an inline anchored to a file diff) AND a bot-shaped author login
+// (case-insensitive substring "copilot") AND a body that contains
+// the canonical Copilot summary marker ("## Pull request overview"
+// or the "Reviewed changes" table header). Any of those three
+// failing falls through to the inner triager.
+//
+// The conjunction is deliberate: an inline comment from Copilot
+// might be a real bug-surface ping (we want DEFER, not DROP); a
+// human-authored review body that opens with "Pull request
+// overview" is rare enough that the inner DeferTriager is the
+// right home for it; a Copilot review body without the canonical
+// marker is treated cautiously because Copilot's review template
+// could change. All three signals together identify the exact
+// noise class PR #164 surfaced.
+func heuristicDropReason(req TriageRequest) (string, bool) {
+	if strings.TrimSpace(req.CommentPath) != "" {
+		return "", false
+	}
+	author := strings.ToLower(strings.TrimSpace(req.CommentAuthor))
+	if author == "" || !strings.Contains(author, "copilot") {
+		return "", false
+	}
+	body := req.CommentBody
+	if !strings.Contains(body, "## Pull request overview") &&
+		!strings.Contains(body, "Reviewed changes") {
+		return "", false
+	}
+	return "heuristic: copilot review-level summary", true
+}
 
 // TriageJSONParser extracts a TriageVerdict from the JSON output of
 // an LLM configured with the prompts/pr-comment.md triage prompt.
@@ -391,7 +549,7 @@ func (t *GenkitTriager) TriageBatch(ctx context.Context, reqs []TriageRequest) (
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	verdicts, reason, err := t.triageBatch(ctx, reqs)
+	verdicts, reason, rawStdout, err := t.triageBatch(ctx, reqs)
 	if err == nil {
 		return verdicts, nil
 	}
@@ -414,16 +572,17 @@ func (t *GenkitTriager) TriageBatch(ctx context.Context, reqs []TriageRequest) (
 	)
 	if t.Emit != nil {
 		t.Emit(BrokerEvent{
-			Type:           EventTriagerFallback,
-			TaskID:         head.RunID,
-			RunID:          head.RunID,
-			TicketID:       head.TicketID,
-			PRNumber:       head.PRNumber,
-			FallbackReason: reason,
-			FallbackError:  truncateFallbackError(err.Error()),
-			FallbackType:   fallbackType,
-			BatchCount:     len(reqs),
-			Timestamp:      time.Now(),
+			Type:               EventTriagerFallback,
+			TaskID:             head.RunID,
+			RunID:              head.RunID,
+			TicketID:           head.TicketID,
+			PRNumber:           head.PRNumber,
+			FallbackReason:     reason,
+			FallbackError:      truncateFallbackError(err.Error()),
+			FallbackType:       fallbackType,
+			FallbackStdoutTail: truncateFallbackStdoutTail(rawStdout),
+			BatchCount:         len(reqs),
+			Timestamp:          time.Now(),
 		})
 	}
 	return fb.TriageBatch(ctx, reqs)
@@ -454,6 +613,25 @@ func truncateFallbackError(s string) string {
 	}
 	runes := []rune(s)
 	return string(runes[:triagerFallbackErrorMax]) + "..."
+}
+
+// truncateFallbackStdoutTail keeps the trailing
+// triagerFallbackStdoutTailMax runes of s, prefixing with an
+// ellipsis when truncation actually happens. Tail-anchored — the
+// opposite of truncateFallbackError — because for an unparseable
+// LLM response the diagnostic value is at the END of the output:
+// the closing brace the parser never reached, the trailing
+// commentary the model tacked on, the truncation marker itself.
+// Operates on runes so multibyte UTF-8 is never sliced mid-rune.
+func truncateFallbackStdoutTail(s string) string {
+	if len(s) <= triagerFallbackStdoutTailMax {
+		return s
+	}
+	if utf8.RuneCountInString(s) <= triagerFallbackStdoutTailMax {
+		return s
+	}
+	runes := []rune(s)
+	return "..." + string(runes[len(runes)-triagerFallbackStdoutTailMax:])
 }
 
 // fallback returns the configured Fallback or a default DeferTriager
@@ -683,17 +861,24 @@ const batchPromptOverrideName = "pr-comment-batch.md"
 // EventTriagerFallback observer event so the Events Log can
 // distinguish parse failures from upstream 5xx without grepping the
 // truncated error string.
-func (t *GenkitTriager) triageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, string, error) {
+//
+// The third return value is the raw model stdout, populated only on
+// "parse error" / "count mismatch" — the failure modes where the
+// underlying error string ("triage batch parse: …") doesn't tell
+// the operator what the model actually emitted. Empty on every
+// other path (success, config errors, prompt errors, upstream 5xx)
+// so the caller's truncation step does no work on success.
+func (t *GenkitTriager) triageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, string, string, error) {
 	if t.Genkit == nil {
-		return nil, "config error", errors.New("triage batch: genkit instance is nil")
+		return nil, "config error", "", errors.New("triage batch: genkit instance is nil")
 	}
 	if strings.TrimSpace(t.Model) == "" {
-		return nil, "config error", errors.New("triage batch: model is empty")
+		return nil, "config error", "", errors.New("triage batch: model is empty")
 	}
 
 	prompt, err := t.buildBatchPrompt(reqs)
 	if err != nil {
-		return nil, "prompt error", err
+		return nil, "prompt error", "", err
 	}
 
 	timeout := t.Timeout
@@ -714,17 +899,18 @@ func (t *GenkitTriager) triageBatch(ctx context.Context, reqs []TriageRequest) (
 		ai.WithModelName(t.Model),
 	)
 	if err != nil {
-		return nil, "llm error", fmt.Errorf("triage batch generate: %w", err)
+		return nil, "llm error", "", fmt.Errorf("triage batch generate: %w", err)
 	}
 
-	verdicts, err := BatchTriageJSONParser(resp.Text())
+	raw := resp.Text()
+	verdicts, err := BatchTriageJSONParser(raw)
 	if err != nil {
-		return nil, "parse error", fmt.Errorf("triage batch parse: %w", err)
+		return nil, "parse error", raw, fmt.Errorf("triage batch parse: %w", err)
 	}
 	if len(verdicts) != len(reqs) {
-		return nil, "count mismatch", fmt.Errorf("triage batch: expected %d verdicts, got %d", len(reqs), len(verdicts))
+		return nil, "count mismatch", raw, fmt.Errorf("triage batch: expected %d verdicts, got %d", len(reqs), len(verdicts))
 	}
-	return verdicts, "", nil
+	return verdicts, "", "", nil
 }
 
 // buildBatchPrompt loads the batch-triage prompt template (override
@@ -1531,7 +1717,7 @@ func (t *ClaudeCLITriager) TriageBatch(ctx context.Context, reqs []TriageRequest
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	verdicts, reason, err := t.triageBatch(ctx, reqs)
+	verdicts, reason, rawStdout, err := t.triageBatch(ctx, reqs)
 	if err == nil {
 		return verdicts, nil
 	}
@@ -1550,16 +1736,17 @@ func (t *ClaudeCLITriager) TriageBatch(ctx context.Context, reqs []TriageRequest
 	)
 	if t.Emit != nil {
 		t.Emit(BrokerEvent{
-			Type:           EventTriagerFallback,
-			TaskID:         head.RunID,
-			RunID:          head.RunID,
-			TicketID:       head.TicketID,
-			PRNumber:       head.PRNumber,
-			FallbackReason: reason,
-			FallbackError:  truncateFallbackError(err.Error()),
-			FallbackType:   fallbackType,
-			BatchCount:     len(reqs),
-			Timestamp:      time.Now(),
+			Type:               EventTriagerFallback,
+			TaskID:             head.RunID,
+			RunID:              head.RunID,
+			TicketID:           head.TicketID,
+			PRNumber:           head.PRNumber,
+			FallbackReason:     reason,
+			FallbackError:      truncateFallbackError(err.Error()),
+			FallbackType:       fallbackType,
+			FallbackStdoutTail: truncateFallbackStdoutTail(rawStdout),
+			BatchCount:         len(reqs),
+			Timestamp:          time.Now(),
 		})
 	}
 	return fb.TriageBatch(ctx, reqs)
@@ -1599,10 +1786,15 @@ func (t *ClaudeCLITriager) triage(ctx context.Context, req TriageRequest) (Triag
 // pure error-handling shell. The second return value classifies the
 // failure ("prompt error", "cli error", "parse error", "count mismatch")
 // for the EventTriagerFallback observer event.
-func (t *ClaudeCLITriager) triageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, string, error) {
+//
+// The third return value is the raw `claude` stdout, populated only
+// on "parse error" / "count mismatch". Empty on every other path so
+// the caller's truncation step does no work on success or on failure
+// modes whose error string is already self-describing.
+func (t *ClaudeCLITriager) triageBatch(ctx context.Context, reqs []TriageRequest) ([]TriageVerdict, string, string, error) {
 	prompt, err := t.buildBatchPrompt(reqs)
 	if err != nil {
-		return nil, "prompt error", err
+		return nil, "prompt error", "", err
 	}
 
 	timeout := t.Timeout
@@ -1614,16 +1806,16 @@ func (t *ClaudeCLITriager) triageBatch(ctx context.Context, reqs []TriageRequest
 
 	out, err := runClaudeCLITriager(runCtx, prompt)
 	if err != nil {
-		return nil, "cli error", fmt.Errorf("triage cli batch: %w", err)
+		return nil, "cli error", "", fmt.Errorf("triage cli batch: %w", err)
 	}
 	verdicts, err := BatchTriageJSONParser(out)
 	if err != nil {
-		return nil, "parse error", fmt.Errorf("triage cli batch parse: %w", err)
+		return nil, "parse error", out, fmt.Errorf("triage cli batch parse: %w", err)
 	}
 	if len(verdicts) != len(reqs) {
-		return nil, "count mismatch", fmt.Errorf("triage cli batch: expected %d verdicts, got %d", len(reqs), len(verdicts))
+		return nil, "count mismatch", out, fmt.Errorf("triage cli batch: expected %d verdicts, got %d", len(reqs), len(verdicts))
 	}
-	return verdicts, "", nil
+	return verdicts, "", "", nil
 }
 
 // buildPrompt loads the single-comment CLI prompt template, renders it

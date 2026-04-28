@@ -911,8 +911,11 @@ func TestBuildCommentTriager_UsesGenkitWhenModelConfigured(t *testing.T) {
 	assert.Equal(t, 10*time.Second, gt.Timeout)
 	assert.NotNil(t, gt.Fallback,
 		"GenkitTriager must always ship with a fallback so LLM failures never drop comments")
-	_, ok = gt.Fallback.(*broker.DeferTriager)
-	assert.True(t, ok, "default Fallback must be a DeferTriager (conservative default)")
+	hd, ok := gt.Fallback.(*broker.HeuristicDropTriager)
+	require.True(t, ok, "Fallback must be a *broker.HeuristicDropTriager so bot-shaped review summaries DROP even when the LLM path fails; got %T", gt.Fallback)
+	_, isDefer := hd.Inner.(*broker.DeferTriager)
+	assert.True(t, isDefer,
+		"HeuristicDropTriager.Inner must be the conservative DeferTriager so non-matched comments still open follow-up tickets")
 }
 
 // TestBuildCommentTriager_NoApplyClampInWiring is the regression
@@ -1183,8 +1186,11 @@ func TestBuildClaudeCLITriager_UsesRepoRootForPromptOverride(t *testing.T) {
 		"prompt override path must be rooted at cfg.RepoRoot so .honeycomb/prompts/pr-comment-cli.md is picked up")
 	assert.Equal(t, 5*time.Second, ct.Timeout, "timeout must flow through unchanged")
 	assert.NotNil(t, ct.Fallback, "wiring must always supply a Fallback so CLI failures never drop comments")
-	_, isDefer := ct.Fallback.(*broker.DeferTriager)
-	assert.True(t, isDefer, "default Fallback must be a DeferTriager (conservative)")
+	hd, isHeuristic := ct.Fallback.(*broker.HeuristicDropTriager)
+	require.True(t, isHeuristic, "Fallback must be a *broker.HeuristicDropTriager so bot-shaped review summaries DROP even when the CLI path fails; got %T", ct.Fallback)
+	_, isDefer := hd.Inner.(*broker.DeferTriager)
+	assert.True(t, isDefer,
+		"HeuristicDropTriager.Inner must be the conservative DeferTriager so non-matched comments still open follow-up tickets")
 }
 
 // fetcherWithoutCloser satisfies broker.TicketFetcher but NOT

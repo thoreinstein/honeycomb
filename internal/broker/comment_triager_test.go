@@ -1444,7 +1444,12 @@ func TestClaudeCLITriager_TriageBatch_EmitsParseErrorReason(t *testing.T) {
 	// A successful exec but unparseable body must surface as
 	// "parse error" — distinct from "cli error" — so the operator
 	// can tell at a glance whether to look at infrastructure (exec
-	// failure) or prompt drift (model returned malformed JSON).
+	// failure) or prompt drift (model returned malformed JSON). The
+	// raw stdout must also flow into FallbackStdoutTail so the
+	// operator can see what the model actually emitted without
+	// re-running with capture instrumented; this is the exact
+	// forensic gap PR #164 surfaced (timeline showed "parse error"
+	// but the underlying claude output was lost).
 	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
 		return "definitely not json", nil
 	})
@@ -1461,6 +1466,59 @@ func TestClaudeCLITriager_TriageBatch_EmitsParseErrorReason(t *testing.T) {
 	require.Len(t, got, 1)
 	require.Len(t, captured, 1)
 	assert.Equal(t, "parse error", captured[0].FallbackReason)
+	assert.Equal(t, "definitely not json", captured[0].FallbackStdoutTail,
+		"FallbackStdoutTail must carry the raw model output so operators can diagnose parse failures without re-running")
+}
+
+func TestClaudeCLITriager_TriageBatch_TruncatesLongStdoutTail(t *testing.T) {
+	// Verbose model output (multi-kB markdown wrapper, code fences,
+	// chain-of-thought preamble) must not flood the BrokerEvent
+	// stream — the tail is capped at triagerFallbackStdoutTailMax
+	// runes with an ellipsis prefix so the Events Log line stays
+	// bounded while preserving the trailing fragment where the
+	// closing brace would have been.
+	overshoot := triagerFallbackStdoutTailMax + 200
+	long := strings.Repeat("x", overshoot) + "tail-anchor"
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return long, nil
+	})
+	var captured []BrokerEvent
+	tr := &ClaudeCLITriager{
+		Fallback: &recordingFallback{},
+		Emit:     func(e BrokerEvent) { captured = append(captured, e) },
+	}
+	_, err := tr.TriageBatch(t.Context(), []TriageRequest{{RunID: "r", PRNumber: 1}})
+	require.NoError(t, err)
+	require.Len(t, captured, 1)
+	tail := captured[0].FallbackStdoutTail
+	assert.True(t, strings.HasPrefix(tail, "..."),
+		"truncated tails must be prefixed with '...' so log readers can tell the value is a trailing fragment")
+	assert.LessOrEqual(t, utf8.RuneCountInString(tail), triagerFallbackStdoutTailMax+len("..."),
+		"FallbackStdoutTail must respect the rune cap")
+	assert.Contains(t, tail, "tail-anchor",
+		"the trailing fragment of stdout must survive truncation — that's where the parse-error landmark lives")
+}
+
+func TestClaudeCLITriager_TriageBatch_NoStdoutOnCLIError(t *testing.T) {
+	// CLI exec failures (non-zero exit, missing binary) populate
+	// FallbackError but NOT FallbackStdoutTail — the error string
+	// already carries everything the operator needs for that class
+	// of failure, and capturing partial stdout from a crashed
+	// process would be misleading.
+	withStubCLIRunner(t, func(_ context.Context, _ string) (string, error) {
+		return "", errors.New("exec: process killed")
+	})
+	var captured []BrokerEvent
+	tr := &ClaudeCLITriager{
+		Fallback: &recordingFallback{},
+		Emit:     func(e BrokerEvent) { captured = append(captured, e) },
+	}
+	_, err := tr.TriageBatch(t.Context(), []TriageRequest{{RunID: "r", PRNumber: 1}})
+	require.NoError(t, err)
+	require.Len(t, captured, 1)
+	assert.Equal(t, "cli error", captured[0].FallbackReason)
+	assert.Empty(t, captured[0].FallbackStdoutTail,
+		"FallbackStdoutTail must stay empty on cli-error: the failure didn't yield meaningful stdout")
 }
 
 func TestClaudeCLITriager_TriageBatch_PromptCarriesAllComments(t *testing.T) {
@@ -1860,4 +1918,178 @@ func TestStdoutTailString_PrefixesMarkerOnTruncation(t *testing.T) {
 	got := stdoutTailString(long, 14, false)
 	assert.Equal(t, "...TAIL_MARKER_OK", got,
 		"payload larger than n must be returned as the trailing n bytes with a '...' marker prefixed")
+}
+
+// copilotReviewOverviewBody is a minimal stand-in for the body
+// Copilot posts on every PR review (see PR #164's `PRR_kwD…`
+// submission). Anchored by the canonical "## Pull request overview"
+// marker so HeuristicDropTriager's match logic has a stable
+// fixture; the text after the marker is irrelevant to the match.
+const copilotReviewOverviewBody = `## Pull request overview
+
+Exposes the coordinator tool-loop budget as configuration.`
+
+func TestHeuristicDropTriager_DropsCopilotReviewSummary(t *testing.T) {
+	// PR #164 surfaced the noise pattern: Copilot's review-level
+	// "Pull request overview" body, posted alongside two inline
+	// comments, was deferred into a follow-up ticket because the
+	// LLM-CLI triager hit a parse error and DeferTriager was the
+	// only fallback. The heuristic layer must catch this exact
+	// shape (bot author, no inline path, canonical marker) and
+	// resolve to DROP without delegating, so the fallback chain
+	// only opens tickets for genuinely actionable feedback.
+	inner := &recordingFallback{}
+	var captured []BrokerEvent
+	tr := &HeuristicDropTriager{
+		Inner: inner,
+		Emit:  func(e BrokerEvent) { captured = append(captured, e) },
+	}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{{
+		RunID:         "r",
+		PRNumber:      164,
+		CommentID:     "PRR_kwDORxlSE8750WaB",
+		CommentAuthor: "copilot-pull-request-reviewer",
+		CommentBody:   copilotReviewOverviewBody,
+	}})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDrop, got[0].Action,
+		"Copilot review-level summary must DROP — opening a ticket for the overview is the noise pattern PR #164 captured")
+	assert.Equal(t, 0, inner.Calls(),
+		"a matched request must NOT delegate — that would re-introduce DeferTriager's ticket")
+	require.Len(t, captured, 1, "matched DROPs must emit EventTriageDropped for the Events Log")
+	assert.Equal(t, EventTriageDropped, captured[0].Type)
+	assert.Equal(t, "PRR_kwDORxlSE8750WaB", captured[0].PRCommentID)
+	assert.Equal(t, string(TriageDrop), captured[0].TriageAction)
+}
+
+func TestHeuristicDropTriager_AcceptsAlternateCopilotLogin(t *testing.T) {
+	// Inline review comments report Copilot under the "Copilot"
+	// login while review submissions use "copilot-pull-request-
+	// reviewer". The match has to be case-insensitive substring on
+	// "copilot" so both variants resolve identically.
+	inner := &recordingFallback{}
+	tr := &HeuristicDropTriager{Inner: inner}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{{
+		PRNumber:      164,
+		CommentAuthor: "Copilot",
+		CommentBody:   copilotReviewOverviewBody,
+	}})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDrop, got[0].Action)
+	assert.Equal(t, 0, inner.Calls())
+}
+
+func TestHeuristicDropTriager_DelegatesInlineCopilotComment(t *testing.T) {
+	// Inline review comments — anchored to a file diff via
+	// CommentPath — can be real bug-surface pings even from
+	// Copilot. The PR #164 inline nits ("the comment claims X but
+	// NewGenkitChatter doesn't validate it") shouldn't DROP; they
+	// should flow to Inner so the operator either applies a fix or
+	// at minimum gets a follow-up ticket. The heuristic must NOT
+	// match anything with a non-empty CommentPath.
+	inner := &recordingFallback{}
+	tr := &HeuristicDropTriager{Inner: inner}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{{
+		PRNumber:      164,
+		CommentAuthor: "Copilot",
+		CommentPath:   "internal/coordinator/genkit_chatter.go",
+		CommentLine:   42,
+		CommentBody:   "The comment claims c.maxToolRounds is validated, but NewGenkitChatter does not validate it.",
+	}})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDefer, got[0].Action,
+		"inline Copilot comments must delegate to Inner — they can carry real signal, and silently dropping would strand reviewer feedback")
+	assert.Equal(t, 1, inner.Calls())
+}
+
+func TestHeuristicDropTriager_DelegatesNonBotAuthor(t *testing.T) {
+	// A human reviewer's review-level body that happens to start
+	// with "## Pull request overview" must NOT match — humans
+	// don't follow Copilot's template, and any human review body
+	// that long deserves a real triage path. The author-substring
+	// check is the conjunctive guard.
+	inner := &recordingFallback{}
+	tr := &HeuristicDropTriager{Inner: inner}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{{
+		PRNumber:      99,
+		CommentAuthor: "alice",
+		CommentBody:   copilotReviewOverviewBody,
+	}})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDefer, got[0].Action)
+	assert.Equal(t, 1, inner.Calls())
+}
+
+func TestHeuristicDropTriager_DelegatesCopilotWithoutMarker(t *testing.T) {
+	// A Copilot review body that doesn't carry the canonical
+	// summary marker (template change, custom prompt, future
+	// schema) falls through to Inner — better to open a follow-up
+	// ticket the operator can close than to silently strand a
+	// possibly-meaningful body just because the author login
+	// looked bot-shaped.
+	inner := &recordingFallback{}
+	tr := &HeuristicDropTriager{Inner: inner}
+	got, err := tr.TriageBatch(t.Context(), []TriageRequest{{
+		PRNumber:      99,
+		CommentAuthor: "copilot-pull-request-reviewer",
+		CommentBody:   "Looks good, ship it.",
+	}})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, TriageDefer, got[0].Action)
+	assert.Equal(t, 1, inner.Calls())
+}
+
+func TestHeuristicDropTriager_MixedBatchPreservesOrder(t *testing.T) {
+	// The heuristic is a per-request filter on a batched call; the
+	// returned slice must preserve input order so the agent's
+	// dispatch loop can correlate verdicts[i] with reqs[i] without
+	// reading any other field. PR #164's actual batch was 1 DROP
+	// + 2 DEFER; this test pins that shape with the DROP in the
+	// middle so an off-by-one in the stitch logic would surface.
+	inner := &recordingFallback{}
+	tr := &HeuristicDropTriager{Inner: inner}
+	reqs := []TriageRequest{
+		{PRNumber: 164, CommentID: "inline-1", CommentAuthor: "Copilot", CommentPath: "a.go", CommentBody: "nit a"},
+		{PRNumber: 164, CommentID: "review-overview", CommentAuthor: "copilot-pull-request-reviewer", CommentBody: copilotReviewOverviewBody},
+		{PRNumber: 164, CommentID: "inline-2", CommentAuthor: "Copilot", CommentPath: "b.go", CommentBody: "nit b"},
+	}
+	got, err := tr.TriageBatch(t.Context(), reqs)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	assert.Equal(t, TriageDefer, got[0].Action, "inline #1 must reach Inner (DEFER)")
+	assert.Equal(t, TriageDrop, got[1].Action, "review-level overview must DROP via heuristic")
+	assert.Equal(t, TriageDefer, got[2].Action, "inline #2 must reach Inner (DEFER)")
+	assert.Equal(t, 2, inner.Calls(),
+		"Inner sees only the un-matched subset — the DROPped review-level overview must not consume an Inner call")
+}
+
+func TestHeuristicDropTriager_NilInnerErrors(t *testing.T) {
+	// An unwired Inner is a configuration bug, not a runtime
+	// condition the wrapper should silently paper over by dropping
+	// every request. Surface it loudly so the pipeline boot fails
+	// on first PR review rather than weeks later when an operator
+	// notices reviews are vanishing.
+	tr := &HeuristicDropTriager{Inner: nil}
+	_, err := tr.TriageBatch(t.Context(), []TriageRequest{{PRNumber: 1, CommentAuthor: "alice"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "inner is nil")
+}
+
+func TestHeuristicDropTriager_EmptyBatchShortCircuits(t *testing.T) {
+	// Empty input must not propagate to Inner — the agent's
+	// flush helper buffers per (run, PR) and may briefly hold an
+	// empty slot, and a phantom Inner.TriageBatch call could
+	// confuse a future Inner that runs an LLM round-trip on every
+	// invocation.
+	inner := &recordingFallback{}
+	tr := &HeuristicDropTriager{Inner: inner}
+	got, err := tr.TriageBatch(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+	assert.Equal(t, 0, inner.Calls())
 }

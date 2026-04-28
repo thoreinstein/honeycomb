@@ -3365,6 +3365,66 @@ func TestBrokerEvent_FallbackUsesWarningSeverity(t *testing.T) {
 		"toast text must reference the PR so the operator can correlate the failure")
 }
 
+// TestBrokerEvent_FallbackFormatting_AppendsStdoutHint pins the
+// new behaviour: when the broker captured raw model output (parse
+// error / count mismatch), the Events Log line carries a short
+// trailing snippet so the operator can diagnose without flipping
+// to structured logs. Mirrors the forensic gap PR #164 surfaced —
+// the timeline showed "parse error" but the underlying claude
+// stdout was lost.
+func TestBrokerEvent_FallbackFormatting_AppendsStdoutHint(t *testing.T) {
+	got := brokerEventStatusMessage(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:               broker.EventTriagerFallback,
+		PRNumber:           164,
+		FallbackReason:     "parse error",
+		FallbackStdoutTail: "definitely not json",
+	}})
+	assert.Equal(t, "triager fallback: PR #164 — parse error — stdout: definitely not json", got,
+		"a captured stdout tail must surface inline so the operator can tell what the model emitted")
+}
+
+// TestBrokerEvent_FallbackFormatting_StdoutHintSquashesNewlines
+// guards the one-line-per-entry contract of the Events Log: the
+// captured tail can contain markdown / code-fenced blocks, but the
+// rendered log line must stay single-line so it doesn't push the
+// next event off the visible window.
+func TestBrokerEvent_FallbackFormatting_StdoutHintSquashesNewlines(t *testing.T) {
+	got := brokerEventStatusMessage(pipeline.BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:               broker.EventTriagerFallback,
+		PRNumber:           164,
+		FallbackReason:     "parse error",
+		FallbackStdoutTail: "I'll think about\nthis carefully\n\n```json",
+	}})
+	assert.NotContains(t, got, "\n",
+		"newlines in the captured tail must be squashed so the Events Log stays one-line per entry")
+	assert.Contains(t, got, "I'll think about this carefully ```json")
+}
+
+// TestTriagerFallbackStdoutHint_TruncatesLongPayload pins the
+// hint cap. A multi-kB model output (chain-of-thought preamble,
+// markdown wrapper, refused-with-explanation) must produce a
+// bounded inline snippet — the FULL tail stays available on the
+// BrokerEvent for any consumer that wants the complete fragment.
+func TestTriagerFallbackStdoutHint_TruncatesLongPayload(t *testing.T) {
+	long := strings.Repeat("a", 200) + "FINAL_ANCHOR"
+	got := triagerFallbackStdoutHint(long)
+	assert.True(t, strings.HasPrefix(got, "..."),
+		"truncated hints must prefix with '...' so log readers can tell the value is a trailing fragment")
+	assert.Contains(t, got, "FINAL_ANCHOR",
+		"the trailing fragment of stdout must survive truncation — that's where the parse-error landmark lives")
+}
+
+// TestTriagerFallbackStdoutHint_EmptyInput guards the no-tail
+// path: the function must produce empty output for empty input so
+// the formatter doesn't append a stray " — stdout: " separator on
+// the failure modes (cli error, llm 5xx, prompt error) where no
+// stdout was captured.
+func TestTriagerFallbackStdoutHint_EmptyInput(t *testing.T) {
+	assert.Empty(t, triagerFallbackStdoutHint(""))
+	assert.Empty(t, triagerFallbackStdoutHint("   \n\t  "),
+		"whitespace-only tails must collapse to empty so the inline hint isn't a vacuous ' — stdout:  '")
+}
+
 // fakePRRunStore is a minimal broker.RunStore used by hydration tests.
 // It embeds broker.NoopRunStore to inherit the rest of the interface so
 // only Get carries meaningful behaviour. getCh, when non-nil, blocks Get
