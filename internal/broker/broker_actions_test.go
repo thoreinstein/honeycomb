@@ -609,10 +609,22 @@ func TestAdoptRunByID(t *testing.T) {
 // overwrote the first. Anchoring the authoritative collision check
 // inside AdoptRun under b.mu.Lock() collapses that window.
 //
-// We launch the workers behind a barrier (close(start)) so they
-// contend on the lock as simultaneously as the runtime allows; without
-// the barrier, sequential goroutine startup would let the winner finish
-// before the losers even begin, defeating the point of the test.
+// Determinism: a naive close(start) channel barrier is unreliable
+// because the Go scheduler can let the first-released worker run
+// AdoptRunByID end-to-end (RLock pre-check + store.Get + AdoptRun
+// b.mu.Lock + AdoptRun b.mu.Unlock) before its siblings ever leave
+// the channel receive. When that happens, the losing workers see
+// b.tasks already populated at the RLock pre-check and short-circuit
+// out — the authoritative AdoptRun gate is never even contended, and
+// the test could pass even if the gate were broken.
+//
+// To force real contention, this test installs a beforeGet hook on
+// the memRunStore. Every worker parks inside store.Get on an arrival
+// WaitGroup; only after all workers have arrived does the test
+// release them via close(release). At that point every worker is
+// already past the RLock pre-check (which sees an empty cohort) and
+// every worker proceeds to AdoptRun simultaneously — exactly the
+// window the lock-tightening fix is meant to close.
 func TestAdoptRunByID_Concurrency(t *testing.T) {
 	const (
 		runID   = "run-race"
@@ -630,29 +642,46 @@ func TestAdoptRunByID_Concurrency(t *testing.T) {
 		Stage: protocol.StageRefine,
 	})
 
+	// Arrival barrier: every worker signals arrived.Done() and blocks
+	// on <-release inside store.Get. The main goroutine waits for all
+	// workers to arrive, then closes release to fire them off in the
+	// same scheduler window. Once release is closed the hook becomes
+	// a no-op blocker (the receive completes instantly), so any late
+	// re-entry is safe.
+	//
+	// Each worker calls AdoptRunByID exactly once, and AdoptRunByID
+	// calls store.Get at most once per invocation. With workers=16
+	// the hook fires at most 16 times, matching arrived.Add(workers),
+	// so arrived.Done() never overshoots into a panic.
+	var arrived sync.WaitGroup
+	arrived.Add(workers)
+	release := make(chan struct{})
+	store.beforeGet = func() {
+		arrived.Done()
+		<-release
+	}
+
 	procMgr := process.NewManager()
 	b := NewBroker(procMgr, defaultStages).WithRunStore(store)
 
 	ctx := context.Background()
 
-	// Barrier-released contention: every worker blocks on <-start, so
-	// close(start) releases them all in the same scheduler tick. This
-	// maximizes the chance of multiple goroutines passing the RLock
-	// pre-check before any reach AdoptRun's locked section, which is
-	// exactly the race condition the fix targets.
 	var wg sync.WaitGroup
-	start := make(chan struct{})
 	errs := make([]error, workers)
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			<-start
 			_, err := b.AdoptRunByID(ctx, runID)
 			errs[idx] = err
 		}(i)
 	}
-	close(start)
+
+	// Wait until every worker is parked inside store.Get, then release
+	// them simultaneously so they all converge on AdoptRun's
+	// authoritative b.mu.Lock() gate.
+	arrived.Wait()
+	close(release)
 	wg.Wait()
 
 	successes := 0
