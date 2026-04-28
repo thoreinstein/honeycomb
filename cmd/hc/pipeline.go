@@ -288,6 +288,18 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		hclog.FromContext(ctx).InfoContext(ctx, "pr auto-opener enabled", "repo", openerDesc)
 	}
 
+	// Shared per-RunID worktree lock. Both PRCommentsAgent and
+	// PRCheckFixAgent acquire the same *KeyedLocker before invoking
+	// their CodeFixer — without a shared lock, two agents running
+	// in parallel against the same run's worktree would race
+	// claudeCodeFixRunner's `git status --porcelain` invariant: one
+	// agent's mid-flight edits would look like a dirty worktree to
+	// the other and abort the second commit. Constructed here (not
+	// inside either builder) so the same instance reaches both
+	// agents — a per-builder lock would be functionally a no-op
+	// because each agent would hold its own private mutex.
+	worktreeLocker := broker.NewKeyedLocker()
+
 	// Wire the PR Comments Agent when the prerequisites are met
 	// (real RunStore + detectable GitHub repo + working beads
 	// binary). Mirrors the auto-opener pattern: attach a dedicated
@@ -305,7 +317,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	triager := buildCommentTriager(ctx, cfg, genkitInstance, genkitModel, genkitTimeout, b.Emit)
 	var prCommentsCancel context.CancelFunc
 	var prCommentsDone chan struct{}
-	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager, b.Emit); agent != nil {
+	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager, worktreeLocker, b.Emit); agent != nil {
 		b = b.WithObserver(observer)
 		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		prCommentsCancel = cancel
@@ -315,6 +327,28 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 			_ = agent.Run(agentCtx)
 		}()
 		hclog.FromContext(ctx).InfoContext(ctx, "pr comments agent enabled", "repo", agentDesc)
+	}
+
+	// Wire the PR Check-Fix Agent: terminal CI-failure events flow
+	// into the same triage → fix → ticket pipeline as PR comments,
+	// but the trigger is `pr_status_check` and the input is the
+	// failed-job log payload (not a reviewer comment). Same
+	// dependency posture as the comments agent: real RunStore,
+	// detectable repo, beads on PATH for follow-up-ticket creation.
+	// Shares worktreeLocker with the comments agent so the two
+	// cannot interleave commits on the same run.
+	var prCheckFixCancel context.CancelFunc
+	var prCheckFixDone chan struct{}
+	if agent, observer, agentDesc := buildPRCheckFixAgent(ctx, cfg, store, wtMgr, repo, worktreeLocker, b.Emit); agent != nil {
+		b = b.WithObserver(observer)
+		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		prCheckFixCancel = cancel
+		prCheckFixDone = make(chan struct{})
+		go func() {
+			defer close(prCheckFixDone)
+			_ = agent.Run(agentCtx)
+		}()
+		hclog.FromContext(ctx).InfoContext(ctx, "pr check-fix agent enabled", "repo", agentDesc)
 	}
 
 	// Wire the MergeCleanupAgent (hc-4ni.5) when the prerequisites are
@@ -384,6 +418,10 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		if prCommentsCancel != nil {
 			prCommentsCancel()
 			<-prCommentsDone
+		}
+		if prCheckFixCancel != nil {
+			prCheckFixCancel()
+			<-prCheckFixDone
 		}
 		if mergeCleanupCancel != nil {
 			mergeCleanupCancel()
@@ -505,7 +543,7 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // runner. The clean-worktree invariant on claudeCodeFixRunner
 // remains the last line of defence against accidental sweeps of
 // unrelated dirty state into the auto-commit.
-func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager, emit func(broker.BrokerEvent)) (*broker.PRCommentsAgent, *broker.Observer, string) {
+func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager, locker *broker.KeyedLocker, emit func(broker.BrokerEvent)) (*broker.PRCommentsAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
@@ -620,6 +658,13 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		// one PR would produce one commit + push per nit, multiplying
 		// PR-thread noise and subagent startup cost.
 		broker.WithPRCommentsApplyBatching(0),
+		// Pass the shared worktree locker so PRCheckFixAgent's
+		// CodeFixer.Fix calls cannot interleave with this agent's
+		// — the two agents share a single *KeyedLocker constructed
+		// in SetupPipelineWithDeps. A nil locker is a no-op so this
+		// stays safe under tests that exercise the constructor
+		// without the wiring layer.
+		broker.WithPRCommentsLocker(locker),
 	)
 	if err != nil {
 		logger.InfoContext(ctx, "pr comments agent disabled: construction failed",
@@ -630,6 +675,107 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 		logger.InfoContext(ctx, "pr comments agent: self-author gate enabled",
 			"self_login", selfLogin)
 	}
+	return agent, observer, ghRepo
+}
+
+// buildPRCheckFixAgent assembles a broker.PRCheckFixAgent + companion
+// Observer when the prerequisites are met. Returns (nil, nil, "")
+// when the feature should be disabled — specifically when the
+// RunStore is a NoopRunStore, the worktree manager is missing, or
+// `gh` can't detect a repo for the current checkout.
+//
+// The agent shares the runtime posture of buildPRCommentsAgent: real
+// RunStore (so CheckFixIterations persists across restarts),
+// detectable GitHub repo (so gh can fetch failed-job logs), and `bd`
+// on PATH (so DEFER verdicts can file a follow-up ticket). Disabled
+// silently rather than refused to boot — the daemon stays up if any
+// prerequisite is missing, and the operator sees a clear INFO line
+// in the startup log.
+//
+// The third return is a human-readable repo descriptor for the
+// startup log; callers should not use it for anything else.
+//
+// Triager: the initial wiring uses DeferCheckFixTriager
+// unconditionally so every CI failure produces a follow-up ticket.
+// A future enhancement can swap in an LLM-backed triager (Genkit /
+// claude-cli) by mirroring buildCommentTriager's selector layer; the
+// agent's surface (CheckFixTriager interface) is already shaped for
+// it.
+//
+// CodeFixer: reuses claudeCodeFixRunner end-to-end so APPLY
+// verdicts (when an LLM-backed triager is later wired) flow through
+// the same `git status --porcelain` invariant + `claude` CLI path
+// as the comments agent. The shared *KeyedLocker (constructed in
+// SetupPipelineWithDeps) prevents the two agents from interleaving
+// commits on the same run's worktree.
+func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, wtMgr *worktree.Manager, repoName string, locker *broker.KeyedLocker, emit func(broker.BrokerEvent)) (*broker.PRCheckFixAgent, *broker.Observer, string) {
+	logger := hclog.FromContext(ctx)
+
+	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
+		logger.InfoContext(ctx, "pr check-fix agent disabled: no RunStore configured")
+		return nil, nil, ""
+	}
+	if wtMgr == nil {
+		logger.InfoContext(ctx, "pr check-fix agent disabled: no worktree manager configured")
+		return nil, nil, ""
+	}
+
+	// DEFER verdicts file follow-up tickets via the beads CLI; with
+	// no `bd` binary every dispatch would loop indefinitely on retry.
+	// Same fail-open posture as the comments agent.
+	if _, err := exec.LookPath("bd"); err != nil {
+		logger.InfoContext(ctx, "pr check-fix agent disabled: bd binary not found on PATH",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ghRepo, err := github.DetectRepo(detectCtx)
+	if err != nil {
+		logger.InfoContext(ctx, "pr check-fix agent disabled: repo not detected",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	// CodeFixer: same SubagentCodeFixer / claudeCodeFixRunner stack
+	// the comments agent uses. Sharing the runner means the agent
+	// inherits the same clean-worktree invariant + auth path; the
+	// shared *KeyedLocker is what prevents the two agents from
+	// running their runners concurrently on the same worktree.
+	fixer, err := broker.NewSubagentCodeFixer(wtMgr, claudeCodeFixRunner, broker.DefaultCommitRunner())
+	if err != nil {
+		logger.InfoContext(ctx, "pr check-fix agent disabled: fixer construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+
+	ghClient := github.NewClient(ghRepo)
+	tickets := &beadsTicketCreator{inner: beads.NewClient(nil)}
+	// DeferCheckFixTriager produces a "file a follow-up ticket"
+	// verdict for every failure. Sufficient to land the agent in
+	// production without an LLM dependency; an APPLY-capable triager
+	// can be wired on top in a follow-up commit.
+	triager := broker.DeferCheckFixTriager{}
+
+	observer := broker.NewObserver(64)
+	agent, err := broker.NewPRCheckFixAgent(
+		observer,
+		store,
+		ghClient,
+		triager,
+		tickets,
+		fixer,
+		emit,
+		repoName,
+		broker.WithCheckFixLocker(locker),
+	)
+	if err != nil {
+		logger.InfoContext(ctx, "pr check-fix agent disabled: construction failed",
+			hclog.KeyError, err)
+		return nil, nil, ""
+	}
+	_ = cfg // reserved: future per-repo overrides (e.g. max-iterations knob)
 	return agent, observer, ghRepo
 }
 

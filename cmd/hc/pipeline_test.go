@@ -265,6 +265,7 @@ func TestBuildPRCommentsAgent_NoopStore_Disabled(t *testing.T) {
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
 		nil,
+		nil,
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent, "NoopRunStore must disable the comments agent")
@@ -280,6 +281,7 @@ func TestBuildPRCommentsAgent_NilStore_Disabled(t *testing.T) {
 		pipelineFakeFetcher{},
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		nil,
 		nil,
 		func(broker.BrokerEvent) {},
 	)
@@ -297,6 +299,7 @@ func TestBuildPRCommentsAgent_NilFetcher_Disabled(t *testing.T) {
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
 		nil,
+		nil,
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
@@ -313,11 +316,79 @@ func TestBuildPRCommentsAgent_NilWtMgr_Disabled(t *testing.T) {
 		nil,
 		"testrepo",
 		nil,
+		nil,
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
 	assert.Nil(t, observer)
 	assert.Empty(t, repo)
+}
+
+// TestBuildPRCheckFixAgent_NoopStore_Disabled mirrors the same guard
+// the comments-agent builder enforces: without persistence the
+// PRState.CheckFixIterations counter has nowhere to live, so a
+// perpetually-broken CI step would re-trigger the agent on every
+// poller tick.
+func TestBuildPRCheckFixAgent_NoopStore_Disabled(t *testing.T) {
+	agent, observer, repo := buildPRCheckFixAgent(
+		context.Background(),
+		&config.Config{},
+		&broker.NoopRunStore{},
+		worktree.NewManager(t.TempDir()),
+		"testrepo",
+		nil,
+		func(broker.BrokerEvent) {},
+	)
+	assert.Nil(t, agent, "NoopRunStore must disable the check-fix agent")
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+// TestBuildPRCheckFixAgent_NilWtMgr_Disabled covers the remaining
+// guard. The agent runs SubagentCodeFixer against the worktree, so
+// no manager → no agent.
+func TestBuildPRCheckFixAgent_NilWtMgr_Disabled(t *testing.T) {
+	agent, observer, repo := buildPRCheckFixAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		nil,
+		"testrepo",
+		nil,
+		func(broker.BrokerEvent) {},
+	)
+	assert.Nil(t, agent, "nil worktree manager must disable the check-fix agent")
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+// TestBuildPRCheckFixAgent_BdMissing_Disabled confirms the bd PATH
+// probe — without `bd`, every DEFER verdict would loop indefinitely
+// trying to file a follow-up ticket.
+func TestBuildPRCheckFixAgent_BdMissing_Disabled(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	agent, observer, repo := buildPRCheckFixAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		worktree.NewManager(t.TempDir()),
+		"testrepo",
+		nil,
+		func(broker.BrokerEvent) {},
+	)
+	assert.Nil(t, agent, "agent must not wire when bd is missing")
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+// TestPRCheckFixAgentGuards_SatisfiedByConcreteTypes pins the
+// FailedJobLogsFetcher consumer-side interface to the production
+// *github.Client so a signature drift surfaces at compile time
+// here rather than at runtime in pipeline boot.
+func TestPRCheckFixAgentGuards_SatisfiedByConcreteTypes(t *testing.T) {
+	var _ broker.FailedJobLogsFetcher = github.NewClient("owner/repo")
+	var _ broker.CodeFixer = (*broker.SubagentCodeFixer)(nil)
+	var _ broker.CheckFixTriager = broker.DeferCheckFixTriager{}
 }
 
 // TestBuildClaudeFixPrompt_ScopesByPathAndLine pins the prompt
@@ -791,6 +862,7 @@ func TestBuildPRCommentsAgent_BDMissing_Disabled(t *testing.T) {
 		pipelineFakeFetcher{},
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		nil,
 		nil,
 		func(broker.BrokerEvent) {},
 	)

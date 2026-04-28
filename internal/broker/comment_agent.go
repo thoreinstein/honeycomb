@@ -408,6 +408,16 @@ type PRCommentsAgent struct {
 	mu        sync.Mutex
 	processed map[string]bool
 
+	// locker, when non-nil, serialises every CodeFixer.Fix invocation
+	// keyed by RunID. PRCheckFixAgent shares the same locker so the
+	// two agents cannot interleave their `git commit` / `git push`
+	// pairs against a single run's worktree — which would otherwise
+	// race claudeCodeFixRunner's `git status --porcelain` invariant
+	// (one agent's mid-flight edits look like a dirty worktree to
+	// the other). A nil locker disables serialisation; tests that
+	// drive a single agent inline can omit the option.
+	locker *KeyedLocker
+
 	// applyBatching, applyMaxBatch, and applyBatches together drive
 	// the tick-boundary coalescing path enabled by
 	// WithPRCommentsApplyBatching. When applyBatching is true,
@@ -731,6 +741,18 @@ func WithPRCommentsTriageBatchSize(n int) PRCommentsAgentOption {
 			n = defaultTriageBatchSize
 		}
 		a.triageMaxBatch = n
+	}
+}
+
+// WithPRCommentsLocker installs the *KeyedLocker the agent uses to
+// serialise its CodeFixer.Fix calls per RunID. Production callers
+// share the same *KeyedLocker between PRCommentsAgent and
+// PRCheckFixAgent so the two agents cannot interleave commits in
+// the same worktree. A nil locker is a no-op so the option can be
+// applied conditionally without nil-guard ceremony.
+func WithPRCommentsLocker(lk *KeyedLocker) PRCommentsAgentOption {
+	return func(a *PRCommentsAgent) {
+		a.locker = lk
 	}
 }
 
@@ -2086,7 +2108,7 @@ func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger
 	for _, e := range batch.entries {
 		fixes = append(fixes, e.fix)
 	}
-	result, err := a.fixer.Fix(ctx, CodeFixRequest{
+	result, err := a.runFix(ctx, CodeFixRequest{
 		RunID:    batch.runID,
 		TicketID: batch.ticketID,
 		Branch:   batch.branch,
@@ -2355,7 +2377,7 @@ func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v 
 			ReplyInReplyToCommentID: req.ReplyInReplyToCommentID,
 		}},
 	}
-	result, err := a.fixer.Fix(ctx, fixReq)
+	result, err := a.runFix(ctx, fixReq)
 	if err != nil {
 		return "", fmt.Errorf("apply: %w", err)
 	}
@@ -2509,6 +2531,28 @@ func (a *PRCommentsAgent) markEventSeen(ctx context.Context, runID string, evTyp
 		return fmt.Errorf("mark seen: upsert: %w", err)
 	}
 	return nil
+}
+
+// runFix is the single CodeFixer.Fix dispatch point for both the
+// inline and the batched APPLY paths. Wrapping the call here lets
+// the per-RunID *KeyedLocker (when configured via
+// WithPRCommentsLocker) hold across the runner+commit+push without
+// each call site re-implementing the lock dance — and makes it
+// impossible for a future caller to bypass the serialisation by
+// invoking a.fixer.Fix directly.
+//
+// A nil locker disables the wrapping; the call is identical to the
+// pre-locker behaviour. An empty RunID is treated as a shared
+// "anonymous" lock bucket — defensive, since CodeFixRequest carries
+// the run id from validated upstream sources, but a future regression
+// that drops the field would still serialise rather than open a
+// race.
+func (a *PRCommentsAgent) runFix(ctx context.Context, req CodeFixRequest) (CodeFixResult, error) {
+	if a.locker != nil {
+		a.locker.Lock(req.RunID)
+		defer a.locker.Unlock(req.RunID)
+	}
+	return a.fixer.Fix(ctx, req)
 }
 
 // bumpIteration persists the CommentIterations counter increment via
