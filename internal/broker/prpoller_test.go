@@ -45,6 +45,8 @@ func newMemStore(records ...RunRecord) *memRunStore {
 }
 
 func (m *memRunStore) Upsert(_ context.Context, r RunRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.upserts++
 	if m.upErr != nil {
 		return m.upErr

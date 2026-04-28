@@ -3588,16 +3588,32 @@ func (b *Broker) RetryStage(ctx context.Context, taskID string, stage protocol.S
 	b.mu.RUnlock()
 
 	resurrected := false
+	if ok {
+		b.mu.Lock()
+		t, ok = b.tasks[taskID]
+		if !ok {
+			b.mu.Unlock()
+		}
+	}
+
 	if !ok {
-		var err error
-		t, err = b.AdoptRunByID(ctx, taskID)
-		if err != nil {
+		// AdoptRunByID inserts the task into b.tasks under its own lock; we
+		// discard the returned pointer and re-fetch under the write lock so
+		// the canonical pointer comes from b.tasks even if a concurrent
+		// pruner raced us between adoption and the lock acquisition below.
+		if _, err := b.AdoptRunByID(ctx, taskID); err != nil {
 			return fmt.Errorf("retry stage: %w", err)
 		}
 		resurrected = true
-	}
 
-	b.mu.Lock()
+		b.mu.Lock()
+		// Authoritative re-verify after adoption under the write lock.
+		t, ok = b.tasks[taskID]
+		if !ok {
+			b.mu.Unlock()
+			return fmt.Errorf("retry stage: task %s pruned immediately after resurrection", taskID)
+		}
+	}
 	defer b.mu.Unlock()
 
 	if t.State != task.StateFailed {
