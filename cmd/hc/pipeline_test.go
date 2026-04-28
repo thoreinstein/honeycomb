@@ -1643,10 +1643,9 @@ func TestSetupPipeline_KnowledgeStoreCloseErrorSurfacesToStderr(t *testing.T) {
 	t.Cleanup(func() { buildKnowledgeIndexer = prevIndexer })
 
 	buildKnowledgeIndexer = func(ctx context.Context, cfg *config.Config, fetcher broker.NNTPFetcher, b *broker.Broker) (*broker.KnowledgeIndexer, *broker.Observer, knowledge.VectorStore, string) {
-		// Return a non-nil indexer so SetupPipelineWithDeps treats it as enabled
-		// and captures the store in its cleanup closure.
-		indexer, _ := broker.NewKnowledgeIndexer(broker.NewObserver(1), pipelineFakeFetcher{}, &knowledge.FakeEmbedder{}, mockStore)
-		return indexer, broker.NewObserver(1), mockStore, "mock"
+		observer := broker.NewObserver(1)
+		indexer, _ := broker.NewKnowledgeIndexer(observer, pipelineFakeFetcher{}, &knowledge.FakeEmbedder{}, mockStore)
+		return indexer, observer, mockStore, "mock"
 	}
 
 	cfg := &config.Config{
@@ -1661,7 +1660,11 @@ func TestSetupPipeline_KnowledgeStoreCloseErrorSurfacesToStderr(t *testing.T) {
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
 	os.Stderr = w
-	t.Cleanup(func() { os.Stderr = origStderr })
+	t.Cleanup(func() {
+		os.Stderr = origStderr
+		_ = w.Close()
+		_ = r.Close()
+	})
 
 	// 4. Run pipeline cleanup
 	mgr := substrate.NewManager(cfg)
@@ -1671,7 +1674,7 @@ func TestSetupPipeline_KnowledgeStoreCloseErrorSurfacesToStderr(t *testing.T) {
 	setup.Cleanup()
 
 	// 5. Verify stderr output
-	require.NoError(t, w.Close())
+	_ = w.Close()
 	var buf bytes.Buffer
 	_, err = io.Copy(&buf, r)
 	require.NoError(t, err)
