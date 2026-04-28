@@ -645,14 +645,18 @@ func TestAdoptRunByID_Concurrency(t *testing.T) {
 	// Arrival barrier: every worker signals arrived.Done() and blocks
 	// on <-release inside store.Get. The main goroutine waits for all
 	// workers to arrive, then closes release to fire them off in the
-	// same scheduler window. Once release is closed the hook becomes
-	// a no-op blocker (the receive completes instantly), so any late
-	// re-entry is safe.
+	// same scheduler window. After close(release) the <-release receive
+	// completes instantly — but arrived.Done() would still drive the
+	// WaitGroup negative and panic if the hook ever fired more than
+	// workers times. The "no-op after close" property therefore assumes
+	// no late re-entry; it is NOT a claim that late re-entry would be
+	// safe.
 	//
-	// Each worker calls AdoptRunByID exactly once, and AdoptRunByID
-	// calls store.Get at most once per invocation. With workers=16
-	// the hook fires at most 16 times, matching arrived.Add(workers),
-	// so arrived.Done() never overshoots into a panic.
+	// Safety relies on the call-count invariant: each worker calls
+	// AdoptRunByID exactly once, and AdoptRunByID calls store.Get at
+	// most once per invocation. With workers=16 the hook fires at most
+	// 16 times — exactly matching arrived.Add(workers) — so
+	// arrived.Done() never overshoots.
 	var arrived sync.WaitGroup
 	arrived.Add(workers)
 	release := make(chan struct{})

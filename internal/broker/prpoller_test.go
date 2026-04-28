@@ -80,17 +80,30 @@ func (m *memRunStore) Active(_ context.Context) ([]RunRecord, error) {
 }
 
 func (m *memRunStore) Get(_ context.Context, id string) (RunRecord, error) {
-	// Snapshot the hook under the lock and invoke it OUTSIDE the lock.
-	// Holding m.mu across a potentially blocking hook (e.g. a barrier
-	// that waits for sibling goroutines to arrive) would serialize
-	// every concurrent Get caller through this method, which is exactly
-	// the opposite of what TestAdoptRunByID_Concurrency wants.
+	// Fast path: with no hook installed, take the lock once for the
+	// lookup. This is the common case for every test that doesn't
+	// exercise the concurrency barrier.
 	m.mu.Lock()
 	hook := m.beforeGet
-	m.mu.Unlock()
-	if hook != nil {
-		hook()
+	if hook == nil {
+		defer m.mu.Unlock()
+		m.gets++
+		if m.getErr != nil {
+			return RunRecord{}, m.getErr
+		}
+		r, ok := m.records[id]
+		if !ok {
+			return RunRecord{}, ErrRunNotFound
+		}
+		return r, nil
 	}
+	// Slow path: snapshot the hook, drop the lock, and invoke it
+	// OUTSIDE m.mu. Holding the lock across a potentially blocking hook
+	// (e.g. TestAdoptRunByID_Concurrency's arrival barrier) would
+	// serialize every concurrent Get through this method, defeating the
+	// race the test is trying to provoke.
+	m.mu.Unlock()
+	hook()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
