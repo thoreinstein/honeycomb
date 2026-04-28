@@ -442,7 +442,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		// time cleanup runs.
 		if knowledgeStore != nil {
 			if err := knowledgeStore.Close(); err != nil {
-				fmt.Fprintf(os.Stderr, "failed to close knowledge store: %v\n", err)
+				fmt.Fprintf(os.Stderr, "warning: failed to close knowledge store: %v\n", err)
 			}
 		}
 	}
