@@ -20,11 +20,11 @@ import (
 // nil/zero so the interface is satisfied without accidentally covering
 // behaviour that isn't under test.
 //
-// mu guards Get/Upsert so concurrency-sensitive tests (e.g.
-// TestAdoptRunByID_Concurrency) can run under -race without spurious
-// data-race reports on the test fixture itself. Single-threaded tests
-// that read records / gets / upserts directly are unaffected — they
-// don't contend on mu.
+// mu guards every method that reads or writes records / gets / upserts
+// so concurrency-sensitive tests (e.g. TestAdoptRunByID_Concurrency)
+// can run under -race without spurious data-race reports on the test
+// fixture itself. Single-threaded tests that read records / gets /
+// upserts directly remain unaffected — they don't contend on mu.
 type memRunStore struct {
 	mu      sync.Mutex
 	records map[string]RunRecord
@@ -56,6 +56,8 @@ func (m *memRunStore) Upsert(_ context.Context, r RunRecord) error {
 }
 
 func (m *memRunStore) Active(_ context.Context) ([]RunRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	out := make([]RunRecord, 0, len(m.records))
 	for _, r := range m.records {
 		if !isTerminalState(r.State) {
@@ -178,6 +180,8 @@ func (m *memRunStore) AppendSeenReviewIDs(_ context.Context, id string, ids []st
 }
 
 func (m *memRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	out := make([]RunRecord, 0, len(m.records))
 	for _, r := range m.records {
 		if r.MergeCleanupState == CleanupStateComplete {
