@@ -78,7 +78,7 @@ type CheckFixTriageRequest struct {
 // Action:
 //
 //   - Action=APPLY: FixPrompt must be non-empty.
-//   - Action=DEFER: DeferTitle must be non-empty; ReplyBody optional.
+//   - Action=DEFER: DeferTitle must be non-empty; DeferBody optional.
 //   - Action=DROP:  no payload — the agent records the check as seen
 //     and takes no further action.
 //

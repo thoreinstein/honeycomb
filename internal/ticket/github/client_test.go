@@ -1375,7 +1375,3 @@ func TestGetFailedJobLogs_PropagatesGhError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gh: not authenticated")
 }
-
-// avoid unused-import bumps when this file is the only consumer of
-// the `time` package in a future trimming pass.
-var _ = time.Time{}

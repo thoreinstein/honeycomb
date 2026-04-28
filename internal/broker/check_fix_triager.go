@@ -13,8 +13,8 @@ import (
 // PRCommentsAgent uses. The adapter renders a CheckFixTriageRequest
 // into a synthetic TriageRequest whose CommentBody carries the failing
 // check name + conclusion + truncated failed-job logs, calls
-// Triager.Triage, and maps the resulting TriageVerdict back into a
-// CheckFixVerdict.
+// Triager.TriageBatch with a single-element slice, and maps the first
+// resulting TriageVerdict back into a CheckFixVerdict.
 //
 // Design notes:
 //
