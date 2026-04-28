@@ -233,6 +233,49 @@ func TestBroker_AdoptRun(t *testing.T) {
 		assert.Contains(t, err.Error(), "empty RunID")
 	})
 
+	// Direct regression for the authoritative collision check inside
+	// AdoptRun (the b.mu.Lock-guarded `if _, exists := b.tasks[r.RunID]`
+	// branch). AdoptRunByID has its own duplicate test, but that path
+	// short-circuits on the read-lock fail-fast check before ever reaching
+	// AdoptRun's locked section — so a regression that weakened the
+	// authoritative check (e.g. dropping the lookup, removing the sentinel
+	// wrap) would not be caught by the AdoptRunByID tests alone. Calling
+	// AdoptRun twice on the same RunID, with a record shape that bypasses
+	// every earlier validation gate, exercises the locked check directly.
+	t.Run("duplicate registration is rejected with ErrAlreadyInCohort", func(t *testing.T) {
+		procMgr := process.NewManager()
+		b := NewBroker(procMgr, defaultStages)
+
+		rec := RunRecord{
+			RunID:    "run-dup",
+			TicketID: "ticket-dup",
+			State:    task.StatePendingMerge,
+			Stage:    protocol.StageCompound,
+		}
+
+		// First adoption seeds the cohort entry.
+		require.NoError(t, b.AdoptRun(context.Background(), rec))
+
+		// Second adoption on the same RunID must be rejected via the
+		// sentinel rather than silently clobbering b.tasks[runID].
+		err := b.AdoptRun(context.Background(), rec)
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrAlreadyInCohort,
+			"the locked duplicate check in AdoptRun must wrap ErrAlreadyInCohort so callers can match the sentinel via errors.Is")
+		assert.Contains(t, err.Error(), "run-dup",
+			"the wrapped message must preserve the RunID for diagnostic clarity")
+
+		// Pin the safety property the sentinel guards: the original
+		// task entry survives — the duplicate adoption neither
+		// overwrote nor removed it.
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		got := b.tasks["run-dup"]
+		require.NotNil(t, got, "the existing task must survive a rejected duplicate adoption")
+		assert.Equal(t, task.StatePendingMerge, got.State,
+			"the rejected duplicate must not mutate the existing task's state")
+	})
+
 	t.Run("worktree association: present on disk → mapped", func(t *testing.T) {
 		repoRoot := t.TempDir()
 		mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
