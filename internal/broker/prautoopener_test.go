@@ -52,10 +52,7 @@ func (f *fakeGitClient) Push(ctx context.Context, branch, remote string, setUpst
 // Tests MUST use this getter rather than reading f.calls directly:
 // the auto-opener invokes Push from its event-loop goroutine, so a
 // direct slice read races with the append() inside Push() under the
-// -race detector. The mutex acquisition here also synchronizes with
-// any in-flight handler that emitted an EventPRPushed before its
-// CreatePR write landed — assertions placed after waitForEvent on the
-// pushed event still observe a coherent snapshot.
+// -race detector. Locking here only synchronizes access to f.calls.
 func (f *fakeGitClient) Calls() []fakeGitPushCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -295,8 +292,10 @@ func (f *fakeRunStore) PRStateWrites() []prStateWrite {
 	return out
 }
 
-// RecordSnapshot returns a copy of the RunRecord stored under runID,
-// or the zero value and false if no record is present. Read-side
+// RecordSnapshot returns a shallow snapshot of the RunRecord stored
+// under runID, or the zero value and false if no record is present.
+// The returned struct is copied by value, but any nested reference-
+// typed fields (for example maps or slices) remain shared. Read-side
 // counterpart to SeedRecord — both acquire f.mu so tests never have
 // to lock the fake's internals manually.
 func (f *fakeRunStore) RecordSnapshot(runID string) (RunRecord, bool) {
