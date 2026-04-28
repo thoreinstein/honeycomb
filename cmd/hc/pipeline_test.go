@@ -336,6 +336,7 @@ func TestBuildPRCheckFixAgent_NoopStore_Disabled(t *testing.T) {
 		&broker.NoopRunStore{},
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		&broker.DeferTriager{},
 		nil,
 		func(broker.BrokerEvent) {},
 	)
@@ -354,6 +355,7 @@ func TestBuildPRCheckFixAgent_NilWtMgr_Disabled(t *testing.T) {
 		&nonNoopStore{},
 		nil,
 		"testrepo",
+		&broker.DeferTriager{},
 		nil,
 		func(broker.BrokerEvent) {},
 	)
@@ -373,6 +375,7 @@ func TestBuildPRCheckFixAgent_BdMissing_Disabled(t *testing.T) {
 		&nonNoopStore{},
 		worktree.NewManager(t.TempDir()),
 		"testrepo",
+		&broker.DeferTriager{},
 		nil,
 		func(broker.BrokerEvent) {},
 	)
@@ -384,11 +387,16 @@ func TestBuildPRCheckFixAgent_BdMissing_Disabled(t *testing.T) {
 // TestPRCheckFixAgentGuards_SatisfiedByConcreteTypes pins the
 // FailedJobLogsFetcher consumer-side interface to the production
 // *github.Client so a signature drift surfaces at compile time
-// here rather than at runtime in pipeline boot.
+// here rather than at runtime in pipeline boot. Also pins the
+// AdaptedCheckFixTriager → CheckFixTriager assignment so a future
+// change to the interface (e.g. an extra method) breaks the wiring
+// at compile time, where it's cheap to fix, rather than silently
+// at runtime when the agent first sees a CI failure.
 func TestPRCheckFixAgentGuards_SatisfiedByConcreteTypes(t *testing.T) {
 	var _ broker.FailedJobLogsFetcher = github.NewClient("owner/repo")
 	var _ broker.CodeFixer = (*broker.SubagentCodeFixer)(nil)
 	var _ broker.CheckFixTriager = broker.DeferCheckFixTriager{}
+	var _ broker.CheckFixTriager = (*broker.AdaptedCheckFixTriager)(nil)
 }
 
 // TestBuildClaudeFixPrompt_ScopesByPathAndLine pins the prompt

@@ -339,7 +339,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	// cannot interleave commits on the same run.
 	var prCheckFixCancel context.CancelFunc
 	var prCheckFixDone chan struct{}
-	if agent, observer, agentDesc := buildPRCheckFixAgent(ctx, cfg, store, wtMgr, repo, worktreeLocker, b.Emit); agent != nil {
+	if agent, observer, agentDesc := buildPRCheckFixAgent(ctx, cfg, store, wtMgr, repo, triager, worktreeLocker, b.Emit); agent != nil {
 		b = b.WithObserver(observer)
 		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		prCheckFixCancel = cancel
@@ -695,20 +695,24 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 // The third return is a human-readable repo descriptor for the
 // startup log; callers should not use it for anything else.
 //
-// Triager: the initial wiring uses DeferCheckFixTriager
-// unconditionally so every CI failure produces a follow-up ticket.
-// A future enhancement can swap in an LLM-backed triager (Genkit /
-// claude-cli) by mirroring buildCommentTriager's selector layer; the
-// agent's surface (CheckFixTriager interface) is already shaped for
-// it.
+// Triager: when the caller passes a non-nil commentTriager (the same
+// LLM-backed Triager that drives the PR Comments Agent — Genkit,
+// ClaudeCLI, or DeferTriager when no model is configured), the
+// builder wraps it in an *AdaptedCheckFixTriager so APPLY / DEFER /
+// DROP verdicts produced by the LLM flow through to the agent's
+// dispatch layer. APPLY hands a fix prompt to claudeCodeFixRunner
+// for an autonomous code fix; DEFER files a follow-up ticket; DROP
+// records the failure as triaged with no further action. When no
+// Triager is supplied (defensive nil case) the wiring falls back to
+// the conservative DeferCheckFixTriager so every failure still files
+// a ticket rather than being dropped on the floor.
 //
-// CodeFixer: reuses claudeCodeFixRunner end-to-end so APPLY
-// verdicts (when an LLM-backed triager is later wired) flow through
-// the same `git status --porcelain` invariant + `claude` CLI path
-// as the comments agent. The shared *KeyedLocker (constructed in
-// SetupPipelineWithDeps) prevents the two agents from interleaving
-// commits on the same run's worktree.
-func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, wtMgr *worktree.Manager, repoName string, locker *broker.KeyedLocker, emit func(broker.BrokerEvent)) (*broker.PRCheckFixAgent, *broker.Observer, string) {
+// CodeFixer: reuses claudeCodeFixRunner end-to-end so APPLY verdicts
+// flow through the same `git status --porcelain` invariant + `claude`
+// CLI path as the comments agent. The shared *KeyedLocker
+// (constructed in SetupPipelineWithDeps) prevents the two agents
+// from interleaving commits on the same run's worktree.
+func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, wtMgr *worktree.Manager, repoName string, commentTriager broker.Triager, locker *broker.KeyedLocker, emit func(broker.BrokerEvent)) (*broker.PRCheckFixAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
@@ -752,11 +756,23 @@ func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.
 
 	ghClient := github.NewClient(ghRepo)
 	tickets := &beadsTicketCreator{inner: beads.NewClient(nil)}
-	// DeferCheckFixTriager produces a "file a follow-up ticket"
-	// verdict for every failure. Sufficient to land the agent in
-	// production without an LLM dependency; an APPLY-capable triager
-	// can be wired on top in a follow-up commit.
-	triager := broker.DeferCheckFixTriager{}
+
+	// Wrap the comment-side Triager in an adapter so APPLY / DEFER /
+	// DROP verdicts produced by the LLM apply to CI failures the same
+	// way they apply to PR comments. When the caller passed nil
+	// (defensive: should not happen in production wiring, where
+	// buildCommentTriager always returns a non-nil Triager) fall back
+	// to the conservative DeferCheckFixTriager so every failure still
+	// files a follow-up ticket.
+	var triager broker.CheckFixTriager
+	if commentTriager != nil {
+		triager = &broker.AdaptedCheckFixTriager{Inner: commentTriager}
+		logger.InfoContext(ctx, "pr check-fix: using AdaptedCheckFixTriager",
+			"inner_type", fmt.Sprintf("%T", commentTriager))
+	} else {
+		triager = broker.DeferCheckFixTriager{}
+		logger.InfoContext(ctx, "pr check-fix: using DeferCheckFixTriager (no comment-side triager available)")
+	}
 
 	observer := broker.NewObserver(64)
 	agent, err := broker.NewPRCheckFixAgent(
