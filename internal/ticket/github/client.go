@@ -914,11 +914,14 @@ func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
 // details URL. The expected shape is
 // `https://github.com/<owner>/<repo>/actions/runs/<run_id>` with
 // optional trailing path / query / fragment segments
-// (`/job/<job_id>`, `?check_suite_focus=true`, `#step:1:1`). We
-// anchor on `/actions/runs/` and capture digits up to the next
-// boundary so a non-Actions URL (legacy commit-status `targetUrl`
-// pointing at a third-party CI dashboard) cleanly fails to match.
-var actionsRunIDPattern = regexp.MustCompile(`/actions/runs/(\d+)`)
+// (`/job/<job_id>`, `?check_suite_focus=true`, `#step:1:1`). The
+// pattern is anchored at the path root and requires the
+// `<owner>/<repo>` prefix so a path that merely happens to contain
+// the substring `/actions/runs/<digits>` somewhere deeper in the
+// hierarchy cannot slip through. Combined with the host check in
+// ParseActionsRunID, this is the gate that rejects a third-party
+// CI's `targetUrl` even when its path mimics the Actions shape.
+var actionsRunIDPattern = regexp.MustCompile(`^/[^/]+/[^/]+/actions/runs/(\d+)(?:/|$)`)
 
 // ParseActionsRunID extracts the GitHub Actions run id from a
 // PRStatusCheck.DetailsURL. Returns ("", false) when the URL is
@@ -926,13 +929,26 @@ var actionsRunIDPattern = regexp.MustCompile(`/actions/runs/(\d+)`)
 // failure mode the PRCheckFixAgent treats as "DEFER, surface ticket"
 // because no log payload can be retrieved without a run id.
 //
-// The parser is deliberately strict about the path shape:
-// `/actions/runs/<id>`. Anything else — including the legacy
-// `/commit/<sha>/checks` URL gh sometimes emits for legacy commit
-// statuses, or a third-party CI's `targetUrl` — falls through. The
-// run id is returned as a string because gh's `gh run view` accepts
-// the id verbatim and intermediate parsing to int64 only invites
-// truncation for an ID space GitHub does not bound.
+// The parser is deliberately strict on two axes:
+//
+//   - Host: must be `github.com` (public GitHub) or a host whose
+//     first DNS label is `github` (the GitHub Enterprise convention,
+//     e.g. `github.example.com`). A third-party CI hostname like
+//     `circleci.com`, `travis-ci.example.com`, or `jenkins.foo.com`
+//     is rejected even when its path imitates the Actions shape —
+//     gh occasionally emits such hostnames as `targetUrl` for
+//     legacy commit statuses, and feeding that run id to
+//     `gh run view` would fetch logs for an unrelated workflow run
+//     in the *configured* repo, drawing the agent's triage at a
+//     phantom failure.
+//   - Path: must match `/<owner>/<repo>/actions/runs/<id>` rooted at
+//     the path's start. Anything else — `/commit/<sha>/checks`,
+//     `/foo/actions/runs/123` (no owner/repo prefix), a build server
+//     dashboard — falls through.
+//
+// The run id is returned as a string because gh's `gh run view`
+// accepts the id verbatim and intermediate parsing to int64 only
+// invites truncation for an ID space GitHub does not bound.
 func ParseActionsRunID(detailsURL string) (string, bool) {
 	if strings.TrimSpace(detailsURL) == "" {
 		return "", false
@@ -945,11 +961,47 @@ func ParseActionsRunID(detailsURL string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	if !isGitHubActionsHost(u.Hostname()) {
+		return "", false
+	}
 	match := actionsRunIDPattern.FindStringSubmatch(u.Path)
 	if len(match) < 2 {
 		return "", false
 	}
 	return match[1], true
+}
+
+// isGitHubActionsHost reports whether `host` looks like a hostname
+// that serves the GitHub Actions surface. Accepts:
+//
+//   - `github.com` (public GitHub), case-insensitively;
+//   - any host whose first DNS label is exactly `github` followed by
+//     at least one more label (the GHE convention, e.g.
+//     `github.example.com`). The "at least one more label" guard
+//     prevents bare `github` from matching while still accepting
+//     real-world GHE deployments.
+//
+// Lookalikes such as `evilgithub.com` (no `github.` prefix) and
+// `github` (no further labels — not a real DNS name) are rejected.
+// We deliberately do NOT try to enumerate the universe of legitimate
+// GHE hostnames: GHE administrators choose their own, and the next
+// stage (`gh run view --repo c.repo`) is bounded by the configured
+// repo, so even a permissive host match cannot exfiltrate against
+// an attacker-controlled host.
+func isGitHubActionsHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	if host == "github.com" {
+		return true
+	}
+	// Require at least one character after `github.` so that
+	// degenerate inputs like `github.` are rejected.
+	if rest, ok := strings.CutPrefix(host, "github."); ok && rest != "" {
+		return true
+	}
+	return false
 }
 
 // FailedJobLogsLimit caps the byte length of the log payload the

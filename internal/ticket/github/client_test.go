@@ -1215,6 +1215,12 @@ func TestParseActionsRunID(t *testing.T) {
 			ok:   true,
 		},
 		{
+			name: "actions url with trailing slash",
+			in:   "https://github.com/owner/repo/actions/runs/77/",
+			want: "77",
+			ok:   true,
+		},
+		{
 			name: "legacy commit-status target url rejected",
 			in:   "https://travis-ci.example.com/owner/repo/builds/9001",
 			ok:   false,
@@ -1222,6 +1228,43 @@ func TestParseActionsRunID(t *testing.T) {
 		{
 			name: "commit checks page rejected",
 			in:   "https://github.com/owner/repo/commit/abc/checks",
+			ok:   false,
+		},
+		// Boundary case the reviewer flagged: a third-party CI's
+		// targetUrl whose path imitates the Actions shape. Without
+		// the host check, the parser would happily extract `123` and
+		// the agent would then run `gh run view 123` against the
+		// configured repo, fetching logs for a completely unrelated
+		// workflow run. Must be rejected on host grounds.
+		{
+			name: "non-github host with actions-shaped path rejected",
+			in:   "https://circleci.example.com/owner/repo/actions/runs/123",
+			ok:   false,
+		},
+		{
+			name: "jenkins host with actions-shaped path rejected",
+			in:   "https://jenkins.example.com/owner/repo/actions/runs/456/job/789",
+			ok:   false,
+		},
+		// Lookalike host — `evilgithub.com` does not have `github` as
+		// its first DNS label, so the GHE prefix check must reject
+		// it even though "github" appears as a substring.
+		{
+			name: "lookalike host rejected",
+			in:   "https://evilgithub.com/owner/repo/actions/runs/999",
+			ok:   false,
+		},
+		// Path-shape boundary: same Actions tail, but missing the
+		// owner/repo prefix at the path root. The anchored regex
+		// must reject this even when the host is github.com.
+		{
+			name: "actions path without owner/repo prefix rejected",
+			in:   "https://github.com/actions/runs/123",
+			ok:   false,
+		},
+		{
+			name: "actions path nested deeper than owner/repo rejected",
+			in:   "https://github.com/owner/repo/sub/actions/runs/123",
 			ok:   false,
 		},
 		{
