@@ -48,6 +48,22 @@ func (f *fakeGitClient) Push(ctx context.Context, branch, remote string, setUpst
 	return err
 }
 
+// Calls returns a snapshot of every Push invocation recorded so far.
+// Tests MUST use this getter rather than reading f.calls directly:
+// the auto-opener invokes Push from its event-loop goroutine, so a
+// direct slice read races with the append() inside Push() under the
+// -race detector. The mutex acquisition here also synchronizes with
+// any in-flight handler that emitted an EventPRPushed before its
+// CreatePR write landed — assertions placed after waitForEvent on the
+// pushed event still observe a coherent snapshot.
+func (f *fakeGitClient) Calls() []fakeGitPushCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]fakeGitPushCall, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
 // fakeGithubClient records ListPRs / CreatePR invocations and returns
 // caller-supplied fixtures. The zero value returns no existing PRs and
 // a fabricated CreatePRResult so tests don't have to configure every
@@ -86,6 +102,32 @@ func (f *fakeGithubClient) CreatePR(ctx context.Context, req github.CreatePRRequ
 	return f.createResult, nil
 }
 
+// ListCalls returns a snapshot of the branches passed to ListPRs.
+// Like Calls() on fakeGitClient, this is the race-safe accessor:
+// reading f.listCalls directly from a test goroutine races with the
+// append() inside ListPRs() because the auto-opener invokes ListPRs
+// from its event-loop goroutine.
+func (f *fakeGithubClient) ListCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.listCalls))
+	copy(out, f.listCalls)
+	return out
+}
+
+// CreateCalls returns a snapshot of every CreatePR request recorded
+// so far. Race-safe complement to direct f.createCalls access. The
+// returned slice is independent of the fake's internal storage so
+// the caller can hold it across further opener activity without
+// observing torn writes.
+func (f *fakeGithubClient) CreateCalls() []github.CreatePRRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]github.CreatePRRequest, len(f.createCalls))
+	copy(out, f.createCalls)
+	return out
+}
+
 // fakeFetcher satisfies NNTPFetcher by returning pre-seeded articles
 // keyed by Message-ID. Unknown IDs return an error so callers can
 // exercise the "article missing" degradation path.
@@ -112,6 +154,21 @@ func (f *fakeFetcher) FetchRecentKnowledge(ctx context.Context, _ string, _ int,
 	return nil, nil
 }
 
+// SeedArticle installs an article under messageID in a thread-safe
+// way. Tests in this file seed articles before starting the opener,
+// so direct map writes happen-before the goroutine starts via the
+// goroutine-launch synchronization. SeedArticle removes the implicit
+// dependency on that ordering: callers can seed at any time without
+// reasoning about goroutine timing.
+func (f *fakeFetcher) SeedArticle(messageID string, article protocol.Article) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.articles == nil {
+		f.articles = make(map[string]protocol.Article)
+	}
+	f.articles[messageID] = article
+}
+
 type fakeTicketFetcher struct {
 	mu      sync.Mutex
 	tickets map[string]TicketContent
@@ -129,6 +186,17 @@ func (f *fakeTicketFetcher) Fetch(ctx context.Context, ticketID string) (TicketC
 		return TicketContent{}, fmt.Errorf("ticket not found: %s", ticketID)
 	}
 	return t, nil
+}
+
+// SeedTicket installs a ticket under ticketID in a thread-safe way.
+// Mirrors fakeFetcher.SeedArticle; same rationale.
+func (f *fakeTicketFetcher) SeedTicket(ticketID string, content TicketContent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tickets == nil {
+		f.tickets = make(map[string]TicketContent)
+	}
+	f.tickets[ticketID] = content
 }
 
 // fakeRunStore provides a minimal in-memory RunStore scoped to
@@ -211,6 +279,56 @@ func (f *fakeRunStore) SetPRState(_ context.Context, runID string, number int, s
 	f.records[runID] = r
 	f.prStateWrites = append(f.prStateWrites, prStateWrite{RunID: runID, Number: number, State: state})
 	return nil
+}
+
+// PRStateWrites returns a snapshot of every SetPRState invocation
+// recorded so far. Tests MUST use this getter rather than reading
+// f.prStateWrites under a manual store.mu.Lock(): callers that also
+// need to inspect f.records belong on the lock-and-read pattern
+// (see RecordSnapshot below), but most assertions only care about
+// the write log and benefit from a clean copy.
+func (f *fakeRunStore) PRStateWrites() []prStateWrite {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]prStateWrite, len(f.prStateWrites))
+	copy(out, f.prStateWrites)
+	return out
+}
+
+// RecordSnapshot returns a copy of the RunRecord stored under runID,
+// or the zero value and false if no record is present. Read-side
+// counterpart to SeedRecord — both acquire f.mu so tests never have
+// to lock the fake's internals manually.
+func (f *fakeRunStore) RecordSnapshot(runID string) (RunRecord, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.records[runID]
+	return r, ok
+}
+
+// SeedRecord installs (or overwrites) a RunRecord under f.records in
+// a thread-safe way. The opener does not write to f.records itself —
+// SetPRState mutates an existing record in place — but tests that
+// seed records BEFORE starting the opener avoid relying on goroutine-
+// launch happens-before by going through this method.
+func (f *fakeRunStore) SeedRecord(runID string, record RunRecord) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.records == nil {
+		f.records = make(map[string]RunRecord)
+	}
+	f.records[runID] = record
+}
+
+// SeedHistory installs the StageHistory result for runID. Symmetric
+// with SeedRecord; same rationale.
+func (f *fakeRunStore) SeedHistory(runID string, records []StageRecord) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.history == nil {
+		f.history = make(map[string][]StageRecord)
+	}
+	f.history[runID] = records
 }
 
 // setup returns a wired-up opener plus the knobs tests pull to assert
@@ -365,19 +483,19 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 	const runID = "run-abc123"
 	const implMsgID = "<impl@honeycomb.local>"
 	const reviewMsgID = "<review@honeycomb.local>"
-	fetcher.articles[implMsgID] = protocol.Article{
+	fetcher.SeedArticle(implMsgID, protocol.Article{
 		Body: "## Summary\n\nAdd foo widget to the bar subsystem.\n\n## Decisions\n\nNone.\n",
-	}
-	fetcher.articles[reviewMsgID] = protocol.Article{
+	})
+	fetcher.SeedArticle(reviewMsgID, protocol.Article{
 		Body: "## Review\n\nVERDICT: PASS\n\nCode looks good.\n",
-	}
-	store.history[runID] = []StageRecord{
+	})
+	store.SeedHistory(runID, []StageRecord{
 		// Newest-first as StageHistory promises.
 		{RunID: runID, Stage: protocol.StageCompound, ExitCode: 0, ResultMessageID: "<compound@honeycomb.local>"},
 		{RunID: runID, Stage: protocol.StageReview, ExitCode: 0, ResultMessageID: reviewMsgID},
 		{RunID: runID, Stage: protocol.StageImplement, ExitCode: 0, ResultMessageID: implMsgID},
-	}
-	ticketFetcher.tickets["hc-42"] = TicketContent{Title: "Support foo widgets"}
+	})
+	ticketFetcher.SeedTicket("hc-42", TicketContent{Title: "Support foo widgets"})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -408,18 +526,21 @@ func TestPRAutoOpener_OpensPROnCompoundSuccess(t *testing.T) {
 	assert.Equal(t, "https://github.com/owner/repo/pull/42", e.PRURL)
 
 	// Git push was invoked on the run's branch with upstream flag.
-	require.Len(t, git.calls, 1)
-	assert.Equal(t, "honeycomb/"+runID, git.calls[0].Branch)
-	assert.Equal(t, "origin", git.calls[0].Remote)
-	assert.True(t, git.calls[0].SetUpstream)
+	gitCalls := git.Calls()
+	require.Len(t, gitCalls, 1)
+	assert.Equal(t, "honeycomb/"+runID, gitCalls[0].Branch)
+	assert.Equal(t, "origin", gitCalls[0].Remote)
+	assert.True(t, gitCalls[0].SetUpstream)
 
 	// ListPRs ran first (idempotency check).
-	require.Len(t, gh.listCalls, 1)
-	assert.Equal(t, "honeycomb/"+runID, gh.listCalls[0])
+	listCalls := gh.ListCalls()
+	require.Len(t, listCalls, 1)
+	assert.Equal(t, "honeycomb/"+runID, listCalls[0])
 
 	// CreatePR received a sensible title/body.
-	require.Len(t, gh.createCalls, 1)
-	create := gh.createCalls[0]
+	createCalls := gh.CreateCalls()
+	require.Len(t, createCalls, 1)
+	create := createCalls[0]
 	assert.Equal(t, "honeycomb/"+runID, create.Head)
 	assert.Equal(t, "main", create.Base)
 	assert.Equal(t, "hc-42: Support foo widgets", create.Title)
@@ -449,14 +570,14 @@ func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 	opener, observer, store, _, _, _, _, events := setup(t)
 
 	const runID = "run-persist"
-	store.records[runID] = RunRecord{
+	store.SeedRecord(runID, RunRecord{
 		RunID:                runID,
 		TicketID:             "hc-persist",
 		State:                task.StateCompleted,
 		Stage:                protocol.StageCompound,
 		CurrentStageResultID: "<stage@local>",
 		CurrentGateResultID:  "<gate@local>",
-	}
+	})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -468,10 +589,9 @@ func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 	e := waitForTerminalEvent(t, events)
 	require.Equal(t, EventPROpened, e.Type)
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.prStateWrites, 1, "exactly one SetPRState must run on the success path")
-	write := store.prStateWrites[0]
+	writes := store.PRStateWrites()
+	require.Len(t, writes, 1, "exactly one SetPRState must run on the success path")
+	write := writes[0]
 	assert.Equal(t, runID, write.RunID)
 	assert.Equal(t, 42, write.Number,
 		"persisted PRNumber must match CreatePRResult.Number")
@@ -483,7 +603,8 @@ func TestPRAutoOpener_PersistsPRStateOnSuccess(t *testing.T) {
 	// The fake applies SetPRState in place without touching anything
 	// else; the assertions below verify that property from the stored
 	// record rather than from the write-log payload.
-	got := store.records[runID]
+	got, ok := store.RecordSnapshot(runID)
+	require.True(t, ok, "record must still be present after SetPRState")
 	assert.Equal(t, 42, got.PRState.PRNumber)
 	assert.Equal(t, "open", got.PRState.LastState)
 	assert.Equal(t, "hc-persist", got.TicketID)
@@ -510,11 +631,11 @@ func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
 	}
 
 	const runID = "run-existing-persist"
-	store.records[runID] = RunRecord{
+	store.SeedRecord(runID, RunRecord{
 		RunID:    runID,
 		TicketID: "hc-existing",
 		State:    task.StateCompleted,
-	}
+	})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -524,12 +645,11 @@ func TestPRAutoOpener_PersistsPRStateOnExistingPR(t *testing.T) {
 	require.Equal(t, EventPROpened, e.Type)
 	require.Equal(t, 77, e.PRNumber)
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.prStateWrites, 1,
+	writes := store.PRStateWrites()
+	require.Len(t, writes, 1,
 		"re-emitting an existing PR must still persist the PR number on the RunRecord")
-	assert.Equal(t, 77, store.prStateWrites[0].Number)
-	assert.Equal(t, "open", store.prStateWrites[0].State)
+	assert.Equal(t, 77, writes[0].Number)
+	assert.Equal(t, "open", writes[0].State)
 }
 
 // TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState pins the
@@ -565,11 +685,11 @@ func TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState(t *testing.T) {
 	}
 
 	const runID = "run-existing-merged"
-	store.records[runID] = RunRecord{
+	store.SeedRecord(runID, RunRecord{
 		RunID:    runID,
 		TicketID: "hc-merged",
 		State:    task.StateCompleted,
-	}
+	})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -579,10 +699,9 @@ func TestPRAutoOpener_ExistingMergedPRDoesNotDowngradeState(t *testing.T) {
 	require.Equal(t, EventPROpened, e.Type)
 	require.Equal(t, 99, e.PRNumber)
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.prStateWrites, 1)
-	write := store.prStateWrites[0]
+	writes := store.PRStateWrites()
+	require.Len(t, writes, 1)
+	write := writes[0]
 	assert.Equal(t, 99, write.Number,
 		"PRNumber must still land so PRPollerSink.ActiveRuns includes the run")
 	assert.Equal(t, "merged", write.State,
@@ -610,11 +729,11 @@ func TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState(t *testing.T) {
 	}
 
 	const runID = "run-existing-closed"
-	store.records[runID] = RunRecord{
+	store.SeedRecord(runID, RunRecord{
 		RunID:    runID,
 		TicketID: "hc-closed",
 		State:    task.StateCompleted,
-	}
+	})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -624,10 +743,9 @@ func TestPRAutoOpener_ExistingClosedPRDoesNotDowngradeState(t *testing.T) {
 	require.Equal(t, EventPROpened, e.Type)
 	require.Equal(t, 101, e.PRNumber)
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.prStateWrites, 1)
-	assert.Equal(t, "closed", store.prStateWrites[0].State,
+	writes := store.PRStateWrites()
+	require.Len(t, writes, 1)
+	assert.Equal(t, "closed", writes[0].State,
 		"closed-without-merge is a terminal state; must not be downgraded to 'open'")
 }
 
@@ -663,13 +781,13 @@ func TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState(t *testing.T) {
 	// the PRAutoOpener sees the compound-completed event for a run that
 	// had already progressed into cleanup (e.g. the compound stage
 	// re-emitted after a broker restart).
-	store.records[runID] = RunRecord{
+	store.SeedRecord(runID, RunRecord{
 		RunID:             runID,
 		TicketID:          "hc-cleanup-preserve",
 		State:             task.StateCompleted,
 		Stage:             protocol.StageCompound,
 		MergeCleanupState: CleanupStateTicketClosed,
-	}
+	})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -680,10 +798,9 @@ func TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState(t *testing.T) {
 	e := waitForTerminalEvent(t, events)
 	require.Equal(t, EventPROpened, e.Type)
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	require.Len(t, store.prStateWrites, 1, "SetPRState must run exactly once on the success path")
-	got := store.records[runID]
+	require.Len(t, store.PRStateWrites(), 1, "SetPRState must run exactly once on the success path")
+	got, ok := store.RecordSnapshot(runID)
+	require.True(t, ok, "record must still be present after SetPRState")
 	assert.Equal(t, 42, got.PRState.PRNumber, "PRNumber must land")
 	assert.Equal(t, "open", got.PRState.LastState, "LastState must land as 'open'")
 	// The load-bearing assertion: MergeCleanupState must NOT be
@@ -710,7 +827,7 @@ func TestPRAutoOpener_PersistPRStatePreservesMergeCleanupState(t *testing.T) {
 func TestPRAutoOpener_PersistFailureStillEmitsSuccess(t *testing.T) {
 	opener, observer, store, _, _, _, _, events := setup(t)
 	store.setPRStateErr = errors.New("dolt transient write conflict")
-	store.records["run-store-fail"] = RunRecord{RunID: "run-store-fail"}
+	store.SeedRecord("run-store-fail", RunRecord{RunID: "run-store-fail"})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
@@ -747,8 +864,8 @@ func TestPRAutoOpener_IgnoresIrrelevantEvents(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 	}
 
-	assert.Empty(t, git.calls, "push must not run for irrelevant events")
-	assert.Empty(t, gh.createCalls, "create must not run for irrelevant events")
+	assert.Empty(t, git.Calls(), "push must not run for irrelevant events")
+	assert.Empty(t, gh.CreateCalls(), "create must not run for irrelevant events")
 }
 
 func TestPRAutoOpener_SkipsDuplicateRunID(t *testing.T) {
@@ -773,8 +890,8 @@ func TestPRAutoOpener_SkipsDuplicateRunID(t *testing.T) {
 		t.Fatalf("expected no second event, got %v", e.Type)
 	case <-time.After(250 * time.Millisecond):
 	}
-	assert.Len(t, git.calls, 1, "second completion must not push again")
-	assert.Len(t, gh.createCalls, 1, "second completion must not create again")
+	assert.Len(t, git.Calls(), 1, "second completion must not push again")
+	assert.Len(t, gh.CreateCalls(), 1, "second completion must not create again")
 }
 
 func TestPRAutoOpener_IdempotentWithExistingPR(t *testing.T) {
@@ -795,8 +912,8 @@ func TestPRAutoOpener_IdempotentWithExistingPR(t *testing.T) {
 	assert.Equal(t, 11, e.PRNumber)
 	assert.Equal(t, "https://github.com/owner/repo/pull/11", e.PRURL)
 
-	assert.Empty(t, git.calls, "push must not run when a PR already exists")
-	assert.Empty(t, gh.createCalls, "create must not run when a PR already exists")
+	assert.Empty(t, git.Calls(), "push must not run when a PR already exists")
+	assert.Empty(t, gh.CreateCalls(), "create must not run when a PR already exists")
 }
 
 func TestPRAutoOpener_PushFailureEmitsCreationFailed(t *testing.T) {
@@ -816,7 +933,7 @@ func TestPRAutoOpener_PushFailureEmitsCreationFailed(t *testing.T) {
 	assert.Contains(t, e.PRFailureReason, "auth failed")
 	assert.Empty(t, e.PRURL, "PRURL must stay empty on failures — reason belongs in PRFailureReason")
 
-	assert.Empty(t, gh.createCalls, "create must not run when push fails")
+	assert.Empty(t, gh.CreateCalls(), "create must not run when push fails")
 }
 
 func TestPRAutoOpener_CreateFailureEmitsCreationFailed(t *testing.T) {
@@ -858,23 +975,29 @@ func TestPRAutoOpener_ListPRsErrorFallsThroughToCreate(t *testing.T) {
 	assert.Equal(t, EventPROpened, e.Type,
 		"transient ListPRs failure must not block PR creation")
 
-	assert.Len(t, git.calls, 1)
-	assert.Len(t, gh.createCalls, 1)
+	assert.Len(t, git.Calls(), 1)
+	assert.Len(t, gh.CreateCalls(), 1)
 }
 
 func TestPRAutoOpener_MissingStageArticlesFallsBackToMinimalBody(t *testing.T) {
 	opener, observer, store, _, _, _, gh, events := setup(t)
 	// No implement/review records — StageHistory returns an empty slice.
-	store.history["run-bare"] = []StageRecord{}
+	store.SeedHistory("run-bare", []StageRecord{})
 
 	_, cancel := runOpener(t, opener)
 	defer cancel()
 
 	observer.ch <- compoundEvent("run-bare", "hc-bare")
-	_ = waitForEvent(t, events)
+	// Drain to the terminal event so CreatePR has finished writing its
+	// args before the assertions below read them. waitForEvent alone
+	// might return on EventPRPushed (emitted before CreatePR runs),
+	// which would race the createCalls read against the still-running
+	// CreatePR call.
+	_ = waitForTerminalEvent(t, events)
 
-	require.Len(t, gh.createCalls, 1)
-	create := gh.createCalls[0]
+	createCalls := gh.CreateCalls()
+	require.Len(t, createCalls, 1)
+	create := createCalls[0]
 	// Title should still reference the ticket.
 	assert.Contains(t, create.Title, "hc-bare")
 	// Body should still have a Summary section (the fallback text).
@@ -1128,10 +1251,15 @@ func TestPRAutoOpener_RetriesAfterTransientFailure(t *testing.T) {
 	observer.ch <- compoundEvent("run-retry", "hc-retry")
 	e := waitForEvent(t, events)
 	require.Equal(t, EventPRCreationFailed, e.Type, "first attempt must emit failure")
-	require.Len(t, git.calls, 1, "first attempt must call push once")
+	require.Len(t, git.Calls(), 1, "first attempt must call push once")
 
-	// Simulate the transient failure clearing.
+	// Simulate the transient failure clearing. pushErr is read under
+	// the fake's mutex on every Push call, so write it under the same
+	// mutex from the test side to avoid a clear-vs-read race with any
+	// in-flight Push from a residual goroutine.
+	git.mu.Lock()
 	git.pushErr = nil
+	git.mu.Unlock()
 
 	// Second completion for the same run: must retry rather than
 	// short-circuit on the dedup entry. The pre-fix code left the
@@ -1143,9 +1271,9 @@ func TestPRAutoOpener_RetriesAfterTransientFailure(t *testing.T) {
 	e = waitForTerminalEvent(t, events)
 	assert.Equal(t, EventPROpened, e.Type,
 		"retry after transient failure must produce EventPROpened, not be silently skipped")
-	assert.Equal(t, 2, len(git.calls),
+	assert.Equal(t, 2, len(git.Calls()),
 		"retry must call push a second time")
-	assert.Equal(t, 1, len(gh.createCalls),
+	assert.Equal(t, 1, len(gh.CreateCalls()),
 		"retry must call CreatePR (only fires on the successful attempt)")
 }
 
@@ -1177,8 +1305,8 @@ func TestPRAutoOpener_SuccessBlocksDuplicate(t *testing.T) {
 		t.Fatalf("expected no second event on successful-dup, got %v", ev.Type)
 	case <-time.After(250 * time.Millisecond):
 	}
-	assert.Len(t, git.calls, 1, "successful run must not push a second time on duplicate event")
-	assert.Len(t, gh.createCalls, 1, "successful run must not create a second time on duplicate event")
+	assert.Len(t, git.Calls(), 1, "successful run must not push a second time on duplicate event")
+	assert.Len(t, gh.CreateCalls(), 1, "successful run must not create a second time on duplicate event")
 }
 
 // TestDeriveTitle_TruncatesOnRuneBoundary pins the UTF-8 safety nit on
