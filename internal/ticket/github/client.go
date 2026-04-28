@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -906,4 +908,136 @@ func (c *Client) List(ctx context.Context, status Status) ([]Issue, error) {
 		}
 	}
 	return issues, nil
+}
+
+// actionsRunIDPattern matches the numeric run id in a GitHub Actions
+// details URL. The expected shape is
+// `https://github.com/<owner>/<repo>/actions/runs/<run_id>` with
+// optional trailing path / query / fragment segments
+// (`/job/<job_id>`, `?check_suite_focus=true`, `#step:1:1`). We
+// anchor on `/actions/runs/` and capture digits up to the next
+// boundary so a non-Actions URL (legacy commit-status `targetUrl`
+// pointing at a third-party CI dashboard) cleanly fails to match.
+var actionsRunIDPattern = regexp.MustCompile(`/actions/runs/(\d+)`)
+
+// ParseActionsRunID extracts the GitHub Actions run id from a
+// PRStatusCheck.DetailsURL. Returns ("", false) when the URL is
+// empty, malformed, or does not point at the Actions surface — a
+// failure mode the PRCheckFixAgent treats as "DEFER, surface ticket"
+// because no log payload can be retrieved without a run id.
+//
+// The parser is deliberately strict about the path shape:
+// `/actions/runs/<id>`. Anything else — including the legacy
+// `/commit/<sha>/checks` URL gh sometimes emits for legacy commit
+// statuses, or a third-party CI's `targetUrl` — falls through. The
+// run id is returned as a string because gh's `gh run view` accepts
+// the id verbatim and intermediate parsing to int64 only invites
+// truncation for an ID space GitHub does not bound.
+func ParseActionsRunID(detailsURL string) (string, bool) {
+	if strings.TrimSpace(detailsURL) == "" {
+		return "", false
+	}
+	// url.Parse gives us a clean Path field even when the input
+	// carries a fragment / query so the regex doesn't have to
+	// re-implement URL parsing. A malformed URL surfaces here as
+	// an error which we treat as "no run id".
+	u, err := url.Parse(detailsURL)
+	if err != nil {
+		return "", false
+	}
+	match := actionsRunIDPattern.FindStringSubmatch(u.Path)
+	if len(match) < 2 {
+		return "", false
+	}
+	return match[1], true
+}
+
+// FailedJobLogsLimit caps the byte length of the log payload the
+// agent prompt receives. 64 KiB is the empirically-derived sweet spot
+// (see hc-4ni.* triage analysis): large enough to capture the typical
+// `go test -v` failure stanza (a few KiB), small enough that the
+// triage prompt + log + comment context still fits comfortably in a
+// 200K-token context window with room for the LLM's response. Stays
+// a const because the value lives at a prompt-budget boundary —
+// operators tuning verbosity have no need to reach in here, and a
+// deployment-wide override would invite prompt-truncation surprises.
+const FailedJobLogsLimit = 64 * 1024
+
+// ansiEscapePattern matches ANSI CSI escape sequences (colour codes,
+// cursor moves) the way `gh run view --log-failed` emits them under
+// most CI configurations. Stripping them keeps the log payload
+// readable inside the LLM prompt — the model has no use for `^[[31m`
+// markers, and they consume token budget that should go to the
+// failure context. Conservative regex: matches ESC `[` followed by a
+// run of parameter / intermediate bytes terminated by an alphabetic
+// final byte. Does NOT cover OSC sequences (ESC `]`) because
+// `gh run view` does not emit those for log content.
+var ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+
+// GetFailedJobLogs fetches the failed-job logs for a GitHub Actions
+// run via `gh run view <runID> --log-failed`. The PRCheckFixAgent
+// uses these logs as the primary triage context — the LLM cannot
+// classify a CI failure without the actual error stanza, and the
+// status-check event itself only carries the check name + conclusion.
+//
+// Sanitisation:
+//
+//   - ANSI colour escapes are stripped via ansiEscapePattern. The
+//     `claude` / Genkit prompt is plaintext; ANSI codes waste tokens
+//     and confuse the LLM's parsing of log boundaries.
+//   - The result is truncated to FailedJobLogsLimit bytes, KEEPING
+//     THE TAIL. The actionable failure (Go panic, assertion line,
+//     compiler error) almost always lives at the END of the failed
+//     job's output; truncating the head preserves the most relevant
+//     signal when CI's prologue (matrix setup, dependency install,
+//     etc.) consumes most of the budget.
+//
+// Failure modes:
+//
+//   - empty runID returns an error (caller bug);
+//   - gh exits non-zero: returned wrapped so the caller can DEFER;
+//   - empty stdout: returned as ("", nil) — gh emits no payload when
+//     a run has no failed jobs (e.g. all jobs succeeded after a
+//     re-run between the poll and our fetch). The caller treats this
+//     as "no remediation context available" and DEFERs.
+//
+// Logs are returned verbatim (modulo sanitisation/truncation); the
+// caller is responsible for keeping the full body at DEBUG and only
+// rendering metadata at INFO — see CLAUDE.md sensitive-payload
+// guidance.
+func (c *Client) GetFailedJobLogs(ctx context.Context, runID string) (string, error) {
+	if strings.TrimSpace(runID) == "" {
+		return "", fmt.Errorf("github get failed job logs: run id is required")
+	}
+	out, err := c.runner(ctx, "gh", "run", "view", runID,
+		"--repo", c.repo,
+		"--log-failed",
+	)
+	if err != nil {
+		return "", fmt.Errorf("github get failed job logs for run %s: %w", runID, err)
+	}
+	return SanitizeFailedJobLogs(out), nil
+}
+
+// SanitizeFailedJobLogs strips ANSI escapes and truncates `raw` to
+// FailedJobLogsLimit bytes, preserving the TAIL of the payload. The
+// truncation marker (`... [truncated <N> bytes from head] ...\n`) is
+// prepended to the retained tail when bytes were dropped so the LLM
+// sees a clear signal that earlier output was cut. Exported (rather
+// than kept private) so the agent can sanitise log payloads that
+// arrived through a different code path — e.g. a unit test that
+// stubs the gh runner directly with a synthetic transcript.
+func SanitizeFailedJobLogs(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	stripped := ansiEscapePattern.ReplaceAll(raw, nil)
+	if len(stripped) <= FailedJobLogsLimit {
+		return string(stripped)
+	}
+	// Keep the last FailedJobLogsLimit bytes; the failure stanza
+	// almost always lives at the tail of CI output.
+	dropped := len(stripped) - FailedJobLogsLimit
+	tail := stripped[dropped:]
+	return fmt.Sprintf("... [truncated %d bytes from head] ...\n%s", dropped, tail)
 }

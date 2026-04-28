@@ -55,6 +55,42 @@ func TestPRState_IsZero(t *testing.T) {
 		p := PRState{CommentIterations: map[string]int{"12345": 1}}
 		assert.False(t, p.IsZero())
 	})
+
+	t.Run("populated check fix iterations is non-zero", func(t *testing.T) {
+		// Mirrors the CommentIterations branch: an agent that bumped
+		// CheckFixIterations on a CI failure but never saw a PR from
+		// the poller (e.g. a fresh run whose first signal is the CI
+		// failure event itself) must still round-trip through Upsert
+		// rather than collapsing to SQL NULL — otherwise the per-check
+		// retry budget would silently reset across restarts.
+		p := PRState{CheckFixIterations: map[string]int{"build": 1}}
+		assert.False(t, p.IsZero())
+	})
+}
+
+// TestPRState_CheckFixIterationsRoundTrip pins the persistence
+// anchor for the PRCheckFixAgent's per-check retry budget. A
+// schema/typo regression that drops the field on marshal /
+// unmarshal would silently let a perpetually-broken CI step burn
+// through unbounded fix attempts on every broker restart.
+func TestPRState_CheckFixIterationsRoundTrip(t *testing.T) {
+	orig := PRState{
+		PRNumber: 10,
+		CheckFixIterations: map[string]int{
+			"build":         1,
+			"unit-tests":    3,
+			"lint / golint": 2,
+		},
+	}
+	encoded, err := marshalPRState(orig)
+	require.NoError(t, err)
+	raw := sql.NullString{Valid: true, String: encoded.(string)}
+
+	got, err := unmarshalPRState(raw)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.CheckFixIterations["build"])
+	assert.Equal(t, 3, got.CheckFixIterations["unit-tests"])
+	assert.Equal(t, 2, got.CheckFixIterations["lint / golint"])
 }
 
 func TestPRState_LoopGuard(t *testing.T) {

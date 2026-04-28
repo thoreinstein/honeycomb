@@ -1176,3 +1176,163 @@ func TestAddReply_PropagatesGhError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gh fell over")
 }
+
+// TestParseActionsRunID exercises the URL-shape acceptance and
+// rejection rules ParseActionsRunID enforces. The PRCheckFixAgent
+// uses the function as the gate that decides whether a status-check
+// failure is even a candidate for log-driven remediation — a non-
+// Actions URL or a malformed one DEFERs immediately, so getting the
+// boundary right matters.
+func TestParseActionsRunID(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+		ok   bool
+	}{
+		{
+			name: "canonical actions url",
+			in:   "https://github.com/owner/repo/actions/runs/123456789",
+			want: "123456789",
+			ok:   true,
+		},
+		{
+			name: "actions url with job suffix",
+			in:   "https://github.com/owner/repo/actions/runs/123/job/456",
+			want: "123",
+			ok:   true,
+		},
+		{
+			name: "actions url with query and fragment",
+			in:   "https://github.com/owner/repo/actions/runs/42?check_suite_focus=true#step:1:1",
+			want: "42",
+			ok:   true,
+		},
+		{
+			name: "ghe host accepted",
+			in:   "https://github.example.com/owner/repo/actions/runs/9",
+			want: "9",
+			ok:   true,
+		},
+		{
+			name: "legacy commit-status target url rejected",
+			in:   "https://travis-ci.example.com/owner/repo/builds/9001",
+			ok:   false,
+		},
+		{
+			name: "commit checks page rejected",
+			in:   "https://github.com/owner/repo/commit/abc/checks",
+			ok:   false,
+		},
+		{
+			name: "empty",
+			in:   "",
+			ok:   false,
+		},
+		{
+			name: "whitespace only",
+			in:   "   ",
+			ok:   false,
+		},
+		{
+			name: "garbage rejected",
+			in:   "not a url at all",
+			ok:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ParseActionsRunID(tc.in)
+			assert.Equal(t, tc.ok, ok)
+			if tc.ok {
+				assert.Equal(t, tc.want, got)
+			}
+		})
+	}
+}
+
+// TestSanitizeFailedJobLogs verifies the two contracts the agent
+// relies on: ANSI escapes are stripped, and oversized payloads are
+// truncated from the HEAD (preserving the tail where the actionable
+// failure lives).
+func TestSanitizeFailedJobLogs(t *testing.T) {
+	t.Run("strips ansi colour escapes", func(t *testing.T) {
+		raw := []byte("\x1b[31mFAIL\x1b[0m: assertion failed at line 42\n")
+		got := SanitizeFailedJobLogs(raw)
+		assert.Equal(t, "FAIL: assertion failed at line 42\n", got)
+	})
+
+	t.Run("under limit passes through", func(t *testing.T) {
+		raw := []byte("compact failure stanza")
+		got := SanitizeFailedJobLogs(raw)
+		assert.Equal(t, "compact failure stanza", got)
+	})
+
+	t.Run("oversized payload keeps the tail with marker", func(t *testing.T) {
+		// Build a payload twice the limit. The TAIL carries a sentinel
+		// the agent expects to see; the head is filler that should be
+		// truncated.
+		head := strings.Repeat("h", FailedJobLogsLimit)
+		tail := "PANIC: nil pointer dereference at line 42\n"
+		raw := []byte(head + tail)
+		got := SanitizeFailedJobLogs(raw)
+		assert.Contains(t, got, tail, "tail of oversize payload must survive truncation")
+		assert.Contains(t, got, "[truncated", "truncation marker must appear so the LLM sees a clear cut")
+		// The retained body should not exceed the limit by more than
+		// the truncation-marker prefix.
+		assert.LessOrEqual(t, len(got), FailedJobLogsLimit+128,
+			"sanitised body should fit inside the budget plus the small truncation marker")
+	})
+
+	t.Run("empty input yields empty output", func(t *testing.T) {
+		assert.Equal(t, "", SanitizeFailedJobLogs(nil))
+		assert.Equal(t, "", SanitizeFailedJobLogs([]byte{}))
+	})
+}
+
+// TestGetFailedJobLogs_HappyPath confirms the gh argv shape and that
+// the response is sanitised through SanitizeFailedJobLogs before
+// being returned to the caller.
+func TestGetFailedJobLogs_HappyPath(t *testing.T) {
+	runner, calls := captureRunner("\x1b[31mFAIL\x1b[0m: assertion failed\n")
+	c := NewClient("owner/repo", WithRunner(runner))
+
+	got, err := c.GetFailedJobLogs(t.Context(), "12345")
+	require.NoError(t, err)
+	assert.Equal(t, "FAIL: assertion failed\n", got)
+
+	require.Len(t, *calls, 1)
+	argv := strings.Join((*calls)[0], " ")
+	assert.Contains(t, argv, "gh run view 12345")
+	assert.Contains(t, argv, "--repo owner/repo")
+	assert.Contains(t, argv, "--log-failed")
+}
+
+// TestGetFailedJobLogs_RejectsEmptyRunID covers the boundary check.
+// Caller bugs (an empty run id from a missed ParseActionsRunID
+// fallthrough) must surface as an error rather than shelling out to
+// gh which would print a less-helpful message.
+func TestGetFailedJobLogs_RejectsEmptyRunID(t *testing.T) {
+	c := NewClient("owner/repo", WithRunner(stubRunner("")))
+	_, err := c.GetFailedJobLogs(t.Context(), "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "run id is required")
+
+	_, err = c.GetFailedJobLogs(t.Context(), "   ")
+	require.Error(t, err)
+}
+
+// TestGetFailedJobLogs_PropagatesGhError ensures gh CLI failures
+// surface as a wrapped error so the caller can DEFER rather than
+// silently treating an empty payload as a triage signal.
+func TestGetFailedJobLogs_PropagatesGhError(t *testing.T) {
+	c := NewClient("owner/repo", WithRunner(errorRunner("gh: not authenticated")))
+	_, err := c.GetFailedJobLogs(t.Context(), "1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gh: not authenticated")
+}
+
+// avoid unused-import bumps when this file is the only consumer of
+// the `time` package in a future trimming pass.
+var _ = time.Time{}

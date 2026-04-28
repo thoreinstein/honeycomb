@@ -121,6 +121,16 @@ type PRState struct {
 	SeenReviewIDs       []string       `json:"seen_review_ids,omitempty"`
 	CompletedCheckNames []string       `json:"completed_check_names,omitempty"`
 	CommentIterations   map[string]int `json:"comment_iterations,omitempty"`
+	// CheckFixIterations counts how many automated remediation attempts
+	// the PRCheckFixAgent has made for a given check name. Used as the
+	// agent's per-check loop guard: once a check name reaches the
+	// configured ceiling (default 3), further terminal-failure events
+	// for the same name are ignored so a perpetually-broken CI step
+	// can't drive the agent through unbounded retry cycles. Keys are
+	// the gh `statusCheckRollup.name` strings used verbatim — JSON
+	// renders map keys as strings anyway, and the zero-count-absent
+	// invariant matches CommentIterations.
+	CheckFixIterations map[string]int `json:"check_fix_iterations,omitempty"`
 	// LegacyIDFormat is set by UnmarshalJSON when a legacy numeric ID
 	// was decoded; never serialized. See struct doc comment.
 	LegacyIDFormat bool `json:"-"`
@@ -133,7 +143,8 @@ type PRState struct {
 func (p PRState) IsZero() bool {
 	return p.PRNumber == 0 && p.LastState == "" && p.LastObservedUpdAt.IsZero() &&
 		len(p.SeenCommentIDs) == 0 && len(p.SeenReviewIDs) == 0 &&
-		len(p.CompletedCheckNames) == 0 && len(p.CommentIterations) == 0
+		len(p.CompletedCheckNames) == 0 && len(p.CommentIterations) == 0 &&
+		len(p.CheckFixIterations) == 0
 }
 
 // UnmarshalJSON decodes a pr_state JSON blob, accepting both the
@@ -174,6 +185,7 @@ func (p *PRState) UnmarshalJSON(data []byte) error {
 		SeenReviewIDs       []json.RawMessage `json:"seen_review_ids,omitempty"`
 		CompletedCheckNames []string          `json:"completed_check_names,omitempty"`
 		CommentIterations   map[string]int    `json:"comment_iterations,omitempty"`
+		CheckFixIterations  map[string]int    `json:"check_fix_iterations,omitempty"`
 	}
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
@@ -195,6 +207,7 @@ func (p *PRState) UnmarshalJSON(data []byte) error {
 		SeenReviewIDs:       reviewIDs,
 		CompletedCheckNames: a.CompletedCheckNames,
 		CommentIterations:   a.CommentIterations,
+		CheckFixIterations:  a.CheckFixIterations,
 		LegacyIDFormat:      commentLegacy || reviewLegacy,
 	}
 	return nil
