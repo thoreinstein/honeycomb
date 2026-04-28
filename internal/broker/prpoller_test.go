@@ -25,11 +25,23 @@ import (
 // can run under -race without spurious data-race reports on the test
 // fixture itself. Single-threaded tests that read records / gets /
 // upserts directly remain unaffected — they don't contend on mu.
+//
+// beforeGet is an optional hook invoked at the top of Get, BEFORE the
+// store lookup runs. Concurrency tests use this to install a
+// deterministic arrival barrier inside the Broker's adoption path:
+// every worker parks here so the goroutines all contend on the
+// authoritative b.mu.Lock() in AdoptRun simultaneously, instead of
+// relying on a close(start) channel and Go's scheduler to release them
+// in lockstep. The hook is read under m.mu but invoked OUTSIDE the
+// lock so it is free to block on its own synchronization primitives
+// (WaitGroup.Done, channel receives) without deadlocking other
+// memRunStore callers.
 type memRunStore struct {
-	mu      sync.Mutex
-	records map[string]RunRecord
-	getErr  error
-	upErr   error
+	mu        sync.Mutex
+	records   map[string]RunRecord
+	getErr    error
+	upErr     error
+	beforeGet func()
 	// gets / upserts count invocations so tests can assert on the
 	// single-Get-single-Upsert contract of Notify.
 	gets    int
@@ -68,6 +80,18 @@ func (m *memRunStore) Active(_ context.Context) ([]RunRecord, error) {
 }
 
 func (m *memRunStore) Get(_ context.Context, id string) (RunRecord, error) {
+	// Snapshot the hook under the lock and invoke it OUTSIDE the lock.
+	// Holding m.mu across a potentially blocking hook (e.g. a barrier
+	// that waits for sibling goroutines to arrive) would serialize
+	// every concurrent Get caller through this method, which is exactly
+	// the opposite of what TestAdoptRunByID_Concurrency wants.
+	m.mu.Lock()
+	hook := m.beforeGet
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.gets++
