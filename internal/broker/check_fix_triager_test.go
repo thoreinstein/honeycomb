@@ -45,6 +45,13 @@ func (f *fakeBatchTriager) TriageBatch(_ context.Context, reqs []TriageRequest) 
 // TestAdaptedCheckFixTriager_DelegatesToBatchTriager pins the happy
 // path: a single CheckFix request is converted into a single-element
 // TriageBatch call, and the returned verdict's Action mirrors APPLY.
+//
+// The synthetic CommentBody given to the LLM must name the GitHub
+// Actions run id (the id operators paste into `gh run view` and the
+// LLM is expected to mention back in DEFER tickets), NOT the
+// Honeycomb pipeline run id. The two ids are set to deliberately
+// different shapes so a regression that swaps the slots fails here
+// rather than silently misleading the LLM.
 func TestAdaptedCheckFixTriager_DelegatesToBatchTriager(t *testing.T) {
 	inner := &fakeBatchTriager{
 		verdicts: []TriageVerdict{
@@ -58,12 +65,13 @@ func TestAdaptedCheckFixTriager_DelegatesToBatchTriager(t *testing.T) {
 	adapter := &AdaptedCheckFixTriager{Inner: inner}
 
 	v, err := adapter.TriageCheckFailure(t.Context(), CheckFixTriageRequest{
-		RunID:      "run-abc",
-		TicketID:   "ticket-1",
-		PRNumber:   7,
-		CheckName:  "build",
-		Conclusion: "FAILURE",
-		FailedLogs: "FAIL: assertion at line 42",
+		RunID:        "run-honeycomb-abc",
+		ActionsRunID: "987654321",
+		TicketID:     "ticket-1",
+		PRNumber:     7,
+		CheckName:    "build",
+		Conclusion:   "FAILURE",
+		FailedLogs:   "FAIL: assertion at line 42",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, TriageApply, v.Action)
@@ -73,7 +81,7 @@ func TestAdaptedCheckFixTriager_DelegatesToBatchTriager(t *testing.T) {
 	require.Len(t, inner.calls, 1, "inner triager must be called exactly once")
 	require.Len(t, inner.calls[0], 1, "single-element batch only")
 	got := inner.calls[0][0]
-	assert.Equal(t, "run-abc", got.RunID)
+	assert.Equal(t, "run-honeycomb-abc", got.RunID)
 	assert.Equal(t, "ticket-1", got.TicketID)
 	assert.Equal(t, 7, got.PRNumber)
 	assert.Equal(t, "github-actions[bot]", got.CommentAuthor,
@@ -82,6 +90,49 @@ func TestAdaptedCheckFixTriager_DelegatesToBatchTriager(t *testing.T) {
 		"failing-job log tail must reach the inner triager via CommentBody")
 	assert.Contains(t, got.CommentBody, "build")
 	assert.Contains(t, got.CommentBody, "FAILURE")
+	assert.Contains(t, got.CommentBody, "Actions run `987654321`",
+		"synthetic prompt must name the Actions run id (the one tied to gh run view)")
+	assert.NotContains(t, got.CommentBody, "Actions run `run-honeycomb-abc`",
+		"the Honeycomb run id must never be rendered as if it were the Actions run id in the LLM prompt")
+}
+
+// TestAdaptedCheckFixTriager_ComposeBodyUsesActionsRunID is a focused
+// unit test for composeCommentBody: when ActionsRunID and RunID
+// disagree, the rendered body must use ActionsRunID. This pins the
+// regression at the function-call layer so future refactors that
+// route the field through helpers still trip the right assertion.
+func TestAdaptedCheckFixTriager_ComposeBodyUsesActionsRunID(t *testing.T) {
+	adapter := &AdaptedCheckFixTriager{}
+	body := adapter.composeCommentBody(CheckFixTriageRequest{
+		RunID:        "run-honeycomb-1",
+		ActionsRunID: "1122334455",
+		PRNumber:     7,
+		CheckName:    "build",
+		Conclusion:   "FAILURE",
+	})
+	assert.Contains(t, body, "Actions run `1122334455`",
+		"composeCommentBody must render req.ActionsRunID as the Actions run id")
+	assert.NotContains(t, body, "Actions run `run-honeycomb-1`",
+		"composeCommentBody must NOT render req.RunID where the Actions run id belongs")
+}
+
+// TestAdaptedCheckFixTriager_ComposeBodyHandlesMissingActionsID covers
+// the defensive fallback when ActionsRunID is empty (defensive caller,
+// or a future code path that constructs a request without parsing the
+// URL): the body must render "<unknown>" rather than fall back to the
+// Honeycomb run id.
+func TestAdaptedCheckFixTriager_ComposeBodyHandlesMissingActionsID(t *testing.T) {
+	adapter := &AdaptedCheckFixTriager{}
+	body := adapter.composeCommentBody(CheckFixTriageRequest{
+		RunID:      "run-honeycomb-1",
+		PRNumber:   7,
+		CheckName:  "build",
+		Conclusion: "FAILURE",
+	})
+	assert.Contains(t, body, "Actions run `<unknown>`",
+		"missing ActionsRunID must render as <unknown>, never as a stand-in for the Honeycomb run id")
+	assert.NotContains(t, body, "Actions run `run-honeycomb-1`",
+		"the Honeycomb run id must never be rendered as if it were the Actions run id")
 }
 
 // TestAdaptedCheckFixTriager_ReplyCoercesToDefer confirms that REPLY

@@ -44,19 +44,33 @@ var terminalFailureConclusions = map[string]struct{}{
 // triager wraps an LLM in production; tests pass a fake whose
 // TriageCheckFailure returns deterministic verdicts.
 //
+// RunID is the Honeycomb pipeline run identifier (the local run that
+// owns the worktree, e.g. "run-68757951"). It is opaque to GitHub and
+// used by the agent for cross-referencing logs / state.
+//
+// ActionsRunID is the GitHub Actions workflow run identifier parsed
+// from the failing check's DetailsURL (e.g. "1234567890"). It is the
+// id an operator would paste into `gh run view <id>` and the only id
+// that resolves to the failing-job logs. The two ids are NOT
+// interchangeable — rendering the Honeycomb RunID where the Actions
+// id is expected misleads operators investigating a failure. Empty
+// when the DetailsURL is not a recognised Actions run (the agent's
+// non-Actions DEFER path constructs requests without this field).
+//
 // FailedLogs is the sanitised + tail-truncated output of `gh run
 // view --log-failed` (see github.SanitizeFailedJobLogs). The agent
 // treats it as the primary triage signal — without the actual error
 // stanza the LLM cannot tell a real bug from a flake.
 type CheckFixTriageRequest struct {
-	RunID      string
-	TicketID   string
-	PRNumber   int
-	Branch     string
-	CheckName  string
-	Conclusion string
-	DetailsURL string
-	FailedLogs string
+	RunID        string
+	ActionsRunID string
+	TicketID     string
+	PRNumber     int
+	Branch       string
+	CheckName    string
+	Conclusion   string
+	DetailsURL   string
+	FailedLogs   string
 }
 
 // CheckFixVerdict is the triager's decision for one CI failure.
@@ -107,12 +121,27 @@ type DeferCheckFixTriager struct{}
 // pins the check name (so an operator scanning the issue tracker
 // can see at a glance which CI step failed) and a body excerpting
 // the tail of the failing-job logs (the actionable failure stanza).
+//
+// The body renders BOTH run identifiers separately when available:
+// the GitHub Actions run id is the one an operator pastes into
+// `gh run view`, while the Honeycomb run id ties the failure back
+// to the local pipeline state. Conflating them — as an earlier
+// version did — sends operators to a non-existent workflow run.
 func (DeferCheckFixTriager) TriageCheckFailure(_ context.Context, req CheckFixTriageRequest) (CheckFixVerdict, error) {
 	title := fmt.Sprintf("CI: %s failed on PR #%d", req.CheckName, req.PRNumber)
 	var body strings.Builder
 	body.WriteString("## Context\n\n")
-	fmt.Fprintf(&body, "Check `%s` reported `%s` on PR #%d (run `%s`).\n\n",
-		req.CheckName, req.Conclusion, req.PRNumber, req.RunID)
+	actionsRef := strings.TrimSpace(req.ActionsRunID)
+	if actionsRef == "" {
+		// No Actions run id is normal for the non-Actions URL DEFER
+		// path (handled inline by the agent, not via this triager) and
+		// for any future caller that constructs a request without
+		// parsing the URL. Render explicitly rather than falling back
+		// to a misleading id.
+		actionsRef = "<unknown>"
+	}
+	fmt.Fprintf(&body, "Check `%s` reported `%s` on PR #%d (Actions run `%s`, Honeycomb run `%s`).\n\n",
+		req.CheckName, req.Conclusion, req.PRNumber, actionsRef, req.RunID)
 	if strings.TrimSpace(req.DetailsURL) != "" {
 		fmt.Fprintf(&body, "Details: %s\n\n", req.DetailsURL)
 	}
@@ -420,14 +449,15 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		prNumber = record.PRState.PRNumber
 	}
 	req := CheckFixTriageRequest{
-		RunID:      record.RunID,
-		TicketID:   record.TicketID,
-		PRNumber:   prNumber,
-		Branch:     branch,
-		CheckName:  e.PRCheckName,
-		Conclusion: e.PRCheckConclusion,
-		DetailsURL: e.PRCheckDetailsURL,
-		FailedLogs: logsBody,
+		RunID:        record.RunID,
+		ActionsRunID: runID,
+		TicketID:     record.TicketID,
+		PRNumber:     prNumber,
+		Branch:       branch,
+		CheckName:    e.PRCheckName,
+		Conclusion:   e.PRCheckConclusion,
+		DetailsURL:   e.PRCheckDetailsURL,
+		FailedLogs:   logsBody,
 	}
 
 	// Empty failed-job logs are gh's documented "no failed jobs"
@@ -581,6 +611,12 @@ func (a *PRCheckFixAgent) deferUnrecognisedURL(ctx context.Context, record RunRe
 	if prNumber == 0 {
 		prNumber = record.PRState.PRNumber
 	}
+	// ActionsRunID is intentionally left empty here: the dispatch path
+	// reached this branch precisely because ParseActionsRunID failed
+	// on the DetailsURL, so there is no Actions run id to render. The
+	// custom DeferBody below explains the situation; downstream
+	// renderers that consult ActionsRunID must tolerate the empty
+	// string rather than fall back to the Honeycomb run id.
 	req := CheckFixTriageRequest{
 		RunID:      record.RunID,
 		TicketID:   record.TicketID,

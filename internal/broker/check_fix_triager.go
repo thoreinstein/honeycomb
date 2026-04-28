@@ -102,17 +102,32 @@ func (t *AdaptedCheckFixTriager) author() string {
 // body the comment-style prompt can triage. The body is structured so
 // the LLM sees:
 //
-//  1. A one-line header naming the check + conclusion + run id.
+//  1. A one-line header naming the check + conclusion + Actions run id.
 //  2. The DetailsURL (so the LLM can mention it in DEFER bodies).
 //  3. A fenced "failed-job logs" block carrying the truncated payload.
 //
 // Keeping the format stable means the existing pr-comment prompt's
 // "quote back the specific concern" guideline produces sensible
 // outputs without bespoke templating.
+//
+// Run identifier handling: the prompt names the GitHub Actions run id
+// (req.ActionsRunID), NOT the Honeycomb pipeline run id. The two are
+// orthogonal — the Actions id is the one operators paste into
+// `gh run view`, and the LLM is expected to mention it back when it
+// proposes DEFER tickets so a human can pivot to manual triage. An
+// earlier version rendered req.RunID here, which silently sent the
+// LLM the wrong id whenever the Honeycomb run id and the Actions id
+// differed. When ActionsRunID is empty (e.g. a defensive caller
+// outside the agent's normal path) we render "<unknown>" rather than
+// fall back to a misleading id.
 func (t *AdaptedCheckFixTriager) composeCommentBody(req CheckFixTriageRequest) string {
 	var sb strings.Builder
+	actionsRef := strings.TrimSpace(req.ActionsRunID)
+	if actionsRef == "" {
+		actionsRef = "<unknown>"
+	}
 	fmt.Fprintf(&sb, "GitHub Actions check `%s` failed with conclusion `%s` on PR #%d (Actions run `%s`).\n\n",
-		req.CheckName, req.Conclusion, req.PRNumber, req.RunID)
+		req.CheckName, req.Conclusion, req.PRNumber, actionsRef)
 	if strings.TrimSpace(req.DetailsURL) != "" {
 		fmt.Fprintf(&sb, "Details: %s\n\n", req.DetailsURL)
 	}

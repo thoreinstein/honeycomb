@@ -260,6 +260,44 @@ func TestPRCheckFixAgent_ApplyHappyPath(t *testing.T) {
 	assert.Equal(t, "apply", successes[0].Action)
 }
 
+// TestPRCheckFixAgent_PropagatesActionsRunIDToTriager is the
+// regression test for the run-id confusion bug an earlier review
+// flagged: the agent must parse the GitHub Actions run id out of
+// PRCheckDetailsURL and surface it in the triage request as
+// ActionsRunID — distinct from the Honeycomb run id (req.RunID),
+// which is the local pipeline identifier. The fake triager captures
+// the request so we can assert both fields independently.
+//
+// Honeycomb run id and Actions run id are deliberately set to
+// different shapes ("run-honeycomb-1" vs "987654321") so a future
+// regression that renames one slot to the other still fails this
+// assertion.
+func TestPRCheckFixAgent_PropagatesActionsRunIDToTriager(t *testing.T) {
+	agent, deps := newCheckFixAgentForTest(t)
+	seedRun(t, deps, "run-honeycomb-1", nil)
+	deps.logs.bodies["987654321"] = "FAIL: assertion failed at line 42"
+	deps.triager.verdicts["build"] = CheckFixVerdict{
+		Action: TriageDrop,
+		Reason: "transient flake; covered by separate ticket",
+	}
+
+	e := failureEvent("run-honeycomb-1", "build", "FAILURE",
+		"https://github.com/owner/repo/actions/runs/987654321")
+	agent.handleEvent(t.Context(), e)
+
+	require.Len(t, deps.triager.requests, 1)
+	got := deps.triager.requests[0]
+	assert.Equal(t, "run-honeycomb-1", got.RunID,
+		"RunID must hold the Honeycomb pipeline run id (the local identifier)")
+	assert.Equal(t, "987654321", got.ActionsRunID,
+		"ActionsRunID must hold the GitHub Actions run id parsed from PRCheckDetailsURL")
+	assert.NotEqual(t, got.RunID, got.ActionsRunID,
+		"the two run-id slots must remain distinct so downstream renderers don't conflate them")
+	require.Len(t, deps.logs.calls, 1)
+	assert.Equal(t, "987654321", deps.logs.calls[0],
+		"GetFailedJobLogs must receive the Actions run id, not the Honeycomb run id")
+}
+
 // TestPRCheckFixAgent_DeferRoutesToTickets confirms the DEFER arc:
 // no fixer call, a follow-up ticket is filed, and the iteration
 // counter is bumped.
@@ -626,14 +664,21 @@ func TestPRCheckFixAgent_DefersWhenApplyHasEmptyPrompt(t *testing.T) {
 // fallback triager always returns a DEFER with a sensible title
 // and body. This is the safe-default an operator without an LLM
 // configured ends up with.
+//
+// The body must render the GitHub Actions run id (the id operators
+// paste into `gh run view`), not the Honeycomb pipeline run id. An
+// earlier version conflated the two, sending operators to a
+// nonexistent workflow run; this test pins the distinction by
+// supplying deliberately-different values for each field.
 func TestPRCheckFixAgent_DefaultTriagerProducesDefer(t *testing.T) {
 	tr := DeferCheckFixTriager{}
 	v, err := tr.TriageCheckFailure(t.Context(), CheckFixTriageRequest{
-		RunID:      "run-abc",
-		PRNumber:   7,
-		CheckName:  "build",
-		Conclusion: "FAILURE",
-		FailedLogs: "FAIL: assertion line 42",
+		RunID:        "run-honeycomb-abc",
+		ActionsRunID: "9876543210",
+		PRNumber:     7,
+		CheckName:    "build",
+		Conclusion:   "FAILURE",
+		FailedLogs:   "FAIL: assertion line 42",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, TriageDefer, v.Action)
@@ -641,6 +686,32 @@ func TestPRCheckFixAgent_DefaultTriagerProducesDefer(t *testing.T) {
 	assert.Contains(t, v.DeferBody, "FAILURE")
 	assert.Contains(t, v.DeferBody, "assertion line 42",
 		"failing-job log tail must appear in the defer body so the operator has context")
+	assert.Contains(t, v.DeferBody, "Actions run `9876543210`",
+		"defer body must name the GitHub Actions run id (the id operators paste into gh run view)")
+	assert.Contains(t, v.DeferBody, "Honeycomb run `run-honeycomb-abc`",
+		"defer body should also keep the Honeycomb run id for cross-referencing local pipeline state")
+	assert.NotContains(t, v.DeferBody, "Actions run `run-honeycomb-abc`",
+		"the Honeycomb run id must never be rendered as if it were the Actions run id")
+}
+
+// TestPRCheckFixAgent_DefaultTriagerHandlesMissingActionsID covers the
+// defensive fallback when ActionsRunID is empty (e.g. the agent's
+// non-Actions URL DEFER path or any future caller that constructs a
+// request without parsing the URL): the body must explicitly render
+// "<unknown>" rather than fall back to a misleading id.
+func TestPRCheckFixAgent_DefaultTriagerHandlesMissingActionsID(t *testing.T) {
+	tr := DeferCheckFixTriager{}
+	v, err := tr.TriageCheckFailure(t.Context(), CheckFixTriageRequest{
+		RunID:      "run-honeycomb-abc",
+		PRNumber:   7,
+		CheckName:  "build",
+		Conclusion: "FAILURE",
+	})
+	require.NoError(t, err)
+	assert.Contains(t, v.DeferBody, "Actions run `<unknown>`",
+		"missing Actions run id must render as <unknown>, never as a stand-in for a different identifier")
+	assert.NotContains(t, v.DeferBody, "Actions run `run-honeycomb-abc`",
+		"the Honeycomb run id must never be rendered as if it were the Actions run id")
 }
 
 // TestPRCheckFixAgent_RejectsNilDependencies confirms construction
