@@ -676,12 +676,17 @@ func (a *MergeCleanupAgent) reportPhase(
 }
 
 // cleanupNewsgroup returns the observability newsgroup for cleanup
-// reports, mirroring protocol.Newsgroup's pipeline-stage layout. The
-// MergeCleanupAgent posts one article per phase here so an operator
-// reading the newsgroup can reconstruct the cleanup lifecycle of any
-// run without scraping logs.
+// reports. The MergeCleanupAgent posts one article per phase here so
+// an operator reading the newsgroup can reconstruct the cleanup
+// lifecycle of any run without scraping logs.
+//
+// The body delegates to protocol.Newsgroup(repo, StageCleanup) so the
+// agent's emitted Newsgroups header and the pipeline-bootstrap
+// provisioning path (cmd/hc/pipeline.go::pipelineNewsgroups) compute
+// the identical string from a single source of truth — drift between
+// the two would silently shift POSTs to a never-provisioned group.
 func cleanupNewsgroup(repo string) string {
-	return fmt.Sprintf("honeycomb.%s.pipeline.cleanup", repo)
+	return protocol.Newsgroup(repo, protocol.StageCleanup)
 }
 
 // ticketIDOrPlaceholder fills in a synthetic placeholder when a run

@@ -142,7 +142,22 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		return nil, fmt.Errorf("ensure newsgroups: %w", err)
 	}
 
-	wtMgr := worktree.NewManager(workDir)
+	// The worktree manager must be rooted at the main checkout, NOT at
+	// the operator's CWD. SetupPipelineWithDeps may be invoked from a
+	// linked worktree (e.g. an operator running `hc daemon` inside a
+	// .worktrees/<branch> directory while reviewing a feature branch);
+	// in that case os.Getwd points at the linked worktree, and Phase 4
+	// of MergeCleanupAgent (SyncMain — `git checkout main && git pull
+	// --ff-only origin main`) would sync the linked worktree instead of
+	// the host repository's main checkout. mainRepoRoot resolves the
+	// host main checkout via `git rev-parse --git-common-dir` (the same
+	// helper newWorktreeManagerFromCWD uses for `hc worktree ls/gc`),
+	// so both pipeline and CLI worktree paths share one resolver.
+	mainRoot, err := mainRepoRoot(ctx, workDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve main worktree root: %w", err)
+	}
+	wtMgr := worktree.NewManager(mainRoot)
 
 	// Substrate addresses for stage env vars.
 	nntpAddr := fmt.Sprintf("localhost:%d", cfg.NNTPPort)
@@ -1753,24 +1768,31 @@ func buildPRPoller(ctx context.Context, cfg *config.Config, store broker.RunStor
 
 // pipelineNewsgroups returns the full set of newsgroups the broker and agents
 // may post to during a pipeline run: one primary group per stage, the shared
-// knowledge group, the daemon-control group, and an additional verbose group
-// for every stage that opts into verbose capture. Leafnode refuses POSTs to
-// unprovisioned groups, so any stage with verbose=true whose verbose newsgroup
-// is missing from this list will silently fail to persist its deliberation
-// artifact.
+// knowledge group, the daemon-control group, the cleanup observability group,
+// and an additional verbose group for every stage that opts into verbose
+// capture. Leafnode refuses POSTs to unprovisioned groups, so any stage with
+// verbose=true whose verbose newsgroup is missing from this list will
+// silently fail to persist its deliberation artifact.
 //
 // The control group (protocol.ControlNewsgroup) is provisioned unconditionally
 // so `hc run` (thin client) can post RUN_REQUEST articles without racing the
 // daemon's startup sequence — the group must exist before the first client
 // POST, and the daemon's EnsureNewsgroups runs once at startup.
 //
+// The cleanup group (protocol.Newsgroup(repo, protocol.StageCleanup)) is also
+// provisioned unconditionally because the MergeCleanupAgent emits a per-phase
+// observability article there for every PR-merge it reaps. StageCleanup is
+// not in pc.Order — it's a sentinel stage on the cleanup-report side only —
+// so the stage loop above never registers it, and a missing provisioning
+// here would cause every cleanup-report POST on a real substrate to fail.
+//
 // verboseFor resolves the verbose flag for a stage; it is typically the
 // result of engine.StageVerbose(pc) but is parameterised so tests can
 // exercise this function without constructing an Engine.
 func pipelineNewsgroups(repo string, stages []protocol.Stage, verboseFor func(protocol.Stage) bool) []string {
 	// Worst case: every stage emits both a primary and a verbose group,
-	// plus the shared knowledge group and the daemon-control group.
-	groups := make([]string, 0, 2*len(stages)+2)
+	// plus the knowledge, control, and cleanup observability groups.
+	groups := make([]string, 0, 2*len(stages)+3)
 	for _, stage := range stages {
 		groups = append(groups, protocol.Newsgroup(repo, stage))
 		if verboseFor != nil && verboseFor(stage) {
@@ -1779,5 +1801,6 @@ func pipelineNewsgroups(repo string, stages []protocol.Stage, verboseFor func(pr
 	}
 	groups = append(groups, protocol.KnowledgeNewsgroup(repo))
 	groups = append(groups, protocol.ControlNewsgroup(repo))
+	groups = append(groups, protocol.Newsgroup(repo, protocol.StageCleanup))
 	return groups
 }

@@ -56,6 +56,7 @@ func TestPipelineNewsgroups_IncludesVerboseForOptedInStages(t *testing.T) {
 		"honeycomb.testrepo.pipeline.implement",
 		"honeycomb.testrepo.knowledge",
 		"honeycomb.testrepo.control",
+		"honeycomb.testrepo.pipeline.cleanup",
 	}
 	assert.Equal(t, want, got,
 		"verbose newsgroups must be registered for opted-in stages so leafnode accepts POSTs")
@@ -76,6 +77,7 @@ func TestPipelineNewsgroups_AllVerbose(t *testing.T) {
 		"honeycomb.repo.pipeline.verbose.review",
 		"honeycomb.repo.knowledge",
 		"honeycomb.repo.control",
+		"honeycomb.repo.pipeline.cleanup",
 	}
 	assert.Equal(t, want, got)
 }
@@ -94,6 +96,7 @@ func TestPipelineNewsgroups_NoVerbose(t *testing.T) {
 		"honeycomb.repo.pipeline.analyze",
 		"honeycomb.repo.knowledge",
 		"honeycomb.repo.control",
+		"honeycomb.repo.pipeline.cleanup",
 	}
 	assert.Equal(t, want, got)
 	for _, g := range got {
@@ -113,8 +116,32 @@ func TestPipelineNewsgroups_NilVerboseFunc(t *testing.T) {
 		"honeycomb.repo.pipeline.refine",
 		"honeycomb.repo.knowledge",
 		"honeycomb.repo.control",
+		"honeycomb.repo.pipeline.cleanup",
 	}
 	assert.Equal(t, want, got)
+}
+
+// TestPipelineNewsgroups_IncludesCleanupGroup is the dedicated regression cover
+// for the review finding that the post-merge cleanup observability newsgroup
+// was never provisioned. The MergeCleanupAgent posts one article per cleanup
+// phase to honeycomb.<repo>.pipeline.cleanup; leafnode rejects POSTs to
+// unprovisioned groups, so a missing entry here produces silent failure on
+// every cleanup-report POST against a real substrate.
+//
+// The expected name is computed via protocol.Newsgroup(repo, StageCleanup) —
+// the same call the agent uses internally — so this test also pins the
+// invariant that the bootstrap path and the agent path agree on the name.
+func TestPipelineNewsgroups_IncludesCleanupGroup(t *testing.T) {
+	stages := []protocol.Stage{protocol.StageRefine, protocol.StageImplement}
+	verboseFor := func(protocol.Stage) bool { return false }
+
+	got := pipelineNewsgroups("repo", stages, verboseFor)
+
+	wantCleanup := protocol.Newsgroup("repo", protocol.StageCleanup)
+	assert.Contains(t, got, wantCleanup,
+		"cleanup newsgroup must be provisioned so MergeCleanupAgent's per-phase POSTs land")
+	assert.Equal(t, "honeycomb.repo.pipeline.cleanup", wantCleanup,
+		"cleanup newsgroup format must match the agent's emitted Newsgroups header")
 }
 
 // TestBuildPRPoller_NoopStore_DisablesPoller covers the short-circuit
