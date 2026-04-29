@@ -124,6 +124,65 @@ func (m *Manager) Remove(ctx context.Context, branch string) error {
 	return nil
 }
 
+// SyncMain refreshes the host repository's main branch via fast-forward
+// pull so the next pipeline run starts from up-to-date code. Runs from
+// the manager's repo root — that's the operator's main checkout, not a
+// worktree — so it is the only path that touches the host repository
+// directly. Failure is intentionally surfaced (not swallowed) so the
+// MergeCleanupAgent's Phase-4 caller can decide whether to retry, log,
+// or treat as advisory; the caller is responsible for the post-merge
+// "the run already shipped, don't wedge cleanup" semantics.
+//
+// Implementation steps, in order:
+//
+//  1. `git -C <root> remote get-url origin` — probe whether an origin
+//     remote is configured. The probe distinguishes two failure modes:
+//     git's canonical "No such remote 'origin'" message means the
+//     remote simply isn't configured (the documented Honeycomb local-
+//     only development mode — see AGENTS.md "No remote configured
+//     yet"); SyncMain returns nil to short-circuit Phase 4. Every
+//     other probe error (broken git config, repo unreachable, exec
+//     failure) is propagated to the caller so a real sync failure
+//     surfaces as a retry-able WARN rather than a silent success.
+//  2. `git -C <root> checkout main` — make main the active branch on
+//     the host checkout. If main is already current the command is a
+//     no-op; if the operator was on a different branch with dirty
+//     state the checkout will fail loudly, which is the desired
+//     behaviour (cleanup must not silently mutate operator state).
+//  3. `git -C <root> pull --ff-only origin main` — fast-forward only.
+//     A non-fast-forward situation (rebase landed on origin while the
+//     operator made local commits on main) is unusual but should fail
+//     loudly rather than create a merge commit on the operator's main.
+//
+// The branch name "main" and remote name "origin" are hard-coded for
+// now — every honeycomb pipeline targets `main` as the integration
+// branch on `origin` as the canonical remote, and the migration to a
+// configurable trunk/remote would land in the broker config rather
+// than in the worktree manager.
+func (m *Manager) SyncMain(ctx context.Context) error {
+	// Probe for origin first. `git remote get-url <name>` exits non-zero
+	// with "error: No such remote '<name>'" when the remote isn't
+	// configured. Match that sentinel narrowly: only the no-remote case
+	// short-circuits. Any other failure mode (e.g. "fatal: not a git
+	// repository", an exec error, a broken git config) is wrapped and
+	// returned so the cleanup agent's WARN/retry loop can surface a
+	// real host-repo problem instead of silently advancing to
+	// CleanupStateMainSynced as if sync had succeeded.
+	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "remote", "get-url", "origin"); err != nil {
+		if bytes.Contains(out, []byte("No such remote")) {
+			return nil
+		}
+		return fmt.Errorf("probe origin: %w: %s", err, bytes.TrimSpace(out))
+	}
+	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "checkout", "main"); err != nil {
+		return fmt.Errorf("checkout main: %w: %s", err, bytes.TrimSpace(out))
+	}
+	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "pull", "--ff-only", "origin", "main"); err != nil {
+		return fmt.Errorf("pull main: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
 // WorktreeInfo describes a Honeycomb-managed git worktree. The main worktree
 // and any worktrees located outside Manager.BaseDir are excluded from the
 // result of List and Prune.

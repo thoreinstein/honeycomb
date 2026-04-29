@@ -54,6 +54,177 @@ func TestPath(t *testing.T) {
 	assert.Equal(t, expected, mgr.Path("honeycomb/run-abc123"))
 }
 
+// TestSyncMain pins the contract for the Phase-4 host-repo refresh:
+// when origin is configured, SyncMain must `git checkout main` followed
+// by `git pull --ff-only origin main`, both rooted at the manager's
+// repo root. When origin is missing — Honeycomb's documented local-only
+// development mode (AGENTS.md "No remote configured yet") — SyncMain
+// must short-circuit silently rather than wedge Phase 4 forever.
+//
+// Failures from `git checkout` or `git pull` propagate with stderr
+// context so the MergeCleanupAgent's WARN log carries enough to triage
+// from.
+func TestSyncMain(t *testing.T) {
+	// stepResult lets a step return either a success (nil error) or a
+	// scripted (stdout, error) failure. The runner walks the script
+	// in order, matching against the args of each git invocation.
+	type stepResult struct {
+		out []byte
+		err error
+	}
+	type step struct {
+		// argSubstring is matched against the joined args string of
+		// each runner call so cases can pin behaviour to a specific
+		// git invocation (`remote get-url origin`, `checkout main`,
+		// etc.) without re-implementing argv equality.
+		argSubstring string
+		result       stepResult
+	}
+
+	tests := []struct {
+		name   string
+		script []step
+		// wantErr is a substring matched against err.Error(); empty
+		// means require.NoError. wantStderr (when set) must also be
+		// present in err.Error() so the regression that drops git's
+		// stderr from the wrapped error is caught explicitly.
+		wantErr     string
+		wantStderr  string
+		wantArgs    [][]string
+		wantCallLen int
+	}{
+		{
+			name: "happy path runs probe, checkout, then ff-only pull",
+			script: []step{
+				{argSubstring: "remote get-url origin", result: stepResult{}},
+				{argSubstring: "checkout main", result: stepResult{}},
+				{argSubstring: "pull --ff-only origin main", result: stepResult{}},
+			},
+			wantArgs: [][]string{
+				{"git", "-C", "/repo", "remote", "get-url", "origin"},
+				{"git", "-C", "/repo", "checkout", "main"},
+				{"git", "-C", "/repo", "pull", "--ff-only", "origin", "main"},
+			},
+			wantCallLen: 3,
+		},
+		{
+			name: "no origin remote short-circuits to success",
+			script: []step{
+				{
+					argSubstring: "remote get-url origin",
+					result: stepResult{
+						out: []byte("error: No such remote 'origin'"),
+						err: fmt.Errorf("exit status 2"),
+					},
+				},
+			},
+			// Honeycomb's documented dev mode is local-only; the probe
+			// failing with git's canonical "No such remote" sentinel
+			// must NOT wedge cleanup. Only the probe call lands.
+			wantArgs: [][]string{
+				{"git", "-C", "/repo", "remote", "get-url", "origin"},
+			},
+			wantCallLen: 1,
+		},
+		{
+			// Regression guard: a probe failure that is NOT the
+			// "No such remote" sentinel — e.g. "fatal: not a git
+			// repository", a broken git config, an exec error, an
+			// I/O failure — must propagate so the cleanup agent's
+			// WARN/retry loop can surface it. Swallowing it would
+			// silently advance the run to CleanupStateMainSynced /
+			// CleanupStateComplete as if sync had succeeded, hiding
+			// a real host-repo problem from the operator.
+			name: "non-sentinel probe failure propagates and skips checkout/pull",
+			script: []step{
+				{
+					argSubstring: "remote get-url origin",
+					result: stepResult{
+						out: []byte("fatal: not a git repository (or any of the parent directories): .git"),
+						err: fmt.Errorf("exit status 128"),
+					},
+				},
+			},
+			wantErr:    "probe origin",
+			wantStderr: "not a git repository",
+			wantArgs: [][]string{
+				{"git", "-C", "/repo", "remote", "get-url", "origin"},
+			},
+			wantCallLen: 1,
+		},
+		{
+			name: "checkout failure surfaces stderr and skips pull",
+			script: []step{
+				{argSubstring: "remote get-url origin", result: stepResult{}},
+				{
+					argSubstring: "checkout main",
+					result: stepResult{
+						out: []byte("error: Your local changes to the following files would be overwritten"),
+						err: fmt.Errorf("exit status 1"),
+					},
+				},
+			},
+			wantErr:     "checkout main",
+			wantStderr:  "would be overwritten",
+			wantCallLen: 2,
+		},
+		{
+			name: "non-ff-only pull failure surfaces stderr",
+			script: []step{
+				{argSubstring: "remote get-url origin", result: stepResult{}},
+				{argSubstring: "checkout main", result: stepResult{}},
+				{
+					argSubstring: "pull --ff-only origin main",
+					result: stepResult{
+						out: []byte("fatal: Not possible to fast-forward, aborting."),
+						err: fmt.Errorf("exit status 128"),
+					},
+				},
+			},
+			wantErr:     "pull main",
+			wantStderr:  "Not possible to fast-forward",
+			wantCallLen: 3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured [][]string
+			runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				captured = append(captured, append([]string{name}, args...))
+				joined := strings.Join(args, " ")
+				for _, s := range tt.script {
+					if strings.Contains(joined, s.argSubstring) {
+						return s.result.out, s.result.err
+					}
+				}
+				return nil, nil
+			}
+
+			mgr := NewManager("/repo", WithRunner(runner))
+			err := mgr.SyncMain(context.Background())
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				if tt.wantStderr != "" {
+					assert.Contains(t, err.Error(), tt.wantStderr,
+						"wrapped error must include the failing git command's stderr")
+				}
+			}
+
+			require.Len(t, captured, tt.wantCallLen,
+				"SyncMain ran an unexpected number of git commands")
+			for i, want := range tt.wantArgs {
+				assert.Equal(t, want, captured[i],
+					"git invocation %d does not match expected args", i)
+			}
+		})
+	}
+}
+
 func TestPush(t *testing.T) {
 	tests := []struct {
 		name        string
