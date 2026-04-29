@@ -1637,3 +1637,226 @@ func TestDoltStore_BumpCheckIteration(t *testing.T) {
 	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
 		"expected ErrRunNotFound, got %v", err)
 }
+
+// TestDoltStore_BumpCommentIteration_AtomicUnderConcurrency pins the
+// load-bearing concurrency property the prior reviewer flagged: with a
+// SELECT-then-UPDATE implementation, two concurrent bumps can both
+// read the same pre-increment value and both write n+1, dropping one
+// increment. Each statement is its own auto-commit transaction with no
+// overlapping read+write window, so Dolt does not detect that as a
+// serialization failure — the lost update is silent.
+//
+// The production fix expresses the entire read-compute-write as a
+// single UPDATE whose SET expression references the column being
+// written. Within one UPDATE the engine reads, computes, and writes
+// the matched row's value as a single atomic operation per row;
+// concurrent UPDATEs on the same row either serialize behind row
+// locks or commit-time conflict and one is aborted with a Dolt
+// 1213/40001 that the retry loop replays against the post-commit
+// value. Either way no increment is lost.
+//
+// Without this test, the agent-side fakes (which use a sync.Mutex and
+// therefore truly serialize calls) would mask the bug — the unit
+// tests would happily pass against a broken read-then-update
+// implementation. Running 16 goroutines × 8 bumps each against a real
+// Dolt row exercises the contention surface and pins the contract.
+func TestDoltStore_BumpCommentIteration_AtomicUnderConcurrency(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	const runID = "run-bump-comment-concurrent"
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: runID, TicketID: "ticket-bump-concurrent",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	// Contention shape: enough goroutines and bumps to make a lost
+	// update statistically unmissable on the prior implementation,
+	// while staying small enough that the test finishes in the
+	// integration-test budget. 16 × 8 = 128 total bumps; an
+	// implementation that loses even one increment fails the
+	// equality assertion below.
+	const goroutines = 16
+	const bumpsPerGoroutine = 8
+	const threadRoot = "<bump-test@honeycomb.local>"
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	errCh := make(chan error, goroutines*bumpsPerGoroutine)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < bumpsPerGoroutine; j++ {
+				if err := store.BumpCommentIteration(ctx, runID, threadRoot); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("BumpCommentIteration returned error during concurrent run: %v", err)
+	}
+
+	got, err := store.Get(ctx, runID)
+	require.NoError(t, err)
+	expected := goroutines * bumpsPerGoroutine
+	assert.Equal(t, expected, got.PRState.CommentIterations[threadRoot],
+		"concurrent BumpCommentIteration calls must not lose increments — "+
+			"final count must equal the total number of bump calls (%d). "+
+			"A smaller value proves the implementation is read-then-update "+
+			"under the hood and concurrent calls can race; the SET clause "+
+			"must reference pr_state inside one statement so the engine "+
+			"performs the increment atomically per row.", expected)
+}
+
+// TestDoltStore_BumpCheckIteration_AtomicUnderConcurrency is the
+// CheckFixIterations counterpart to
+// TestDoltStore_BumpCommentIteration_AtomicUnderConcurrency. The two
+// methods share an implementation strategy but live as separate
+// surfaces, so a regression in either's atomicity contract must be
+// caught independently — otherwise a JSON_SET path that silently
+// targeted the comment_iterations sibling map (or a future refactor
+// that re-introduced read-then-update) would only surface in
+// production where it would silently undercount remediation attempts
+// and let the agent loop forever on a check it should have abandoned.
+func TestDoltStore_BumpCheckIteration_AtomicUnderConcurrency(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	const runID = "run-bump-check-concurrent"
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: runID, TicketID: "ticket-bump-check-concurrent",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	const goroutines = 16
+	const bumpsPerGoroutine = 8
+	const checkName = "build/lint"
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	errCh := make(chan error, goroutines*bumpsPerGoroutine)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < bumpsPerGoroutine; j++ {
+				if err := store.BumpCheckIteration(ctx, runID, checkName); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("BumpCheckIteration returned error during concurrent run: %v", err)
+	}
+
+	got, err := store.Get(ctx, runID)
+	require.NoError(t, err)
+	expected := goroutines * bumpsPerGoroutine
+	assert.Equal(t, expected, got.PRState.CheckFixIterations[checkName],
+		"concurrent BumpCheckIteration calls must not lose increments — "+
+			"final count must equal the total number of bump calls (%d). "+
+			"A smaller value proves the implementation is read-then-update "+
+			"and concurrent calls can race.", expected)
+}
+
+// TestDoltStore_BumpIterations_DistinctKeysIndependent verifies that
+// concurrent bumps on disjoint keys within the same run accumulate
+// independently. This is the property that lets the comment loop
+// guard track per-thread budgets without locks at the agent level —
+// each Message-ID gets its own counter and bumps on different threads
+// can interleave freely without either losing increments or clobbering
+// the sibling key.
+//
+// The test also exercises that comment_iterations and
+// check_fix_iterations sibling maps remain disjoint under concurrent
+// load: a JSON_SET path that accidentally targeted the wrong sibling
+// would surface here as a per-key count drop on the unintended map.
+func TestDoltStore_BumpIterations_DistinctKeysIndependent(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	const runID = "run-bump-distinct"
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: runID, TicketID: "ticket-distinct",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	commentRoots := []string{"<a@h>", "<b@h>", "<c@h>", "<d@h>"}
+	checkNames := []string{"build", "lint", "vet", "test"}
+	const bumpsPerKey = 6
+
+	totalGoroutines := len(commentRoots) + len(checkNames)
+	var wg sync.WaitGroup
+	wg.Add(totalGoroutines)
+	errCh := make(chan error, totalGoroutines*bumpsPerKey)
+	for _, root := range commentRoots {
+		root := root
+		go func() {
+			defer wg.Done()
+			for j := 0; j < bumpsPerKey; j++ {
+				if err := store.BumpCommentIteration(ctx, runID, root); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	for _, name := range checkNames {
+		name := name
+		go func() {
+			defer wg.Done()
+			for j := 0; j < bumpsPerKey; j++ {
+				if err := store.BumpCheckIteration(ctx, runID, name); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("Bump call returned error: %v", err)
+	}
+
+	got, err := store.Get(ctx, runID)
+	require.NoError(t, err)
+	for _, root := range commentRoots {
+		assert.Equal(t, bumpsPerKey, got.PRState.CommentIterations[root],
+			"comment thread %q should accumulate exactly %d bumps",
+			root, bumpsPerKey)
+	}
+	for _, name := range checkNames {
+		assert.Equal(t, bumpsPerKey, got.PRState.CheckFixIterations[name],
+			"check %q should accumulate exactly %d bumps",
+			name, bumpsPerKey)
+	}
+	assert.Len(t, got.PRState.CommentIterations, len(commentRoots),
+		"comment_iterations must contain exactly the keys we bumped — "+
+			"a stray entry proves a check bump leaked into the wrong sibling map")
+	assert.Len(t, got.PRState.CheckFixIterations, len(checkNames),
+		"check_fix_iterations must contain exactly the keys we bumped — "+
+			"a stray entry proves a comment bump leaked into the wrong sibling map")
+}

@@ -581,16 +581,22 @@ type RunStore interface {
 	// the same thread should be ignored. Initialises the map lazily
 	// when the first key is bumped.
 	//
-	// Concurrency contract mirrors AppendSeenCommentIDs: a concurrent
-	// poller Upsert on the same row MUST NOT cause any poller-owned
-	// PRState field (SeenCommentIDs, SeenReviewIDs, CompletedCheckNames,
-	// LastObservedUpdAt, PRNumber, LastState, CheckFixIterations) or any
-	// sibling column (merge_cleanup_state) to be reverted to a stale
-	// value the bumper had read. Implementations must NOT touch any
-	// other PRState field or column. The DoltStore implementation uses
-	// a serialisation-retry loop around a single-row read-then-update
-	// so a serialisation conflict with the poller is recovered
-	// automatically.
+	// Concurrency contract:
+	//   - Concurrent calls on the same (runID, threadRoot) MUST NOT
+	//     lose increments — N successful calls produce a final count
+	//     of N. Implementations are responsible for serialising
+	//     concurrent same-key bumps; the DoltStore does so with a
+	//     process-local mutex keyed on (runID, JSON path) because
+	//     Dolt's MVCC does not detect read-modify-write conflicts on
+	//     the same JSON path at commit time. See
+	//     TestDoltStore_BumpCommentIteration_AtomicUnderConcurrency
+	//     for the regression pin.
+	//   - A concurrent poller Upsert on the same row MUST NOT cause
+	//     any poller-owned PRState field (SeenCommentIDs,
+	//     SeenReviewIDs, CompletedCheckNames, LastObservedUpdAt,
+	//     PRNumber, LastState, CheckFixIterations) or any sibling
+	//     column (merge_cleanup_state) to be reverted. Implementations
+	//     must NOT touch any other PRState field or column.
 	//
 	// Writing to a missing run returns an error matching ErrRunNotFound
 	// (via errors.Is) so callers can distinguish a pruned run from a
