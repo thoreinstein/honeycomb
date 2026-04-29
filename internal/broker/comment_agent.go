@@ -2533,15 +2533,15 @@ func (a *PRCommentsAgent) runFix(ctx context.Context, req CodeFixRequest) (CodeF
 }
 
 // bumpIteration persists the CommentIterations counter increment via
-// the narrow store setter BumpCommentIteration.
-//
-// The narrow setter is atomic at the SQL layer: it rewrites only the
-// comment_iterations JSON path while preserving every other PRState
-// key (and merge_cleanup_state) by construction. Compared with the
-// previous Get→mutate→Upsert path, this eliminates the clobber risk
-// against a concurrent poller Upsert that races between our read and
-// our write — the setter never reads the sibling fields into Go
-// memory, so there is nothing stale to write back.
+// the narrow store setter BumpCommentIteration. The setter performs
+// an atomic increment whose lost-update protection is provided by the
+// store implementation (single-statement JSON_SET combined with a
+// process-local per-key mutex in DoltStore), so callers don't need to
+// do read-modify-write. It rewrites only the comment_iterations JSON
+// path while preserving every other PRState key (and
+// merge_cleanup_state) by construction, eliminating the clobber risk
+// the previous Get→mutate→Upsert path had against concurrent poller
+// Upserts.
 //
 // The record argument is retained for the call signature's run-id
 // lookup but its in-memory CommentIterations are no longer mutated

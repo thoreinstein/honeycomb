@@ -728,13 +728,15 @@ func (a *PRCheckFixAgent) handleDefer(ctx context.Context, req CheckFixTriageReq
 
 // bumpCheckIteration persists the CheckFixIterations counter
 // increment via the narrow store setter BumpCheckIteration. Mirrors
-// PRCommentsAgent.bumpIteration's posture: the narrow setter is
-// atomic at the SQL layer, rewriting only the check_fix_iterations
+// PRCommentsAgent.bumpIteration's posture: the setter performs an
+// atomic increment whose lost-update protection is provided by the
+// store implementation (single-statement JSON_SET combined with a
+// process-local per-key mutex in DoltStore), so callers don't need to
+// do read-modify-write. It rewrites only the check_fix_iterations
 // JSON path while preserving every other PRState key (and
-// merge_cleanup_state) by construction. The previous Get→mutate→Upsert
-// path could clobber poller-owned PRState fields under concurrency;
-// the narrow setter eliminates that risk because it never reads the
-// sibling fields into Go memory.
+// merge_cleanup_state) by construction, eliminating the clobber risk
+// the previous Get→mutate→Upsert path had against concurrent poller
+// Upserts.
 //
 // The record argument is retained for the call signature's run-id
 // lookup but its in-memory CheckFixIterations are no longer mutated
