@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,11 +23,12 @@ import (
 // article at the requested number (1-indexed); Group reports the
 // current high-water.
 type fakeControlConn struct {
-	mu       sync.Mutex
-	articles map[int]string // article-num -> raw article string
-	groupErr error
-	fetchErr map[int]error
-	closed   bool
+	mu        sync.Mutex
+	articles  map[int]string // article-num -> raw article string
+	groupErr  error
+	fetchErr  map[int]error
+	closed    bool
+	deadlines []time.Time // every SetDeadline value, in call order
 }
 
 func (f *fakeControlConn) Group(_ string) (int, int, int, error) {
@@ -69,7 +71,12 @@ func (f *fakeControlConn) Close() error {
 	return nil
 }
 
-func (*fakeControlConn) SetDeadline(time.Time) error { return nil }
+func (f *fakeControlConn) SetDeadline(t time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deadlines = append(f.deadlines, t)
+	return nil
+}
 
 // fakeSubmitter records every Submit call in order. Submit returns an
 // opaque taskID built from the call count so tests can assert on the
@@ -828,6 +835,92 @@ func TestControlPoller_TransportFailureBlocksLaterArticles(t *testing.T) {
 	assert.Equal(t, []string{"hc-first", "hc-second"}, submitter.Calls(),
 		"recovery must process both queued articles in original order")
 	assert.Equal(t, 2, p.HighWater())
+}
+
+// TestControlPoller_TickBudgetExpiresMidWalk pins the per-tick
+// budget contract: when an ArticleByNumber call mid-walk surfaces a
+// deadline-exceeded error — the wire shape of a tick whose shared
+// per-tick budget straddled this fetch — the poller stops the walk,
+// leaves the high-water mark anchored at the last successful slot,
+// and the next tick (with a fresh budget) resumes from highWater+1
+// and runs to completion. Without this contract, a backlog catch-up
+// could either lose the next-up article (if the walk silently
+// advanced past the failed fetch) or block all later requests
+// indefinitely (if the walk never resumed).
+//
+// The test also asserts the deadline applied before each in-tick
+// fetch is the SAME value — exact equality, not approximate. This
+// directly proves the implementation uses ONE budget per tick (one
+// time.Now().Add(controlTickBudget) call) rather than resetting it
+// per article. The previous per-article reset would produce
+// monotonically-increasing deadlines that fail this equality check.
+func TestControlPoller_TickBudgetExpiresMidWalk(t *testing.T) {
+	conn := &fakeControlConn{articles: map[int]string{}}
+	submitter := &fakeSubmitter{}
+	p := newTestControlPoller(t, conn, submitter)
+	require.NoError(t, p.SeedHighWater(t.Context()))
+
+	// Plant three real articles. Slot 2's fetch will surface a
+	// deadline-exceeded error — modelling a tick budget that ran
+	// out partway through this fetch (article 1 already drained
+	// most of it on a slow embedded server).
+	conn.mu.Lock()
+	conn.articles[1] = controlArticle(t, "<a@test>", "hc-1")
+	conn.articles[2] = controlArticle(t, "<b@test>", "hc-2")
+	conn.articles[3] = controlArticle(t, "<c@test>", "hc-3")
+	conn.fetchErr = map[int]error{
+		2: fmt.Errorf("nntp ARTICLE 2: read tcp: %w", os.ErrDeadlineExceeded),
+	}
+	// Reset deadline tracking after seed so we only count
+	// SetDeadline calls made during the tick we are inspecting.
+	conn.deadlines = nil
+	conn.mu.Unlock()
+
+	// First tick: article 1 succeeds and Submits, article 2 returns
+	// deadline-exceeded which the transport-failure branch surfaces
+	// to the caller. The walk stops with HighWater pinned at 1.
+	err := p.tick(t.Context())
+	require.Error(t, err, "deadline-exceeded mid-walk must surface")
+	assert.ErrorIs(t, err, os.ErrDeadlineExceeded,
+		"the surfaced error must preserve the deadline-exceeded sentinel for operators")
+	assert.False(t, errors.Is(err, nntp.ErrNoSuchArticle),
+		"a budget overrun must NOT be confused with a confirmed gap")
+	assert.Equal(t, []string{"hc-1"}, submitter.Calls(),
+		"only the article fetched before the budget expired should have reached Submit")
+	assert.Equal(t, 1, p.HighWater(),
+		"high-water must stay at the last successful slot when the budget overruns")
+
+	// Validate the per-tick budget contract directly. The
+	// fakeControlConn records every SetDeadline call: the first is
+	// the dial+GROUP timeout, then one per ArticleByNumber. All the
+	// fetch deadlines must be EXACTLY equal because the production
+	// code computes tickDeadline once and re-asserts the same value
+	// on each iteration.
+	conn.mu.Lock()
+	deadlines := append([]time.Time(nil), conn.deadlines...)
+	conn.mu.Unlock()
+	require.GreaterOrEqual(t, len(deadlines), 3,
+		"expected dial+GROUP deadline plus at least two ArticleByNumber deadlines, got %d", len(deadlines))
+	fetchDeadlines := deadlines[1:] // drop the dial+GROUP entry
+	for i := 1; i < len(fetchDeadlines); i++ {
+		assert.True(t, fetchDeadlines[i].Equal(fetchDeadlines[0]),
+			"all in-tick fetch deadlines must share the same value (per-tick budget); call %d differed: %v vs %v",
+			i, fetchDeadlines[i], fetchDeadlines[0])
+	}
+
+	// Recovery tick: clear the deadline-exceeded injection and let
+	// the next walk run to completion. The poller must re-dial,
+	// resume from highWater+1, and process both held articles in
+	// the original posting order on the same tick.
+	conn.mu.Lock()
+	delete(conn.fetchErr, 2)
+	conn.mu.Unlock()
+
+	require.NoError(t, p.tick(t.Context()))
+	assert.Equal(t, []string{"hc-1", "hc-2", "hc-3"}, submitter.Calls(),
+		"recovery tick must resume from the held slot and finish the walk in order")
+	assert.Equal(t, 3, p.HighWater(),
+		"successful recovery must finally advance the high-water mark to the last article")
 }
 
 func TestControlPoller_EffectiveIntervalClamps(t *testing.T) {
