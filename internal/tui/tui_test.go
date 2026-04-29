@@ -3630,30 +3630,28 @@ func TestApplyPRHydration_ZeroMessageNoOp(t *testing.T) {
 }
 
 func TestDoubleCtrlC(t *testing.T) {
-	t.Run("clears input on first press if non-empty", func(t *testing.T) {
+	t.Run("clears input on first press, quits on second", func(t *testing.T) {
 		m := sizeModel(New())
 		m.chat.SetInput("some text")
 		require.Equal(t, "some text", m.chat.InputValue())
 
-		// First press: clears input
+		// First press: clears input AND arms the exit window (the toast
+		// promises the next press will exit, so the window must be armed).
 		next, cmd := m.Update(tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'})
 		nm := next.(Model)
 		assert.Equal(t, "", nm.chat.InputValue(), "input must be cleared")
 		assert.Nil(t, cmd, "must not quit yet")
 		require.Equal(t, 1, nm.toasts.Count())
 		assert.Equal(t, "Press Ctrl+C again to exit", nm.toasts.Toasts()[0].Message)
+		assert.False(t, nm.lastCtrlC.IsZero(),
+			"first press must arm the exit window so the toast's promise is honored")
 
-		// Second press: initiates window
-		next2, cmd2 := next.Update(tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'})
-		nm2 := next2.(Model)
-		assert.Nil(t, cmd2, "must not quit yet (initiated window)")
-		require.Equal(t, 2, nm2.toasts.Count())
-
-		// Third press: quits
-		_, cmd3 := next2.Update(tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'})
-		require.NotNil(t, cmd3)
-		_, isQuit := cmd3().(tea.QuitMsg)
-		assert.True(t, isQuit, "must quit on third press (if first cleared input)")
+		// Second press: quits (matches the toast's promise).
+		_, cmd2 := next.Update(tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'})
+		require.NotNil(t, cmd2)
+		_, isQuit := cmd2().(tea.QuitMsg)
+		assert.True(t, isQuit,
+			"must quit on second press (the toast said 'again' would exit)")
 	})
 
 	t.Run("quits on second press if initially empty", func(t *testing.T) {

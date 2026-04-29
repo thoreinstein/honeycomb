@@ -2155,14 +2155,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 2. If chat input is empty, the first tap starts a 1.5s window and hints.
 		// 3. A second tap within the 1.5s window triggers the exit.
 		if isCtrlKey(msg, 'c', 0x03, "ctrl+c") {
+			now := time.Now()
 			if m.chat.InputValue() != "" {
 				m.chat.SetInput("")
 				m.toasts = m.toasts.Add("Press Ctrl+C again to exit", toast.SeverityInfo)
-				m.lastCtrlC = time.Time{} // reset so the next tap initiates the window
+				// Arm the exit window now: the toast just promised that the
+				// next Ctrl+C will exit, so a second tap within ctrlCExitWindow
+				// must actually quit. Resetting to the zero time here would
+				// require a third press and silently break the prompt.
+				m.lastCtrlC = now
 				return m, nil
 			}
 
-			now := time.Now()
 			if now.Sub(m.lastCtrlC) < ctrlCExitWindow {
 				if m.cancelChat != nil {
 					m.cancelChat()
