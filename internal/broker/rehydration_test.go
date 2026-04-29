@@ -106,6 +106,12 @@ func (*fakeRehydrateStore) AppendSeenCommentIDs(context.Context, string, []strin
 func (*fakeRehydrateStore) AppendSeenReviewIDs(context.Context, string, []string) error {
 	return nil
 }
+func (*fakeRehydrateStore) BumpCommentIteration(context.Context, string, string) error {
+	return nil
+}
+func (*fakeRehydrateStore) BumpCheckIteration(context.Context, string, string) error {
+	return nil
+}
 func (*fakeRehydrateStore) SetMergeCleanupState(context.Context, string, CleanupState) error {
 	return nil
 }

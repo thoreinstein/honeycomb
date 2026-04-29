@@ -121,6 +121,16 @@ func (m *MockRunStore) AppendSeenReviewIDs(ctx context.Context, runID string, id
 	return args.Error(0)
 }
 
+func (m *MockRunStore) BumpCommentIteration(ctx context.Context, runID, threadRoot string) error {
+	args := m.Called(ctx, runID, threadRoot)
+	return args.Error(0)
+}
+
+func (m *MockRunStore) BumpCheckIteration(ctx context.Context, runID, checkName string) error {
+	args := m.Called(ctx, runID, checkName)
+	return args.Error(0)
+}
+
 func (m *MockRunStore) RunsNeedingCleanup(ctx context.Context) ([]broker.RunRecord, error) {
 	args := m.Called(ctx)
 	if v := args.Get(0); v != nil {

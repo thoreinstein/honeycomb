@@ -573,6 +573,49 @@ type RunStore interface {
 	// An empty / nil reviewIDs slice is a successful no-op.
 	AppendSeenReviewIDs(ctx context.Context, runID string, reviewIDs []string) error
 
+	// BumpCommentIteration atomically increments
+	// PRState.CommentIterations[threadRoot] by one for the given run.
+	// Used by the PRCommentsAgent's loop guard to record that the agent
+	// has issued one more automated response on a thread; the agent
+	// reads the resulting count to decide whether further comments on
+	// the same thread should be ignored. Initialises the map lazily
+	// when the first key is bumped.
+	//
+	// Concurrency contract mirrors AppendSeenCommentIDs: a concurrent
+	// poller Upsert on the same row MUST NOT cause any poller-owned
+	// PRState field (SeenCommentIDs, SeenReviewIDs, CompletedCheckNames,
+	// LastObservedUpdAt, PRNumber, LastState, CheckFixIterations) or any
+	// sibling column (merge_cleanup_state) to be reverted to a stale
+	// value the bumper had read. Implementations must NOT touch any
+	// other PRState field or column. The DoltStore implementation uses
+	// a serialisation-retry loop around a single-row read-then-update
+	// so a serialisation conflict with the poller is recovered
+	// automatically.
+	//
+	// Writing to a missing run returns an error matching ErrRunNotFound
+	// (via errors.Is) so callers can distinguish a pruned run from a
+	// transient store failure. An empty threadRoot is accepted by the
+	// store (caller validation is the agent's responsibility) so the
+	// in-memory and Dolt-backed implementations share identical
+	// observable semantics.
+	BumpCommentIteration(ctx context.Context, runID, threadRoot string) error
+
+	// BumpCheckIteration atomically increments
+	// PRState.CheckFixIterations[checkName] by one for the given run.
+	// Used by the PRCheckFixAgent's loop guard to record that the
+	// agent has made one more remediation attempt for a CI check; the
+	// agent reads the resulting count to decide whether further
+	// terminal-failure events for the same check name should be
+	// ignored. Initialises the map lazily when the first key is bumped.
+	//
+	// Concurrency, narrowness, and ErrRunNotFound contracts mirror
+	// BumpCommentIteration. The two share an implementation strategy
+	// in the DoltStore but live as separate methods on the interface
+	// so the test fakes can intercept each path independently and so
+	// the call sites self-document which loop-guard namespace is
+	// being mutated.
+	BumpCheckIteration(ctx context.Context, runID, checkName string) error
+
 	// RunsNeedingCleanup returns every run whose MergeCleanupState is
 	// not CleanupStateComplete. The MergeCleanupAgent's retry loop uses
 	// this to rediscover runs stuck in a partial cleanup phase after a
@@ -646,6 +689,12 @@ func (n *NoopRunStore) AppendSeenCommentIDs(context.Context, string, []string) e
 	return nil
 }
 func (n *NoopRunStore) AppendSeenReviewIDs(context.Context, string, []string) error {
+	return nil
+}
+func (n *NoopRunStore) BumpCommentIteration(context.Context, string, string) error {
+	return nil
+}
+func (n *NoopRunStore) BumpCheckIteration(context.Context, string, string) error {
 	return nil
 }
 func (n *NoopRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {

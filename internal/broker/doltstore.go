@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -547,6 +548,206 @@ WHERE run_id = ?`
 		return nil
 	}
 	return fmt.Errorf("doltstore append seen_review_ids %s: serialization failure after %d attempts: %w",
+		runID, doltSerializationRetries, lastErr)
+}
+
+// BumpCommentIteration atomically increments the per-thread loop-guard
+// counter PRState.CommentIterations[threadRoot] for the given run.
+// Used by PRCommentsAgent.bumpIteration to record that the agent has
+// issued one more automated response on a thread; subsequent comments
+// on the same thread compare against the resulting count to short-
+// circuit further dispatch once the configured ceiling is reached.
+//
+// Implementation — read-then-update with a serialisation-retry loop,
+// mirroring AppendSeenCommentIDs. We can't reuse SetPRState's pure
+// single-statement JSON_SET because the new map value depends on the
+// previously-persisted map contents (we have to merge the bump into
+// whatever was there before — JSON_SET on a path that doesn't exist
+// would still work, but rebuilding the full map server-side keeps the
+// implementation symmetric with AppendSeen{Comment,Review}IDs and
+// simpler to reason about). The loop reads the existing
+// CommentIterations map, increments the requested key, and rewrites
+// just that JSON path via JSON_SET — every other key in pr_state is
+// preserved by JSON_SET's definition. A concurrent poller Upsert that
+// races between our read and our update produces a MySQL/Dolt
+// serialisation failure (1213/40001), which the retry loop recovers
+// by re-reading the latest snapshot.
+//
+// Writing to a missing run returns ErrRunNotFound (via errors.Is) so
+// the agent can distinguish a pruned run from a transient store
+// failure. An empty threadRoot is accepted; the caller is responsible
+// for filtering malformed events upstream — the store's job is just
+// to mutate the named map key atomically.
+func (s *DoltStore) BumpCommentIteration(ctx context.Context, runID, threadRoot string) error {
+	// Single-statement UPDATE rewrites only the comment_iterations path.
+	// Other PRState keys (seen_comment_ids, seen_review_ids,
+	// completed_check_names, check_fix_iterations,
+	// last_observed_updated_at, pr_number, last_state) round-trip
+	// untouched because JSON_SET only mutates the named paths; the rest
+	// of the blob is preserved as-is.
+	query := `UPDATE pipeline_runs
+SET pr_state = JSON_SET(COALESCE(pr_state, JSON_OBJECT()), '$.comment_iterations', CAST(? AS JSON)),
+    updated_at = ?
+WHERE run_id = ?`
+
+	var lastErr error
+	for attempt := range doltSerializationRetries {
+		if ctx.Err() != nil {
+			return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, ctx.Err())
+		}
+		if attempt > 0 {
+			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			backoff := time.Duration(rand.Int64N(int64(ceiling)))
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+
+		// Read the current pr_state so we can compute the bumped map
+		// server-side. A missing row surfaces ErrRunNotFound here so the
+		// caller can distinguish a pruned run from a transient store
+		// failure without consulting RowsAffected later.
+		var prStateRaw sql.NullString
+		row := s.db.QueryRowContext(ctx, `SELECT pr_state FROM pipeline_runs WHERE run_id = ?`, runID)
+		if err := row.Scan(&prStateRaw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, ErrRunNotFound)
+			}
+			return fmt.Errorf("doltstore bump comment_iterations %s: read: %w", runID, err)
+		}
+		existing, err := unmarshalPRState(prStateRaw)
+		if err != nil {
+			return fmt.Errorf("doltstore bump comment_iterations %s: decode: %w", runID, err)
+		}
+
+		merged := make(map[string]int, len(existing.CommentIterations)+1)
+		maps.Copy(merged, existing.CommentIterations)
+		merged[threadRoot]++
+
+		mergedJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("doltstore bump comment_iterations %s: encode: %w", runID, err)
+		}
+
+		res, err := s.db.ExecContext(ctx, query, string(mergedJSON), time.Now(), runID)
+		if err != nil {
+			if IsDoltSerializationFailure(err) {
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("doltstore bump comment_iterations %s: rows affected: %w", runID, err)
+		}
+		if n == 0 {
+			// Either the row was deleted between our SELECT and our
+			// UPDATE (rare — runs are not deleted under normal flow) or
+			// the JSON write produced an identical blob (no-op increment
+			// is impossible given map[k]++ always changes the value, but
+			// keep the existence probe to match the pattern in
+			// AppendSeenCommentIDs and to surface the pruned-row case
+			// cleanly).
+			var exists int
+			probe := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
+			if err := probe.Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, ErrRunNotFound)
+				}
+				return fmt.Errorf("doltstore bump comment_iterations %s: verify row: %w", runID, err)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("doltstore bump comment_iterations %s: serialization failure after %d attempts: %w",
+		runID, doltSerializationRetries, lastErr)
+}
+
+// BumpCheckIteration atomically increments the per-check loop-guard
+// counter PRState.CheckFixIterations[checkName] for the given run.
+// Used by PRCheckFixAgent.bumpCheckIteration to record that the agent
+// has made one more remediation attempt for a CI check; subsequent
+// terminal-failure events for the same check name compare against the
+// resulting count to short-circuit further dispatch once the
+// configured ceiling is reached.
+//
+// Implementation mirrors BumpCommentIteration: a serialisation-retry
+// loop around a single-row read-then-update so a concurrent poller
+// Upsert is recovered automatically. The two methods are kept
+// separate (rather than collapsed into one parameterised path) so
+// the call sites self-document which loop-guard namespace is being
+// mutated and so test fakes can intercept each path independently.
+func (s *DoltStore) BumpCheckIteration(ctx context.Context, runID, checkName string) error {
+	query := `UPDATE pipeline_runs
+SET pr_state = JSON_SET(COALESCE(pr_state, JSON_OBJECT()), '$.check_fix_iterations', CAST(? AS JSON)),
+    updated_at = ?
+WHERE run_id = ?`
+
+	var lastErr error
+	for attempt := range doltSerializationRetries {
+		if ctx.Err() != nil {
+			return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, ctx.Err())
+		}
+		if attempt > 0 {
+			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			backoff := time.Duration(rand.Int64N(int64(ceiling)))
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+
+		var prStateRaw sql.NullString
+		row := s.db.QueryRowContext(ctx, `SELECT pr_state FROM pipeline_runs WHERE run_id = ?`, runID)
+		if err := row.Scan(&prStateRaw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, ErrRunNotFound)
+			}
+			return fmt.Errorf("doltstore bump check_fix_iterations %s: read: %w", runID, err)
+		}
+		existing, err := unmarshalPRState(prStateRaw)
+		if err != nil {
+			return fmt.Errorf("doltstore bump check_fix_iterations %s: decode: %w", runID, err)
+		}
+
+		merged := make(map[string]int, len(existing.CheckFixIterations)+1)
+		maps.Copy(merged, existing.CheckFixIterations)
+		merged[checkName]++
+
+		mergedJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("doltstore bump check_fix_iterations %s: encode: %w", runID, err)
+		}
+
+		res, err := s.db.ExecContext(ctx, query, string(mergedJSON), time.Now(), runID)
+		if err != nil {
+			if IsDoltSerializationFailure(err) {
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("doltstore bump check_fix_iterations %s: rows affected: %w", runID, err)
+		}
+		if n == 0 {
+			var exists int
+			probe := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
+			if err := probe.Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, ErrRunNotFound)
+				}
+				return fmt.Errorf("doltstore bump check_fix_iterations %s: verify row: %w", runID, err)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("doltstore bump check_fix_iterations %s: serialization failure after %d attempts: %w",
 		runID, doltSerializationRetries, lastErr)
 }
 

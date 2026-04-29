@@ -222,6 +222,45 @@ func (m *memRunStore) AppendSeenReviewIDs(_ context.Context, id string, ids []st
 	return nil
 }
 
+// BumpCommentIteration mirrors the DoltStore narrow-setter contract:
+// atomically increment PRState.CommentIterations[threadRoot] for the
+// given run while leaving every other RunRecord field untouched.
+// Missing runs surface ErrRunNotFound so the agent's loop-guard path
+// stays exercisable under test.
+func (m *memRunStore) BumpCommentIteration(_ context.Context, id, threadRoot string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.records[id]
+	if !ok {
+		return ErrRunNotFound
+	}
+	if r.PRState.CommentIterations == nil {
+		r.PRState.CommentIterations = make(map[string]int)
+	}
+	r.PRState.CommentIterations[threadRoot]++
+	r.UpdatedAt = time.Now()
+	m.records[id] = r
+	return nil
+}
+
+// BumpCheckIteration mirrors BumpCommentIteration against the
+// CheckFixIterations namespace.
+func (m *memRunStore) BumpCheckIteration(_ context.Context, id, checkName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.records[id]
+	if !ok {
+		return ErrRunNotFound
+	}
+	if r.PRState.CheckFixIterations == nil {
+		r.PRState.CheckFixIterations = make(map[string]int)
+	}
+	r.PRState.CheckFixIterations[checkName]++
+	r.UpdatedAt = time.Now()
+	m.records[id] = r
+	return nil
+}
+
 func (m *memRunStore) RunsNeedingCleanup(context.Context) ([]RunRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -263,6 +263,47 @@ func (s *commentAgentRunStore) AppendSeenReviewIDs(_ context.Context, runID stri
 	return nil
 }
 
+// BumpCommentIteration mirrors the DoltStore narrow-setter contract:
+// atomically increment PRState.CommentIterations[threadRoot] for the
+// given run while leaving every other RunRecord field untouched.
+// Missing runs surface ErrRunNotFound so the agent's loop-guard path
+// stays exercisable under test.
+func (s *commentAgentRunStore) BumpCommentIteration(_ context.Context, runID, threadRoot string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.records[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	if r.PRState.CommentIterations == nil {
+		r.PRState.CommentIterations = make(map[string]int)
+	}
+	r.PRState.CommentIterations[threadRoot]++
+	r.UpdatedAt = time.Now()
+	s.records[runID] = r
+	return nil
+}
+
+// BumpCheckIteration mirrors BumpCommentIteration against the
+// CheckFixIterations namespace so the PRCheckFixAgent's per-check
+// retry budget is testable under the same contract as the
+// PRCommentsAgent's per-thread loop guard.
+func (s *commentAgentRunStore) BumpCheckIteration(_ context.Context, runID, checkName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.records[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	if r.PRState.CheckFixIterations == nil {
+		r.PRState.CheckFixIterations = make(map[string]int)
+	}
+	r.PRState.CheckFixIterations[checkName]++
+	r.UpdatedAt = time.Now()
+	s.records[runID] = r
+	return nil
+}
+
 // setupCommentAgent wires up the agent + fakes; the returned
 // channels/fakes are what tests assert on.
 type commentAgentFixture struct {
