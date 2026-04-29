@@ -1083,6 +1083,11 @@ func cmdStatus(ctx context.Context) error {
 		return err
 	}
 
+	repoName := resolveRepoName(cfg)
+	if err := validateRepoName(repoName); err != nil {
+		return fmt.Errorf("resolve repo: %w", err)
+	}
+
 	mgr := substrate.NewManager(cfg)
 	statuses := mgr.Status()
 
@@ -1220,19 +1225,5 @@ func cmdRun(ctx context.Context, ticketID string) error {
 	}
 
 	fmt.Printf("pipeline complete for %s\n", ticketID)
-	return nil
-}
-
-// validateRepoName checks that the directory basename is safe for use
-// in NNTP newsgroup names (no control chars, tabs, or whitespace).
-func validateRepoName(name string) error {
-	if name == "" || name == "." || name == "/" {
-		return fmt.Errorf("invalid repo name: %q", name)
-	}
-	for _, c := range name {
-		if c < 0x20 || c == '\t' || c == ' ' {
-			return fmt.Errorf("repo name %q contains invalid character %q", name, c)
-		}
-	}
 	return nil
 }

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -87,27 +85,6 @@ func TestBuildRunRequestBody(t *testing.T) {
 	assert.Contains(t, body, "Ticket: hc-42")
 	assert.Contains(t, body, "Client-Run-ID: client-abc123")
 	assert.Contains(t, body, "Requested-By: hc run")
-}
-
-// TestResolveRepoName_PrefersRepoRoot verifies the fallback chain:
-// cfg.RepoRoot's basename wins over the working directory because
-// config.Resolve sets it explicitly when a .honeycomb/ was discovered,
-// and that is the same basename the daemon uses for newsgroup
-// derivation.
-func TestResolveRepoName_PrefersRepoRoot(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "myrepo")
-	require.NoError(t, os.MkdirAll(dir, 0o755))
-	got := resolveRepoName(&config.Config{RepoRoot: dir})
-	assert.Equal(t, "myrepo", got)
-}
-
-// TestResolveRepoName_FallsBackToCwd exercises the second branch: no
-// RepoRoot set (greenfield invocation without a config file), so the
-// helper uses the working directory's basename. An empty return here
-// would ripple into validateRepoName rejecting the name.
-func TestResolveRepoName_FallsBackToCwd(t *testing.T) {
-	got := resolveRepoName(&config.Config{})
-	assert.NotEmpty(t, got, "must fall back to some non-empty name")
 }
 
 // TestCmdRunClient_FormatsValidArticle is an indirect round-trip: we

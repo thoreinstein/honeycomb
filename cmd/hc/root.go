@@ -324,10 +324,7 @@ func cmdTUI(ctx context.Context) error {
 	// strings — the component collapses the section on its own when a
 	// field is missing, so a greenfield invocation outside a repo still
 	// renders a clean header.
-	repoName := ""
-	if cfg.RepoRoot != "" {
-		repoName = filepath.Base(cfg.RepoRoot)
-	}
+	repoName := resolveRepoName(cfg)
 	branchName := detectBranch(ctx, nil, cfg.RepoRoot)
 	p := tea.NewProgram(
 		tui.NewWithDeps(ring, mgr, setupFunc, chatter, toolSet, cfg.Coordinator.Model, store).

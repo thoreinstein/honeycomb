@@ -49,8 +49,8 @@ type PipelineSetup struct {
 	// attempting AdoptRunByID. Always non-nil after a successful
 	// SetupPipelineWithDeps; the manager points at <cwd>/.worktrees.
 	WTMgr *worktree.Manager
-	// Repo is the validated newsgroup-safe repo slug derived from the
-	// invocation cwd (filepath.Base(os.Getwd())). Provisioning of every
+	// Repo is the validated newsgroup-safe repo slug derived via
+	// resolveRepoName(cfg). Provisioning of every
 	// pipeline newsgroup uses this exact slug, so any consumer that
 	// needs to look up the same groups (the control poller in cmdUp,
 	// for example) MUST read it from here rather than re-deriving from
@@ -127,7 +127,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 		"entry", string(pc.Entry),
 	)
 
-	repo := filepath.Base(workDir)
+	repo := resolveRepoName(cfg)
 	if err := validateRepoName(repo); err != nil {
 		return nil, err
 	}

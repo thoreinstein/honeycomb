@@ -3,9 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -154,19 +151,4 @@ func postArticle(ctx context.Context, cfg *config.Config, formatted string) erro
 func buildRunRequestBody(ticketID, clientRunID string) string {
 	return fmt.Sprintf("Ticket: %s\nClient-Run-ID: %s\nRequested-By: hc run\n",
 		ticketID, clientRunID)
-}
-
-// resolveRepoName picks the repo name used to derive newsgroups.
-// Mirrors the fallback chain used in cmdUp: prefer cfg.RepoRoot's
-// basename (set by config.Resolve when a .honeycomb/ was found), then
-// fall back to the working directory. Returning "" here makes
-// validateRepoName reject it downstream.
-func resolveRepoName(cfg *config.Config) string {
-	if trimmed := strings.TrimSpace(cfg.RepoRoot); trimmed != "" {
-		return filepath.Base(trimmed)
-	}
-	if wd, err := os.Getwd(); err == nil {
-		return filepath.Base(wd)
-	}
-	return ""
 }
