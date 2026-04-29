@@ -417,6 +417,12 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				m.spinnerActive = true
 				cmds = append(cmds, spinnerTickCmd())
 			}
+			// Mirror the configured-stage branch's auto-scroll: PR
+			// lifecycle transitions are also "most recent activity"
+			// and the operator wants them in view when the row list
+			// overflows the viewport.
+			m = m.syncOverview()
+			m.overview.GotoBottom()
 			return m, tea.Batch(cmds...)
 		}
 

@@ -2188,3 +2188,135 @@ func TestView_OverviewCursorScrollsOnNavigation(t *testing.T) {
 	assert.Equal(t, len(m.rows)-1, m.cursor,
 		"cursor must have walked to the last row")
 }
+
+// TestView_OverviewPageDownPageUpPreserveCursor verifies that pgdown /
+// pgup (and the ctrl+d / ctrl+u chords) scroll the overview viewport
+// without dragging the cursor with them. Pure-scroll semantics were a
+// deliberate decision in the implement stage (see pipeline.go's
+// pgdown/pgup handler) so the assertion that the cursor does NOT move
+// is the regression point — a refactor that re-couples cursor and
+// viewport on these bindings will fail here.
+func TestView_OverviewPageDownPageUpPreserveCursor(t *testing.T) {
+	m := manyIterationsModel(t, 30, 80, 12)
+
+	// Reset the viewport to the top so YOffset has somewhere to grow.
+	// manyIterationsModel ends with the auto-scroll path pinning the
+	// viewport at the bottom, which would make pgdown a no-op.
+	m.cursor = 0
+	m = m.syncOverview()
+	m.overview.GotoTop()
+	require.Equal(t, 0, m.overview.YOffset(),
+		"baseline: viewport starts at the top after manual reset")
+	initialCursor := m.cursor
+
+	// pgdown scrolls down without moving the cursor.
+	m, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	assert.Greater(t, m.overview.YOffset(), 0,
+		"pgdown must scroll the overview viewport down past the top")
+	assert.Equal(t, initialCursor, m.cursor,
+		"pgdown must NOT move the cursor — pure-scroll semantics are intentional")
+
+	// ctrl+d behaves identically.
+	beforeCtrlD := m.overview.YOffset()
+	m, _ = m.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	assert.GreaterOrEqual(t, m.overview.YOffset(), beforeCtrlD,
+		"ctrl+d must scroll down (or stay at the bottom if already there)")
+	assert.Equal(t, initialCursor, m.cursor,
+		"ctrl+d must NOT move the cursor")
+
+	// pgup scrolls back toward the top, again without moving the cursor.
+	beforePgUp := m.overview.YOffset()
+	m, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	assert.Less(t, m.overview.YOffset(), beforePgUp,
+		"pgup must scroll the overview viewport back toward the top")
+	assert.Equal(t, initialCursor, m.cursor,
+		"pgup must NOT move the cursor")
+
+	// ctrl+u behaves identically.
+	beforeCtrlU := m.overview.YOffset()
+	m, _ = m.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	assert.LessOrEqual(t, m.overview.YOffset(), beforeCtrlU,
+		"ctrl+u must scroll up (or stay at the top if already there)")
+	assert.Equal(t, initialCursor, m.cursor,
+		"ctrl+u must NOT move the cursor")
+}
+
+// TestView_OverviewGJumpsToTop verifies the lowercase 'g' binding
+// snaps both the cursor and the overview viewport to the top.
+func TestView_OverviewGJumpsToTop(t *testing.T) {
+	m := manyIterationsModel(t, 30, 80, 12)
+
+	// Walk j enough times to move the cursor and pull the viewport
+	// down with it. Once the cursor sits past the visible window the
+	// EnsureVisible path forces YOffset > 0, giving 'g' real work to do.
+	for range m.rows {
+		m, _ = m.Update(keyPress('j'))
+	}
+	require.Greater(t, m.cursor, 0,
+		"baseline: j-presses must have moved the cursor off the top")
+	require.Greater(t, m.overview.YOffset(), 0,
+		"baseline: j-presses must have scrolled the viewport off the top")
+
+	// 'g' jumps both back to the top.
+	m, _ = m.Update(keyPress('g'))
+	assert.Equal(t, 0, m.cursor,
+		"'g' must reset the cursor to the first row")
+	assert.Equal(t, 0, m.overview.YOffset(),
+		"'g' must pin the overview viewport at the top")
+}
+
+// TestView_OverviewCapitalGJumpsToBottom verifies the capital 'G'
+// binding snaps the cursor to the last row and pins the overview
+// viewport at the bottom. We reset to the top first so 'G' has real
+// work to do — otherwise the assertion would pass trivially against
+// the manyIterationsModel auto-scroll end state.
+func TestView_OverviewCapitalGJumpsToBottom(t *testing.T) {
+	m := manyIterationsModel(t, 30, 80, 12)
+
+	m.cursor = 0
+	m = m.syncOverview()
+	m.overview.GotoTop()
+	require.Equal(t, 0, m.overview.YOffset(),
+		"baseline: viewport reset to top before 'G' press")
+
+	m, _ = m.Update(keyPress('G'))
+	assert.True(t, m.overview.AtBottom(),
+		"'G' must pin the overview viewport at the bottom")
+	assert.Equal(t, len(m.rows)-1, m.cursor,
+		"'G' must move the cursor to the last selectable row")
+}
+
+// TestView_OverviewAutoScrollsOnPREvent is the PR-lifecycle counterpart
+// to TestView_OverviewAutoScrollsOnBrokerEvent: a PR event landing on
+// an overflowed model must also pin the viewport at the bottom so the
+// most recent PR substate transition is visible. Without the
+// PR-branch's syncOverview + GotoBottom call the operator would see
+// stale rows after a PRPushed/PROpened/triage event.
+func TestView_OverviewAutoScrollsOnPREvent(t *testing.T) {
+	m := manyIterationsModel(t, 30, 80, 12)
+
+	// Reset the viewport so the auto-scroll has somewhere to move to;
+	// otherwise the assertion would pass trivially against the
+	// manyIterationsModel end state.
+	m.cursor = 0
+	m = m.syncOverview()
+	m.overview.GotoTop()
+	require.Equal(t, 0, m.overview.YOffset(),
+		"baseline: viewport reset to top before PR event")
+
+	// EventPRPushed is the first PR-lifecycle event in the standard
+	// arc and it routes through the same isPREvent branch as every
+	// other PR transition, so it's a representative regression target.
+	m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+		Type:      broker.EventPRPushed,
+		TicketID:  "ticket-1",
+		RunID:     "run-1",
+		Branch:    "honeycomb/run-1",
+		Timestamp: time.Now(),
+	}})
+
+	assert.True(t, m.overview.AtBottom(),
+		"PR-lifecycle BrokerEventMsg must auto-scroll the overview viewport to the bottom")
+	assert.Greater(t, m.overview.YOffset(), 0,
+		"YOffset must be non-zero on overflow — sanity check that this test actually exercises the auto-scroll path")
+}
