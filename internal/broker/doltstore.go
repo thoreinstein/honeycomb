@@ -126,6 +126,131 @@ func (s *DoltStore) lockBumpKey(namespace, runID, key string) func() {
 	return mu.Unlock
 }
 
+// atomicBumpIteration is the shared implementation behind
+// BumpCommentIteration and BumpCheckIteration. The two methods only
+// differ in three respects — the lock namespace that keeps their
+// serialisation domains disjoint, the JSON parent path they mutate
+// inside pr_state, and the error-message prefix that identifies the
+// failing namespace in logs — and the rest (application-level mutex,
+// nested JSON_SET increment, serialisation-retry loop, missing-row
+// probe) is identical. Pulling that body into one place keeps the
+// concurrency contract documented and verified once, so a fix or
+// regression in either path (e.g. dropping the keyPath escape, missing
+// a backoff branch) cannot diverge between the two surfaces.
+//
+// parentPath must be a constant '$.<field>' JSON path supplied by the
+// caller — JSON path arguments to JSON_SET are structural and Dolt
+// does not accept them as bound parameters, so the path is interpolated
+// into the SQL string with fmt.Sprintf. Every current caller passes a
+// compile-time literal (`$.comment_iterations`, `$.check_fix_iterations`);
+// callers must NEVER pass a user-controlled string here.
+//
+// errPrefix appears in every wrapped error so the failing namespace is
+// visible to operators without a stack trace (e.g. "doltstore bump
+// comment_iterations <run-id>: ..."). lockNamespace is forwarded to
+// lockBumpKey so the comment and check bump lock spaces stay disjoint.
+//
+// The SQL shape is the load-bearing concurrency primitive — see the
+// BumpCommentIteration / BumpCheckIteration doc comments for why a
+// single-statement nested JSON_SET (rather than SELECT-then-UPDATE) is
+// required, and why the JSON_EXTRACT(CONCAT('[', expr, ']'), '$[0]')
+// wrapper preserves the JSON integer type on Dolt.
+func (s *DoltStore) atomicBumpIteration(ctx context.Context, lockNamespace, parentPath, errPrefix, runID, key string) error {
+	// Serialise concurrent bumps targeting the same (lockNamespace,
+	// runID, key). Dolt does not serialise same-path read-modify-write
+	// at the SQL layer, so the application has to. See the
+	// DoltStore.bumpLocks field doc for the full rationale.
+	defer s.lockBumpKey(lockNamespace, runID, key)()
+
+	// Build the leaf JSON path '<parentPath>."<escaped-key>"'. The
+	// helper escapes embedded `\` and `"` so a pathological key cannot
+	// produce an invalid path expression — current callers (PRCommentsAgent
+	// thread roots, PRCheckFixAgent check names) do not contain those
+	// characters but the escape is cheap and keeps the helper safe for
+	// future callers.
+	keyPath := jsonPathQuotedKey(parentPath+`.`, key)
+
+	// Single-statement UPDATE. The SET expression reads pre-UPDATE
+	// pr_state, increments the per-key counter, and writes the result;
+	// the engine treats the whole operation as atomic per row so two
+	// concurrent UPDATEs either serialise behind row locks or one is
+	// aborted with a Dolt 1213/40001 that the retry loop replays
+	// against the post-commit value. Either way no increment is lost.
+	//
+	// parentPath is interpolated twice — once as the JSON_SET parent
+	// path that initialises the per-namespace object if absent, and
+	// once inside the COALESCE that reads the pre-UPDATE map. The leaf
+	// keyPath is bound twice (one ? for the JSON_SET key argument, one
+	// ? for the JSON_EXTRACT path that reads the prior count); binding
+	// keeps user-controlled key contents out of the SQL text.
+	query := fmt.Sprintf(`UPDATE pipeline_runs
+SET pr_state = JSON_SET(
+        COALESCE(pr_state, JSON_OBJECT()),
+        '%s',
+            COALESCE(JSON_EXTRACT(pr_state, '%s'), JSON_OBJECT()),
+        ?,
+            JSON_EXTRACT(
+                CONCAT('[', COALESCE(CAST(JSON_EXTRACT(pr_state, ?) AS UNSIGNED), 0) + 1, ']'),
+                '$[0]'
+            )
+    ),
+    updated_at = ?
+WHERE run_id = ?`, parentPath, parentPath)
+
+	var lastErr error
+	for attempt := range doltSerializationRetries {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s %s: %w", errPrefix, runID, ctx.Err())
+		}
+		if attempt > 0 {
+			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
+			backoff := time.Duration(rand.Int64N(int64(ceiling)))
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%s %s: %w", errPrefix, runID, ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+
+		res, err := s.db.ExecContext(ctx, query, keyPath, keyPath, time.Now(), runID)
+		if err != nil {
+			if IsDoltSerializationFailure(err) {
+				lastErr = err
+				continue
+			}
+			return fmt.Errorf("%s %s: %w", errPrefix, runID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("%s %s: rows affected: %w", errPrefix, runID, err)
+		}
+		if n == 0 {
+			// An increment never produces an identical blob (n+1 always
+			// differs from n), so zero rows affected here can only mean
+			// the row is missing. Probe to disambiguate from any
+			// driver-specific RowsAffected oddity and surface
+			// ErrRunNotFound for the missing-row case.
+			var exists int
+			probe := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
+			if err := probe.Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("%s %s: %w", errPrefix, runID, ErrRunNotFound)
+				}
+				return fmt.Errorf("%s %s: verify row: %w", errPrefix, runID, err)
+			}
+			// Row exists but the UPDATE reported zero rows affected.
+			// This should not happen for a true increment; treat it as
+			// transient and retry against a fresh snapshot rather than
+			// silently claiming success.
+			lastErr = fmt.Errorf("zero rows affected for existing run %s", runID)
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("%s %s: serialization failure after %d attempts: %w",
+		errPrefix, runID, doltSerializationRetries, lastErr)
+}
+
 // Upsert inserts or updates the run record in the pipeline_runs table.
 // CurrentStageResultID and CurrentGateResultID are persisted as nullable
 // strings — empty Go strings round-trip as SQL NULL so callers can
@@ -656,103 +781,16 @@ WHERE run_id = ?`
 //
 // Returns ErrRunNotFound when no row exists. An empty threadRoot is
 // accepted; the caller's loop guard validates the namespace upstream.
+//
+// Delegates to atomicBumpIteration with the comment-namespace lock
+// prefix ("ci") and parent path ("$.comment_iterations"). The shared
+// helper centralises the application-level mutex, the single-statement
+// JSON_SET increment, and the serialisation-retry loop so the comment
+// and check bump paths cannot drift in their concurrency contract.
 func (s *DoltStore) BumpCommentIteration(ctx context.Context, runID, threadRoot string) error {
-	// Serialise concurrent bumps targeting the same (runID,
-	// threadRoot) — Dolt does not serialise same-path
-	// read-modify-write at the SQL layer, so the application has to.
-	// See the DoltStore.bumpLocks field doc for the full rationale.
-	defer s.lockBumpKey("ci", runID, threadRoot)()
-
-	// Build the JSON path '$.comment_iterations."<threadRoot>"'. The
-	// double-quoted form accepts non-identifier characters that
-	// Message-IDs frequently contain (`<`, `>`, `@`, `.`); the helper
-	// escapes embedded `\` and `"` so a pathological key cannot
-	// produce an invalid path expression.
-	keyPath := jsonPathQuotedKey(`$.comment_iterations.`, threadRoot)
-
-	// Single-statement UPDATE — see the function doc comment for why
-	// this shape is the load-bearing concurrency primitive. The SET
-	// expression reads pre-UPDATE pr_state, increments the per-key
-	// counter, and writes the result; the engine treats the whole
-	// operation as atomic per row.
-	//
-	// The `JSON_EXTRACT(CONCAT('[', expr, ']'), '$[0]')` wrapping is
-	// load-bearing on Dolt: a bare SQL UNSIGNED expression (or even
-	// CAST(... AS JSON)) handed directly to JSON_SET as a value
-	// argument is coerced to a JSON STRING ("1") instead of a JSON
-	// INTEGER (1), which then refuses to unmarshal into a Go int on
-	// the read side. Building a one-element JSON array literal as a
-	// SQL string and extracting the first element forces Dolt to
-	// parse the integer through the JSON grammar, preserving the
-	// numeric type. The CONCAT input is bounded — the operands are
-	// fixed brackets and a SQL integer that always stringifies as
-	// digits — so no quoting / injection concern arises.
-	query := `UPDATE pipeline_runs
-SET pr_state = JSON_SET(
-        COALESCE(pr_state, JSON_OBJECT()),
-        '$.comment_iterations',
-            COALESCE(JSON_EXTRACT(pr_state, '$.comment_iterations'), JSON_OBJECT()),
-        ?,
-            JSON_EXTRACT(
-                CONCAT('[', COALESCE(CAST(JSON_EXTRACT(pr_state, ?) AS UNSIGNED), 0) + 1, ']'),
-                '$[0]'
-            )
-    ),
-    updated_at = ?
-WHERE run_id = ?`
-
-	var lastErr error
-	for attempt := range doltSerializationRetries {
-		if ctx.Err() != nil {
-			return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, ctx.Err())
-		}
-		if attempt > 0 {
-			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
-			backoff := time.Duration(rand.Int64N(int64(ceiling)))
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, ctx.Err())
-			case <-time.After(backoff):
-			}
-		}
-
-		res, err := s.db.ExecContext(ctx, query, keyPath, keyPath, time.Now(), runID)
-		if err != nil {
-			if IsDoltSerializationFailure(err) {
-				lastErr = err
-				continue
-			}
-			return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("doltstore bump comment_iterations %s: rows affected: %w", runID, err)
-		}
-		if n == 0 {
-			// An increment never produces an identical blob (n+1
-			// always differs from n), so zero rows affected here can
-			// only mean the row is missing. Probe to disambiguate
-			// from any driver-specific RowsAffected oddity and
-			// surface ErrRunNotFound for the missing-row case.
-			var exists int
-			probe := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
-			if err := probe.Scan(&exists); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return fmt.Errorf("doltstore bump comment_iterations %s: %w", runID, ErrRunNotFound)
-				}
-				return fmt.Errorf("doltstore bump comment_iterations %s: verify row: %w", runID, err)
-			}
-			// Row exists but the UPDATE reported zero rows affected.
-			// This should not happen for a true increment; treat it
-			// as transient and retry against a fresh snapshot rather
-			// than silently claiming success.
-			lastErr = fmt.Errorf("zero rows affected for existing run %s", runID)
-			continue
-		}
-		return nil
-	}
-	return fmt.Errorf("doltstore bump comment_iterations %s: serialization failure after %d attempts: %w",
-		runID, doltSerializationRetries, lastErr)
+	return s.atomicBumpIteration(ctx,
+		"ci", `$.comment_iterations`, "doltstore bump comment_iterations",
+		runID, threadRoot)
 }
 
 // BumpCheckIteration atomically increments the per-check loop-guard
