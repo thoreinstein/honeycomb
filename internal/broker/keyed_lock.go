@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"hash/fnv"
 	"sync"
 )
 
@@ -110,10 +109,11 @@ const stripeCount = 1024
 //
 // Keys are mapped to stripes via FNV-1a, a non-cryptographic hash with
 // good distribution for the short composite keys this package uses
-// (e.g. "ci\x00<run-id>\x00<thread-root>"). FNV-1a is in the standard
-// library and has no per-call allocation, which keeps the hot path
-// (Lock on every BumpCommentIteration / BumpCheckIteration call)
-// allocation-free.
+// (e.g. "ci\x00<run-id>\x00<thread-root>"). The 32-bit FNV-1a loop is
+// inlined directly over the string's bytes in stripeFor, which keeps
+// the hot path (Lock on every BumpCommentIteration /
+// BumpCheckIteration call) allocation-free — no fnv.Hash32 instance
+// and no []byte conversion of the key.
 //
 // The zero value is usable: all stripes are zero-valued sync.Mutex
 // instances, which are valid in their unlocked state. Callers can
@@ -154,11 +154,21 @@ func (s *StripedLocker) Lock(key string) func() {
 // a handful of XORs and multiplications per byte — well under the
 // floor of a sync.Mutex acquisition.
 //
-// Writing to fnv's Hash32 cannot fail (the io.Writer contract is
-// satisfied by an in-memory accumulator), so the Write return values
-// are intentionally discarded.
+// The hash is inlined over the string's bytes (rather than calling
+// fnv.New32a + Hash32.Write([]byte(key))) so the hot path makes no
+// heap allocations: indexing key[i] avoids the []byte conversion the
+// hash/fnv API would otherwise force. The constants below are the
+// standard FNV-1a 32-bit offset basis and prime; stripeCount is a
+// power of two so the final modulo is folded to a bitmask.
 func stripeFor(key string) uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return h.Sum32() % stripeCount
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return h & (stripeCount - 1)
 }

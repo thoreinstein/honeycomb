@@ -163,17 +163,25 @@ func TestStripedLocker_DifferentKeysIndependent(t *testing.T) {
 		keyB = keyB + "x"
 	}
 
+	aAcquired := make(chan struct{})
 	bAcquired := make(chan struct{})
 	bReleased := make(chan struct{})
 
 	go func() {
 		unlock := sl.Lock(keyA)
 		defer unlock()
+		close(aAcquired)
 		<-bReleased
 	}()
 
-	// Give A a moment to take its lock.
-	time.Sleep(5 * time.Millisecond)
+	// Wait for A to actually hold its stripe before launching B; sleeping
+	// is racy and a slow scheduler could let B run first, masking the
+	// independence we are trying to assert.
+	select {
+	case <-aAcquired:
+	case <-time.After(time.Second):
+		t.Fatalf("goroutine A never acquired Lock(%q) — test setup did not reach the assertion", keyA)
+	}
 
 	go func() {
 		unlock := sl.Lock(keyB)

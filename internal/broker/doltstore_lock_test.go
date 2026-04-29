@@ -116,27 +116,62 @@ func TestDoltStore_LockBumpKey_SerialisesSameKey(t *testing.T) {
 func TestDoltStore_LockBumpKey_NamespacesDisjoint(t *testing.T) {
 	store := NewDoltStore(nil)
 
-	const runID = "run-namespaces"
-	const key = "X"
-
-	// Confirm the two composite keys hash to different stripes for
-	// this constant input. If they collide we'd be testing the
-	// collision case, not the independence we're trying to pin.
-	if stripeFor("ci\x00"+runID+"\x00"+key) == stripeFor("cfi\x00"+runID+"\x00"+key) {
-		t.Skip("test inputs hash to the same stripe — collision case is not what this test pins")
+	// Probe for a (runID, key) pair whose "ci" and "cfi" composite
+	// keys land on DIFFERENT stripes. Skipping on collision would let
+	// a future hash/stripeCount change silently disable this test, so
+	// instead we mirror the StripedLocker different-keys test and
+	// search a small variant space, failing only if no non-colliding
+	// pair exists within the bound. With stripeCount = 1024 and FNV-1a's
+	// distribution, a collision on every one of 64 trivial variants
+	// would itself be a load-bearing signal that something is wrong.
+	const (
+		baseRunID = "run-namespaces"
+		baseKey   = "X"
+		maxProbes = 64
+	)
+	var (
+		runID = baseRunID
+		key   = baseKey
+	)
+	{
+		found := false
+		for i := range maxProbes {
+			candRunID := baseRunID + "-v" + strconv.Itoa(i)
+			candKey := baseKey + "-v" + strconv.Itoa(i)
+			if stripeFor("ci\x00"+candRunID+"\x00"+candKey) != stripeFor("cfi\x00"+candRunID+"\x00"+candKey) {
+				runID = candRunID
+				key = candKey
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("no (runID, key) variant within %d probes maps the 'ci' and 'cfi' "+
+				"composite keys to different stripes — the hash or stripeCount changed in a "+
+				"way that defeats namespace separation, which this test exists to pin",
+				maxProbes)
+		}
 	}
 
+	aAcquired := make(chan struct{})
 	bAcquired := make(chan struct{})
 	bReleased := make(chan struct{})
 
 	go func() {
 		unlock := store.lockBumpKey("ci", runID, key)
 		defer unlock()
+		close(aAcquired)
 		<-bReleased
 	}()
 
-	// Give the first goroutine a moment to take its lock.
-	time.Sleep(5 * time.Millisecond)
+	// Wait for the first goroutine to actually hold its lock before
+	// launching the second; sleeping is racy and a slow scheduler
+	// could let B run first, masking the independence we're asserting.
+	select {
+	case <-aAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("comment-iteration goroutine never acquired its lock — test setup did not reach the assertion")
+	}
 
 	go func() {
 		unlock := store.lockBumpKey("cfi", runID, key)
