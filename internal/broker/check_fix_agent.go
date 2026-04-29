@@ -727,22 +727,22 @@ func (a *PRCheckFixAgent) handleDefer(ctx context.Context, req CheckFixTriageReq
 }
 
 // bumpCheckIteration persists the CheckFixIterations counter
-// increment via a read-modify-write Upsert. Mirrors
-// PRCommentsAgent.bumpIteration's posture: a fresh Get so concurrent
-// poller writes don't clobber each other, and the counter is
-// initialised lazily on first bump.
+// increment via the narrow store setter BumpCheckIteration. Mirrors
+// PRCommentsAgent.bumpIteration's posture: the narrow setter is
+// atomic at the SQL layer, rewriting only the check_fix_iterations
+// JSON path while preserving every other PRState key (and
+// merge_cleanup_state) by construction. The previous Get→mutate→Upsert
+// path could clobber poller-owned PRState fields under concurrency;
+// the narrow setter eliminates that risk because it never reads the
+// sibling fields into Go memory.
+//
+// The record argument is retained for the call signature's run-id
+// lookup but its in-memory CheckFixIterations are no longer mutated
+// here; callers that need the post-bump count must re-Get from the
+// store.
 func (a *PRCheckFixAgent) bumpCheckIteration(ctx context.Context, record RunRecord, checkName string) error {
-	fresh, err := a.store.Get(ctx, record.RunID)
-	if err != nil {
-		return fmt.Errorf("bump check iteration: get: %w", err)
-	}
-	if fresh.PRState.CheckFixIterations == nil {
-		fresh.PRState.CheckFixIterations = make(map[string]int)
-	}
-	fresh.PRState.CheckFixIterations[checkName]++
-	fresh.UpdatedAt = time.Now()
-	if err := a.store.Upsert(ctx, fresh); err != nil {
-		return fmt.Errorf("bump check iteration: upsert: %w", err)
+	if err := a.store.BumpCheckIteration(ctx, record.RunID, checkName); err != nil {
+		return fmt.Errorf("bump check iteration: %w", err)
 	}
 	return nil
 }

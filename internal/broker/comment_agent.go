@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -2471,28 +2470,37 @@ func (a *PRCommentsAgent) applyGates(e BrokerEvent) (bool, string) {
 }
 
 // markEventSeen appends eventID to PRState.SeenCommentIDs (for comment
-// events) or PRState.SeenReviewIDs (for review events) when it isn't
-// already present, then persists the record. Uses a fresh Get for the
-// same reason bumpIteration does — concurrent writes from the poller
-// carry orthogonal PRState fields in the same JSON blob, so a stale
-// record cache would risk rolling back the poller's dedup slice.
+// events) or PRState.SeenReviewIDs (for review events) via the narrow
+// store setters AppendSeenCommentIDs / AppendSeenReviewIDs.
 //
-// The slice is kept sorted to match the format the poller writes via
-// sortedStringKeys; without that, the translator's diff against this
-// agent's writes would still work (it builds a set), but the on-disk
-// JSON would flip-flop between sorted and append-order on every poll,
-// muddying the diff in operator-facing tooling.
+// The narrow setters are atomic at the SQL layer: they rewrite only the
+// targeted seen_*_ids JSON path while preserving every other PRState
+// key (and merge_cleanup_state) by construction. Compared with the
+// previous Get→mutate→Upsert path, this eliminates the clobber risk
+// against a concurrent poller Upsert that races between our read and
+// our write — the setter never reads the sibling fields into Go
+// memory, so there is nothing stale to write back.
+//
+// Empty / nil ID inputs are a no-op inside the store contract, but
+// callers reach this function with a non-empty eventID by construction
+// (BrokerEvent dispatch already filtered on Type and the activity ID
+// is sourced from the GitHub poller snapshot), so the empty path is
+// guarded purely defensively.
 func (a *PRCommentsAgent) markEventSeen(ctx context.Context, runID string, evType BrokerEventType, eventID string) error {
-	fresh, err := a.store.Get(ctx, runID)
-	if err != nil {
-		return fmt.Errorf("mark seen: get: %w", err)
+	if eventID == "" {
+		return nil
 	}
-	var slicePtr *[]string
 	switch evType {
 	case EventPRCommented:
-		slicePtr = &fresh.PRState.SeenCommentIDs
+		if err := a.store.AppendSeenCommentIDs(ctx, runID, []string{eventID}); err != nil {
+			return fmt.Errorf("mark seen: append comment id: %w", err)
+		}
+		return nil
 	case EventPRReviewed:
-		slicePtr = &fresh.PRState.SeenReviewIDs
+		if err := a.store.AppendSeenReviewIDs(ctx, runID, []string{eventID}); err != nil {
+			return fmt.Errorf("mark seen: append review id: %w", err)
+		}
+		return nil
 	default:
 		// Caller already filtered to the two event types via
 		// shouldHandle; treat anything else as a no-op rather than an
@@ -2500,16 +2508,6 @@ func (a *PRCommentsAgent) markEventSeen(ctx context.Context, runID string, evTyp
 		// terminal-state path.
 		return nil
 	}
-	if slices.Contains(*slicePtr, eventID) {
-		return nil
-	}
-	*slicePtr = append(*slicePtr, eventID)
-	slices.Sort(*slicePtr)
-	fresh.UpdatedAt = time.Now()
-	if err := a.store.Upsert(ctx, fresh); err != nil {
-		return fmt.Errorf("mark seen: upsert: %w", err)
-	}
-	return nil
 }
 
 // runFix is the single CodeFixer.Fix dispatch point for both the
@@ -2535,22 +2533,23 @@ func (a *PRCommentsAgent) runFix(ctx context.Context, req CodeFixRequest) (CodeF
 }
 
 // bumpIteration persists the CommentIterations counter increment via
-// a read-modify-write Upsert. Uses a fresh Get so concurrent
-// poller/agent writes don't clobber each other — the poller's
-// snapshot carries different fields in the same JSON blob, and a
-// stale record cache would risk rolling back its dedup slice.
+// the narrow store setter BumpCommentIteration.
+//
+// The narrow setter is atomic at the SQL layer: it rewrites only the
+// comment_iterations JSON path while preserving every other PRState
+// key (and merge_cleanup_state) by construction. Compared with the
+// previous Get→mutate→Upsert path, this eliminates the clobber risk
+// against a concurrent poller Upsert that races between our read and
+// our write — the setter never reads the sibling fields into Go
+// memory, so there is nothing stale to write back.
+//
+// The record argument is retained for the call signature's run-id
+// lookup but its in-memory CommentIterations are no longer mutated
+// here; callers that need the post-bump count must re-Get from the
+// store.
 func (a *PRCommentsAgent) bumpIteration(ctx context.Context, record RunRecord, key string) error {
-	fresh, err := a.store.Get(ctx, record.RunID)
-	if err != nil {
-		return fmt.Errorf("bump iteration: get: %w", err)
-	}
-	if fresh.PRState.CommentIterations == nil {
-		fresh.PRState.CommentIterations = make(map[string]int)
-	}
-	fresh.PRState.CommentIterations[key]++
-	fresh.UpdatedAt = time.Now()
-	if err := a.store.Upsert(ctx, fresh); err != nil {
-		return fmt.Errorf("bump iteration: upsert: %w", err)
+	if err := a.store.BumpCommentIteration(ctx, record.RunID, key); err != nil {
+		return fmt.Errorf("bump iteration: %w", err)
 	}
 	return nil
 }
