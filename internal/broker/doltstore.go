@@ -814,79 +814,14 @@ func (s *DoltStore) BumpCommentIteration(ctx context.Context, runID, threadRoot 
 // The two methods are kept separate (rather than collapsed into one
 // parameterised path) so the call sites self-document which loop-guard
 // namespace is being mutated and so test fakes can intercept each
-// path independently.
+// path independently. The shared SQL/concurrency machinery lives in
+// atomicBumpIteration; BumpCheckIteration is the thin namespace-binding
+// wrapper that supplies the "cfi" lock prefix and "$.check_fix_iterations"
+// parent path.
 func (s *DoltStore) BumpCheckIteration(ctx context.Context, runID, checkName string) error {
-	// Serialise concurrent bumps targeting the same (runID,
-	// checkName) — see the matching comment in BumpCommentIteration
-	// and the DoltStore.bumpLocks field doc for the full rationale.
-	defer s.lockBumpKey("cfi", runID, checkName)()
-
-	keyPath := jsonPathQuotedKey(`$.check_fix_iterations.`, checkName)
-
-	// JSON_EXTRACT(CONCAT('[', expr, ']'), '$[0]') wrapper is
-	// load-bearing on Dolt — see the equivalent comment on
-	// BumpCommentIteration's query for why.
-	query := `UPDATE pipeline_runs
-SET pr_state = JSON_SET(
-        COALESCE(pr_state, JSON_OBJECT()),
-        '$.check_fix_iterations',
-            COALESCE(JSON_EXTRACT(pr_state, '$.check_fix_iterations'), JSON_OBJECT()),
-        ?,
-            JSON_EXTRACT(
-                CONCAT('[', COALESCE(CAST(JSON_EXTRACT(pr_state, ?) AS UNSIGNED), 0) + 1, ']'),
-                '$[0]'
-            )
-    ),
-    updated_at = ?
-WHERE run_id = ?`
-
-	var lastErr error
-	for attempt := range doltSerializationRetries {
-		if ctx.Err() != nil {
-			return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, ctx.Err())
-		}
-		if attempt > 0 {
-			ceiling := min(time.Duration(10*(1<<(attempt-1)))*time.Millisecond, 80*time.Millisecond)
-			backoff := time.Duration(rand.Int64N(int64(ceiling)))
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, ctx.Err())
-			case <-time.After(backoff):
-			}
-		}
-
-		res, err := s.db.ExecContext(ctx, query, keyPath, keyPath, time.Now(), runID)
-		if err != nil {
-			if IsDoltSerializationFailure(err) {
-				lastErr = err
-				continue
-			}
-			return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("doltstore bump check_fix_iterations %s: rows affected: %w", runID, err)
-		}
-		if n == 0 {
-			// Increment never produces an identical blob, so a zero
-			// rows-affected outcome can only mean the row is missing.
-			// Probe to disambiguate driver oddities and surface
-			// ErrRunNotFound for the missing-row case.
-			var exists int
-			probe := s.db.QueryRowContext(ctx, `SELECT 1 FROM pipeline_runs WHERE run_id = ?`, runID)
-			if err := probe.Scan(&exists); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return fmt.Errorf("doltstore bump check_fix_iterations %s: %w", runID, ErrRunNotFound)
-				}
-				return fmt.Errorf("doltstore bump check_fix_iterations %s: verify row: %w", runID, err)
-			}
-			lastErr = fmt.Errorf("zero rows affected for existing run %s", runID)
-			continue
-		}
-		return nil
-	}
-	return fmt.Errorf("doltstore bump check_fix_iterations %s: serialization failure after %d attempts: %w",
-		runID, doltSerializationRetries, lastErr)
+	return s.atomicBumpIteration(ctx,
+		"cfi", `$.check_fix_iterations`, "doltstore bump check_fix_iterations",
+		runID, checkName)
 }
 
 // jsonPathQuotedKey builds a JSON path of the form
