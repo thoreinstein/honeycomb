@@ -9,7 +9,6 @@ import (
 	"math/rand/v2"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -85,13 +84,21 @@ type DoltStore struct {
 	//
 	// The application-level lock closes that window. Per-key
 	// granularity matches the actual atomicity contract — concurrent
-	// bumps on different (runID, path) pairs run in parallel — and
-	// keeps the contention surface minimal because each pipeline run
-	// touches only a small number of distinct keys (one per comment
-	// thread / one per CI check). The map is intentionally not
-	// pruned: lock entries weigh on the order of a sync.Mutex each,
-	// and Honeycomb's run lifetimes are bounded enough that the
-	// resident-memory footprint stays in the kilobytes.
+	// bumps on different (runID, path) pairs run in parallel.
+	//
+	// Implementation: a fixed-pool StripedLocker rather than a per-key
+	// map. The prior sync.Map-based implementation grew monotonically
+	// across the broker's lifetime — every distinct (namespace, runID,
+	// key) tuple ever locked left a sync.Mutex resident, and a
+	// long-running process processing many runs and comment threads
+	// accumulated lock entries indefinitely. StripedLocker bounds the
+	// memory footprint at stripeCount mutexes (a constant, ~16 KiB)
+	// regardless of how many distinct keys have ever been locked.
+	// Two keys that hash to the same stripe serialise against each
+	// other when neither would in a per-key implementation; with
+	// stripeCount = 1024 and the broker's small concurrent working
+	// set the collision rate is negligible and a colliding caller
+	// blocks for at most one bump's UPDATE round-trip.
 	//
 	// Honeycomb is documented as local-first / single-process
 	// (CLAUDE.md: "Local-first — no K8s, no cloud, no managed
@@ -101,10 +108,13 @@ type DoltStore struct {
 	// advisory lock, or equivalent) — flagged here so the constraint
 	// is explicit at the call site rather than buried in a design
 	// note.
-	bumpLocks sync.Map
+	bumpLocks StripedLocker
 }
 
 // NewDoltStore creates a DoltStore using the provided *sql.DB connection.
+// The bumpLocks field is left as its zero value, which is a usable
+// StripedLocker with all stripes in the unlocked state — no explicit
+// initialisation is required.
 func NewDoltStore(db *sql.DB) *DoltStore {
 	return &DoltStore{db: db}
 }
@@ -116,14 +126,15 @@ func NewDoltStore(db *sql.DB) *DoltStore {
 //
 // The namespace prefix (e.g. "ci" for comment_iterations, "cfi" for
 // check_fix_iterations) keeps the lock space disjoint between the
-// two bump methods so a comment bump on key "X" does not block a
-// check bump on the unrelated key "X".
+// two bump methods at the hashing layer: the composite key
+// "<namespace>\x00<runID>\x00<key>" hashes independently for the two
+// namespaces, so a comment bump on key "X" and a check bump on key
+// "X" map to (almost certainly) different stripes and do not
+// serialise against each other. NUL bytes are used as separators
+// because they cannot appear in any of the three components, so two
+// distinct triples cannot collide into the same composite key.
 func (s *DoltStore) lockBumpKey(namespace, runID, key string) func() {
-	lockKey := namespace + "\x00" + runID + "\x00" + key
-	raw, _ := s.bumpLocks.LoadOrStore(lockKey, new(sync.Mutex))
-	mu := raw.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	return s.bumpLocks.Lock(namespace + "\x00" + runID + "\x00" + key)
 }
 
 // iterationNamespace identifies which loop-guard counter
