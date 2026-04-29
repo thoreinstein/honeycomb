@@ -296,42 +296,49 @@ func (m Model) renderPRRow(ri, innerWidth int, spinnerChar string) string {
 	return line
 }
 
-// renderOverview renders the pipeline overview with all stages listed.
-func (m Model) renderOverview() string {
-	// Border consumes 2 chars on each side.
-	const borderH = 2
-	innerWidth := m.width - borderH
-	if innerWidth < 1 {
-		innerWidth = 1
-	}
-
-	// Current spinner frame for running stages.
-	spinnerChar := ""
-	if m.spinner < len(brailleFrames) {
-		spinnerChar = brailleFrames[m.spinner]
-	}
-
-	// In narrow mode the header drops the ticket id so the limited
-	// inner width isn't dominated by metadata. The progress ratio stays
-	// because it's the most actionable single piece of header info — it
-	// answers "are we done?" at a glance. The "Pipeline:" prefix also
-	// drops because the panel border + stage list already self-identify.
+// overviewHeader returns the fixed two-line header rendered above the
+// scrollable stage list — the title row and the separator beneath it.
+// Narrow mode drops the "Pipeline: <ticketID>" prefix because the limited
+// inner width should be dominated by the stage list, not metadata; the
+// completion ratio is kept in both modes because it answers "are we done?"
+// at a glance. innerWidth is the panel's inner content width (m.width
+// minus the two border columns); pipelineSeparator(innerWidth) is what
+// the stage-list rendering inside the viewport pairs with on the visual
+// boundary.
+func (m Model) overviewHeader(innerWidth int) string {
 	var headerLine string
 	if m.narrow {
 		headerLine = " " + style.StagePendingStyle.Render(m.completionRatio())
 	} else {
 		headerLine = fmt.Sprintf(" Pipeline: %s  %s", m.ticketID, style.StagePendingStyle.Render(m.completionRatio()))
 	}
-	var lines []string
-	lines = append(lines, headerLine)
-	lines = append(lines, pipelineSeparator(innerWidth))
+	return headerLine + "\n" + pipelineSeparator(innerWidth)
+}
+
+// overviewBodyLines returns the stage-list lines that go into the
+// scrollable overview viewport. Each m.rows entry contributes one or two
+// lines (RowPR contributes its double-rule separator plus the PR row);
+// inter-card separators are inserted between adjacent rows where the
+// next row is a RowStage, mirroring the pre-viewport rendering.
+//
+// The companion bodyRowLineOffsets returns the line offset for each
+// m.rows entry so cursor-sync can EnsureVisible on the right line when
+// j/k movement crosses the viewport boundary. Computed in lockstep so
+// the offset table never drifts out of sync with the rendered lines.
+func (m Model) overviewBodyLines(innerWidth int) []string {
+	// Current spinner frame for running stages.
+	spinnerChar := ""
+	if m.spinner < len(brailleFrames) {
+		spinnerChar = brailleFrames[m.spinner]
+	}
 
 	// Precompute iteration counts so the per-row label lookup is O(1).
 	// Without this, every row scanned m.stages to count its siblings,
-	// making renderOverview O(n²) in loop-heavy runs where m.stages
+	// making overview rendering O(n²) in loop-heavy runs where m.stages
 	// grows with each retry.
 	iterCounts := m.iterationCounts()
 
+	var lines []string
 	for ri, row := range m.rows {
 		switch row.Kind {
 		case RowStage:
@@ -415,10 +422,121 @@ func (m Model) renderOverview() string {
 			}
 		}
 	}
+	return lines
+}
 
-	lines = append(lines, "")
+// syncOverview rebuilds the overview viewport's content from the current
+// stage list and pushes it into m.overview. Idempotent — Update call
+// sites use it before invoking scroll methods (GotoBottom /
+// EnsureVisible) so those operate on the current line count rather than
+// stale content from a prior message. renderOverview also calls it as
+// a defensive measure for direct-field pokes that bypass Update (legacy
+// tests, hot SetNarrow flips, etc.). Returns the updated Model so call
+// sites can chain. No-op when the viewport hasn't been sized yet —
+// EnsureVisible / GotoBottom on a zero-height viewport silently misbehave
+// without any visible effect, so skipping the sync there is harmless.
+func (m Model) syncOverview() Model {
+	if m.overview.Width() <= 0 || m.overview.Height() <= 0 {
+		return m
+	}
+	const borderH = 2
+	innerWidth := m.width - borderH
+	if innerWidth < 1 {
+		innerWidth = 1
+	}
+	bodyLines := m.overviewBodyLines(innerWidth)
+	m.overview.SetContent(strings.Join(bodyLines, "\n"))
+	return m
+}
 
-	body := strings.Join(lines, "\n")
+// scrollCursorIntoView refreshes the overview viewport's content and
+// scrolls so the body line corresponding to m.cursor is visible. Called
+// from j/k navigation in Update so the highlight bar stays inside the
+// scrolling window — without this, moving the cursor past the bottom
+// edge would silently park it off-screen until the operator hit
+// pgdown/G to chase it. Returns the updated Model so call sites can
+// chain. No-op when the viewport hasn't been sized yet (legacy tests
+// poke fields directly without calling SetSize) or when m.rows is
+// empty.
+func (m Model) scrollCursorIntoView() Model {
+	if m.overview.Width() <= 0 || m.overview.Height() <= 0 {
+		return m
+	}
+	if len(m.rows) == 0 {
+		return m
+	}
+	m = m.syncOverview()
+	offsets := m.bodyRowLineOffsets()
+	if m.cursor < 0 || m.cursor >= len(offsets) {
+		return m
+	}
+	m.overview.EnsureVisible(offsets[m.cursor], 0, 0)
+	return m
+}
+
+// bodyRowLineOffsets returns the body line index that corresponds to
+// each m.rows entry. The mapping accounts for the two-line shape of
+// RowPR (separator + content; the offset points at the content row so
+// EnsureVisible scrolls the selectable line into view rather than the
+// separator above it) and for the inter-card separators inserted
+// between adjacent rows when the next row is a RowStage. Walks the row
+// list in the same order as overviewBodyLines so the two stay in sync.
+func (m Model) bodyRowLineOffsets() []int {
+	offsets := make([]int, len(m.rows))
+	line := 0
+	for i, row := range m.rows {
+		switch row.Kind {
+		case RowPR:
+			// PR row prepends a separator; offset points at the content.
+			offsets[i] = line + 1
+			line += 2
+		default:
+			offsets[i] = line
+			line++
+		}
+		// Inter-card separator after this row when the next row is a stage.
+		if i < len(m.rows)-1 && m.rows[i+1].Kind == RowStage {
+			line++
+		}
+	}
+	return offsets
+}
+
+// renderOverview renders the pipeline overview with all stages listed.
+//
+// The header (title + separator) is rendered outside the scrolling
+// viewport so it stays anchored even when the stage list overflows the
+// panel. The stage list itself is piped through m.overview, which is
+// sized in SetSize to fit the residual inner height — this keeps the
+// final panel exactly m.height tall regardless of how many stages and
+// retry iterations have accumulated.
+func (m Model) renderOverview() string {
+	// Border consumes 2 chars on each side.
+	const borderH = 2
+	innerWidth := m.width - borderH
+	if innerWidth < 1 {
+		innerWidth = 1
+	}
+
+	// Pipe the stage-list lines through the overview viewport so
+	// overflow scrolls instead of pushing the panel past m.height.
+	// The viewport's width was set in SetSize; if SetSize was never
+	// called (most legacy tests poke m.width / m.height directly) the
+	// viewport's width is 0 and View() short-circuits to "" — fall
+	// back to inline rendering so those tests still see content.
+	body := m.overviewHeader(innerWidth)
+	bodyLines := m.overviewBodyLines(innerWidth)
+	if m.overview.Width() > 0 && m.overview.Height() > 0 {
+		m.overview.SetContent(strings.Join(bodyLines, "\n"))
+		body += "\n" + m.overview.View()
+	} else {
+		// Fallback: no SetSize call yet. Concatenate the body lines
+		// directly so legacy tests (which poke m.width/m.height)
+		// continue to render the full stage list.
+		if len(bodyLines) > 0 {
+			body += "\n" + strings.Join(bodyLines, "\n")
+		}
+	}
 
 	// lipgloss Width/Height include borders, so use full dimensions.
 	panelWidth := m.width

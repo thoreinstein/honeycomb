@@ -164,12 +164,21 @@ type StageInfo struct {
 
 // Model is the Bubble Tea model for the pipeline viewer panel.
 type Model struct {
-	config           engine.PipelineConfig
-	stages           []StageInfo
-	stageIdx         map[protocol.Stage]int
-	rows             []Row // selectable items in overview
-	mode             ViewMode
-	cursor           int
+	config   engine.PipelineConfig
+	stages   []StageInfo
+	stageIdx map[protocol.Stage]int
+	rows     []Row // selectable items in overview
+	mode     ViewMode
+	cursor   int
+	// overview wraps the scrollable stage list so the panel never grows
+	// past its allotted m.height when the row count exceeds the visible
+	// budget. The header (" Pipeline: <ticket> [N/M stages done]") and the
+	// horizontal separator under it are rendered outside the viewport so
+	// they always remain visible; only the body scrolls. SoftWrap is left
+	// at the default false because every overview row is pre-formatted to
+	// the panel's inner width — wrapping would push status / elapsed onto
+	// a phantom second line and break the dot-leader alignment.
+	overview         viewport.Model
 	detail           viewport.Model
 	detailStageIndex int // index into m.stages for current detail view
 	detailFocus      DetailFocus
@@ -224,12 +233,18 @@ func New(cfg engine.PipelineConfig, runID, ticketID, nntpAddr string, obs *broke
 	vp := viewport.New()
 	vp.SoftWrap = true
 
+	// The overview viewport wraps the scrollable stage list. SoftWrap is
+	// disabled because rows are pre-sized to fit innerWidth — wrapping
+	// would push status indicators onto a phantom second row.
+	ov := viewport.New()
+
 	m := Model{
 		config:   cfg,
 		stages:   stages,
 		stageIdx: idx,
 		mode:     ViewOverview,
 		cursor:   0,
+		overview: ov,
 		detail:   vp,
 		runID:    runID,
 		ticketID: ticketID,
@@ -276,7 +291,17 @@ func (m Model) Close() {
 // (stage name + hint + blank line) before the viewport content.
 const detailHeaderLines = 3
 
-// SetSize updates the model dimensions and recalculates the detail viewport.
+// overviewHeaderLines is the number of lines the overview view reserves
+// outside the scrolling viewport: one row for " Pipeline: <ticket>
+// [N/M stages done]" and one for the horizontal separator beneath it. The
+// stage list itself takes the remaining inner height.
+const overviewHeaderLines = 2
+
+// SetSize updates the model dimensions and recalculates both the detail
+// and overview viewport sizes. The overview viewport is sized so that
+// header (overviewHeaderLines) + viewport body == panel inner height,
+// which keeps the rendered panel exactly m.height tall even when the
+// stage list overflows.
 func (m Model) SetSize(w, h int) Model {
 	m.width = w
 	m.height = h
@@ -292,6 +317,18 @@ func (m Model) SetSize(w, h int) Model {
 		vpHeight = 1
 	}
 	m.detail.SetHeight(vpHeight)
+
+	// The overview viewport gets the residual height after subtracting
+	// the panel borders and the fixed header rows. Floor at 1 so a
+	// pathologically short panel still has a single-row scrolling
+	// surface rather than a zero-height viewport that returns "".
+	m.overview.SetWidth(vpWidth)
+	ovHeight := h - borderH - overviewHeaderLines
+	if ovHeight < 1 {
+		ovHeight = 1
+	}
+	m.overview.SetHeight(ovHeight)
+
 	if m.renderer != nil {
 		m.renderer.SetWidth(vpWidth)
 	}
@@ -467,6 +504,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			m.spinnerActive = true
 			cmds = append(cmds, spinnerTickCmd())
 		}
+		// Refresh the overview viewport's content with the latest stage
+		// state and pin scroll to the bottom so the most recent activity
+		// — typically the stage that just transitioned — stays in view
+		// even when the row list overflows the viewport. Per the plan,
+		// every BrokerEventMsg auto-scrolls; manual j/k navigation
+		// re-anchors the offset on the cursor's new position.
+		m = m.syncOverview()
+		m.overview.GotoBottom()
 		return m, tea.Batch(cmds...)
 
 	case SpinnerTickMsg:
@@ -574,10 +619,35 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				if m.cursor < len(m.rows)-1 {
 					m.cursor++
 				}
+				m = m.scrollCursorIntoView()
 			case "k", "up":
 				if m.cursor > 0 {
 					m.cursor--
 				}
+				m = m.scrollCursorIntoView()
+			case "pgdown", "ctrl+d":
+				// Pure scroll — leave the cursor where it is so the
+				// operator can page through the list to inspect history
+				// without losing their selection. Mirrors the pattern
+				// used in internal/tui/events for the same chord.
+				m = m.syncOverview()
+				m.overview.PageDown()
+			case "pgup", "ctrl+u":
+				m = m.syncOverview()
+				m.overview.PageUp()
+			case "g":
+				// Jump to the first row and pin the viewport at the top.
+				m.cursor = 0
+				m = m.syncOverview()
+				m.overview.GotoTop()
+			case "G":
+				// Jump to the last row and pin the viewport at the
+				// bottom. Mirrors the BrokerEventMsg auto-scroll target.
+				if len(m.rows) > 0 {
+					m.cursor = len(m.rows) - 1
+				}
+				m = m.syncOverview()
+				m.overview.GotoBottom()
 			case "enter":
 				if m.cursor < len(m.rows) {
 					row := m.rows[m.cursor]

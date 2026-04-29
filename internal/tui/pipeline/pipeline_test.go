@@ -2093,3 +2093,98 @@ func TestRecommendedWidth_PendingRowDoesNotReserveDots(t *testing.T) {
 	assert.Equal(t, expected, m.RecommendedWidth(),
 		"RecommendedWidth must mirror renderOverview's pending-row layout exactly (no dot-leader reservation when right is empty)")
 }
+
+// manyIterationsModel returns a Model whose stage list has been inflated
+// with retry iterations of the implement stage. Each EventStageStarted /
+// EventStageFailed pair appends a new entry to m.stages, so after `n`
+// iterations the rows slice grows past the viewport budget for the
+// caller-supplied panel dimensions. SetSize is called BEFORE the events
+// so each one runs through the viewport sync + GotoBottom path the
+// auto-scroll regression depends on.
+func manyIterationsModel(t *testing.T, iterations, panelW, panelH int) Model {
+	t.Helper()
+	m := testModel().SetSize(panelW, panelH)
+	now := time.Now()
+	for i := range iterations {
+		m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+			Type:      broker.EventStageStarted,
+			Stage:     protocol.StageImplement,
+			Timestamp: now.Add(time.Duration(i) * time.Second),
+			RunID:     "run-1",
+			TicketID:  "ticket-1",
+		}})
+		m, _ = m.Update(BrokerEventMsg{Event: broker.BrokerEvent{
+			Type:      broker.EventStageFailed,
+			Stage:     protocol.StageImplement,
+			Timestamp: now.Add(time.Duration(i)*time.Second + 500*time.Millisecond),
+			RunID:     "run-1",
+			TicketID:  "ticket-1",
+		}})
+	}
+	return m
+}
+
+// TestView_OverviewRespectsHeight is the core regression for the
+// viewport refactor: when the stage list overflows the panel's inner
+// height, the rendered View() must still occupy exactly m.height rows.
+// Before the viewport wrap, lipgloss .Height() acted as a minimum and
+// the panel grew below the chat split, clobbering whatever rendered
+// next. We force overflow by inflating the implement stage with many
+// retry iterations.
+func TestView_OverviewRespectsHeight(t *testing.T) {
+	const panelW, panelH = 80, 12
+	m := manyIterationsModel(t, 30, panelW, panelH)
+
+	out := m.View()
+	require.NotEmpty(t, out)
+	gotLines := strings.Count(out, "\n") + 1
+	assert.Equal(t, panelH, gotLines,
+		"overview View() must occupy exactly m.height rows even when the stage list overflows — "+
+			"got %d lines for height %d (overflow leaks past the panel without the viewport wrap)",
+		gotLines, panelH)
+}
+
+// TestView_OverviewAutoScrollsOnBrokerEvent pins the auto-scroll
+// behaviour from the plan: a BrokerEventMsg landing on an overflowed
+// model must pin the viewport at the bottom so the most recent stage
+// transition is in view. We force overflow first (so YOffset can move),
+// then send a fresh broker event and assert AtBottom().
+func TestView_OverviewAutoScrollsOnBrokerEvent(t *testing.T) {
+	m := manyIterationsModel(t, 30, 80, 12)
+
+	// The last event in manyIterationsModel was an EventStageFailed —
+	// confirm the viewport's YOffset landed at the maximum so the row
+	// the operator wants to see (the failure that was just recorded)
+	// is visible.
+	assert.True(t, m.overview.AtBottom(),
+		"BrokerEventMsg must auto-scroll the overview viewport to the bottom")
+	assert.Greater(t, m.overview.YOffset(), 0,
+		"YOffset must be non-zero on overflow — sanity check that this test actually exercises the auto-scroll path")
+}
+
+// TestView_OverviewCursorScrollsOnNavigation verifies that j/k cursor
+// movement in an overflowed overview drags the viewport with the
+// cursor — without the EnsureVisible plumbing the highlight bar would
+// silently scroll off the bottom edge of the visible window.
+func TestView_OverviewCursorScrollsOnNavigation(t *testing.T) {
+	m := manyIterationsModel(t, 30, 80, 12)
+
+	// Reset the cursor + viewport to the top so we can assert that
+	// j-key presses pull the viewport down with the cursor.
+	m.cursor = 0
+	m = m.syncOverview()
+	m.overview.GotoTop()
+	require.Equal(t, 0, m.overview.YOffset(),
+		"baseline: viewport starts at the top after manual reset")
+
+	// Walk the cursor to the last row. EnsureVisible on each press
+	// must pull the viewport offset down so the cursor stays in view;
+	// otherwise the offset would still be 0 after all the j-presses.
+	for range m.rows {
+		m, _ = m.Update(keyPress('j'))
+	}
+	assert.Greater(t, m.overview.YOffset(), 0,
+		"j-key navigation past the viewport edge must scroll the overview offset to keep the cursor visible")
+	assert.Equal(t, len(m.rows)-1, m.cursor,
+		"cursor must have walked to the last row")
+}
