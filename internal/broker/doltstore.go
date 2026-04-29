@@ -126,24 +126,89 @@ func (s *DoltStore) lockBumpKey(namespace, runID, key string) func() {
 	return mu.Unlock
 }
 
+// iterationNamespace identifies which loop-guard counter
+// atomicBumpIteration mutates. Encoding the path as a typed enum (rather
+// than passing the JSON path as a string) keeps the SQL templates and
+// per-namespace metadata in a single switch with a default that errors
+// on unknown values, eliminating the dynamic-string-into-SQL surface
+// that an earlier revision relied on. Every caller passes one of the
+// pre-declared constants below; an unknown value at runtime is a
+// programmer error and surfaces as a hard error rather than executing a
+// mis-pathed UPDATE.
+type iterationNamespace int
+
+const (
+	// iterationComments selects the per-thread comment-loop counter at
+	// PRState.CommentIterations[threadRoot]. Used by BumpCommentIteration.
+	iterationComments iterationNamespace = iota + 1
+
+	// iterationChecks selects the per-check fix-loop counter at
+	// PRState.CheckFixIterations[checkName]. Used by BumpCheckIteration.
+	iterationChecks
+)
+
+// commentBumpQuery is the single-statement nested JSON_SET update that
+// increments PRState.CommentIterations[<keyPath>] inside pr_state. The
+// '$.comment_iterations' parent path is hardcoded — it is structural
+// SQL that JSON_SET cannot accept as a bound parameter — and is byte-
+// identical to the value the prior fmt.Sprintf-based revision
+// interpolated. Pre-declaring the literal here removes the string-into-
+// SQL step entirely so the query is constant at compile time; the only
+// values the driver substitutes are bound parameters (the leaf JSON
+// path bound twice as `?`, the timestamp, and the run_id).
+const commentBumpQuery = `UPDATE pipeline_runs
+SET pr_state = JSON_SET(
+        COALESCE(pr_state, JSON_OBJECT()),
+        '$.comment_iterations',
+            COALESCE(JSON_EXTRACT(pr_state, '$.comment_iterations'), JSON_OBJECT()),
+        ?,
+            JSON_EXTRACT(
+                CONCAT('[', COALESCE(CAST(JSON_EXTRACT(pr_state, ?) AS UNSIGNED), 0) + 1, ']'),
+                '$[0]'
+            )
+    ),
+    updated_at = ?
+WHERE run_id = ?`
+
+// checkBumpQuery is the CheckFixIterations counterpart to
+// commentBumpQuery. Same shape, with '$.check_fix_iterations' as the
+// hardcoded parent path. Kept as a separate constant rather than
+// computed by string concatenation so a `git grep '$.check_fix_iterations'`
+// surfaces every place the path appears.
+const checkBumpQuery = `UPDATE pipeline_runs
+SET pr_state = JSON_SET(
+        COALESCE(pr_state, JSON_OBJECT()),
+        '$.check_fix_iterations',
+            COALESCE(JSON_EXTRACT(pr_state, '$.check_fix_iterations'), JSON_OBJECT()),
+        ?,
+            JSON_EXTRACT(
+                CONCAT('[', COALESCE(CAST(JSON_EXTRACT(pr_state, ?) AS UNSIGNED), 0) + 1, ']'),
+                '$[0]'
+            )
+    ),
+    updated_at = ?
+WHERE run_id = ?`
+
 // atomicBumpIteration is the shared implementation behind
 // BumpCommentIteration and BumpCheckIteration. The two methods only
-// differ in three respects — the lock namespace that keeps their
-// serialisation domains disjoint, the JSON parent path they mutate
-// inside pr_state, and the error-message prefix that identifies the
-// failing namespace in logs — and the rest (application-level mutex,
-// nested JSON_SET increment, serialisation-retry loop, missing-row
-// probe) is identical. Pulling that body into one place keeps the
-// concurrency contract documented and verified once, so a fix or
-// regression in either path (e.g. dropping the keyPath escape, missing
-// a backoff branch) cannot diverge between the two surfaces.
+// differ in which JSON path they target inside pr_state and the
+// surrounding metadata (lock namespace prefix, error-message prefix);
+// the rest (application-level mutex, nested JSON_SET increment,
+// serialisation-retry loop, missing-row probe) is identical. Pulling
+// that body into one place keeps the concurrency contract documented
+// and verified once, so a fix or regression in either path (e.g.
+// dropping the keyPath escape, missing a backoff branch) cannot diverge
+// between the two surfaces.
 //
-// parentPath must be a constant '$.<field>' JSON path supplied by the
-// caller — JSON path arguments to JSON_SET are structural and Dolt
-// does not accept them as bound parameters, so the path is interpolated
-// into the SQL string with fmt.Sprintf. Every current caller passes a
-// compile-time literal (`$.comment_iterations`, `$.check_fix_iterations`);
-// callers must NEVER pass a user-controlled string here.
+// The namespace is a typed enum (iterationNamespace) and the
+// per-namespace SQL template, lock prefix, parent JSON path, and error
+// prefix are looked up by switch with a default that errors on unknown
+// values. JSON path arguments to JSON_SET are structural and Dolt does
+// not accept them as bound parameters, so an earlier revision
+// interpolated the path with fmt.Sprintf — encoding the per-namespace
+// SQL as constants here removes that dynamic-string-into-SQL surface
+// entirely, and any future caller that forgets to register a namespace
+// fails fast rather than producing a mis-pathed UPDATE.
 //
 // errPrefix appears in every wrapped error so the failing namespace is
 // visible to operators without a stack trace (e.g. "doltstore bump
@@ -155,7 +220,33 @@ func (s *DoltStore) lockBumpKey(namespace, runID, key string) func() {
 // single-statement nested JSON_SET (rather than SELECT-then-UPDATE) is
 // required, and why the JSON_EXTRACT(CONCAT('[', expr, ']'), '$[0]')
 // wrapper preserves the JSON integer type on Dolt.
-func (s *DoltStore) atomicBumpIteration(ctx context.Context, lockNamespace, parentPath, errPrefix, runID, key string) error {
+func (s *DoltStore) atomicBumpIteration(ctx context.Context, ns iterationNamespace, runID, key string) error {
+	var (
+		query         string
+		lockNamespace string
+		parentPath    string
+		errPrefix     string
+	)
+	switch ns {
+	case iterationComments:
+		query = commentBumpQuery
+		lockNamespace = "ci"
+		parentPath = `$.comment_iterations`
+		errPrefix = "doltstore bump comment_iterations"
+	case iterationChecks:
+		query = checkBumpQuery
+		lockNamespace = "cfi"
+		parentPath = `$.check_fix_iterations`
+		errPrefix = "doltstore bump check_fix_iterations"
+	default:
+		// Defensive — atomicBumpIteration is unexported and the only
+		// callers are BumpCommentIteration / BumpCheckIteration, both of
+		// which pass a constant. An unknown value here means a future
+		// caller was added without updating this switch; surface it as a
+		// hard error rather than executing a mis-pathed or empty UPDATE.
+		return fmt.Errorf("doltstore bump iteration %s: unknown namespace %d", runID, ns)
+	}
+
 	// Serialise concurrent bumps targeting the same (lockNamespace,
 	// runID, key). Dolt does not serialise same-path read-modify-write
 	// at the SQL layer, so the application has to. See the
@@ -167,35 +258,11 @@ func (s *DoltStore) atomicBumpIteration(ctx context.Context, lockNamespace, pare
 	// produce an invalid path expression — current callers (PRCommentsAgent
 	// thread roots, PRCheckFixAgent check names) do not contain those
 	// characters but the escape is cheap and keeps the helper safe for
-	// future callers.
+	// future callers. The result is bound as a `?` parameter twice (one
+	// for the JSON_SET key argument, one for the JSON_EXTRACT path that
+	// reads the prior count); binding keeps user-controlled key contents
+	// out of the SQL text.
 	keyPath := jsonPathQuotedKey(parentPath+`.`, key)
-
-	// Single-statement UPDATE. The SET expression reads pre-UPDATE
-	// pr_state, increments the per-key counter, and writes the result;
-	// the engine treats the whole operation as atomic per row so two
-	// concurrent UPDATEs either serialise behind row locks or one is
-	// aborted with a Dolt 1213/40001 that the retry loop replays
-	// against the post-commit value. Either way no increment is lost.
-	//
-	// parentPath is interpolated twice — once as the JSON_SET parent
-	// path that initialises the per-namespace object if absent, and
-	// once inside the COALESCE that reads the pre-UPDATE map. The leaf
-	// keyPath is bound twice (one ? for the JSON_SET key argument, one
-	// ? for the JSON_EXTRACT path that reads the prior count); binding
-	// keeps user-controlled key contents out of the SQL text.
-	query := fmt.Sprintf(`UPDATE pipeline_runs
-SET pr_state = JSON_SET(
-        COALESCE(pr_state, JSON_OBJECT()),
-        '%s',
-            COALESCE(JSON_EXTRACT(pr_state, '%s'), JSON_OBJECT()),
-        ?,
-            JSON_EXTRACT(
-                CONCAT('[', COALESCE(CAST(JSON_EXTRACT(pr_state, ?) AS UNSIGNED), 0) + 1, ']'),
-                '$[0]'
-            )
-    ),
-    updated_at = ?
-WHERE run_id = ?`, parentPath, parentPath)
 
 	var lastErr error
 	for attempt := range doltSerializationRetries {
@@ -782,15 +849,15 @@ WHERE run_id = ?`
 // Returns ErrRunNotFound when no row exists. An empty threadRoot is
 // accepted; the caller's loop guard validates the namespace upstream.
 //
-// Delegates to atomicBumpIteration with the comment-namespace lock
-// prefix ("ci") and parent path ("$.comment_iterations"). The shared
-// helper centralises the application-level mutex, the single-statement
-// JSON_SET increment, and the serialisation-retry loop so the comment
-// and check bump paths cannot drift in their concurrency contract.
+// Delegates to atomicBumpIteration with the iterationComments
+// namespace, which selects the "ci" lock prefix and the
+// '$.comment_iterations' parent path from a constant table — see the
+// commentBumpQuery / iterationNamespace declarations. The shared helper
+// centralises the application-level mutex, the single-statement JSON_SET
+// increment, and the serialisation-retry loop so the comment and check
+// bump paths cannot drift in their concurrency contract.
 func (s *DoltStore) BumpCommentIteration(ctx context.Context, runID, threadRoot string) error {
-	return s.atomicBumpIteration(ctx,
-		"ci", `$.comment_iterations`, "doltstore bump comment_iterations",
-		runID, threadRoot)
+	return s.atomicBumpIteration(ctx, iterationComments, runID, threadRoot)
 }
 
 // BumpCheckIteration atomically increments the per-check loop-guard
@@ -816,12 +883,11 @@ func (s *DoltStore) BumpCommentIteration(ctx context.Context, runID, threadRoot 
 // namespace is being mutated and so test fakes can intercept each
 // path independently. The shared SQL/concurrency machinery lives in
 // atomicBumpIteration; BumpCheckIteration is the thin namespace-binding
-// wrapper that supplies the "cfi" lock prefix and "$.check_fix_iterations"
-// parent path.
+// wrapper that selects iterationChecks — which resolves to the "cfi"
+// lock prefix and the '$.check_fix_iterations' parent path via the
+// constant switch in atomicBumpIteration.
 func (s *DoltStore) BumpCheckIteration(ctx context.Context, runID, checkName string) error {
-	return s.atomicBumpIteration(ctx,
-		"cfi", `$.check_fix_iterations`, "doltstore bump check_fix_iterations",
-		runID, checkName)
+	return s.atomicBumpIteration(ctx, iterationChecks, runID, checkName)
 }
 
 // jsonPathQuotedKey builds a JSON path of the form
