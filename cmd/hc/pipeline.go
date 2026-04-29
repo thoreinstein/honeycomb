@@ -1047,6 +1047,17 @@ func buildMergeCleanupAgent(ctx context.Context, cfg *config.Config, store broke
 // mock store to verify the lifecycle cleanup.
 var buildKnowledgeIndexer = realBuildKnowledgeIndexer
 
+// newMemoryStore is the indirection point for vector-store
+// construction inside realBuildKnowledgeIndexer. Held as a
+// package-level var so tests can swap in a mock store and exercise the
+// failure-path cleanup (Close() on embedder/indexer construction
+// failure) without depending on the production MemoryStore having a
+// non-trivial Close() — today MemoryStore.Close is a no-op, but a
+// future SQLite-VSS or persistent backend will rely on this cleanup.
+var newMemoryStore = func(path string) (knowledge.VectorStore, error) {
+	return knowledge.NewMemoryStore(path)
+}
+
 func realBuildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher broker.NNTPFetcher, b *broker.Broker) (*broker.KnowledgeIndexer, *broker.Observer, knowledge.VectorStore, string) {
 	logger := hclog.FromContext(ctx)
 
@@ -1063,7 +1074,7 @@ func realBuildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher 
 	if storePath == "" {
 		storePath = filepath.Join(cfg.DataDir, "knowledge", "vectors.json")
 	}
-	store, err := knowledge.NewMemoryStore(storePath)
+	store, err := newMemoryStore(storePath)
 	if err != nil {
 		// Branch on ErrMalformedSidecar so corruption produces an
 		// operator-actionable log line ("delete the file to re-index")
@@ -1106,6 +1117,16 @@ func realBuildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher 
 		// the substrate.
 		logger.WarnContext(ctx, "knowledge indexer disabled: embedder construction failed",
 			hclog.KeyError, err)
+		// The store has been opened and indexed under storePath; close
+		// it before bailing so a future persistent backend (SQLite-VSS,
+		// etc.) doesn't leak the file handle / DB connection on every
+		// misconfigured boot. MemoryStore.Close is a no-op today but
+		// the contract is forward-looking — the indirection at the
+		// VectorStore interface is what makes this matter.
+		if cerr := store.Close(); cerr != nil {
+			logger.WarnContext(ctx, "knowledge store close failed during embedder-construction cleanup",
+				"path", storePath, hclog.KeyError, cerr)
+		}
 		return nil, nil, nil, ""
 	}
 
@@ -1116,6 +1137,13 @@ func realBuildKnowledgeIndexer(ctx context.Context, cfg *config.Config, fetcher 
 		// which we've validated above; log defensively and bail.
 		logger.WarnContext(ctx, "knowledge indexer disabled: construction failed",
 			hclog.KeyError, err)
+		// Mirror the embedder-failure branch: the store outlived
+		// embedder construction but the indexer never took ownership,
+		// so the cleanup obligation falls back here.
+		if cerr := store.Close(); cerr != nil {
+			logger.WarnContext(ctx, "knowledge store close failed during indexer-construction cleanup",
+				"path", storePath, hclog.KeyError, cerr)
+		}
 		return nil, nil, nil, ""
 	}
 
