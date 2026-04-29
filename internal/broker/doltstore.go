@@ -247,7 +247,7 @@ WHERE run_id = ?`, parentPath, parentPath)
 		}
 		return nil
 	}
-	return fmt.Errorf("%s %s: serialization failure after %d attempts: %w",
+	return fmt.Errorf("%s %s: bump iteration failed after %d attempts: %w",
 		errPrefix, runID, doltSerializationRetries, lastErr)
 }
 
