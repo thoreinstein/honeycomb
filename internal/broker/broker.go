@@ -123,8 +123,9 @@ type TicketCloser interface {
 // surface.
 type TicketCreator interface {
 	// Create opens a new ticket and returns its ID. The parentID
-	// (when non-empty) is recorded as a `discovered-from:<id>`
-	// dependency so operators can trace which PR surfaced the work.
+	// (when non-empty) is recorded as a discovered-from relationship
+	// in an implementation-defined way so operators can trace which
+	// PR surfaced the work.
 	Create(ctx context.Context, req TicketCreateRequest) (string, error)
 }
 

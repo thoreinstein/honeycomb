@@ -585,7 +585,11 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	// for github, etc.) and the agent must skip to preserve fail-
 	// open semantics across backends.
 	if tickets == nil {
-		logger.InfoContext(ctx, "pr comments agent disabled: ticket backend not configured")
+		backend := "unknown"
+		if cfg != nil {
+			backend = cfg.Ticket.Backend
+		}
+		logger.InfoContext(ctx, "pr comments agent disabled: ticket backend unavailable", "backend", backend)
 		return nil, nil, ""
 	}
 
@@ -743,7 +747,11 @@ func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.
 	// agent — the caller selected the backend via pickTicketBackend
 	// and a nil tickets here means its prerequisites failed at boot.
 	if tickets == nil {
-		logger.InfoContext(ctx, "pr check-fix agent disabled: ticket backend not configured")
+		backend := "unknown"
+		if cfg != nil {
+			backend = cfg.Ticket.Backend
+		}
+		logger.InfoContext(ctx, "pr check-fix agent disabled: ticket backend unavailable", "backend", backend)
 		return nil, nil, ""
 	}
 

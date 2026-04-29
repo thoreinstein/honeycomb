@@ -891,17 +891,16 @@ func mustGit(t *testing.T, dir string, args ...string) {
 	require.NoError(t, err, "git %v failed: %s", args, string(out))
 }
 
-// TestBuildPRCommentsAgent_BDMissing_Disabled pins the original
-// Copilot nit on the bd binary guard, now repurposed for the
-// backend-neutral nil-tickets check. The shipping DeferTriager
-// creates a follow-up ticket for every handled comment, so a
-// missing TicketCreator would fail every dispatch and the same
-// event would retry on every poller tick. The builder must
-// disable itself silently when tickets is nil, matching the fail-
-// open posture of the other guards. Backend selection (bd vs gh)
-// happens upstream in pickTicketBackend; this test only asserts
-// the agent's nil-tickets behaviour.
-func TestBuildPRCommentsAgent_BDMissing_Disabled(t *testing.T) {
+// TestBuildPRCommentsAgent_NilTicketCreator_Disabled pins the
+// fail-open posture for a missing TicketCreator. The shipping
+// DeferTriager creates a follow-up ticket for every handled
+// comment, so a missing TicketCreator would fail every dispatch
+// and the same event would retry on every poller tick. The
+// builder must disable itself silently when tickets is nil,
+// matching the fail-open posture of the other guards. Backend
+// selection (bd vs gh) happens upstream in pickTicketBackend;
+// this test only asserts the agent's nil-tickets behaviour.
+func TestBuildPRCommentsAgent_NilTicketCreator_Disabled(t *testing.T) {
 	agent, observer, repo := buildPRCommentsAgent(
 		context.Background(),
 		&config.Config{},
