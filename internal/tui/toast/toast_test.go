@@ -60,6 +60,27 @@ func TestAdd_SetsExpiryBySeverity(t *testing.T) {
 	}
 }
 
+func TestAddWithTTL_HonorsExplicitDuration(t *testing.T) {
+	// AddWithTTL is the escape hatch for callers whose toast lifetime is
+	// bound to an external timer (e.g. the Ctrl+C exit window). It must
+	// override the severity default so a short-lived hint can't outlive
+	// the state it describes.
+	clk := newClock()
+	const customTTL = 1500 * time.Millisecond
+	m := NewWithClock(clk.now).AddWithTTL("hint", SeverityInfo, customTTL)
+	require.Equal(t, 1, m.Count())
+
+	got := m.Toasts()[0]
+	assert.Equal(t, clk.now().Add(customTTL), got.ExpiresAt,
+		"AddWithTTL must use the supplied duration, not the severity default")
+
+	// A non-positive TTL falls through to "persistent" so callers can opt
+	// out of auto-dismissal without flipping severity.
+	persistent := NewWithClock(clk.now).AddWithTTL("sticky", SeverityInfo, 0)
+	assert.True(t, persistent.Toasts()[0].ExpiresAt.IsZero(),
+		"AddWithTTL(_, _, 0) must produce a persistent toast")
+}
+
 func TestAdd_CapsVisibleStack(t *testing.T) {
 	// Add more than maxVisible entries and confirm only the latest survive.
 	// This guards against unbounded memory growth when a noisy pipeline

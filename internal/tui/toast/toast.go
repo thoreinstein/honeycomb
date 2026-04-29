@@ -104,11 +104,20 @@ func (m Model) Toasts() []Toast {
 // stack to maxVisible entries. The oldest entries are dropped when the cap
 // is exceeded so the newest notifications always remain visible.
 func (m Model) Add(message string, severity Severity) Model {
+	return m.AddWithTTL(message, severity, ttlForSeverity(severity))
+}
+
+// AddWithTTL is the explicit-TTL variant of Add. Callers whose toast lifetime
+// is bound to an external window (e.g. a Ctrl+C exit timer) use it to align
+// dismissal with that window instead of the severity default. A non-positive
+// ttl is treated as persistent — same convention as Critical — so the caller
+// can pass a zero/negative value to opt out of auto-dismissal without
+// switching severities.
+func (m Model) AddWithTTL(message string, severity Severity, ttl time.Duration) Model {
 	if m.now == nil {
 		m.now = time.Now
 	}
 	created := m.now()
-	ttl := ttlForSeverity(severity)
 	var expires time.Time
 	if ttl > 0 {
 		expires = created.Add(ttl)

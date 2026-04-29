@@ -3711,4 +3711,51 @@ func TestDoubleCtrlC(t *testing.T) {
 		_, isQuit := cmd4().(tea.QuitMsg)
 		assert.True(t, isQuit)
 	})
+
+	t.Run("first-press toast expires with ctrlCExitWindow", func(t *testing.T) {
+		// The "Press Ctrl+C again to exit" hint must not outlive the
+		// window it describes — once ctrlCExitWindow has elapsed without
+		// a follow-up press, the toast tick should prune it so a stale
+		// instruction is never visible.
+		cases := []struct {
+			name  string
+			setup func(Model) Model
+		}{
+			{
+				name: "input-clear branch",
+				setup: func(m Model) Model {
+					m.chat.SetInput("some text")
+					return m
+				},
+			},
+			{
+				name:  "empty-input branch",
+				setup: func(m Model) Model { return m },
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := tc.setup(sizeModel(New()))
+
+				next, _ := m.Update(tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'})
+				nm := next.(Model)
+				require.Equal(t, 1, nm.toasts.Count(),
+					"first Ctrl+C must surface the exit hint")
+				toastExp := nm.toasts.Toasts()[0].ExpiresAt
+				require.False(t, toastExp.IsZero(),
+					"first-press hint must auto-dismiss; a zero ExpiresAt would make it persistent")
+				assert.LessOrEqual(t, time.Until(toastExp), ctrlCExitWindow,
+					"toast TTL must be aligned with ctrlCExitWindow, not the 10s SeverityInfo default")
+
+				// Drive the toast tick past the exit window. The toast
+				// model prunes against the tick's own timestamp, so we
+				// don't need to sleep — a future-dated tick is enough.
+				expired, _ := nm.Update(toast.TickMsg{Time: time.Now().Add(2 * ctrlCExitWindow)})
+				em := expired.(Model)
+				assert.Equal(t, 0, em.toasts.Count(),
+					"hint must be pruned once the exit window has elapsed")
+			})
+		}
+	})
 }

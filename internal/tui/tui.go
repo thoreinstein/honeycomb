@@ -203,8 +203,9 @@ const (
 	minWidthCompact = 80
 	minWidthNarrow  = 60
 
-	// ctrlCExitWindow is the duration after the first Ctrl+C press (from an
-	// empty input state) during which a second press will trigger an exit.
+	// ctrlCExitWindow is the duration after a Ctrl+C press arms the exit
+	// window—either because input was already empty or because Ctrl+C just
+	// cleared non-empty input—during which a second press will trigger an exit.
 	ctrlCExitWindow = 1500 * time.Millisecond
 )
 
@@ -2158,7 +2159,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			now := time.Now()
 			if m.chat.InputValue() != "" {
 				m.chat.SetInput("")
-				m.toasts = m.toasts.Add("Press Ctrl+C again to exit", toast.SeverityInfo)
+				// Pin the toast lifetime to ctrlCExitWindow so the "press
+				// again" instruction disappears alongside the window it
+				// describes — a stale 10s default would keep the hint on
+				// screen long after a second tap stops being honored.
+				m.toasts = m.toasts.AddWithTTL("Press Ctrl+C again to exit", toast.SeverityInfo, ctrlCExitWindow)
 				// Arm the exit window now: the toast just promised that the
 				// next Ctrl+C will exit, so a second tap within ctrlCExitWindow
 				// must actually quit. Resetting to the zero time here would
@@ -2178,7 +2183,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 			m.lastCtrlC = now
-			m.toasts = m.toasts.Add("Press Ctrl+C again to exit", toast.SeverityInfo)
+			m.toasts = m.toasts.AddWithTTL("Press Ctrl+C again to exit", toast.SeverityInfo, ctrlCExitWindow)
 			return m, nil
 		}
 
