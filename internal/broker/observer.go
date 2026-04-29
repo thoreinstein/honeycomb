@@ -61,14 +61,35 @@ const (
 	EventPRCreationFailed BrokerEventType = "pr_creation_failed"
 	// EventRunComplete fires once the MergeCleanupAgent has finished
 	// all post-merge cleanup steps (ticket closed, knowledge persisted,
-	// worktree reaped) for a run. Downstream observers use this as
-	// the terminal "lifecycle done" signal — distinct from
+	// worktree reaped, main synced) for a run. Downstream observers use
+	// this as the terminal "lifecycle done" signal — distinct from
 	// EventTaskCompleted which fires when the pipeline's final stage
 	// exits cleanly. Emitted exactly once per run per agent lifetime:
 	// the agent records MergeCleanupStateComplete in the run store so
 	// a broker restart that re-observes the same EventPRMerged does
 	// not double-emit.
 	EventRunComplete BrokerEventType = "run_complete"
+	// EventTicketClosed fires after the MergeCleanupAgent's Phase 1
+	// (ticket closure) completes successfully — i.e. the configured
+	// TicketCloser returned without error and the agent has persisted
+	// CleanupStateTicketClosed. The accompanying NNTP article in
+	// honeycomb.<repo>.pipeline.cleanup carries the durable record.
+	EventTicketClosed BrokerEventType = "ticket_closed"
+	// EventKnowledgePersisted fires after Phase 2 (knowledge persist)
+	// completes, whether the agent verified the compound article was
+	// already in the knowledge newsgroup or reposted it via the
+	// configured poster.
+	EventKnowledgePersisted BrokerEventType = "knowledge_persisted"
+	// EventWorktreeReaped fires after Phase 3 (worktree reap) completes.
+	// The run's worktree directory has been removed and its branch
+	// deleted (or both were already gone, which the agent treats as
+	// success).
+	EventWorktreeReaped BrokerEventType = "worktree_reaped"
+	// EventMainSynced fires after Phase 4 (host main fast-forward)
+	// completes — either the host repository's main branch was
+	// successfully fast-forwarded against origin or no origin remote
+	// was configured (local-only development mode).
+	EventMainSynced BrokerEventType = "main_synced"
 
 	// EventTriageVerdict fires when PRCommentsAgent triager returns a verdict.
 	EventTriageVerdict BrokerEventType = "triage_verdict"
@@ -299,6 +320,21 @@ type BrokerEvent struct {
 	FallbackError      string
 	FallbackType       string
 	FallbackStdoutTail string
+
+	// CleanupPhase carries the human-readable name of the phase that
+	// just completed on the post-merge cleanup events
+	// (EventTicketClosed, EventKnowledgePersisted, EventWorktreeReaped,
+	// EventMainSynced). Distinct from the event Type (which is fixed
+	// per phase) because a TUI / log observer that buckets all four
+	// cleanup events under a single "cleanup" lane needs the phase
+	// name to render. Empty on every non-cleanup event.
+	//
+	// CleanupDuration carries the wall-clock elapsed time the phase
+	// took to complete, measured from the moment the agent entered the
+	// phase block to the moment its state-write returned successfully.
+	// Always non-negative; zero on every non-cleanup event.
+	CleanupPhase    string
+	CleanupDuration time.Duration
 
 	// BaselineResetCohort marks an event the translator emitted while
 	// `baselineReset == true` — the cold-start, PR-retarget, or

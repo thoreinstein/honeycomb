@@ -46,10 +46,18 @@ const (
 	// stage's knowledge article has been verified present in (or
 	// copied to) honeycomb.<repo>.knowledge.
 	CleanupStateKnowledgePersisted CleanupState = "knowledge_persisted"
-	// CleanupStateComplete marks Phase 3 done — the worktree and its
-	// branch have been reaped. Terminal: EventRunComplete is emitted
-	// on the transition from KnowledgePersisted to Complete, and the
-	// agent ignores the run from then on.
+	// CleanupStateWorktreeReaped marks Phase 3 done — the run's
+	// worktree has been removed and its branch deleted. The agent
+	// next refreshes the host repository's main branch (Phase 4).
+	CleanupStateWorktreeReaped CleanupState = "worktree_reaped"
+	// CleanupStateMainSynced marks Phase 4 done — the host repository's
+	// main branch has been fast-forwarded against origin (or the sync
+	// short-circuited when no origin is configured). The agent then
+	// flips to CleanupStateComplete and emits EventRunComplete.
+	CleanupStateMainSynced CleanupState = "main_synced"
+	// CleanupStateComplete marks Phase 5 done — every cleanup side
+	// effect has landed and EventRunComplete has been emitted.
+	// Terminal: the agent ignores the run from then on.
 	CleanupStateComplete CleanupState = "complete"
 )
 

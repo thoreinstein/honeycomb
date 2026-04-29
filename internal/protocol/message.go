@@ -25,6 +25,14 @@ const (
 	// on Stage == StageControl + Status == StatusSubmitted to pick up
 	// new run requests and ignores everything else.
 	StageControl Stage = "control"
+	// StageCleanup is the sentinel stage carried on post-merge cleanup
+	// observability articles posted by the MergeCleanupAgent. Like
+	// StageControl, it is NOT a pipeline stage the engine drives — it
+	// exists so each cleanup phase (ticket close, knowledge persist,
+	// worktree reap, main sync) can post a status report into the
+	// `honeycomb.<repo>.pipeline.cleanup` newsgroup using the standard
+	// FormatArticle path, which requires a Stage header.
+	StageCleanup Stage = "cleanup"
 )
 
 // validStages maps stage strings to their typed constant for validation.
@@ -35,6 +43,7 @@ var validStages = map[string]Stage{
 	string(StageReview):    StageReview,
 	string(StageCompound):  StageCompound,
 	string(StageControl):   StageControl,
+	string(StageCleanup):   StageCleanup,
 }
 
 // StageKind classifies a pipeline stage by how the broker drives it. Two
