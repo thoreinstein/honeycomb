@@ -643,7 +643,7 @@ func (a *MergeCleanupAgent) reportPhase(
 	body := fmt.Sprintf(
 		"PHASE: %s\nRUN: %s\nTICKET: %s\nDURATION_MS: %d\n\n"+
 			"Post-merge cleanup phase completed.\n",
-		phase, record.RunID, record.TicketID, duration.Milliseconds(),
+		phase, record.RunID, ticketIDOrPlaceholder(record.TicketID), duration.Milliseconds(),
 	)
 	article := protocol.Article{
 		From:       fmt.Sprintf("merge-cleanup-agent@%s", protocol.MessageIDDomain),

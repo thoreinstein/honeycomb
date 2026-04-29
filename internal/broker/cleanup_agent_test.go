@@ -2084,3 +2084,39 @@ func TestTreatAsRemoved(t *testing.T) {
 		})
 	}
 }
+
+// TestReportPhase_EmptyTicketIDUsesPlaceholderInBody pins the report-body
+// regression where an operator-initiated run with no ticket id rendered
+// a blank "TICKET:" line in the cleanup observability article. The body
+// must mirror the X-Honeycomb-Ticket header by routing the value
+// through ticketIDOrPlaceholder, so an empty TicketID surfaces as
+// "TICKET: none" rather than "TICKET: ".
+func TestReportPhase_EmptyTicketIDUsesPlaceholderInBody(t *testing.T) {
+	f := newAgentFixture(t)
+	record := RunRecord{
+		RunID:    "run-no-ticket",
+		TicketID: "",
+		Stage:    protocol.StageCompound,
+	}
+
+	f.agent.reportPhase(context.Background(), record, "ticket_closed", EventTicketClosed, time.Millisecond)
+
+	// Drain the in-process event emit so the buffered channel doesn't block
+	// later tests sharing the fixture pattern.
+	select {
+	case <-f.events:
+	case <-time.After(time.Second):
+		t.Fatal("expected per-phase BrokerEvent to be emitted")
+	}
+
+	f.poster.mu.Lock()
+	posts := append([]string(nil), f.poster.posts...)
+	f.poster.mu.Unlock()
+
+	require.Len(t, posts, 1, "reportPhase must post exactly one cleanup article")
+	placeholder := ticketIDOrPlaceholder("")
+	assert.Contains(t, posts[0], "TICKET: "+placeholder,
+		"body must render placeholder for empty TicketID, not a blank value")
+	assert.NotContains(t, posts[0], "TICKET: \n",
+		"body must not contain a blank TICKET line")
+}

@@ -138,7 +138,8 @@ func TestMainRepoRoot_FromLinkedWorktree(t *testing.T) {
 
 	// Initialise a repo with one commit on main so worktree add has
 	// something to base its branch on.
-	mustGit(resolvedMain, "init", "-b", "main")
+	mustGit(resolvedMain, "init")
+	mustGit(resolvedMain, "checkout", "-b", "main")
 	mustGit(resolvedMain, "commit", "--allow-empty", "-m", "initial")
 
 	linkedDir := filepath.Join(t.TempDir(), "linked")

@@ -169,10 +169,11 @@ func (m *Manager) SyncMain(ctx context.Context) error {
 	// real host-repo problem instead of silently advancing to
 	// CleanupStateMainSynced as if sync had succeeded.
 	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "remote", "get-url", "origin"); err != nil {
-		if bytes.Contains(out, []byte("No such remote")) {
+		trimmed := bytes.TrimSpace(out)
+		if bytes.Equal(trimmed, []byte("error: No such remote 'origin'")) {
 			return nil
 		}
-		return fmt.Errorf("probe origin: %w: %s", err, bytes.TrimSpace(out))
+		return fmt.Errorf("probe origin: %w: %s", err, trimmed)
 	}
 	if out, err := m.runner(ctx, "git", "-C", m.repoRoot, "checkout", "main"); err != nil {
 		return fmt.Errorf("checkout main: %w: %s", err, bytes.TrimSpace(out))

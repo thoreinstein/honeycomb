@@ -65,9 +65,9 @@ const (
 	// this as the terminal "lifecycle done" signal — distinct from
 	// EventTaskCompleted which fires when the pipeline's final stage
 	// exits cleanly. Emitted exactly once per run per agent lifetime:
-	// the agent records MergeCleanupStateComplete in the run store so
-	// a broker restart that re-observes the same EventPRMerged does
-	// not double-emit.
+	// the agent persists MergeCleanupState with terminal value
+	// CleanupStateComplete in the run store so a broker restart that
+	// re-observes the same EventPRMerged does not double-emit.
 	EventRunComplete BrokerEventType = "run_complete"
 	// EventTicketClosed fires after the MergeCleanupAgent's Phase 1
 	// (ticket closure) completes successfully — i.e. the configured

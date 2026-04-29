@@ -21,15 +21,26 @@ var ErrRunNotFound = errors.New("run not found")
 var ErrVerdictNotFound = errors.New("verdict not found")
 
 // CleanupState is the persisted progress marker for the
-// MergeCleanupAgent's three-step post-merge cleanup. Each value
-// represents the LAST step that completed successfully, so a restart
-// can resume from the next unfinished step rather than repeating
-// work.
+// MergeCleanupAgent's 5-phase post-merge cleanup. Each value
+// represents the LAST phase that completed successfully, so a restart
+// can resume from the next unfinished phase rather than repeating
+// work. The phases run in this fixed order:
 //
-// The empty string is the zero value and means "cleanup has not
-// started" — it is also what existing rows hold before the 0005
-// migration backfills the column. CleanupStateComplete is the
-// terminal marker; once a run reaches it the agent ignores any
+//  1. CleanupStateTicketClosed       — ticket closed via TicketCloser.
+//  2. CleanupStateKnowledgePersisted — compound knowledge article
+//     verified present in (or copied to) the knowledge newsgroup.
+//  3. CleanupStateWorktreeReaped     — run worktree removed and its
+//     branch deleted.
+//  4. CleanupStateMainSynced         — host repository's main branch
+//     fast-forwarded against origin (or short-circuited when no origin
+//     is configured).
+//  5. CleanupStateComplete           — terminal: every cleanup side
+//     effect has landed and EventRunComplete has been emitted.
+//
+// The empty string is the zero value (CleanupStatePending) and means
+// "cleanup has not started" — it is also what existing rows hold
+// before the 0005 migration backfills the column. CleanupStateComplete
+// is the terminal marker; once a run reaches it the agent ignores any
 // further EventPRMerged emissions for that run so a poller re-emit
 // does not redo the work.
 type CleanupState string
