@@ -30,6 +30,66 @@ func TestResolve_Defaults(t *testing.T) {
 	// activity. Operators can override per-repo via TOML or env.
 	assert.Equal(t, time.Hour, cfg.PRComments.BaselineCutoffWindow,
 		"baseline-cutoff window should default to 1h")
+	// Default ticket backend is beads — preserves the historical
+	// behaviour for installations that haven't set the new key.
+	assert.Equal(t, TicketBackendBeads, cfg.Ticket.Backend,
+		"ticket backend should default to beads")
+}
+
+// TestResolve_TicketBackendEnvOverride pins env-based selection of
+// the ticket backend, including normalisation (case/whitespace) and
+// rejection of unknown values. The wiring layer keys off the
+// canonical lower-case name; an unknown value must refuse to boot
+// the daemon rather than silently falling back to the default,
+// because dispatching IDs against the wrong tracker is worse than
+// failing fast.
+func TestResolve_TicketBackendEnvOverride(t *testing.T) {
+	t.Run("explicit github", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_TICKET_BACKEND" {
+				return "github"
+			}
+			return ""
+		}
+		cfg, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, TicketBackendGitHub, cfg.Ticket.Backend)
+	})
+	t.Run("normalises mixed case and whitespace", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_TICKET_BACKEND" {
+				return "  GitHub "
+			}
+			return ""
+		}
+		cfg, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, TicketBackendGitHub, cfg.Ticket.Backend,
+			"backend identifier should be canonicalised to lower-case")
+	})
+	t.Run("unknown backend rejected", func(t *testing.T) {
+		envFunc := func(key string) string {
+			if key == "HONEYCOMB_TICKET_BACKEND" {
+				return "jira"
+			}
+			return ""
+		}
+		_, err := Resolve(
+			WithHomeDir(t.TempDir()),
+			WithWorkDir(t.TempDir()),
+			WithEnvFunc(envFunc),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ticket.backend")
+	})
 }
 
 func TestResolve_PRCommentsBaselineCutoffEnvOverride(t *testing.T) {

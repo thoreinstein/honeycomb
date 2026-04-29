@@ -204,27 +204,6 @@ type PRCommentReplier interface {
 	AddReply(ctx context.Context, number int, inReplyToCommentID int64, body string) error
 }
 
-// TicketCreator opens a follow-up issue in the ticket tracker. Used
-// when the Triager decides a comment is worth tracking but out of
-// scope for the current PR. Narrow consumer-side interface so the
-// comment agent doesn't pull in the whole beads client surface.
-type TicketCreator interface {
-	// Create opens a new ticket and returns its ID. The parentID
-	// (when non-empty) is recorded as a `discovered-from:<id>`
-	// dependency so operators can trace which PR surfaced the work.
-	Create(ctx context.Context, req TicketCreateRequest) (string, error)
-}
-
-// TicketCreateRequest is the payload for TicketCreator.Create. Kept
-// minimal so every tracker adapter can implement it; additional
-// fields (priority, type) can be added without breaking callers.
-type TicketCreateRequest struct {
-	Title    string
-	Body     string
-	Labels   []string
-	ParentID string
-}
-
 // CodeFixer runs a subagent that edits the worktree in response to a
 // feedback prompt, then commits and pushes the changes. Returns the
 // commit SHA on success. A real implementation shells out to

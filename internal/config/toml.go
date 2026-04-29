@@ -17,6 +17,15 @@ type tomlConfig struct {
 	GitHub      *tomlGitHub      `toml:"github"`
 	PRComments  *tomlPRComments  `toml:"pr_comments"`
 	Knowledge   *tomlKnowledge   `toml:"knowledge"`
+	Ticket      *tomlTicket      `toml:"ticket"`
+}
+
+// tomlTicket backs the [ticket] section of the cascade. Backend is
+// the only knob today; the section exists as its own block (rather
+// than a top-level key) so future fields like per-backend defaults
+// can extend it without renaming.
+type tomlTicket struct {
+	Backend *string `toml:"backend"`
 }
 
 type tomlSubstrate struct {
@@ -154,6 +163,12 @@ func mergeFromTOML(cfg *Config, path string) error {
 		}
 		if p.Triager != nil {
 			cfg.PRComments.Triager = *p.Triager
+		}
+	}
+
+	if tc.Ticket != nil {
+		if tc.Ticket.Backend != nil {
+			cfg.Ticket.Backend = *tc.Ticket.Backend
 		}
 	}
 

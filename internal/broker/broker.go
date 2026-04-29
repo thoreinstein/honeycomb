@@ -116,6 +116,28 @@ type TicketCloser interface {
 	Close(ctx context.Context, ticketID string) error
 }
 
+// TicketCreator opens a follow-up issue in the ticket tracker. Used
+// when the Triager decides a comment is worth tracking but out of
+// scope for the current PR. Narrow consumer-side interface so the
+// comment agent doesn't pull in the whole beads / github client
+// surface.
+type TicketCreator interface {
+	// Create opens a new ticket and returns its ID. The parentID
+	// (when non-empty) is recorded as a `discovered-from:<id>`
+	// dependency so operators can trace which PR surfaced the work.
+	Create(ctx context.Context, req TicketCreateRequest) (string, error)
+}
+
+// TicketCreateRequest is the payload for TicketCreator.Create. Kept
+// minimal so every tracker adapter can implement it; additional
+// fields (priority, type) can be added without breaking callers.
+type TicketCreateRequest struct {
+	Title    string
+	Body     string
+	Labels   []string
+	ParentID string
+}
+
 // StageCommand returns the command and args to run for a given stage and task.
 // The default returns ["echo", "<stage>-<taskID>"] for testing.
 type StageCommand func(stage protocol.Stage, taskID string) (string, []string)

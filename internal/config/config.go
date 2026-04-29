@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -130,6 +131,42 @@ type KnowledgeConfig struct {
 	StoreFile string
 }
 
+// TicketConfig holds settings for the pluggable ticket-tracker
+// backend. Backend selects which adapter the pipeline wires for
+// ticket Fetch / Close / Create operations. Recognised values
+// (case-insensitive, trimmed):
+//
+//   - "" (empty) — pipeline default. Today: "beads".
+//   - "beads" — wrap the local `bd` CLI; ticket IDs are bd-shaped
+//     (e.g. "hc-4ni.7").
+//   - "github" — wrap the local `gh` CLI; ticket IDs are GitHub
+//     issue numbers, prefixed with "gh-" (e.g. "gh-42") so the
+//     pipeline's slug-based newsgroup naming and worktree paths
+//     stay consistent across backends.
+//
+// Unknown values cause Resolve to return an error so a typo in
+// config refuses to boot the daemon — selecting the wrong tracker
+// would dispatch IDs at the wrong CLI and corrupt run state, which
+// is worse than refusing to start.
+type TicketConfig struct {
+	// Backend names the ticket-tracker adapter the pipeline wires.
+	// Empty falls back to the default at resolution time. See the
+	// type-level doc for the recognised vocabulary.
+	Backend string
+}
+
+// Recognised ticket backend identifiers. Exported so the wiring
+// layer (cmd/hc) can branch on them without re-typing the strings,
+// and so tests can pin behaviour to the canonical names.
+const (
+	// TicketBackendBeads selects the beads (`bd` CLI) adapter. This
+	// is the historical default; an empty Backend resolves here.
+	TicketBackendBeads = "beads"
+	// TicketBackendGitHub selects the GitHub Issues (`gh` CLI)
+	// adapter. Requires gh on PATH and an authenticated session.
+	TicketBackendGitHub = "github"
+)
+
 // PRCommentsConfig holds settings for the PR Comments Agent's intake
 // gates. Today the baseline-cutoff gate and the triager selector are
 // configurable; future per-repo knobs (max iterations, label allow-lists)
@@ -185,6 +222,7 @@ type Config struct {
 	GitHub      GitHubConfig
 	PRComments  PRCommentsConfig
 	Knowledge   KnowledgeConfig
+	Ticket      TicketConfig
 }
 
 // EnsureDataDirs creates the runtime data directory tree.
@@ -305,6 +343,13 @@ func Resolve(opts ...Option) (*Config, error) {
 	// want a longer catch-up window override via TOML / env, and
 	// setting the value to zero disables the gate entirely.
 	cfg.PRComments.BaselineCutoffWindow = time.Hour
+	// Ticket backend defaults to beads — historically the only
+	// supported tracker, kept as the default so existing
+	// installations boot unchanged when the new key is absent.
+	// Operators select GitHub Issues by setting `[ticket] backend
+	// = "github"` in TOML or HONEYCOMB_TICKET_BACKEND in the
+	// environment.
+	cfg.Ticket.Backend = TicketBackendBeads
 
 	// Layer 2: User config (~/.config/honeycomb/config.toml).
 	userConfigPath := filepath.Join(home, ".config", "honeycomb", "config.toml")
@@ -373,6 +418,17 @@ func Resolve(opts ...Option) (*Config, error) {
 		MinCoordinatorToolCallTimeoutSeconds,
 		MaxCoordinatorToolCallTimeoutSeconds,
 	); err != nil {
+		return nil, err
+	}
+
+	// Normalise ticket backend (TrimSpace + ToLower) before validation
+	// so an operator's "GitHub" or " beads " survives — the wiring
+	// layer keys off the canonical lower-case name.
+	cfg.Ticket.Backend = strings.ToLower(strings.TrimSpace(cfg.Ticket.Backend))
+	if cfg.Ticket.Backend == "" {
+		cfg.Ticket.Backend = TicketBackendBeads
+	}
+	if err := validateTicketBackend(cfg.Ticket.Backend); err != nil {
 		return nil, err
 	}
 
@@ -459,7 +515,26 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 	if v := getenv("HONEYCOMB_KNOWLEDGE_STORE_FILE"); v != "" {
 		cfg.Knowledge.StoreFile = v
 	}
+	if v := getenv("HONEYCOMB_TICKET_BACKEND"); v != "" {
+		cfg.Ticket.Backend = v
+	}
 	return nil
+}
+
+// validateTicketBackend rejects unknown ticket backend identifiers
+// after the cascade has finished merging. Centralised so TOML, env,
+// and Go-default callers all share the same vocabulary check.
+// Empty is treated as the default (beads) at resolution time, so it
+// is normalised to the canonical name before validation rather than
+// rejected here.
+func validateTicketBackend(name string) error {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case TicketBackendBeads, TicketBackendGitHub:
+		return nil
+	default:
+		return fmt.Errorf("ticket.backend: unknown backend %q (valid: %q, %q)",
+			name, TicketBackendBeads, TicketBackendGitHub)
+	}
 }
 
 func envPort(key string, dst *int, getenv func(string) string) error {
