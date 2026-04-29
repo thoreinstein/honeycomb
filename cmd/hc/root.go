@@ -319,11 +319,13 @@ func cmdTUI(ctx context.Context) error {
 	// unit tests (that construct the TUI without wiring a substrate)
 	// working without further changes.
 	//
-	// The header bar's session section takes repo name (derived from
-	// cfg.RepoRoot) and branch (read from git). Both degrade to empty
-	// strings — the component collapses the section on its own when a
-	// field is missing, so a greenfield invocation outside a repo still
-	// renders a clean header.
+	// The header bar's session section takes repo name and branch.
+	// resolveRepoName(cfg) prefers cfg.RepoRoot's basename and otherwise
+	// falls back to filepath.Base(os.Getwd()), so repoName is typically
+	// non-empty even outside a repository. branchName, in contrast, may
+	// be empty when git can't resolve a branch — the component collapses
+	// the section on its own when a field is missing, so a greenfield
+	// invocation still renders a clean header.
 	repoName := resolveRepoName(cfg)
 	branchName := detectBranch(ctx, nil, cfg.RepoRoot)
 	p := tea.NewProgram(

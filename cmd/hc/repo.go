@@ -23,15 +23,46 @@ func resolveRepoName(cfg *config.Config) string {
 	return ""
 }
 
+// isValidNewsgroupComponentChar reports whether b is allowed inside a
+// dot-separated newsgroup component per RFC 5536 §3.1.4: ASCII letters,
+// digits, '+', '-', and '_'. This mirrors the accepted charset used by
+// internal/nntp/server's validateNewsgroupName so a repo basename that
+// passes here will also pass the spool's stricter check.
+func isValidNewsgroupComponentChar(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z',
+		b >= 'A' && b <= 'Z',
+		b >= '0' && b <= '9',
+		b == '+', b == '-', b == '_':
+		return true
+	}
+	return false
+}
+
 // validateRepoName checks that the directory basename is safe for use
-// in NNTP newsgroup names (no control chars, tabs, or whitespace).
+// in NNTP newsgroup names. The repo basename becomes a single dotted
+// component of the derived newsgroup (e.g. honeycomb.<repo>.pipeline.*),
+// so it must satisfy the same dot-component and charset rules enforced
+// by internal/nntp/server.validateNewsgroupName: RFC 5536 charset, no
+// empty components, no leading/trailing dot, and no path separators.
 func validateRepoName(name string) error {
 	if name == "" || name == "." || name == "/" {
 		return fmt.Errorf("invalid repo name: %q", name)
 	}
-	for _, c := range name {
-		if c < 0x20 || c == '\t' || c == ' ' {
-			return fmt.Errorf("repo name %q contains invalid character %q", name, c)
+	if strings.ContainsAny(name, "/\\") {
+		return fmt.Errorf("repo name %q contains path separator", name)
+	}
+	if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return fmt.Errorf("repo name %q has leading or trailing '.'", name)
+	}
+	for comp := range strings.SplitSeq(name, ".") {
+		if comp == "" {
+			return fmt.Errorf("repo name %q has empty dot-separated component", name)
+		}
+		for i := 0; i < len(comp); i++ {
+			if !isValidNewsgroupComponentChar(comp[i]) {
+				return fmt.Errorf("repo name %q contains invalid character %q", name, comp[i])
+			}
 		}
 	}
 	return nil

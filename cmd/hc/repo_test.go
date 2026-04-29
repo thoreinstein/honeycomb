@@ -49,6 +49,13 @@ func TestValidateRepoName(t *testing.T) {
 		{"tab", "my\trepo", true},
 		{"newline", "my\nrepo", true},
 		{"control", "my\x01repo", true},
+		{"empty_dot_component", "bad..repo", true},
+		{"invalid_rfc5536_char", "repo@name", true},
+		{"leading_dot", ".repo", true},
+		{"trailing_dot", "repo.", true},
+		{"forward_slash", "repo/name", true},
+		{"backslash", "repo\\name", true},
+		{"windows_drive_root", "C:\\", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
