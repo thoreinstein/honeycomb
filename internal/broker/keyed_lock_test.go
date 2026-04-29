@@ -198,11 +198,13 @@ func TestStripedLocker_DifferentKeysIndependent(t *testing.T) {
 	close(bReleased)
 }
 
-// TestStripedLocker_ZeroValueUsable verifies that a declared but
-// unconstructed *StripedLocker accepts Lock without panicking. This
-// matters because DoltStore's zero value (e.g. constructed via &DoltStore{}
-// in legacy tests rather than NewDoltStore) must remain usable for the
-// bump path even though production callers go through the constructor.
+// TestStripedLocker_ZeroValueUsable verifies that a zero-value
+// StripedLocker is usable without calling NewStripedLocker; the
+// pointer-receiver methods are reached via implicit address-of on the
+// addressable local. This matters because DoltStore's zero value (e.g.
+// constructed via &DoltStore{} in legacy tests rather than NewDoltStore)
+// must remain usable for the bump path even though production callers
+// go through the constructor.
 func TestStripedLocker_ZeroValueUsable(t *testing.T) {
 	var sl StripedLocker
 	unlock := sl.Lock("k")

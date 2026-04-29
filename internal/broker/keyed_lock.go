@@ -94,6 +94,9 @@ func (l *KeyedLocker) mutexFor(key string) *sync.Mutex {
 // performs that optimisation, but the choice keeps the door open.
 const stripeCount = 1024
 
+// stripeCount must be a power of two so that stripeFor can use a bitmask instead of modulo.
+var _ [0]struct{} = [stripeCount & (stripeCount - 1)]struct{}{}
+
 // StripedLocker hands out one mutex per string key by hashing the key
 // into a fixed-size pool of stripes. Unlike KeyedLocker — which
 // allocates a fresh mutex per distinct key and never reclaims them —
