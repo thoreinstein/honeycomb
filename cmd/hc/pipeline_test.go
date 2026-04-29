@@ -1687,6 +1687,57 @@ func TestSetupPipeline_KnowledgeStoreCloseErrorSurfacesToStderr(t *testing.T) {
 	assert.Equal(t, 1, mockStore.closeCalls)
 }
 
+// TestBuildKnowledgeIndexer_ClosesStoreOnEmbedderFailure pins the
+// construction-time cleanup contract: when realBuildKnowledgeIndexer
+// successfully opens the vector store but then fails to construct the
+// embedder (helper exits non-zero, helper produces empty output,
+// endpoint or model is empty), the store handle MUST be closed before
+// the helper returns nil. Without this, every misconfigured boot leaks
+// whatever resources a future persistent backend (SQLite-VSS, on-disk
+// HNSW index) holds — MemoryStore.Close is a no-op today, but the
+// VectorStore interface is the contract the cleanup is written
+// against, and the swap-in mock is what lets us prove the call
+// happens regardless of which concrete implementation backs it.
+//
+// The test triggers the embedder-failure branch by pointing the API
+// key helper at a command that exits non-zero — `false(1)` is the
+// canonical Unix tool for this and is universally available on the
+// CI runners we target. The newMemoryStore factory is swapped to
+// return the mock, then restored via t.Cleanup so the package-level
+// global doesn't bleed into sibling tests.
+func TestBuildKnowledgeIndexer_ClosesStoreOnEmbedderFailure(t *testing.T) {
+	mockStore := &mockVectorStore{}
+
+	prevFactory := newMemoryStore
+	t.Cleanup(func() { newMemoryStore = prevFactory })
+	newMemoryStore = func(string) (knowledge.VectorStore, error) {
+		return mockStore, nil
+	}
+
+	cfg := &config.Config{
+		DataDir: t.TempDir(),
+		Knowledge: config.KnowledgeConfig{
+			EmbedderModel: "nomic-embed-text",
+			// `false` exits non-zero, which the helper runner surfaces
+			// as a wrapped error from NewOpenAICompatEmbedder. That
+			// drives realBuildKnowledgeIndexer down the embedder-
+			// construction-failure branch where the cleanup lives.
+			EmbedderAPIKeyHelper: "false",
+		},
+	}
+	b := newKnowledgeBrokerForTest(t)
+
+	indexer, observer, store, desc := realBuildKnowledgeIndexer(
+		context.Background(), cfg, pipelineFakeFetcher{}, b,
+	)
+	assert.Nil(t, indexer, "embedder failure must disable the indexer")
+	assert.Nil(t, observer)
+	assert.Nil(t, store, "failed-construction return must surface a nil store so callers don't double-close")
+	assert.Empty(t, desc)
+	assert.Equal(t, 1, mockStore.closeCalls,
+		"VectorStore.Close() must be called exactly once when embedder construction fails")
+}
+
 type mockVectorStore struct {
 	knowledge.VectorStore
 	closeCalls int
