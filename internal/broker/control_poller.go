@@ -28,21 +28,34 @@ const controlPollDefaultInterval = 2 * time.Second
 // stacking up.
 const controlPollMinInterval = 200 * time.Millisecond
 
-// controlArticleFetchTimeout bounds each ARTICLE fetch the poller
-// issues while walking newly-arrived articles, applied as a fresh
-// deadline before every ArticleByNumber via conn.SetDeadline. The
-// poller is a background goroutine; a wedged article must not stall
-// the whole walk, and a per-tick budget would starve catch-up if
-// many articles arrived between ticks. controlDialTimeout covers
-// dial + GROUP separately so the per-article deadline can stay
-// scoped to one fetch.
-const controlArticleFetchTimeout = 5 * time.Second
+// controlTickBudget caps the cumulative wall-clock the poller
+// spends fetching articles in a single tick. It is applied as a
+// shared absolute deadline against the ControlConn before every
+// ArticleByNumber call: whichever fetch within the walk straddles
+// the deadline surfaces a deadline-exceeded error, tick() treats
+// that as transient (no high-water advance), and the next tick
+// dials fresh and resumes from highWater+1 thanks to the existing
+// monotonic high-water bookkeeping.
+//
+// The budget exists so a large catch-up backlog cannot wedge the
+// poller goroutine for an unbounded stretch — newly-arrived
+// requests must not wait behind a slow walk through stale ones.
+// 5s is a generous budget for the embedded NNTP server (single-
+// digit-ms ARTICLE round trips on a healthy spool), so steady-state
+// ticks finish well inside it; the budget only bites under
+// pathological backlog or wire-level slowness, exactly the cases
+// where dropping the walk and re-trying is the right move.
+//
+// controlDialTimeout covers dial + GROUP separately so a slow
+// connect cannot consume the article-fetch budget.
+const controlTickBudget = 5 * time.Second
 
 // controlDialTimeout bounds the dial + GROUP probe at the start of
-// each tick. Sized the same as controlArticleFetchTimeout because
-// both touch the same embedded NNTP server, but kept as a separate
+// each tick. Sized the same as controlTickBudget because both
+// touch the same embedded NNTP server, but kept as a separate
 // constant so the two ceilings can move independently if dial
-// latency ever needs different handling than per-article reads.
+// latency ever needs different handling than the per-tick fetch
+// budget.
 const controlDialTimeout = 5 * time.Second
 
 // ControlSubmitter is the narrow slice of Broker the ControlPoller
@@ -353,10 +366,10 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 			return ctx.Err()
 		}
 		// Reset the connection deadline before every fetch so each
-		// ARTICLE gets its own controlArticleFetchTimeout budget. A
+		// ARTICLE gets its own controlTickBudget budget. A
 		// single per-tick deadline would starve catch-up when many
 		// new articles landed between ticks.
-		_ = conn.SetDeadline(time.Now().Add(controlArticleFetchTimeout))
+		_ = conn.SetDeadline(time.Now().Add(controlTickBudget))
 		raw, err := conn.ArticleByNumber(num)
 		if err != nil {
 			// The spool genuinely skips numbers in NNTP (an article
