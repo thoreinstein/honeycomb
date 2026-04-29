@@ -410,18 +410,14 @@ func TestCtrlS_ModifiedCombosDoNotOpenOverlay(t *testing.T) {
 	}
 }
 
-// TestCtrlC_QuitBehaviour covers both the positive and negative quit paths.
-// The positive case (bare Ctrl+C) must return a command that produces
-// tea.QuitMsg. The negative cases (Ctrl+Shift+C, Ctrl+Alt+C) must NOT
-// return a quit command — those chords should fall through to the
-// overlay-or-normal key-handling paths where they'd be treated as regular
-// input (or ignored). tea.Quit is a function that returns QuitMsg{}, so we
-// invoke the returned cmd and type-assert the result.
+// TestCtrlC_QuitBehaviour covers the double-tap quit requirement.
+// A single Ctrl+C must NOT quit; it initiates the exit window. A second
+// Ctrl+C within the window must trigger tea.Quit.
 func TestCtrlC_QuitBehaviour(t *testing.T) {
 	tests := []struct {
 		name     string
 		key      tea.KeyPressMsg
-		wantQuit bool
+		wantQuit bool // whether TWO consecutive presses should quit
 	}{
 		{"bare ctrl+c quits (Mod+Code)", tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'c'}, true},
 		{"bare ctrl+c quits (raw byte)", tea.KeyPressMsg{Code: 0x03}, true},
@@ -437,7 +433,15 @@ func TestCtrlC_QuitBehaviour(t *testing.T) {
 			m := NewWithDeps(nil, nil, nil, nil, nil, "", nil)
 			m = sizeModel(m)
 
-			_, cmd := m.Update(tc.key)
+			// First press: must never quit (it either clears input or starts window)
+			next, cmd := m.Update(tc.key)
+			if cmd != nil {
+				_, isQuit := cmd().(tea.QuitMsg)
+				assert.False(t, isQuit, "first press of %s must NOT quit", tc.name)
+			}
+
+			// Second press: must quit if it's a bare Ctrl+C
+			_, cmd = next.Update(tc.key)
 
 			gotQuit := false
 			if cmd != nil {
@@ -446,7 +450,7 @@ func TestCtrlC_QuitBehaviour(t *testing.T) {
 				}
 			}
 			assert.Equal(t, tc.wantQuit, gotQuit,
-				"quit behaviour mismatch for %s: wantQuit=%v gotQuit=%v",
+				"quit behaviour mismatch for %s on second press: wantQuit=%v gotQuit=%v",
 				tc.name, tc.wantQuit, gotQuit)
 		})
 	}

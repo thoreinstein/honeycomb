@@ -202,6 +202,10 @@ const (
 	minWidthFull    = 100
 	minWidthCompact = 80
 	minWidthNarrow  = 60
+
+	// ctrlCExitWindow is the duration after the first Ctrl+C press (from an
+	// empty input state) during which a second press will trigger an exit.
+	ctrlCExitWindow = 1500 * time.Millisecond
 )
 
 // calculateLayoutMode returns the active LayoutMode for the supplied width.
@@ -266,6 +270,7 @@ type Model struct {
 	coordinatorModel  string               // coordinator model name surfaced in the status bar
 	gateActionPending bool                 // single-flight guard for approve/reject dispatch
 	toasts            toast.Model          // transient severity-tagged overlay notifications
+	lastCtrlC         time.Time            // timestamp of the last Ctrl+C press for exit windowing
 	toolSet           *coordinator.ToolSet // optional tools for coordinator
 	runStore          broker.RunStore      // optional run store for /history overlay (may be nil in tests)
 	// nntpAddr is the host:port of the shared NNTP substrate, used by the
@@ -2145,17 +2150,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 
 	case tea.KeyPressMsg:
-		// Ctrl+C always quits, regardless of overlay state.
-		// Cancel any running pipeline so the broker goroutine exits.
+		// Ctrl+C handling follows a double-tap pattern:
+		// 1. If chat input is non-empty, clear it and hint.
+		// 2. If chat input is empty, the first tap starts a 1.5s window and hints.
+		// 3. A second tap within the 1.5s window triggers the exit.
 		if isCtrlKey(msg, 'c', 0x03, "ctrl+c") {
-			if m.cancelChat != nil {
-				m.cancelChat()
+			if m.chat.InputValue() != "" {
+				m.chat.SetInput("")
+				m.toasts = m.toasts.Add("Press Ctrl+C again to exit", toast.SeverityInfo)
+				m.lastCtrlC = time.Time{} // reset so the next tap initiates the window
+				return m, nil
 			}
-			if m.cancelRun != nil {
-				m.cancelRun()
+
+			now := time.Now()
+			if now.Sub(m.lastCtrlC) < ctrlCExitWindow {
+				if m.cancelChat != nil {
+					m.cancelChat()
+				}
+				if m.cancelRun != nil {
+					m.cancelRun()
+				}
+				return m, tea.Quit
 			}
-			return m, tea.Quit
+
+			m.lastCtrlC = now
+			m.toasts = m.toasts.Add("Press Ctrl+C again to exit", toast.SeverityInfo)
+			return m, nil
 		}
+
+		// Any non-Ctrl+C keypress resets the "pending exit" window.
+		m.lastCtrlC = time.Time{}
 
 		// Ctrl+L opens logs overlay (no-op if already showing logs).
 		if isCtrlKey(msg, 'l', 0x0c, "ctrl+l") {

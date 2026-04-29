@@ -379,6 +379,11 @@ func (m Model) MessageCount() int {
 	return len(m.messages)
 }
 
+// InputValue returns the current raw content of the textarea.
+func (m Model) InputValue() string {
+	return m.textarea.Value()
+}
+
 // LastMessageForTest returns the most recently appended message. Exported
 // for cross-package tests in the root TUI that need to inspect the role and
 // content of system messages emitted by command handlers — the renderer
