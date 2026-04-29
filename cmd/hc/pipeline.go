@@ -151,7 +151,17 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	if logFile != nil {
 		procMgr = procMgr.WithOutput(logFile)
 	}
-	ticketFetcher := beads.NewClient(nil)
+	// Select the ticket-tracker adapter based on cfg.Ticket.Backend.
+	// pickTicketBackend returns nil for both fetcher and creator when
+	// the configured backend's prerequisites aren't met — the broker
+	// then runs without ticket-body re-fetch and the comment / check-
+	// fix agents skip themselves the same way the legacy bd-only path
+	// did, preserving fail-open boot semantics across backends.
+	ticketFetcher, ticketCreator, ticketBackendDesc := pickTicketBackend(ctx, cfg)
+	if ticketFetcher != nil {
+		hclog.FromContext(ctx).InfoContext(ctx, "ticket backend wired",
+			"backend", cfg.Ticket.Backend, "client", ticketBackendDesc)
+	}
 
 	b := broker.NewBroker(procMgr, pc.Order).
 		WithEntry(pc.Entry).
@@ -317,7 +327,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	triager := buildCommentTriager(ctx, cfg, genkitInstance, genkitModel, genkitTimeout, b.Emit)
 	var prCommentsCancel context.CancelFunc
 	var prCommentsDone chan struct{}
-	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager, worktreeLocker, b.Emit); agent != nil {
+	if agent, observer, agentDesc := buildPRCommentsAgent(ctx, cfg, store, fetcher, wtMgr, repo, triager, worktreeLocker, ticketCreator, b.Emit); agent != nil {
 		b = b.WithObserver(observer)
 		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		prCommentsCancel = cancel
@@ -339,7 +349,7 @@ func SetupPipelineWithDeps(ctx context.Context, cfg *config.Config, mgr *substra
 	// cannot interleave commits on the same run.
 	var prCheckFixCancel context.CancelFunc
 	var prCheckFixDone chan struct{}
-	if agent, observer, agentDesc := buildPRCheckFixAgent(ctx, cfg, store, wtMgr, repo, triager, worktreeLocker, b.Emit); agent != nil {
+	if agent, observer, agentDesc := buildPRCheckFixAgent(ctx, cfg, store, wtMgr, repo, triager, worktreeLocker, ticketCreator, b.Emit); agent != nil {
 		b = b.WithObserver(observer)
 		agentCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		prCheckFixCancel = cancel
@@ -549,7 +559,7 @@ func buildPRAutoOpener(ctx context.Context, cfg *config.Config, store broker.Run
 // runner. The clean-worktree invariant on claudeCodeFixRunner
 // remains the last line of defence against accidental sweeps of
 // unrelated dirty state into the auto-commit.
-func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager, locker *broker.KeyedLocker, emit func(broker.BrokerEvent)) (*broker.PRCommentsAgent, *broker.Observer, string) {
+func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, fetcher broker.NNTPFetcher, wtMgr *worktree.Manager, repoName string, triager broker.Triager, locker *broker.KeyedLocker, tickets broker.TicketCreator, emit func(broker.BrokerEvent)) (*broker.PRCommentsAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
@@ -566,18 +576,16 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	}
 
 	// The shipping DeferTriager creates a follow-up ticket for every
-	// handled comment, so a missing or broken `bd` binary would fail
-	// every dispatch and the same event would retry on every poller
-	// tick — a steady stream of WARN lines with no reviewer reply.
-	// Probe once at wiring time and disable the agent silently when
-	// bd isn't on PATH. Same fail-open posture as the other builder
-	// guards; operators who don't use beads simply never see the
-	// agent boot. A follow-up could degrade DEFER → REPLY here
-	// instead of disabling entirely, but that's a behavioural change
-	// to think about separately.
-	if _, err := exec.LookPath("bd"); err != nil {
-		logger.InfoContext(ctx, "pr comments agent disabled: bd binary not found on PATH",
-			hclog.KeyError, err)
+	// handled comment, so a missing TicketCreator would fail every
+	// dispatch and the same event would retry on every poller tick —
+	// a steady stream of WARN lines with no reviewer reply. The
+	// caller (SetupPipelineWithDeps) selects the configured backend
+	// via pickTicketBackend; a nil tickets here means the backend's
+	// prerequisites failed at boot (binary missing, repo undetectable
+	// for github, etc.) and the agent must skip to preserve fail-
+	// open semantics across backends.
+	if tickets == nil {
+		logger.InfoContext(ctx, "pr comments agent disabled: ticket backend not configured")
 		return nil, nil, ""
 	}
 
@@ -622,7 +630,6 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 	}
 
 	ghClient := github.NewClient(ghRepo)
-	tickets := &beadsTicketCreator{inner: beads.NewClient(nil)}
 	// Fall back to DeferTriager when the outer wiring didn't select
 	// an LLM-backed triager (e.g. no coordinator model, or a test that
 	// explicitly omits one). Keeps the constructor's nil-guard at bay
@@ -718,7 +725,7 @@ func buildPRCommentsAgent(ctx context.Context, cfg *config.Config, store broker.
 // CLI path as the comments agent. The shared *KeyedLocker
 // (constructed in SetupPipelineWithDeps) prevents the two agents
 // from interleaving commits on the same run's worktree.
-func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, wtMgr *worktree.Manager, repoName string, commentTriager broker.Triager, locker *broker.KeyedLocker, emit func(broker.BrokerEvent)) (*broker.PRCheckFixAgent, *broker.Observer, string) {
+func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.RunStore, wtMgr *worktree.Manager, repoName string, commentTriager broker.Triager, locker *broker.KeyedLocker, tickets broker.TicketCreator, emit func(broker.BrokerEvent)) (*broker.PRCheckFixAgent, *broker.Observer, string) {
 	logger := hclog.FromContext(ctx)
 
 	if _, noop := store.(*broker.NoopRunStore); noop || store == nil {
@@ -730,12 +737,13 @@ func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.
 		return nil, nil, ""
 	}
 
-	// DEFER verdicts file follow-up tickets via the beads CLI; with
-	// no `bd` binary every dispatch would loop indefinitely on retry.
-	// Same fail-open posture as the comments agent.
-	if _, err := exec.LookPath("bd"); err != nil {
-		logger.InfoContext(ctx, "pr check-fix agent disabled: bd binary not found on PATH",
-			hclog.KeyError, err)
+	// DEFER verdicts file follow-up tickets via the configured ticket
+	// backend; without a TicketCreator every dispatch would loop
+	// indefinitely on retry. Same fail-open posture as the comments
+	// agent — the caller selected the backend via pickTicketBackend
+	// and a nil tickets here means its prerequisites failed at boot.
+	if tickets == nil {
+		logger.InfoContext(ctx, "pr check-fix agent disabled: ticket backend not configured")
 		return nil, nil, ""
 	}
 
@@ -761,7 +769,6 @@ func buildPRCheckFixAgent(ctx context.Context, cfg *config.Config, store broker.
 	}
 
 	ghClient := github.NewClient(ghRepo)
-	tickets := &beadsTicketCreator{inner: beads.NewClient(nil)}
 
 	// Wrap the comment-side Triager in an adapter so APPLY / DEFER /
 	// DROP verdicts produced by the LLM apply to CI failures the same
@@ -1262,6 +1269,101 @@ func (a *beadsTicketCreator) Create(ctx context.Context, req broker.TicketCreate
 		Labels:   req.Labels,
 		ParentID: req.ParentID,
 	})
+}
+
+// githubIssueAdapter wraps *github.IssueClient and adapts it to all
+// three broker ticket contracts (Fetcher, Closer, Creator). Lives at
+// the wiring boundary because internal/ticket/github cannot import
+// internal/broker — broker already imports github for PR types, so
+// importing the other direction would close a cycle. The translation
+// is symmetric to beadsTicketCreator's, kept in the same file so
+// future backends follow the same shape.
+type githubIssueAdapter struct {
+	inner *github.IssueClient
+}
+
+func (a *githubIssueAdapter) Fetch(ctx context.Context, ticketID string) (broker.TicketContent, error) {
+	d, err := a.inner.Fetch(ctx, ticketID)
+	if err != nil {
+		return broker.TicketContent{}, err
+	}
+	return broker.TicketContent{
+		ID:          d.ID,
+		Title:       d.Title,
+		Description: d.Description,
+		Labels:      d.Labels,
+	}, nil
+}
+
+func (a *githubIssueAdapter) Close(ctx context.Context, ticketID string) error {
+	return a.inner.Close(ctx, ticketID)
+}
+
+func (a *githubIssueAdapter) Create(ctx context.Context, req broker.TicketCreateRequest) (string, error) {
+	return a.inner.Create(ctx, github.IssueCreateRequest{
+		Title:    req.Title,
+		Body:     req.Body,
+		Labels:   req.Labels,
+		ParentID: req.ParentID,
+	})
+}
+
+// pickTicketBackend selects the ticket-tracker adapter based on
+// cfg.Ticket.Backend. Returns (nil, nil, "") when the configured
+// backend's prerequisites aren't met (binary missing on PATH,
+// repo undetectable for github, etc.) so callers can disable
+// ticket-touching agents silently rather than refusing to boot.
+//
+// The fetcher is also responsible for closing (every supported
+// backend's fetcher implements broker.TicketCloser), and the
+// creator carries the same backend so ticket IDs stay within one
+// tracker — the regression pickTicketCloser already guards against,
+// extended here so the agent builders no longer construct their
+// own beads-only TicketCreator.
+//
+// The descriptor is a short type-string for the startup log;
+// callers should not parse it for behaviour.
+func pickTicketBackend(ctx context.Context, cfg *config.Config) (broker.TicketFetcher, broker.TicketCreator, string) {
+	logger := hclog.FromContext(ctx)
+	backend := cfg.Ticket.Backend
+	if backend == "" {
+		backend = config.TicketBackendBeads
+	}
+	switch backend {
+	case config.TicketBackendBeads:
+		if _, err := exec.LookPath("bd"); err != nil {
+			logger.InfoContext(ctx, "ticket backend disabled: bd binary not found on PATH",
+				"backend", backend, hclog.KeyError, err)
+			return nil, nil, ""
+		}
+		c := beads.NewClient(nil)
+		return c, &beadsTicketCreator{inner: c}, fmt.Sprintf("%T", c)
+	case config.TicketBackendGitHub:
+		if _, err := exec.LookPath("gh"); err != nil {
+			logger.InfoContext(ctx, "ticket backend disabled: gh binary not found on PATH",
+				"backend", backend, hclog.KeyError, err)
+			return nil, nil, ""
+		}
+		detectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		repo, err := github.DetectRepo(detectCtx)
+		if err != nil {
+			logger.InfoContext(ctx, "ticket backend disabled: github repo not detected",
+				"backend", backend, hclog.KeyError, err)
+			return nil, nil, ""
+		}
+		adapter := &githubIssueAdapter{inner: github.NewIssueClient(repo)}
+		return adapter, adapter, fmt.Sprintf("%T", adapter)
+	default:
+		// Resolve already validates the backend identifier, so reaching
+		// this branch indicates a programming error (a new backend was
+		// added to the validator without extending the wiring switch).
+		// Fail loud rather than silently falling back to beads — the
+		// operator's chosen backend should be honoured or refused.
+		logger.ErrorContext(ctx, "ticket backend unsupported in wiring layer",
+			"backend", backend)
+		return nil, nil, ""
+	}
 }
 
 // prCommentsGuards pin the production types to the consumer-side

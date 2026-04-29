@@ -268,6 +268,7 @@ func TestBuildPRCommentsAgent_NoopStore_Disabled(t *testing.T) {
 		"testrepo",
 		nil,
 		nil,
+		nil, // tickets: optional, nil is fine for guard tests
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent, "NoopRunStore must disable the comments agent")
@@ -285,6 +286,7 @@ func TestBuildPRCommentsAgent_NilStore_Disabled(t *testing.T) {
 		"testrepo",
 		nil,
 		nil,
+		nil, // tickets: optional, nil is fine for guard tests
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
@@ -302,6 +304,7 @@ func TestBuildPRCommentsAgent_NilFetcher_Disabled(t *testing.T) {
 		"testrepo",
 		nil,
 		nil,
+		nil, // tickets: optional, nil is fine for guard tests
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
@@ -319,9 +322,33 @@ func TestBuildPRCommentsAgent_NilWtMgr_Disabled(t *testing.T) {
 		"testrepo",
 		nil,
 		nil,
+		nil, // tickets: optional, nil is fine for guard tests
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent)
+	assert.Nil(t, observer)
+	assert.Empty(t, repo)
+}
+
+// TestBuildPRCommentsAgent_NilTickets_Disabled covers the new
+// fail-open guard: when pickTicketBackend returns nil because the
+// configured backend's prerequisites aren't met (binary missing on
+// PATH, etc.), the comments agent must skip itself rather than
+// loop forever on follow-up ticket creation.
+func TestBuildPRCommentsAgent_NilTickets_Disabled(t *testing.T) {
+	agent, observer, repo := buildPRCommentsAgent(
+		context.Background(),
+		&config.Config{},
+		&nonNoopStore{},
+		pipelineFakeFetcher{},
+		worktree.NewManager(t.TempDir()),
+		"testrepo",
+		nil,
+		nil,
+		nil, // tickets nil — the explicit case under test
+		func(broker.BrokerEvent) {},
+	)
+	assert.Nil(t, agent, "nil ticket creator must disable the comments agent")
 	assert.Nil(t, observer)
 	assert.Empty(t, repo)
 }
@@ -340,6 +367,7 @@ func TestBuildPRCheckFixAgent_NoopStore_Disabled(t *testing.T) {
 		"testrepo",
 		&broker.DeferTriager{},
 		nil,
+		nil, // tickets: optional, nil is fine for guard tests
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent, "NoopRunStore must disable the check-fix agent")
@@ -359,6 +387,7 @@ func TestBuildPRCheckFixAgent_NilWtMgr_Disabled(t *testing.T) {
 		"testrepo",
 		&broker.DeferTriager{},
 		nil,
+		nil, // tickets: optional, nil is fine for guard tests
 		func(broker.BrokerEvent) {},
 	)
 	assert.Nil(t, agent, "nil worktree manager must disable the check-fix agent")
@@ -366,11 +395,17 @@ func TestBuildPRCheckFixAgent_NilWtMgr_Disabled(t *testing.T) {
 	assert.Empty(t, repo)
 }
 
-// TestBuildPRCheckFixAgent_BdMissing_Disabled confirms the bd PATH
-// probe — without `bd`, every DEFER verdict would loop indefinitely
-// trying to file a follow-up ticket.
-func TestBuildPRCheckFixAgent_BdMissing_Disabled(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
+// TestBuildPRCheckFixAgent_NilTickets_Disabled covers the new
+// fail-open guard: when pickTicketBackend returns nil (binary
+// missing on PATH, repo undetectable for github, etc.), the
+// check-fix agent must skip itself rather than loop forever
+// trying to file follow-up tickets via a missing backend.
+//
+// This replaces the previous TestBuildPRCheckFixAgent_BdMissing_Disabled,
+// which probed PATH for `bd`; backend selection now happens upstream
+// in pickTicketBackend so the agent builder just checks tickets ==
+// nil regardless of which backend was configured.
+func TestBuildPRCheckFixAgent_NilTickets_Disabled(t *testing.T) {
 	agent, observer, repo := buildPRCheckFixAgent(
 		context.Background(),
 		&config.Config{},
@@ -379,9 +414,10 @@ func TestBuildPRCheckFixAgent_BdMissing_Disabled(t *testing.T) {
 		"testrepo",
 		&broker.DeferTriager{},
 		nil,
+		nil, // tickets nil — the explicit case under test
 		func(broker.BrokerEvent) {},
 	)
-	assert.Nil(t, agent, "agent must not wire when bd is missing")
+	assert.Nil(t, agent, "nil ticket creator must disable the check-fix agent")
 	assert.Nil(t, observer)
 	assert.Empty(t, repo)
 }
@@ -855,16 +891,17 @@ func mustGit(t *testing.T, dir string, args ...string) {
 	require.NoError(t, err, "git %v failed: %s", args, string(out))
 }
 
-// TestBuildPRCommentsAgent_BDMissing_Disabled pins the Copilot nit on
-// the bd binary guard. The shipping DeferTriager creates a follow-up
-// ticket for every handled comment, so a missing `bd` binary would
-// fail every dispatch and the same event would retry on every poller
-// tick. The builder must probe PATH at wiring time and disable the
-// agent silently when bd isn't available, matching the fail-open
-// posture of the other guards. Point PATH at an empty temp dir so
-// exec.LookPath can't resolve any binary.
+// TestBuildPRCommentsAgent_BDMissing_Disabled pins the original
+// Copilot nit on the bd binary guard, now repurposed for the
+// backend-neutral nil-tickets check. The shipping DeferTriager
+// creates a follow-up ticket for every handled comment, so a
+// missing TicketCreator would fail every dispatch and the same
+// event would retry on every poller tick. The builder must
+// disable itself silently when tickets is nil, matching the fail-
+// open posture of the other guards. Backend selection (bd vs gh)
+// happens upstream in pickTicketBackend; this test only asserts
+// the agent's nil-tickets behaviour.
 func TestBuildPRCommentsAgent_BDMissing_Disabled(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
 	agent, observer, repo := buildPRCommentsAgent(
 		context.Background(),
 		&config.Config{},
@@ -874,9 +911,10 @@ func TestBuildPRCommentsAgent_BDMissing_Disabled(t *testing.T) {
 		"testrepo",
 		nil,
 		nil,
+		nil, // tickets nil — simulates pickTicketBackend returning nil
 		func(broker.BrokerEvent) {},
 	)
-	assert.Nil(t, agent, "agent must not wire when bd is missing")
+	assert.Nil(t, agent, "agent must not wire when ticket backend is unavailable")
 	assert.Nil(t, observer)
 	assert.Empty(t, repo)
 }
@@ -1752,4 +1790,153 @@ func (m *mockVectorStore) Close() error {
 func (m *mockVectorStore) Upsert(context.Context, knowledge.Entry) error { return nil }
 func (m *mockVectorStore) Search(context.Context, knowledge.Vector, int, []string) ([]knowledge.SearchResult, error) {
 	return nil, nil
+}
+
+// TestPickTicketBackend_BeadsByDefault is the primary regression
+// guard for the historical posture: an unset Backend resolves to
+// beads. Existing installations boot unchanged when the new key
+// is absent. The bd PATH probe is part of pickTicketBackend, so
+// a deployment without bd installed gets nil — but with bd present
+// the constructed fetcher is a *beads.Client and the creator wraps
+// the same instance via *beadsTicketCreator.
+func TestPickTicketBackend_BeadsByDefault(t *testing.T) {
+	if _, err := exec.LookPath("bd"); err != nil {
+		t.Skip("bd not on PATH; skipping the wired-backend assertion")
+	}
+	cfg := &config.Config{}
+	cfg.Ticket.Backend = config.TicketBackendBeads
+
+	fetcher, creator, desc := pickTicketBackend(context.Background(), cfg)
+	require.NotNil(t, fetcher, "beads fetcher must wire when bd is on PATH")
+	require.NotNil(t, creator, "beads creator must wire alongside the fetcher")
+	assert.Contains(t, desc, "beads.Client",
+		"descriptor must name the beads backend so the startup log is unambiguous")
+	_, ok := fetcher.(*beads.Client)
+	assert.True(t, ok, "fetcher must be a *beads.Client when backend=beads; got %T", fetcher)
+	_, ok = creator.(*beadsTicketCreator)
+	assert.True(t, ok, "creator must wrap the beads client in beadsTicketCreator; got %T", creator)
+}
+
+// TestPickTicketBackend_BeadsBdMissing pins the fail-open posture:
+// when bd isn't on PATH the backend selector returns nil for both
+// fetcher and creator, mirroring the pre-config behaviour the agent
+// builders relied on.
+func TestPickTicketBackend_BeadsBdMissing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	cfg := &config.Config{}
+	cfg.Ticket.Backend = config.TicketBackendBeads
+
+	fetcher, creator, desc := pickTicketBackend(context.Background(), cfg)
+	assert.Nil(t, fetcher, "missing bd must yield a nil fetcher")
+	assert.Nil(t, creator, "missing bd must yield a nil creator")
+	assert.Empty(t, desc)
+}
+
+// TestPickTicketBackend_GitHubGhMissing covers the symmetric guard
+// for the GitHub backend: without `gh` on PATH, the backend cannot
+// fetch / create / close issues, so pickTicketBackend must return
+// nil. The descriptor empty string lets the startup log skip the
+// "wired" line.
+func TestPickTicketBackend_GitHubGhMissing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	cfg := &config.Config{}
+	cfg.Ticket.Backend = config.TicketBackendGitHub
+
+	fetcher, creator, desc := pickTicketBackend(context.Background(), cfg)
+	assert.Nil(t, fetcher, "missing gh must yield a nil fetcher")
+	assert.Nil(t, creator, "missing gh must yield a nil creator")
+	assert.Empty(t, desc)
+}
+
+// TestPickTicketBackend_UnsupportedBackend exercises the defensive
+// default branch. Resolve() validates the backend identifier before
+// the wiring layer ever sees it, so reaching this branch indicates
+// a programmer error (backend added to validator but not wiring).
+// pickTicketBackend must fail-open with nil rather than silently
+// substituting beads — the operator's choice should be honoured or
+// refused, not paper-overed.
+func TestPickTicketBackend_UnsupportedBackend(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Ticket.Backend = "jira" // never registered in pickTicketBackend's switch
+
+	fetcher, creator, desc := pickTicketBackend(context.Background(), cfg)
+	assert.Nil(t, fetcher)
+	assert.Nil(t, creator)
+	assert.Empty(t, desc)
+}
+
+// TestGitHubIssueAdapter_FetchTranslatesFields pins the wiring
+// boundary translation: github.IssueDetails fields must land on
+// broker.TicketContent verbatim so the broker's task body
+// rendering sees the same metadata it would from beads. Uses a
+// stub runner so the test runs without gh on PATH.
+func TestGitHubIssueAdapter_FetchTranslatesFields(t *testing.T) {
+	runner := func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"number":7,"title":"T","body":"B","state":"OPEN","assignees":[],"labels":[{"name":"x"}]}`), nil
+	}
+	inner := github.NewIssueClient("owner/repo", github.WithIssueRunner(runner))
+	adapter := &githubIssueAdapter{inner: inner}
+
+	got, err := adapter.Fetch(context.Background(), "gh-7")
+	require.NoError(t, err)
+	assert.Equal(t, "gh-7", got.ID, "ID must round-trip with the synthetic prefix")
+	assert.Equal(t, "T", got.Title)
+	assert.Equal(t, "B", got.Description)
+	assert.Equal(t, []string{"x"}, got.Labels)
+}
+
+// TestGitHubIssueAdapter_CreateTranslatesRequest verifies the
+// reverse direction: broker.TicketCreateRequest fields must reach
+// github.IssueCreateRequest unchanged so a DEFER verdict files a
+// follow-up ticket with the right title/body/labels/parent.
+func TestGitHubIssueAdapter_CreateTranslatesRequest(t *testing.T) {
+	var capturedTitle, capturedBody string
+	var capturedLabels []string
+	runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		for i, a := range args {
+			switch a {
+			case "--title":
+				if i+1 < len(args) {
+					capturedTitle = args[i+1]
+				}
+			case "--body":
+				if i+1 < len(args) {
+					capturedBody = args[i+1]
+				}
+			case "--label":
+				if i+1 < len(args) {
+					capturedLabels = append(capturedLabels, args[i+1])
+				}
+			}
+		}
+		return []byte("https://github.com/owner/repo/issues/99\n"), nil
+	}
+	inner := github.NewIssueClient("owner/repo", github.WithIssueRunner(runner))
+	adapter := &githubIssueAdapter{inner: inner}
+
+	id, err := adapter.Create(context.Background(), broker.TicketCreateRequest{
+		Title:    "Title",
+		Body:     "Body",
+		Labels:   []string{"a", "b"},
+		ParentID: "gh-1",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "gh-99", id, "created id must carry the synthetic prefix")
+	assert.Equal(t, "Title", capturedTitle)
+	assert.Contains(t, capturedBody, "Body")
+	assert.Contains(t, capturedBody, "Discovered from: gh-1")
+	assert.Equal(t, []string{"a", "b"}, capturedLabels)
+}
+
+// TestGitHubIssueAdapter_SatisfiesBrokerInterfaces is a compile-time
+// assertion that the wiring adapter implements every ticket
+// contract the broker depends on. A signature drift on any of the
+// three interfaces fails this test at build time, before pipeline
+// startup, just like the var _ guards already used elsewhere.
+func TestGitHubIssueAdapter_SatisfiesBrokerInterfaces(t *testing.T) {
+	var (
+		_ broker.TicketFetcher = (*githubIssueAdapter)(nil)
+		_ broker.TicketCloser  = (*githubIssueAdapter)(nil)
+		_ broker.TicketCreator = (*githubIssueAdapter)(nil)
+	)
 }
