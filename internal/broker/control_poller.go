@@ -361,15 +361,30 @@ func (p *ControlPoller) tick(ctx context.Context) error {
 		return nil
 	}
 
+	// Compute one absolute deadline shared by every ArticleByNumber
+	// call in this tick. Anchoring the budget here (after dial +
+	// GROUP) means a slow connect cannot eat into the article-fetch
+	// window — controlDialTimeout already covered that phase. Using
+	// a single deadline across the walk caps how long the goroutine
+	// can be tied up by a backlog: if the walk straddles
+	// tickDeadline, a later ArticleByNumber surfaces a deadline-
+	// exceeded error, the transport-failure branch below leaves the
+	// high-water mark put, and the next tick re-dials and resumes
+	// from highWater+1.
+	tickDeadline := time.Now().Add(controlTickBudget)
+
 	for num := hw + 1; num <= last; num++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// Reset the connection deadline before every fetch so each
-		// ARTICLE gets its own controlTickBudget budget. A
-		// single per-tick deadline would starve catch-up when many
-		// new articles landed between ticks.
-		_ = conn.SetDeadline(time.Now().Add(controlTickBudget))
+		// Re-assert the shared per-tick deadline before every fetch.
+		// SetDeadline takes an absolute time, so the same value
+		// applies to every call — the budget cannot reset just
+		// because we entered another iteration. The redundant call
+		// is cheap and keeps the loop robust against any future
+		// ControlConn implementation that resets the deadline as a
+		// side effect of ArticleByNumber.
+		_ = conn.SetDeadline(tickDeadline)
 		raw, err := conn.ArticleByNumber(num)
 		if err != nil {
 			// The spool genuinely skips numbers in NNTP (an article
