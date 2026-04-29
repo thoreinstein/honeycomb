@@ -1438,3 +1438,202 @@ func TestDoltStore_AppendSeenReviewIDs(t *testing.T) {
 	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
 		"expected ErrRunNotFound, got %v", err)
 }
+
+// TestDoltStore_BumpCommentIteration walks the loop-guard bumper through
+// the contract the PRCommentsAgent's per-thread loop guard depends on:
+//
+//  1. Bumping a thread root with no prior count initialises the map and
+//     persists count=1.
+//  2. A second bump on the same root persists count=2 and a third
+//     persists count=3 (idempotency is not the contract — the agent
+//     calls this once per dispatch, so the counter must monotonically
+//     increase).
+//  3. Bumping a different root in the same map leaves the first root's
+//     count untouched: each thread tracks independently.
+//  4. Every other PRState field (LastState, SeenCommentIDs,
+//     SeenReviewIDs, CompletedCheckNames, CheckFixIterations) and the
+//     merge_cleanup_state column are NEVER touched on the way through —
+//     the setter must be as narrow as AppendSeenCommentIDs about what it
+//     writes.
+//  5. A missing run surfaces ErrRunNotFound so callers can abandon
+//     stale references.
+func TestDoltStore_BumpCommentIteration(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// Seed a run with poller-owned PRState fields populated and a
+	// non-pending merge_cleanup_state so we can verify those survive
+	// every BumpCommentIteration call below. CheckFixIterations is the
+	// sibling map that must NOT be touched by the comment-namespace
+	// bumper.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-bump-comment", TicketID: "ticket-1",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		PRState: broker.PRState{
+			PRNumber:            42,
+			LastState:           "open",
+			LastObservedUpdAt:   now,
+			SeenCommentIDs:      []string{"IC_100"},
+			SeenReviewIDs:       []string{"PRR_100"},
+			CompletedCheckNames: []string{"ci"},
+			CheckFixIterations:  map[string]int{"build": 2},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, store.SetMergeCleanupState(
+		ctx, "run-bump-comment", broker.CleanupStateTicketClosed))
+
+	// 1. First bump initialises the map at count=1.
+	require.NoError(t, store.BumpCommentIteration(ctx, "run-bump-comment", "IC_root_a"))
+	got, err := store.Get(ctx, "run-bump-comment")
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.PRState.CommentIterations["IC_root_a"],
+		"first bump must persist count=1")
+
+	// 2. Subsequent bumps monotonically increase.
+	require.NoError(t, store.BumpCommentIteration(ctx, "run-bump-comment", "IC_root_a"))
+	require.NoError(t, store.BumpCommentIteration(ctx, "run-bump-comment", "IC_root_a"))
+	got, err = store.Get(ctx, "run-bump-comment")
+	require.NoError(t, err)
+	assert.Equal(t, 3, got.PRState.CommentIterations["IC_root_a"],
+		"three bumps must persist count=3")
+
+	// 3. Bumping a different root tracks independently.
+	require.NoError(t, store.BumpCommentIteration(ctx, "run-bump-comment", "IC_root_b"))
+	got, err = store.Get(ctx, "run-bump-comment")
+	require.NoError(t, err)
+	assert.Equal(t, 3, got.PRState.CommentIterations["IC_root_a"],
+		"first root count must survive bumps on a different root")
+	assert.Equal(t, 1, got.PRState.CommentIterations["IC_root_b"],
+		"second root must initialise independently at count=1")
+
+	// 4. Every other PRState field and the merge_cleanup_state column
+	// must survive untouched. CheckFixIterations is the load-bearing
+	// one — a JSON_SET path that targeted the wrong sibling map would
+	// silently reset the per-check retry budget on every comment bump.
+	assert.Equal(t, 42, got.PRState.PRNumber,
+		"PRNumber must survive BumpCommentIteration")
+	assert.Equal(t, "open", got.PRState.LastState,
+		"LastState must survive BumpCommentIteration")
+	assert.Equal(t, []string{"IC_100"}, got.PRState.SeenCommentIDs,
+		"SeenCommentIDs must survive BumpCommentIteration")
+	assert.Equal(t, []string{"PRR_100"}, got.PRState.SeenReviewIDs,
+		"SeenReviewIDs must survive BumpCommentIteration")
+	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
+		"CompletedCheckNames must survive BumpCommentIteration")
+	assert.Equal(t, map[string]int{"build": 2}, got.PRState.CheckFixIterations,
+		"CheckFixIterations must survive BumpCommentIteration verbatim — "+
+			"the setter must not write the sibling iteration map")
+	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState,
+		"merge_cleanup_state must survive BumpCommentIteration verbatim — "+
+			"the setter must not read or write this column")
+
+	// 5. Missing run → ErrRunNotFound so the agent's loop-guard write
+	// can drop instead of retrying forever against a pruned run.
+	err = store.BumpCommentIteration(ctx, "run-missing", "IC_root")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
+		"expected ErrRunNotFound, got %v", err)
+}
+
+// TestDoltStore_BumpCheckIteration is the CheckFixIterations counterpart
+// to TestDoltStore_BumpCommentIteration. It exercises the same contract
+// against a real Dolt row so a regression in the check-namespace bumper
+// is caught independently of the in-memory test stores — otherwise a
+// JSON_SET path that silently targeted comment_iterations (or wrote the
+// wrong map back) would only surface in production:
+//
+//  1. Bumping a check name with no prior count initialises the map and
+//     persists count=1.
+//  2. Subsequent bumps monotonically increase the per-check counter.
+//  3. Bumping a different check tracks independently of the first.
+//  4. Other PRState fields (LastState, SeenCommentIDs, SeenReviewIDs,
+//     CompletedCheckNames, CommentIterations) and the merge_cleanup_state
+//     column are NEVER touched on the way through.
+//  5. A missing run surfaces ErrRunNotFound so callers can abandon
+//     stale references.
+func TestDoltStore_BumpCheckIteration(t *testing.T) {
+	testutil.RequireDolt(t)
+	db := dolttest.DoltDB(t)
+	store := broker.NewDoltStore(db)
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// Seed a run with poller-owned PRState fields populated and a
+	// non-pending merge_cleanup_state so we can verify those survive
+	// every BumpCheckIteration call below. CommentIterations is the
+	// sibling map that must NOT be touched by the check-namespace bumper.
+	require.NoError(t, store.Upsert(ctx, broker.RunRecord{
+		RunID: "run-bump-check", TicketID: "ticket-1",
+		State: task.StateRunning, Stage: protocol.StageImplement,
+		PRState: broker.PRState{
+			PRNumber:            42,
+			LastState:           "open",
+			LastObservedUpdAt:   now,
+			SeenCommentIDs:      []string{"IC_100"},
+			SeenReviewIDs:       []string{"PRR_100"},
+			CompletedCheckNames: []string{"ci"},
+			CommentIterations:   map[string]int{"IC_root": 2},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, store.SetMergeCleanupState(
+		ctx, "run-bump-check", broker.CleanupStateTicketClosed))
+
+	// 1. First bump initialises the map at count=1.
+	require.NoError(t, store.BumpCheckIteration(ctx, "run-bump-check", "build"))
+	got, err := store.Get(ctx, "run-bump-check")
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.PRState.CheckFixIterations["build"],
+		"first bump must persist count=1")
+
+	// 2. Subsequent bumps monotonically increase.
+	require.NoError(t, store.BumpCheckIteration(ctx, "run-bump-check", "build"))
+	require.NoError(t, store.BumpCheckIteration(ctx, "run-bump-check", "build"))
+	got, err = store.Get(ctx, "run-bump-check")
+	require.NoError(t, err)
+	assert.Equal(t, 3, got.PRState.CheckFixIterations["build"],
+		"three bumps must persist count=3")
+
+	// 3. Bumping a different check tracks independently.
+	require.NoError(t, store.BumpCheckIteration(ctx, "run-bump-check", "lint"))
+	got, err = store.Get(ctx, "run-bump-check")
+	require.NoError(t, err)
+	assert.Equal(t, 3, got.PRState.CheckFixIterations["build"],
+		"first check count must survive bumps on a different check")
+	assert.Equal(t, 1, got.PRState.CheckFixIterations["lint"],
+		"second check must initialise independently at count=1")
+
+	// 4. Every other PRState field and the merge_cleanup_state column
+	// must survive untouched. CommentIterations is the load-bearing
+	// one — a JSON_SET path that targeted the wrong sibling map would
+	// silently reset the per-thread loop guard on every check bump.
+	assert.Equal(t, 42, got.PRState.PRNumber,
+		"PRNumber must survive BumpCheckIteration")
+	assert.Equal(t, "open", got.PRState.LastState,
+		"LastState must survive BumpCheckIteration")
+	assert.Equal(t, []string{"IC_100"}, got.PRState.SeenCommentIDs,
+		"SeenCommentIDs must survive BumpCheckIteration")
+	assert.Equal(t, []string{"PRR_100"}, got.PRState.SeenReviewIDs,
+		"SeenReviewIDs must survive BumpCheckIteration")
+	assert.Equal(t, []string{"ci"}, got.PRState.CompletedCheckNames,
+		"CompletedCheckNames must survive BumpCheckIteration")
+	assert.Equal(t, map[string]int{"IC_root": 2}, got.PRState.CommentIterations,
+		"CommentIterations must survive BumpCheckIteration verbatim — "+
+			"the setter must not write the sibling iteration map")
+	assert.Equal(t, broker.CleanupStateTicketClosed, got.MergeCleanupState,
+		"merge_cleanup_state must survive BumpCheckIteration verbatim — "+
+			"the setter must not read or write this column")
+
+	// 5. Missing run → ErrRunNotFound so the agent's loop-guard write
+	// can drop instead of retrying forever against a pruned run.
+	err = store.BumpCheckIteration(ctx, "run-missing", "build")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, broker.ErrRunNotFound),
+		"expected ErrRunNotFound, got %v", err)
+}
