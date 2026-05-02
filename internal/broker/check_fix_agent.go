@@ -21,6 +21,19 @@ import (
 // tests can lower it without replicating the guard logic.
 var defaultMaxCheckFixIterations = 3
 
+// Per-external-call timeout shields. Each external call the agent
+// makes during handleEvent is wrapped in a context derived from
+// context.WithoutCancel(ctx) plus one of these timeouts so the
+// pipeline's Cleanup — which cancels the agent's Run ctx the moment
+// the broker's main loop exits — cannot SIGKILL an in-flight bd /
+// claude-CLI subprocess. Same convention prautoopener.go uses; see
+// the comment at prautoopener.go:271 for the rationale.
+const (
+	checkFixTriagerTimeout = 3 * time.Minute
+	checkFixFixerTimeout   = 20 * time.Minute
+	checkFixTicketsTimeout = 30 * time.Second
+)
+
 // terminalFailureConclusions enumerates the
 // PRStatusCheck.Conclusion values the PRCheckFixAgent treats as
 // remediable failures. SUCCESS / SKIPPED / NEUTRAL / STALE are
@@ -478,7 +491,11 @@ func (a *PRCheckFixAgent) handleEvent(ctx context.Context, e BrokerEvent) {
 		return
 	}
 
-	verdict, err := a.triager.TriageCheckFailure(ctx, req)
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// LLM call. See prautoopener.go for the convention.
+	triagerCtx, cancelTriager := context.WithTimeout(context.WithoutCancel(ctx), checkFixTriagerTimeout)
+	verdict, err := a.triager.TriageCheckFailure(triagerCtx, req)
+	cancelTriager()
 	if err != nil {
 		logger.WarnContext(ctx, "pr check-fix: triager failed; will retry on next tick",
 			hclog.KeyError, err)
@@ -657,7 +674,11 @@ func (a *PRCheckFixAgent) handleApply(ctx context.Context, req CheckFixTriageReq
 		a.locker.Lock(req.RunID)
 		defer a.locker.Unlock(req.RunID)
 	}
-	result, err := a.fixer.Fix(ctx, CodeFixRequest{
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// claude-CLI subprocess mid-fix. See prautoopener.go.
+	fixerCtx, cancelFixer := context.WithTimeout(context.WithoutCancel(ctx), checkFixFixerTimeout)
+	defer cancelFixer()
+	result, err := a.fixer.Fix(fixerCtx, CodeFixRequest{
 		RunID:    req.RunID,
 		TicketID: req.TicketID,
 		Branch:   req.Branch,
@@ -705,12 +726,18 @@ func (a *PRCheckFixAgent) handleDefer(ctx context.Context, req CheckFixTriageReq
 	if strings.TrimSpace(v.DeferTitle) == "" {
 		return errors.New("defer: triager returned empty title")
 	}
-	id, err := a.tickets.Create(ctx, TicketCreateRequest{
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// bd-create subprocess. This is the original error path:
+	// "tickets create: beads create: context canceled" was a
+	// shutdown-time race against an unshielded ctx. See prautoopener.go.
+	ticketsCtx, cancelTickets := context.WithTimeout(context.WithoutCancel(ctx), checkFixTicketsTimeout)
+	id, err := a.tickets.Create(ticketsCtx, TicketCreateRequest{
 		Title:    v.DeferTitle,
 		Body:     v.DeferBody,
 		Labels:   v.DeferLabels,
 		ParentID: req.TicketID,
 	})
+	cancelTickets()
 	if err != nil {
 		return fmt.Errorf("tickets create: %w", err)
 	}

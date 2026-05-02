@@ -1168,6 +1168,90 @@ func TestPRCommentsAgent_DeferAction(t *testing.T) {
 		"issue-style DEFER reply must post as a top-level PR comment (inReplyToCommentID==0)")
 }
 
+// TestPRCommentsAgent_DispatchShieldSurvivesCallerCancel pins the
+// "tickets create: beads create: context canceled" regression on the
+// PRCommentsAgent's DEFER path. Pre-fix, handleDefer passed its
+// caller ctx straight into tickets.Create, so when the pipeline's
+// Cleanup cancelled the agent's Run ctx microseconds after
+// handleDefer entered Create, the in-flight bd subprocess saw a
+// cancelled ctx and surfaced "context canceled". Post-fix,
+// handleDefer wraps the call in context.WithoutCancel(ctx) +
+// WithTimeout so the per-call ctx outlives caller-ctx cancellation.
+// Mirrors prautoopener_test.go's
+// TestPRAutoOpener_CleanupMidCallDoesNotKillExternalOps.
+func TestPRCommentsAgent_DispatchShieldSurvivesCallerCancel(t *testing.T) {
+	t.Parallel()
+
+	createStarted := make(chan struct{})
+	createReleased := make(chan struct{})
+	var capturedCallCtxErr error
+
+	tickets := &shieldTicketCreator{
+		hook: func(callCtx context.Context, _ TicketCreateRequest) (string, error) {
+			close(createStarted)
+			<-createReleased
+			capturedCallCtxErr = callCtx.Err()
+			return "bd-shield", nil
+		},
+	}
+	store := newCommentAgentRunStore()
+	store.records["run-shield"] = RunRecord{RunID: "run-shield", TicketID: "hc-shield"}
+	agent, err := NewPRCommentsAgent(
+		NewObserver(8),
+		store,
+		&fakeFetcher{articles: make(map[string]protocol.Article)},
+		&fakeTriager{verdicts: make(map[string]TriageVerdict)},
+		&fakeReplier{},
+		tickets,
+		&fakeFixer{},
+		func(BrokerEvent) {},
+		"shield-repo",
+	)
+	require.NoError(t, err)
+
+	req := TriageRequest{
+		RunID:      "run-shield",
+		TicketID:   "hc-shield",
+		PRNumber:   7,
+		CommentID:  "IC_kwDO_shield",
+		ThreadRoot: "IC_kwDO_shield",
+	}
+	v := TriageVerdict{
+		Action:     TriageDefer,
+		Reason:     "shield",
+		DeferTitle: "shield",
+		ReplyBody:  "shield ack",
+	}
+
+	callerCtx, callerCancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = agent.handleDefer(callerCtx, req, v)
+	}()
+
+	select {
+	case <-createStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tickets.Create was never invoked")
+	}
+
+	// Simulate the pipeline's Cleanup cancelling the agent's Run ctx
+	// while bd-create is mid-flight. Pre-fix this would propagate
+	// into Create's ctx and SIGKILL the bd subprocess.
+	callerCancel()
+	close(createReleased)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleDefer never returned after cancel")
+	}
+
+	assert.NoError(t, capturedCallCtxErr,
+		"per-call ctx must not have been cancelled when caller ctx was cancelled — the WithoutCancel shield is what makes this work")
+}
+
 // TestPRCommentsAgent_DropAction pins the DROP dispatch contract:
 // a DROP verdict must perform every "successful no-op" piece of
 // bookkeeping (mark the comment seen in PRState.SeenCommentIDs,

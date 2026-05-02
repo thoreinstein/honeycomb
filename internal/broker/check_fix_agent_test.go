@@ -817,6 +817,95 @@ func TestPRCheckFixAgent_RunStopsOnContextCancel(t *testing.T) {
 	}
 }
 
+// shieldTicketCreator is a TicketCreator stand-in whose Create is
+// driven entirely by the supplied hook. Used by the shield-survives-
+// cancel tests in both PRCheckFixAgent and PRCommentsAgent to capture
+// the per-call ctx and pin timing via channels — the existing
+// fakeTicketCreator can't expose the per-call ctx without changing
+// its signature, and the shield tests are the only callers that need
+// it.
+type shieldTicketCreator struct {
+	hook func(ctx context.Context, req TicketCreateRequest) (string, error)
+}
+
+func (s *shieldTicketCreator) Create(ctx context.Context, req TicketCreateRequest) (string, error) {
+	return s.hook(ctx, req)
+}
+
+// TestPRCheckFixAgent_DispatchShieldSurvivesCallerCancel pins the
+// "tickets create: beads create: context canceled" regression. Pre-
+// fix, handleDefer passed its caller ctx straight into tickets.Create,
+// so when the pipeline's Cleanup cancelled the agent's Run ctx
+// microseconds after handleDefer entered Create the in-flight bd
+// subprocess saw a cancelled ctx and surfaced "context canceled".
+// Post-fix, handleDefer wraps the call in
+// context.WithoutCancel(ctx) + WithTimeout so the per-call ctx
+// outlives caller-ctx cancellation. Mirrors prautoopener_test.go's
+// TestPRAutoOpener_CleanupMidCallDoesNotKillExternalOps.
+func TestPRCheckFixAgent_DispatchShieldSurvivesCallerCancel(t *testing.T) {
+	t.Parallel()
+
+	createStarted := make(chan struct{})
+	createReleased := make(chan struct{})
+	var capturedCallCtxErr error
+
+	tickets := &shieldTicketCreator{
+		hook: func(callCtx context.Context, _ TicketCreateRequest) (string, error) {
+			close(createStarted)
+			<-createReleased
+			capturedCallCtxErr = callCtx.Err()
+			return "bd-shield", nil
+		},
+	}
+
+	store := newCommentAgentRunStore()
+	require.NoError(t, store.Upsert(t.Context(), RunRecord{
+		RunID:    "run-shield",
+		TicketID: "ticket-1",
+		PRState: PRState{
+			PRNumber:  7,
+			LastState: "open",
+		},
+	}))
+	logs := &fakeFailedJobLogsFetcher{bodies: map[string]string{"123": "panic: shielded"}}
+	triager := &fakeCheckFixTriager{
+		verdicts: map[string]CheckFixVerdict{
+			"flaky": {Action: TriageDefer, Reason: "shield", DeferTitle: "shield"},
+		},
+	}
+	agent, err := NewPRCheckFixAgent(NewObserver(8), store, logs, triager, tickets, &fakeFixer{}, func(BrokerEvent) {}, "shield-repo")
+	require.NoError(t, err)
+
+	callerCtx, callerCancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	e := failureEvent("run-shield", "flaky", "FAILURE", "https://github.com/owner/repo/actions/runs/123")
+	go func() {
+		defer close(done)
+		agent.handleEvent(callerCtx, e)
+	}()
+
+	select {
+	case <-createStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tickets.Create was never invoked")
+	}
+
+	// Simulate the pipeline's Cleanup cancelling the agent's Run ctx
+	// while bd-create is mid-flight. Pre-fix this would propagate
+	// into Create's ctx and SIGKILL the bd subprocess.
+	callerCancel()
+	close(createReleased)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleEvent never returned after cancel")
+	}
+
+	assert.NoError(t, capturedCallCtxErr,
+		"per-call ctx must not have been cancelled when caller ctx was cancelled — the WithoutCancel shield is what makes this work")
+}
+
 // TestPRCheckFixAgent_BuildApplyPromptIncludesContext exercises the
 // prompt assembly directly so a future regression to
 // buildApplyPrompt's wording is caught without the full handleEvent

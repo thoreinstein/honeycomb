@@ -53,6 +53,20 @@ const defaultTriageBatchTimeout = 5 * time.Second
 // instead of one over-large prompt.
 const defaultTriageBatchSize = 10
 
+// Per-external-call timeout shields. Each external call the agent
+// makes during dispatch is wrapped in a context derived from
+// context.WithoutCancel(ctx) plus one of these timeouts so the
+// pipeline's Cleanup — which cancels the agent's Run ctx the moment
+// the broker's main loop exits — cannot SIGKILL an in-flight bd / gh
+// / claude-CLI subprocess. Same convention prautoopener.go uses; see
+// the comment at prautoopener.go:271 for the rationale.
+const (
+	commentTriagerTimeout = 3 * time.Minute
+	commentReplierTimeout = 30 * time.Second
+	commentTicketsTimeout = 30 * time.Second
+	commentFixerTimeout   = 20 * time.Minute
+)
+
 // TriageAction is the LLM's classification of a single PR comment.
 // Callers route on this value to decide whether to apply a fix, post
 // an explanatory reply, or open a follow-up ticket.
@@ -1432,7 +1446,11 @@ func (a *PRCommentsAgent) flushOneTriage(ctx context.Context, logger *slog.Logge
 	for _, e := range batch.entries {
 		reqs = append(reqs, e.req)
 	}
-	verdicts, err := a.triager.TriageBatch(ctx, reqs)
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// LLM call. See prautoopener.go for the convention.
+	triagerCtx, cancelTriager := context.WithTimeout(context.WithoutCancel(ctx), commentTriagerTimeout)
+	verdicts, err := a.triager.TriageBatch(triagerCtx, reqs)
+	cancelTriager()
 	if err != nil {
 		logger.WarnContext(ctx, "pr comments: triage batch failed; re-queueing entries for retry on next tick",
 			hclog.KeyError, err)
@@ -2123,7 +2141,12 @@ func (a *PRCommentsAgent) flushOneBatch(ctx context.Context, logger *slog.Logger
 	// in the thread; partial coverage beats no coverage.
 	for _, entry := range batch.entries {
 		body := applyReplyBody(entry.verdict, result)
-		if err := a.replier.AddReply(ctx, batch.prNumber, entry.replyInReplyToID, body); err != nil {
+		// Detach from the Run ctx so cleanup can't SIGKILL an
+		// in-flight gh subprocess. See prautoopener.go.
+		replyCtx, cancelReply := context.WithTimeout(context.WithoutCancel(ctx), commentReplierTimeout)
+		err := a.replier.AddReply(replyCtx, batch.prNumber, entry.replyInReplyToID, body)
+		cancelReply()
+		if err != nil {
 			logger.WarnContext(ctx, "pr comments: apply batch reply failed",
 				hclog.KeyError, err, "comment_id", entry.eventID)
 			// Continue posting replies for the rest of the batch.
@@ -2361,7 +2384,12 @@ func (a *PRCommentsAgent) handleApply(ctx context.Context, req TriageRequest, v 
 	}
 
 	body := applyReplyBody(v, result)
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// gh subprocess. See prautoopener.go.
+	replyCtx, cancelReply := context.WithTimeout(context.WithoutCancel(ctx), commentReplierTimeout)
+	err = a.replier.AddReply(replyCtx, req.PRNumber, req.ReplyInReplyToCommentID, body)
+	cancelReply()
+	if err != nil {
 		// Wrap in *applyReplyError, NOT fmt.Errorf, so flushOneTriage
 		// can errors.As-detect the partial-success shape and skip the
 		// requeue. A plain wrapped error here would silently produce
@@ -2376,7 +2404,12 @@ func (a *PRCommentsAgent) handleReply(ctx context.Context, req TriageRequest, v 
 	if strings.TrimSpace(v.ReplyBody) == "" {
 		return "", errors.New("reply: body is empty")
 	}
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, v.ReplyBody); err != nil {
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// gh subprocess. See prautoopener.go.
+	replyCtx, cancelReply := context.WithTimeout(context.WithoutCancel(ctx), commentReplierTimeout)
+	err := a.replier.AddReply(replyCtx, req.PRNumber, req.ReplyInReplyToCommentID, v.ReplyBody)
+	cancelReply()
+	if err != nil {
 		return "", fmt.Errorf("reply: %w", err)
 	}
 	return "", nil
@@ -2393,12 +2426,16 @@ func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v 
 	if strings.TrimSpace(v.ReplyBody) == "" {
 		return "", errors.New("defer: reply body is empty")
 	}
-	ticketID, err := a.tickets.Create(ctx, TicketCreateRequest{
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// bd-create subprocess. See prautoopener.go.
+	ticketsCtx, cancelTickets := context.WithTimeout(context.WithoutCancel(ctx), commentTicketsTimeout)
+	ticketID, err := a.tickets.Create(ticketsCtx, TicketCreateRequest{
 		Title:    v.DeferTitle,
 		Body:     deferBodyFromVerdict(req, v),
 		Labels:   v.DeferLabels,
 		ParentID: req.TicketID,
 	})
+	cancelTickets()
 	if err != nil {
 		return "", fmt.Errorf("defer: create ticket: %w", err)
 	}
@@ -2406,7 +2443,11 @@ func (a *PRCommentsAgent) handleDefer(ctx context.Context, req TriageRequest, v 
 	if strings.TrimSpace(ticketID) != "" {
 		body = strings.TrimRight(body, "\n") + fmt.Sprintf("\n\nTracking as %s.", ticketID)
 	}
-	if err := a.replier.AddReply(ctx, req.PRNumber, req.ReplyInReplyToCommentID, body); err != nil {
+	// Detach the reply call too — same shutdown race surface.
+	replyCtx, cancelReply := context.WithTimeout(context.WithoutCancel(ctx), commentReplierTimeout)
+	err = a.replier.AddReply(replyCtx, req.PRNumber, req.ReplyInReplyToCommentID, body)
+	cancelReply()
+	if err != nil {
 		return "", fmt.Errorf("defer: post reply: %w", err)
 	}
 	return ticketID, nil
@@ -2529,7 +2570,12 @@ func (a *PRCommentsAgent) runFix(ctx context.Context, req CodeFixRequest) (CodeF
 		a.locker.Lock(req.RunID)
 		defer a.locker.Unlock(req.RunID)
 	}
-	return a.fixer.Fix(ctx, req)
+	// Detach from the Run ctx so cleanup can't SIGKILL an in-flight
+	// claude-CLI subprocess mid-fix. See prautoopener.go for the
+	// convention.
+	fixerCtx, cancelFixer := context.WithTimeout(context.WithoutCancel(ctx), commentFixerTimeout)
+	defer cancelFixer()
+	return a.fixer.Fix(fixerCtx, req)
 }
 
 // bumpIteration persists the CommentIterations counter increment via
