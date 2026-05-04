@@ -1702,9 +1702,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancelRun() // release context resources
 			m.cancelRun = nil
 		}
-		m.activeBroker = nil
 		m.pendingProposal = nil
 		m.pipelineState = nil
+		// activeBroker stays alive so operator post-mortem actions
+		// (/retry, /reroute, /approve, /reject) can still reach the
+		// broker, which resurrects the terminal run from the RunStore
+		// via AdoptRunByID. The next /run replaces activeBroker with
+		// the new run's callbacks, so stale handles don't leak.
 		// Operator-initiated cancel already unwound state and toasted
 		// "pipeline cancelled" — the broker's follow-up complete/error
 		// signal is just the goroutine settling, not a new outcome.
@@ -1724,9 +1728,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancelRun()
 			m.cancelRun = nil
 		}
-		m.activeBroker = nil
 		m.pendingProposal = nil
 		m.pipelineState = nil
+		// activeBroker stays alive — see PipelineCompleteMsg for the
+		// rationale. Post-mortem approvals are the primary motivation:
+		// after retries exhaust, the operator may want to override the
+		// failed gate verdict, and the broker's ApproveGate resurrection
+		// path needs a live callback handle to do so.
 		// See PipelineCompleteMsg — same suppression for the error path,
 		// since broker.Run may surface ctx.Err() as an error after a
 		// user-initiated cancel.
@@ -2639,17 +2647,13 @@ func approveWithRationaleCmd(nntpAddr, runID, ticketID string, stage pipeline.St
 }
 
 // errNoActivePipelineForRetry is the structured error returned when the
-// coordinator confirms a retry / reroute proposal but no pipeline is in
-// the active cohort. The wording explicitly distinguishes the
-// "terminal-run, can't be re-attached from the TUI" case from the
-// generic "no pipeline running" message and points the operator at
-// /run as the supported next step. Resurrection of a pruned terminal
-// run is implemented at the broker layer (AdoptRunByID via RetryStage)
-// but is only reachable today from the daemon path; the in-process
-// TUI tears down its broker on PipelineCompleteMsg / PipelineErrorMsg
-// so the closure that backed pipelineActions.retry is gone before any
-// follow-up proposal can fire.
-const errNoActivePipelineForRetry = "action failed: run is terminal; resurrect not available from this session — start a new run with /run <ticket_id>"
+// coordinator confirms an action proposal but no pipelineActions handle
+// is available — i.e. no pipeline has been started in this TUI session.
+// The wording points the operator at /run as the supported next step.
+// Post-mortem actions on terminal runs are reachable through the live
+// activeBroker (broker-side resurrection via AdoptRunByID); this error
+// only fires when there's no broker handle at all.
+const errNoActivePipelineForRetry = "action failed: no pipeline started in this session — start a run with /run <ticket_id>"
 
 // executeProposalCmd runs a confirmed tool proposal against the broker.
 //
@@ -2662,12 +2666,10 @@ const errNoActivePipelineForRetry = "action failed: run is terminal; resurrect n
 // executing the confirmed proposal, closing the review-flagged no-op gap
 // where cancel/start previously returned advisory text instead of acting.
 //
-// Error messaging: retry_stage / reroute against a torn-down broker
-// surface errNoActivePipelineForRetry rather than the historical opaque
-// "no pipeline running" string, so the operator's next move (a fresh
-// /run) is unambiguous. The gate-confirmation actions (approve / reject)
-// keep the simpler "no active pipeline" wording because they only make
-// sense against a live pipeline — there is no /run handoff to suggest.
+// Error messaging: every action that needs a pipelineActions handle —
+// retry_stage, reroute, approve_gate, reject_gate — surfaces
+// errNoActivePipelineForRetry when actions == nil, so operators always
+// see the same /run hint regardless of which action they tried.
 func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProposal) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
@@ -2707,7 +2709,7 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 			}
 		case "approve_gate":
 			if actions == nil {
-				return ToolResultMsg{Err: fmt.Errorf("approve_gate: no active pipeline to approve")}
+				return ToolResultMsg{Err: errors.New(errNoActivePipelineForRetry)}
 			}
 			if actions.approve != nil {
 				// Coordinator proposals don't carry operator rationale —
@@ -2720,7 +2722,7 @@ func executeProposalCmd(actions *pipelineActions, proposal *coordinator.ToolProp
 			}
 		case "reject_gate":
 			if actions == nil {
-				return ToolResultMsg{Err: fmt.Errorf("reject_gate: no active pipeline to reject")}
+				return ToolResultMsg{Err: errors.New(errNoActivePipelineForRetry)}
 			}
 			if actions.reject != nil {
 				err = actions.reject(ctx)

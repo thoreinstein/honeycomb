@@ -98,6 +98,48 @@ func TestTransition_GateApproved_FinalStage_Completes(t *testing.T) {
 	assert.Equal(t, StateCompleted, task.State)
 }
 
+// TestTransition_GateApproved_FromFailed pins the post-mortem approval
+// path: an operator overrides a terminal-failed gate verdict via
+// resurrection (Broker.AdoptRunByID + ApproveGate). EventGateApproved
+// must be a legal transition out of StateFailed so the override lands on
+// StateQueued (or StatePendingMerge for the final stage) without the
+// state machine rejecting the resurrected approval.
+func TestTransition_GateApproved_FromFailed(t *testing.T) {
+	t.Run("non-final stage advances to queued at next stage", func(t *testing.T) {
+		task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
+		// Drive to a gate rejection on an early stage so isFinalStage
+		// returns false and the post-mortem approval should advance.
+		require.NoError(t, task.Transition(EventStageStarted))
+		require.NoError(t, task.Transition(EventStageComplete))
+		require.NoError(t, task.Transition(EventGateRejected))
+		require.Equal(t, StateFailed, task.State)
+		preStage := task.Stage
+
+		require.NoError(t, task.Transition(EventGateApproved))
+		assert.Equal(t, StateQueued, task.State, "post-mortem approval on a non-final stage advances to next stage's queue")
+		assert.NotEqual(t, preStage, task.Stage, "advanceStage must run so the next stage is queued, not the failed one")
+	})
+
+	t.Run("final stage approval lands in pending_merge", func(t *testing.T) {
+		task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
+		// Walk through every stage to land on the final gate, then reject
+		// to simulate retries-exhausted on the last stage.
+		for range defaultStages[:len(defaultStages)-1] {
+			require.NoError(t, task.Transition(EventStageStarted))
+			require.NoError(t, task.Transition(EventStageComplete))
+			require.NoError(t, task.Transition(EventGateApproved))
+		}
+		require.NoError(t, task.Transition(EventStageStarted))
+		require.NoError(t, task.Transition(EventStageComplete))
+		require.NoError(t, task.Transition(EventGateRejected))
+		require.Equal(t, StateFailed, task.State)
+		require.Equal(t, defaultStages[len(defaultStages)-1], task.Stage)
+
+		require.NoError(t, task.Transition(EventGateApproved))
+		assert.Equal(t, StatePendingMerge, task.State, "final-stage isFinalStage branch must redirect resurrected approval to pending_merge")
+	})
+}
+
 func TestTransition_GateRejected(t *testing.T) {
 	task := NewTask("run-1", "ticket-42", defaultStages[0], defaultStages, nil)
 	require.NoError(t, task.Transition(EventStageStarted))

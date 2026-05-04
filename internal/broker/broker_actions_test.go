@@ -82,7 +82,116 @@ func TestApproveGate_NotFound(t *testing.T) {
 	ctx := context.Background()
 	err := b.ApproveGate(ctx, "nonexistent-task", "")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not found")
+	// NewBroker's default store is NoopRunStore, which returns
+	// ErrRunNotFound for unknown IDs. The resurrection path wraps that
+	// into the approve-gate envelope; the underlying sentinel must
+	// remain identifiable so callers can distinguish "no such run"
+	// from other resurrection failures.
+	assert.True(t, errors.Is(err, ErrRunNotFound),
+		"missing run must wrap ErrRunNotFound so the TUI can distinguish absence from other adoption failures")
+}
+
+// TestApproveGate_Resurrects covers the post-mortem operator override:
+// after retries exhaust at the review gate, the task is pruned from the
+// in-memory cohort and persisted as StateFailed. ApproveGate must
+// transparently rehydrate the run via AdoptRunByID, look up the last
+// gate verdict to confirm the run died at a gate (not at a stage
+// process exit), and advance the task — exactly mirroring RetryStage's
+// resurrection contract for the gate-approval path.
+func TestApproveGate_Resurrects(t *testing.T) {
+	repoRoot := t.TempDir()
+	mgr := worktree.NewManager(repoRoot, worktree.WithRunner(
+		func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return nil, nil
+		},
+	))
+	branch := "honeycomb/run-resurrect-approve"
+	require.NoError(t, os.MkdirAll(mgr.Path(branch), 0o755))
+
+	store := newMemStore(RunRecord{
+		RunID:    "run-resurrect-approve",
+		TicketID: "ticket-zz",
+		State:    task.StateFailed,
+		Stage:    protocol.StageReview,
+	})
+	// Seed the FAIL verdict that retries-exhausted would have written
+	// before the task transitioned to StateFailed. Without this row
+	// the resurrection path treats the failure as stage-side (no gate
+	// to override) and refuses the approval.
+	require.NoError(t, store.RecordVerdict(context.Background(), Verdict{
+		RunID:           "run-resurrect-approve",
+		Stage:           protocol.StageReview,
+		GateIndex:       0,
+		ResultMessageID: "<gate-fail@honeycomb.local>",
+		Result:          "FAIL",
+	}))
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).
+		WithRunStore(store).
+		WithWorktreeManager(mgr).
+		WithWorktreeStages(map[protocol.Stage]bool{protocol.StageReview: true})
+	obs := NewObserver(16)
+	b = b.WithObserver(obs)
+
+	err := b.ApproveGate(context.Background(), "run-resurrect-approve", "operator override: env-blocked verification")
+	require.NoError(t, err, "ApproveGate must transparently resurrect a pruned terminal-failed gated run")
+
+	b.mu.RLock()
+	tsk, ok := b.tasks["run-resurrect-approve"]
+	b.mu.RUnlock()
+	require.True(t, ok, "resurrection must register the task in the in-memory cohort")
+	require.NotNil(t, tsk)
+	// Review is the last gated stage in defaultStages followed by Compound.
+	// EventGateApproved on a non-final stage advances to the next stage's
+	// queue; the side-effect path in Task.Transition runs advanceStage.
+	assert.Equal(t, task.StateQueued, tsk.State, "resurrected approval advances state past the failed gate")
+	assert.Equal(t, protocol.StageCompound, tsk.Stage, "advanceStage must move past the resurrected gate's stage")
+
+	// Drain events: the resurrection signal must precede the approval so
+	// observers can correlate the override with its rehydration.
+	var sawResurrect, sawApprove bool
+drain:
+	for {
+		select {
+		case ev := <-obs.Events():
+			switch ev.Type {
+			case EventRunResurrected:
+				sawResurrect = true
+			case EventGateApproved:
+				sawApprove = true
+			}
+		default:
+			break drain
+		}
+	}
+	assert.True(t, sawResurrect, "ApproveGate's resurrection path must emit EventRunResurrected before the approval lands")
+	assert.True(t, sawApprove, "EventGateApproved must fire so downstream observers see the post-mortem override")
+}
+
+// TestApproveGate_Resurrect_NoVerdict pins the eligibility check: a
+// run that died at a stage process exit has no gate verdict for the
+// current stage / gateIndex; ApproveGate must refuse the override and
+// point the operator at /retry rather than fabricating a PASS verdict
+// against a gate that never ran.
+func TestApproveGate_Resurrect_NoVerdict(t *testing.T) {
+	store := newMemStore(RunRecord{
+		RunID:    "run-no-verdict",
+		TicketID: "ticket-nv",
+		State:    task.StateFailed,
+		// StageRefine is intentionally NOT in worktreeStages so the
+		// adoption path skips the worktree existence check, keeping
+		// this test focused on the verdict-eligibility branch.
+		Stage: protocol.StageRefine,
+	})
+
+	procMgr := process.NewManager()
+	b := NewBroker(procMgr, defaultStages).WithRunStore(store)
+
+	err := b.ApproveGate(context.Background(), "run-no-verdict", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no gate verdict to override",
+		"resurrected approval without a recorded verdict must surface the eligibility error so operators get a /retry hint")
 }
 
 func TestRejectGate(t *testing.T) {

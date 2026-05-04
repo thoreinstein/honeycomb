@@ -1247,6 +1247,40 @@ func TestChangesCommand_WaitingGate_DispatchesLoadingPlaceholder(t *testing.T) {
 		"loading text should name the stage under review")
 }
 
+// TestPipelineCompleteMsg_KeepsActiveBroker pins the post-mortem
+// reachability contract: PipelineCompleteMsg / PipelineErrorMsg must
+// NOT clear m.activeBroker. The pipelineActions struct holds closures
+// over the in-process broker, which outlives any single run; keeping
+// the handle alive lets coordinator-confirmed proposals (retry,
+// reroute, approve, reject) reach the broker's resurrection path
+// (AdoptRunByID) instead of bottoming out with errNoActivePipelineForRetry.
+// PipelineCancelRequestedMsg deliberately keeps clearing — that's the
+// operator's explicit intent to discard the run handle.
+func TestPipelineCompleteMsg_KeepsActiveBroker(t *testing.T) {
+	m := sizeModel(New())
+	m.activeBroker = &pipelineActions{taskID: "run-keep"}
+
+	next, _ := m.Update(PipelineCompleteMsg{TaskID: "run-keep", TicketID: "ticket-keep"})
+	m = asModel(t, next)
+
+	require.NotNil(t, m.activeBroker,
+		"activeBroker must survive PipelineCompleteMsg so post-mortem actions reach the broker's resurrection path")
+	assert.Equal(t, "run-keep", m.activeBroker.taskID,
+		"the surviving handle must still reference the just-completed run; the next /run replaces it wholesale")
+}
+
+func TestPipelineErrorMsg_KeepsActiveBroker(t *testing.T) {
+	m := sizeModel(New())
+	m.activeBroker = &pipelineActions{taskID: "run-keep"}
+
+	next, _ := m.Update(PipelineErrorMsg{TicketID: "ticket-keep", Err: errors.New("retries exhausted")})
+	m = asModel(t, next)
+
+	require.NotNil(t, m.activeBroker,
+		"activeBroker must survive PipelineErrorMsg so post-mortem ApproveGate (and friends) can reach the broker")
+	assert.Equal(t, "run-keep", m.activeBroker.taskID)
+}
+
 // TestPipelineErrorMsg_ToastsNotChat pins the same routing for the error
 // path. Errors should carry Error severity so their 30s TTL gives the
 // operator time to read the failure text before it dismisses.
@@ -1335,13 +1369,13 @@ func TestExecuteProposalCmd_RetryStage_MissingStageFailsFast(t *testing.T) {
 }
 
 // TestExecuteProposalCmd_RetryStage_NoPipeline pins the defensive path:
-// the coordinator can propose a retry, but if the pipeline has since
-// torn down (or never started), there's no broker callback to invoke.
-// The error must point the operator at /run rather than emit the
-// historical opaque "no pipeline running" string — terminal-run
-// resurrection happens at the broker layer (AdoptRunByID via
-// RetryStage) but is only reachable from a daemon, not from this
-// in-process TUI session whose broker has already been torn down.
+// the coordinator can propose a retry, but if no pipeline has started
+// in this TUI session there's no broker callback handle to invoke. The
+// error must point the operator at /run rather than emit the historical
+// opaque "no pipeline running" string. Post-mortem actions on terminal
+// runs are reachable through the live activeBroker (broker-side
+// resurrection via AdoptRunByID); this branch only fires when there's
+// no broker handle at all.
 func TestExecuteProposalCmd_RetryStage_NoPipeline(t *testing.T) {
 	proposal := &coordinator.ToolProposal{
 		Action:      "retry_stage",
@@ -1353,16 +1387,15 @@ func TestExecuteProposalCmd_RetryStage_NoPipeline(t *testing.T) {
 
 	result := msg.(ToolResultMsg)
 	require.Error(t, result.Err)
-	assert.Contains(t, result.Err.Error(), "run is terminal",
-		"error must call out the terminal-run cause so the operator's next move is unambiguous")
+	assert.Contains(t, result.Err.Error(), "no pipeline started",
+		"error must call out the missing-broker-handle cause so the operator's next move is unambiguous")
 	assert.Contains(t, result.Err.Error(), "/run",
 		"error must point the operator at /run as the supported next step")
 }
 
 // TestExecuteProposalCmd_Reroute_NoPipeline mirrors retry: a confirmed
-// reroute proposal against a torn-down pipeline must surface the
-// resurrection-aware error envelope, not the opaque "no pipeline
-// running" string.
+// reroute proposal with no broker handle must surface the structured
+// "/run" hint, not the opaque "no pipeline running" string.
 func TestExecuteProposalCmd_Reroute_NoPipeline(t *testing.T) {
 	proposal := &coordinator.ToolProposal{
 		Action:      "reroute",
@@ -1374,7 +1407,27 @@ func TestExecuteProposalCmd_Reroute_NoPipeline(t *testing.T) {
 
 	result := msg.(ToolResultMsg)
 	require.Error(t, result.Err)
-	assert.Contains(t, result.Err.Error(), "run is terminal")
+	assert.Contains(t, result.Err.Error(), "no pipeline started")
+	assert.Contains(t, result.Err.Error(), "/run")
+}
+
+// TestExecuteProposalCmd_ApproveGate_NoPipeline pins the same /run
+// hint for confirmed approve_gate proposals. The bare
+// "no active pipeline to approve" string previously left operators
+// without a next step; now the structured errNoActivePipelineForRetry
+// applies symmetrically across all action proposals.
+func TestExecuteProposalCmd_ApproveGate_NoPipeline(t *testing.T) {
+	proposal := &coordinator.ToolProposal{
+		Action:      "approve_gate",
+		Description: "Approve the current gate review",
+	}
+
+	msg := executeProposalCmd(nil, proposal)()
+
+	result := msg.(ToolResultMsg)
+	require.Error(t, result.Err)
+	assert.Contains(t, result.Err.Error(), "no pipeline started",
+		"approve_gate must surface the same structured error as retry/reroute when no broker handle is available")
 	assert.Contains(t, result.Err.Error(), "/run")
 }
 

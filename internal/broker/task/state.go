@@ -54,6 +54,7 @@ var transitions = map[transitionKey]State{
 	{StateGated, EventRouteDecision}:          StateRouting,
 	{StateFailed, EventRouteDecision}:         StateRouting,
 	{StateFailed, EventStageRetry}:            StateQueued, // retry in place, no routing
+	{StateFailed, EventGateApproved}:          StateQueued, // operator post-mortem approval after retries exhausted; final-stage routing to StatePendingMerge happens via Task.Transition's existing isFinalStage branch
 	{StateRouting, EventRouteDecision}:        StateQueued,
 	{StateRouting, EventStageFailed}:          StateFailed, // rollback if routing fails
 	{StatePendingMerge, EventCleanupComplete}: StateCompleted,

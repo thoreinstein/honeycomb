@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ import (
 type memRunStore struct {
 	mu        sync.Mutex
 	records   map[string]RunRecord
+	verdicts  map[string]Verdict // keyed by runID|stage|gateIndex; latest wins
 	getErr    error
 	upErr     error
 	beforeGet func()
@@ -49,11 +51,22 @@ type memRunStore struct {
 }
 
 func newMemStore(records ...RunRecord) *memRunStore {
-	m := &memRunStore{records: make(map[string]RunRecord)}
+	m := &memRunStore{
+		records:  make(map[string]RunRecord),
+		verdicts: make(map[string]Verdict),
+	}
 	for _, r := range records {
 		m.records[r.RunID] = r
 	}
 	return m
+}
+
+// verdictKey is the lookup tuple for memRunStore.verdicts. Mirrors the
+// (RunID, Stage, GateIndex) primary key DoltStore uses so callers can
+// seed a verdict and have GateVerdict find it under the same coordinates
+// the broker queries with.
+func verdictKey(runID string, stage protocol.Stage, gateIndex int) string {
+	return fmt.Sprintf("%s|%s|%d", runID, stage, gateIndex)
 }
 
 func (m *memRunStore) Upsert(_ context.Context, r RunRecord) error {
@@ -126,9 +139,23 @@ func (m *memRunStore) RecordStage(context.Context, StageRecord) error { return n
 func (m *memRunStore) StageHistory(context.Context, string) ([]StageRecord, error) {
 	return nil, nil
 }
-func (m *memRunStore) RecordVerdict(context.Context, Verdict) error { return nil }
-func (m *memRunStore) GateVerdict(context.Context, string, protocol.Stage, int) (Verdict, error) {
-	return Verdict{}, ErrVerdictNotFound
+func (m *memRunStore) RecordVerdict(_ context.Context, v Verdict) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.verdicts == nil {
+		m.verdicts = make(map[string]Verdict)
+	}
+	m.verdicts[verdictKey(v.RunID, v.Stage, v.GateIndex)] = v
+	return nil
+}
+func (m *memRunStore) GateVerdict(_ context.Context, runID string, stage protocol.Stage, gateIndex int) (Verdict, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.verdicts[verdictKey(runID, stage, gateIndex)]
+	if !ok {
+		return Verdict{}, ErrVerdictNotFound
+	}
+	return v, nil
 }
 func (m *memRunStore) RunVerdicts(context.Context, string) ([]Verdict, error) {
 	return nil, nil

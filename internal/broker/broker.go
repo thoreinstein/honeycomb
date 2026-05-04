@@ -3276,7 +3276,30 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 // logged for observability; durable persistence of the rationale happens in
 // the caller's VERDICT: PASS article posted to the pre-generated gate slot
 // (see the TUI's approveWithRationaleCmd), symmetric with RequestChanges.
+//
+// Post-mortem: if the task has been pruned from the in-memory cohort
+// (terminal-failed and the operator wants to override the verdict), this
+// call mirrors RetryStage's resurrection pattern — AdoptRunByID rehydrates
+// the run from the RunStore, then a recorded gate verdict for the current
+// stage / gateIndex is required to confirm the run actually died at a gate
+// (runs that crashed mid-stage have no gate to approve and should be
+// retried instead).
 func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) error {
+	b.mu.RLock()
+	_, inCohort := b.tasks[taskID]
+	b.mu.RUnlock()
+
+	if !inCohort {
+		// AdoptRunByID takes its own lock; calling it without b.mu held
+		// avoids a self-deadlock. ErrAlreadyInCohort means a concurrent
+		// caller won the resurrection race — that's not a failure for
+		// us; the locked re-fetch below picks up whichever task they
+		// inserted and the state-based dispatch below routes it.
+		if _, err := b.AdoptRunByID(ctx, taskID); err != nil && !errors.Is(err, ErrAlreadyInCohort) {
+			return fmt.Errorf("approve gate: %w", err)
+		}
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -3284,9 +3307,29 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) erro
 
 	t, ok := b.tasks[taskID]
 	if !ok {
-		return fmt.Errorf("task %s not found", taskID)
+		return fmt.Errorf("approve gate: task %s not found", taskID)
 	}
-	if t.State != task.StateGated {
+	// Live vs post-mortem branches off t.State so a concurrent resurrect
+	// (which might have raced us via ErrAlreadyInCohort above) is
+	// dispatched the same way as our own resurrect: state is the source
+	// of truth, not whether THIS call performed the AdoptRunByID.
+	postMortem := t.State == task.StateFailed
+	switch t.State {
+	case task.StateGated:
+		// Live gate awaiting an operator decision — proceed.
+	case task.StateFailed:
+		// Operator override of a terminal-failed gate. Require a
+		// recorded verdict for the current stage / gateIndex so we
+		// only accept overrides on runs that actually died at a gate;
+		// stage-process failures don't have a verdict row and should
+		// be retried instead.
+		if _, err := b.store.GateVerdict(ctx, taskID, t.Stage, t.GateIndex); err != nil {
+			if errors.Is(err, ErrVerdictNotFound) {
+				return fmt.Errorf("approve gate: task %s has no gate verdict to override (run failed before reaching a gate; use /retry or /run)", taskID)
+			}
+			return fmt.Errorf("approve gate: lookup last verdict: %w", err)
+		}
+	default:
 		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
 	}
 	gatedStage := t.Stage
@@ -3301,12 +3344,14 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) erro
 	// Log the operator's rationale when present so reviewers can correlate a
 	// manual approval decision with its justification without having to
 	// fetch the corresponding NNTP article. Empty rationale stays silent —
-	// log noise would otherwise accumulate on every gate cascade.
-	if rationale != "" {
-		logger.InfoContext(ctx, "operator approved gate with rationale",
+	// log noise would otherwise accumulate on every gate cascade. Post-
+	// mortem overrides log unconditionally so operators always have a
+	// trail explaining why a terminal-failed run advanced.
+	if rationale != "" || postMortem {
+		logger.InfoContext(ctx, "operator approved gate",
 			hclog.KeyRunID, t.ID, hclog.KeyTicketID, t.TicketID,
 			hclog.KeyStage, string(gatedStage), "gate_index", approvedIndex,
-			"rationale", rationale)
+			"rationale", rationale, "post_mortem", postMortem)
 	}
 
 	// Thread the parent chain to the stage result only when this approval is
