@@ -1411,6 +1411,27 @@ func TestExecuteProposalCmd_Reroute_NoPipeline(t *testing.T) {
 	assert.Contains(t, result.Err.Error(), "/run")
 }
 
+// TestToolResultMsg_NoDoublePrefix pins the chat-render contract: the
+// ToolResultMsg handler prepends "action failed: " to err.Error(), so
+// errNoActivePipelineForRetry must NOT include that prefix in its own
+// string. A regression here would surface as "action failed: action
+// failed: no pipeline started …" to operators.
+func TestToolResultMsg_NoDoublePrefix(t *testing.T) {
+	m := sizeModel(New())
+	beforeChat := m.chat.MessageCount()
+
+	next, _ := m.Update(ToolResultMsg{Err: errors.New(errNoActivePipelineForRetry)})
+	m = asModel(t, next)
+
+	require.Equal(t, beforeChat+1, m.chat.MessageCount(),
+		"the error message should be appended as a single chat line")
+	last := m.chat.LastMessageForTest()
+	assert.True(t, strings.HasPrefix(last.Content, "action failed: "),
+		"the renderer must prepend the 'action failed: ' prefix exactly once")
+	assert.False(t, strings.HasPrefix(strings.TrimPrefix(last.Content, "action failed: "), "action failed:"),
+		"the rendered content must not contain a doubled 'action failed:' prefix — the constant must not include its own copy")
+}
+
 // TestExecuteProposalCmd_ApproveGate_NoPipeline pins the same /run
 // hint for confirmed approve_gate proposals. The bare
 // "no active pipeline to approve" string previously left operators

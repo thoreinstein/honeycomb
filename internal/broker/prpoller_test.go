@@ -38,9 +38,16 @@ import (
 // (WaitGroup.Done, channel receives) without deadlocking other
 // memRunStore callers.
 type memRunStore struct {
-	mu        sync.Mutex
-	records   map[string]RunRecord
-	verdicts  map[string]Verdict // keyed by runID|stage|gateIndex; latest wins
+	mu      sync.Mutex
+	records map[string]RunRecord
+	// verdicts is keyed by runID|stage|gateIndex. RecordVerdict
+	// overwrites the entry on each call, so the stored value is the
+	// LAST WRITTEN one regardless of Verdict.RecordedAt — tests that
+	// care about chronological ordering must record verdicts in the
+	// order they want to observe. Diverges from DoltStore, which
+	// returns the row with the max recorded_at; the simplification is
+	// intentional for the limited test surface here.
+	verdicts  map[string]Verdict
 	getErr    error
 	upErr     error
 	beforeGet func()

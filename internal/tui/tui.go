@@ -2653,7 +2653,12 @@ func approveWithRationaleCmd(nntpAddr, runID, ticketID string, stage pipeline.St
 // Post-mortem actions on terminal runs are reachable through the live
 // activeBroker (broker-side resurrection via AdoptRunByID); this error
 // only fires when there's no broker handle at all.
-const errNoActivePipelineForRetry = "action failed: no pipeline started in this session — start a run with /run <ticket_id>"
+//
+// The "action failed: " prefix is intentionally omitted here because the
+// ToolResultMsg renderer prepends that string before printing the error;
+// including it in the constant would produce "action failed: action
+// failed: …" in chat.
+const errNoActivePipelineForRetry = "no pipeline started in this session — start a run with /run <ticket_id>"
 
 // executeProposalCmd runs a confirmed tool proposal against the broker.
 //

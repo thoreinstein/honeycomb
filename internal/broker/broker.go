@@ -3285,29 +3285,33 @@ func (b *Broker) routeAsync(ctx context.Context, req coordinator.RoutingRequest,
 // (runs that crashed mid-stage have no gate to approve and should be
 // retried instead).
 func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) error {
-	b.mu.RLock()
-	_, inCohort := b.tasks[taskID]
-	b.mu.RUnlock()
-
-	if !inCohort {
-		// AdoptRunByID takes its own lock; calling it without b.mu held
-		// avoids a self-deadlock. ErrAlreadyInCohort means a concurrent
-		// caller won the resurrection race — that's not a failure for
-		// us; the locked re-fetch below picks up whichever task they
-		// inserted and the state-based dispatch below routes it.
+	// Authoritative cohort check under b.mu.Lock(): a stale RLock
+	// snapshot would race pruneTask and could mis-dispatch us into the
+	// "not found" branch without ever calling AdoptRunByID. Mirrors
+	// RetryStage's pattern.
+	b.mu.Lock()
+	if _, ok := b.tasks[taskID]; !ok {
+		b.mu.Unlock()
+		// AdoptRunByID acquires b.mu itself, so the caller must release
+		// it first. ErrAlreadyInCohort means a concurrent caller won
+		// the race — proceed; the locked re-fetch below picks up
+		// whichever task they inserted and the state switch routes it.
 		if _, err := b.AdoptRunByID(ctx, taskID); err != nil && !errors.Is(err, ErrAlreadyInCohort) {
 			return fmt.Errorf("approve gate: %w", err)
 		}
+		b.mu.Lock()
 	}
-
-	b.mu.Lock()
+	// b.mu is held; defer the single unlock that covers every return
+	// path below. The post-mortem verdict-lookup branch drops and
+	// re-acquires the lock around the store call, so the deferred
+	// unlock still fires against a held lock at function exit.
 	defer b.mu.Unlock()
 
 	logger := hclog.FromContext(ctx)
 
 	t, ok := b.tasks[taskID]
 	if !ok {
-		return fmt.Errorf("approve gate: task %s not found", taskID)
+		return fmt.Errorf("approve gate: task %s not found after resurrection", taskID)
 	}
 	// Live vs post-mortem branches off t.State so a concurrent resurrect
 	// (which might have raced us via ErrAlreadyInCohort above) is
@@ -3323,11 +3327,29 @@ func (b *Broker) ApproveGate(ctx context.Context, taskID, rationale string) erro
 		// only accept overrides on runs that actually died at a gate;
 		// stage-process failures don't have a verdict row and should
 		// be retried instead.
-		if _, err := b.store.GateVerdict(ctx, taskID, t.Stage, t.GateIndex); err != nil {
-			if errors.Is(err, ErrVerdictNotFound) {
+		//
+		// Drop b.mu for the store call — DoltStore.GateVerdict is a
+		// SQL query, and pinning the broker's global mutex across an
+		// I/O round trip would block unrelated event-loop work. After
+		// re-acquiring, re-verify the task is still where we left it;
+		// a concurrent caller could have pruned, retried, or otherwise
+		// mutated state during the unlock window.
+		stage, gateIndex := t.Stage, t.GateIndex
+		b.mu.Unlock()
+		_, vErr := b.store.GateVerdict(ctx, taskID, stage, gateIndex)
+		b.mu.Lock()
+		t, ok = b.tasks[taskID]
+		if !ok {
+			return fmt.Errorf("approve gate: task %s pruned during verdict lookup", taskID)
+		}
+		if t.State != task.StateFailed || t.Stage != stage || t.GateIndex != gateIndex {
+			return fmt.Errorf("approve gate: task %s state changed during verdict lookup (now %s @ %s/%d); retry", taskID, t.State, t.Stage, t.GateIndex)
+		}
+		if vErr != nil {
+			if errors.Is(vErr, ErrVerdictNotFound) {
 				return fmt.Errorf("approve gate: task %s has no gate verdict to override (run failed before reaching a gate; use /retry or /run)", taskID)
 			}
-			return fmt.Errorf("approve gate: lookup last verdict: %w", err)
+			return fmt.Errorf("approve gate: lookup last verdict: %w", vErr)
 		}
 	default:
 		return fmt.Errorf("task %s is %s, not gated", taskID, t.State)
